@@ -1,6 +1,7 @@
 //! Request-level P/D failures and the dispatch boundary that defers their
 //! capture. Generic formatting omits upstream body data.
 use crate::metrics::RouterMetrics;
+use crate::routers::header_utils::preserve_response_headers;
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -56,6 +57,7 @@ pub(super) fn pd_error_description(error: &reqwest::Error) -> &'static str {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ErrorBodyState {
+    Skipped,
     Complete,
     LimitExceeded,
     CaptureTimedOut,
@@ -222,11 +224,7 @@ impl IntoResponse for PdRequestError {
         }
         let mut response = (status, Json(json!({"error": detail}))).into_response();
         if let Self::UpstreamHttp(error) = self {
-            if let Some(value) = error.headers.get(header::RETRY_AFTER) {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, value.clone());
-            }
+            response.headers_mut().extend(error.headers);
         }
         response
     }
@@ -237,15 +235,6 @@ impl UpstreamHttpError {
     /// Unknown fields never enter the public response or generic formatting.
     fn client_detail(&self) -> Option<Value> {
         if !self.status.is_client_error() || self.body_state != ErrorBodyState::Complete {
-            return None;
-        }
-        let content_type = self.headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
-        if !content_type
-            .split(';')
-            .next()?
-            .trim()
-            .eq_ignore_ascii_case("application/json")
-        {
             return None;
         }
         let body: Value = serde_json::from_slice(&self.body).ok()?;
@@ -276,7 +265,7 @@ fn valid_retry_after(value: &HeaderValue) -> bool {
         return false;
     };
     if !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()) {
-        return text.parse::<u64>().is_ok_and(|seconds| seconds <= 86_400);
+        return text.parse::<u64>().is_ok();
     }
     [
         "%a, %d %b %Y %H:%M:%S GMT",
@@ -326,25 +315,36 @@ pub(super) async fn capture_upstream_error(
         return PdRequestError::protocol(phase);
     }
     let status = response.status();
+    let upstream = preserve_response_headers(response.headers());
     let mut headers = HeaderMap::new();
-    if let Some(value) = response.headers().get(header::CONTENT_TYPE) {
-        headers.insert(header::CONTENT_TYPE, value.clone());
-    }
-    if let Some(value) = response
-        .headers()
+    if let Some(value) = upstream
         .get(header::RETRY_AFTER)
         .filter(|v| valid_retry_after(v))
     {
         headers.insert(header::RETRY_AFTER, value.clone());
     }
-    // Bound error diagnostics independently of a potentially long request
-    // timeout. Capture failure never replaces the already-received status.
-    let (body, body_state) = capture_body(
-        response
-            .bytes_stream()
-            .map(|chunk| chunk.map_err(|e| classify_transport(&e))),
-    )
-    .await;
+    // Honor an explicit opt-out without enabling retries for other errors.
+    if upstream.get("x-should-retry").is_some_and(|v| v == "false") {
+        headers.insert("x-should-retry", HeaderValue::from_static("false"));
+    }
+    // Only JSON 4xx bodies can supply client diagnostics. Drop other bodies
+    // immediately so a stalled worker cannot delay the known status.
+    let capture = status.is_client_error()
+        && upstream
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+    let (body, body_state) = if capture {
+        capture_body(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(|e| classify_transport(&e))),
+        )
+        .await
+    } else {
+        (Bytes::new(), ErrorBodyState::Skipped)
+    };
     // IntoResponse logs the safe Debug representation, including capture
     // metadata. The body may echo caller input and must stay out of logs.
     PdRequestError::UpstreamHttp(Box::new(UpstreamHttpError {
@@ -715,6 +715,41 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn retry_opt_out_and_long_delays_are_end_to_end_only() {
+        for (status, opt_out, connection, keep_delay, keep_opt_out) in [
+            (503, "false", "close", true, true),
+            (429, "true", "close", true, false),
+            (429, "invalid", "close", true, false),
+            (429, "false", "Retry-After, X-Should-Retry", false, false),
+        ] {
+            let upstream = http::Response::builder()
+                .status(status)
+                .header("retry-after", "172800")
+                .header("x-should-retry", opt_out)
+                .header("connection", connection)
+                .body(Bytes::new())
+                .unwrap();
+            let response = capture_upstream_error(PdPhase::Decode, upstream.into())
+                .await
+                .into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .map(HeaderValue::as_bytes),
+                keep_delay.then_some("172800".as_bytes())
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .map(HeaderValue::as_bytes),
+                keep_opt_out.then_some("false".as_bytes())
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn capture_and_renderer_enforce_header_allowlist() {
         for (retry, keep) in [
             ("5", true),
@@ -740,7 +775,8 @@ mod tests {
                 let PdRequestError::UpstreamHttp(ref e) = error else {
                     panic!("expected HTTP error");
                 };
-                assert_eq!(e.headers.len(), if keep { 2 } else { 1 });
+                assert_eq!(e.headers.len(), usize::from(keep));
+                assert_eq!(e.body_state, ErrorBodyState::Skipped);
                 let response = error.into_response();
                 assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
@@ -876,6 +912,8 @@ mod tests {
             "0",
             "5",
             "86400",
+            "172800",
+            "18446744073709551615",
             "Sun, 06 Nov 1994 08:49:37 GMT",
             "Sunday, 06-Nov-94 08:49:37 GMT",
             "Sun Nov  6 08:49:37 1994",
@@ -888,7 +926,6 @@ mod tests {
         for value in [
             "",
             "-1",
-            "86401",
             "99999999999999999999",
             "+5",
             " 5",
@@ -976,7 +1013,7 @@ mod network_tests {
                 request.extend_from_slice(&byte);
                 assert!(request.len() < 8192);
             }
-            socket.write_all(format!("HTTP/1.1 {status} Error\r\nContent-Length: {declared}\r\nRetry-After: 5\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nSet-Cookie: secret\r\n\r\n").as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 {status} Error\r\nContent-Length: {declared}\r\nRetry-After: 5\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nSet-Cookie: secret\r\n\r\n").as_bytes()).await.unwrap();
             socket.write_all(&body).await.unwrap();
             if stall {
                 std::future::pending::<()>().await;
@@ -1032,8 +1069,13 @@ mod network_tests {
                 let PdRequestError::UpstreamHttp(ref e) = error else {
                     panic!("HTTP status lost");
                 };
-                assert_eq!(e.body.len(), size.min(65536));
-                assert_eq!(e.body_state, expected);
+                if status == 429 {
+                    assert_eq!(e.body.len(), size.min(65536));
+                    assert_eq!(e.body_state, expected);
+                } else {
+                    assert!(e.body.is_empty());
+                    assert_eq!(e.body_state, ErrorBodyState::Skipped);
+                }
                 assert_eq!(e.status.as_u16(), status);
                 let response = error.into_response();
                 assert_eq!(response.status().as_u16(), status);

@@ -2544,15 +2544,16 @@ impl VllmPDRouter {
                 );
                 // The race has dropped both legs and local load is released.
                 // Bound best-effort cleanup independently of error-body capture.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let cleanup = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     tokio::join!(
                         self.profiler
                             .stop(prefill_worker.base_url(), profiling.prefill),
                         self.profiler.stop(&decode_base, profiling.decode),
                     );
-                })
-                .await;
-                Err(error.resolve().await)
+                });
+                // The upstream body deadline keeps running during profiling cleanup.
+                let (resolved, _) = tokio::join!(error.resolve(), cleanup);
+                Err(resolved)
             }
         }
     }
@@ -3295,15 +3296,8 @@ impl VllmPDRouter {
             .with_error_description(pd_error_description)
             .send()
             .await;
-            let bytes = self
-                .finish_prefill_response(response, &prefill_base_url, &attempt, profiling.prefill)
-                .await?;
-            // Push identities can make the successful P body optional JSON.
-            let prefill_json = serde_json::from_slice::<Value>(&bytes).ok();
-            if let Some(json) = prefill_json.as_ref() {
-                self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
-            }
-            Ok(prefill_json)
+            self.finish_prefill_response(response, &prefill_base_url, &attempt, profiling.prefill)
+                .await
         };
         let decode_fut = async {
             attempt.begin_decode();
@@ -3336,7 +3330,14 @@ impl VllmPDRouter {
             // load release, profiling cleanup, and deferred body capture.
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         }
-        let (prefill_response_json, decode_response) = result?;
+        // Keep only the wire bytes while waiting for Decode headers. Large
+        // prompt logprobs expand substantially when parsed into a Value.
+        let (prefill_bytes, decode_response) = result?;
+        let prefill_response_json = serde_json::from_slice::<Value>(&prefill_bytes).ok();
+        drop(prefill_bytes);
+        if let Some(json) = prefill_response_json.as_ref() {
+            self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
+        }
 
         let prefill_http = prefill_base_url
             .strip_prefix("http://")

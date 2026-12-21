@@ -237,7 +237,7 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
         let first_control = control.clone();
         let first = futures_util::stream::once(async move {
             first_control.p_body_started.notify_one();
-            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"upstream unavailable"))
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(br#"{"error":{"message":"invalid limit","param":"max_tokens","code":"invalid_limit"}}"#))
         });
         let release = control.p_body_release.clone();
         let last = futures_util::stream::once(async move {
@@ -245,7 +245,8 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
             Ok::<_, std::io::Error>(bytes::Bytes::new())
         });
         return (
-            http::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+            [("content-type", "application/json")],
             axum::body::Body::from_stream(futures_util::StreamExt::chain(first, last)),
         )
             .into_response();
@@ -321,14 +322,30 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
             .append("set-cookie", "b=2".parse().unwrap());
         return response;
     }
-    if model == format!("{phase}-error-body-timeout") {
+    let json_timeout = model == format!("{phase}-json-body-timeout");
+    if json_timeout || model == format!("{phase}-error-body-timeout") {
         let first = futures_util::stream::once(async {
             Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"incomplete-body-marker"))
         });
         let stream = futures_util::StreamExt::chain(first, futures_util::stream::pending());
         return (
-            http::StatusCode::from_u16(if stage.prefill { 503 } else { 429 }).unwrap(),
-            [("retry-after", "5")],
+            http::StatusCode::from_u16(if stage.prefill && !json_timeout {
+                503
+            } else {
+                429
+            })
+            .unwrap(),
+            [
+                ("retry-after", "5"),
+                (
+                    "content-type",
+                    if json_timeout {
+                        "application/json"
+                    } else {
+                        "text/plain"
+                    },
+                ),
+            ],
             axum::body::Body::from_stream(stream),
         )
             .into_response();

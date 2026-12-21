@@ -5,8 +5,8 @@ mod common;
 use common::pd_mock::{assert_error, Fixture};
 use std::{sync::Arc, time::Duration};
 
-#[tokio::test]
-async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
+#[test]
+fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::{testing::trace::InMemorySpanExporter, trace::TracerProvider};
     use tracing_subscriber::{layer::SubscriberExt, Layer};
@@ -21,36 +21,13 @@ async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
             Ok(())
         }
     }
-    let mut outputs = Vec::new();
-    for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
-        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer_output = output.clone();
-        let exporter = InMemorySpanExporter::default();
-        let provider = TracerProvider::builder()
-            .with_simple_exporter(exporter.clone())
-            .build();
-        let subscriber = tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .without_time()
-                    .with_ansi(false)
-                    .with_writer(move || Writer(writer_output.clone()))
-                    .with_filter(tracing_subscriber::filter::LevelFilter::from_level(level)),
-            )
-            .with(
-                tracing_opentelemetry::layer()
-                    .with_tracer(provider.tracer("pd-errors"))
-                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
-                        // Match the production CustomOtelFilter: ordinary logs
-                        // must not become span events.
-                        metadata.target().starts_with("otel_trace")
-                    })),
-            );
-        let _guard = tracing::subscriber::set_default(subscriber);
-        vllm_router_rs::otel_trace::mark_otel_enabled();
+    async fn exercise(
+        level: tracing::Level,
+        output: &std::sync::Mutex<Vec<u8>>,
+    ) -> (String, Vec<(&'static str, String)>) {
         let f = Fixture::direct(Duration::from_millis(150)).await;
         let response = f.request("/v1/chat/completions", "p-422", false).await;
-        outputs.push(response.text().await.unwrap());
+        let public_error = response.text().await.unwrap();
         let initial_logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         let failures: Vec<_> = initial_logs
             .lines()
@@ -148,6 +125,43 @@ async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
                     .unwrap_or_else(|| error.to_string()),
             ));
         }
+        (public_error, policy_expectations)
+    }
+
+    let mut outputs = Vec::new();
+    for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer_output = output.clone();
+        let exporter = InMemorySpanExporter::default();
+        let provider = TracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || Writer(writer_output.clone()))
+                    .with_filter(tracing_subscriber::filter::LevelFilter::from_level(level)),
+            )
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("pd-errors"))
+                    .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                        // Match the production CustomOtelFilter: ordinary logs
+                        // must not become span events.
+                        metadata.target().starts_with("otel_trace")
+                    })),
+            );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        vllm_router_rs::otel_trace::mark_otel_enabled();
+        // Tear down all worker tasks while their tracing subscriber is still installed.
+        let (public_error, policy_expectations) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exercise(level, &output));
+        outputs.push(public_error);
         for result in provider.force_flush() {
             result.unwrap();
         }
@@ -203,8 +217,8 @@ async fn logs_and_otel_use_safe_diagnostics_at_info_and_debug() {
             line.contains("P/D request failed")
                 && line.contains("phase: Prefill")
                 && line.contains("status: 503")
-                && line.contains("saved_bytes:")
-                && line.contains("body_state: Complete")
+                && line.contains("saved_bytes: 0")
+                && line.contains("body_state: Skipped")
         }));
         assert!(!logs.contains("Upstream error body preview"));
         for marker in [

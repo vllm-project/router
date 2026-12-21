@@ -58,8 +58,16 @@ impl PdProfiler {
         if !self.enabled {
             return None;
         }
+        // Include queueing behind other starts/stops in the same per-worker budget.
+        let deadline = tokio::time::Instant::now() + PROFILING_HTTP_TIMEOUT;
         let worker = worker(&self.workers, worker_url).await;
-        let mut session = worker.lock().await;
+        let mut session = tokio::time::timeout_at(deadline, worker.lock())
+            .await
+            .ok()?;
+        let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
         let initial_start = if session.is_none() {
             // Arm cleanup before the worker can receive the first start. The
             // timer begins when the sender is dropped, including on cancellation.
@@ -69,7 +77,7 @@ impl PdProfiler {
         } else {
             None
         };
-        let generation = match start_profile(&self.client, worker_url).await {
+        let generation = match start_profile(&self.client, worker_url, remaining).await {
             ProfilingStartOutcome::Accepted => {
                 if initial_start.is_none() {
                     // A confirmed replacement supersedes the previous fallback.
@@ -201,15 +209,14 @@ async fn stop_generation(
 }
 
 /// Distinguish a confirmed start, a definite failure, and an unconfirmed result.
-async fn start_profile(client: &reqwest::Client, worker_url: &str) -> ProfilingStartOutcome {
+async fn start_profile(
+    client: &reqwest::Client,
+    worker_url: &str,
+    timeout: Duration,
+) -> ProfilingStartOutcome {
     let (base_url, _) = dp_utils::parse_worker_url(worker_url);
     let url = format!("{}/start_profile", base_url);
-    match client
-        .post(&url)
-        .timeout(PROFILING_HTTP_TIMEOUT)
-        .send()
-        .await
-    {
+    match client.post(&url).timeout(timeout).send().await {
         Ok(res) if res.status().is_success() => {
             info!("Started profiling on {}", base_url);
             ProfilingStartOutcome::Accepted
@@ -611,6 +618,34 @@ mod tests {
         assert_eq!(profiler.start(&url).await, None);
         profiler.stop_detached(&url, owner);
         wait_for_stops(&backend, 1).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_share_one_budget_for_lock_and_http() {
+        let (profiler, url, backend) = fixture_with_timeout(60).await;
+        backend.block_start.store(true, Ordering::SeqCst);
+        let worker = worker(&profiler.workers, &url).await;
+        let lock = worker.lock().await;
+        let starts = async {
+            let (a, b, c, d) = tokio::join!(
+                profiler.start(&url),
+                profiler.start(&url),
+                profiler.start(&url),
+                profiler.start(&url)
+            );
+            assert_eq!((a, b, c, d), (None, None, None, None));
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(lock);
+        };
+        tokio::time::timeout(Duration::from_millis(1400), async {
+            tokio::join!(starts, release);
+        })
+        .await
+        .expect("queueing must not restart the HTTP budget");
+        assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+        backend.release_start.add_permits(1);
     }
 
     #[tokio::test]

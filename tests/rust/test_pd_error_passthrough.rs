@@ -332,6 +332,25 @@ async fn client_disconnect_before_headers_releases_load() {
 }
 
 #[tokio::test]
+async fn non_json_errors_do_not_wait_for_stalled_bodies() {
+    let f = Fixture::direct(Duration::from_secs(10)).await;
+    f.warmup().await;
+    for (model, code, phase) in [
+        ("p-error-body-timeout", 503, "prefill"),
+        ("d-error-body-timeout", 429, "decode"),
+    ] {
+        let response = tokio::time::timeout(
+            Duration::from_millis(750),
+            f.request("/v1/chat/completions", model, false),
+        )
+        .await
+        .expect("status should precede the capture timeout");
+        assert_error(response, code, phase).await;
+        f.assert_no_load();
+    }
+}
+
+#[tokio::test]
 async fn received_http_error_survives_body_timeout_at_router_boundary() {
     for phase in ["p", "d"] {
         let f = Fixture::direct(Duration::from_millis(150)).await;
@@ -339,11 +358,11 @@ async fn received_http_error_survives_body_timeout_at_router_boundary() {
         assert_error(
             f.request(
                 "/v1/chat/completions",
-                &format!("{phase}-error-body-timeout"),
+                &format!("{phase}-json-body-timeout"),
                 false,
             )
             .await,
-            if phase == "p" { 503 } else { 429 },
+            429,
             if phase == "p" { "prefill" } else { "decode" },
         )
         .await;
@@ -363,7 +382,7 @@ async fn dedicated_error_capture_deadline_precedes_long_request_timeout() {
                 Duration::from_secs(5),
                 f.request(
                     "/v1/chat/completions",
-                    &format!("{phase}-error-body-timeout"),
+                    &format!("{phase}-json-body-timeout"),
                     false,
                 ),
             )
@@ -371,7 +390,7 @@ async fn dedicated_error_capture_deadline_precedes_long_request_timeout() {
             .expect("known HTTP errors must not wait for the ten-second request timeout");
             assert_error(
                 response,
-                if phase == "p" { 503 } else { 429 },
+                429,
                 if phase == "p" { "prefill" } else { "decode" },
             )
             .await;

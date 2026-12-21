@@ -11,6 +11,27 @@ use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
+async fn slow_profile_cleanup_preserves_json_diagnostics() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::profiled(Duration::from_millis(500)).await;
+    f.control.profile_stop_wait.store(true, Ordering::SeqCst);
+    f.control.p_body_release.notify_one();
+    let response = f
+        .request("/v1/chat/completions", "p-error-body-wait", false)
+        .await;
+    f.control.profile_stop_release.notify_waiters();
+    assert_eq!(response.status(), 422);
+    assert_eq!(f.control.p_profile_stops.load(Ordering::SeqCst), 1);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["param"], "max_tokens");
+    assert_eq!(body["error"]["code"], "invalid_limit");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invalid limit"));
+}
+
+#[tokio::test]
 async fn failed_prefill_releases_load_before_slow_profiling_cleanup() {
     use std::sync::atomic::Ordering;
     for discovery in [false, true] {
@@ -116,7 +137,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
         .expect("failed P headers must release local D and loads before body EOF");
         f.assert_no_load();
         f.control.p_body_release.notify_one();
-        assert_eq!(request.await.status(), 503);
+        assert_eq!(request.await.status(), 422);
         assert_eq!(
             counter(&handle, "vllm_router_pd_requests_total", "route", &path),
             1
@@ -174,7 +195,7 @@ async fn discovery_error_metrics_precede_body_capture_and_survive_cancellation()
             );
             if !cancel {
                 f.control.p_body_release.notify_one();
-                assert_eq!(request.await.status(), 503);
+                assert_eq!(request.await.status(), 422);
                 assert!(handle.render().lines().any(|line| line == duration));
             }
         }
