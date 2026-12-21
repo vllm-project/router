@@ -12,20 +12,9 @@ from __future__ import annotations
 
 import os
 import subprocess
-from pathlib import Path
 from typing import Mapping
 
-ROOT = Path(__file__).resolve().parents[2]
-
-
-def git_raw(*args: str) -> bytes:
-    """Preserve path bytes, including CR/LF and non-UTF-8 filenames."""
-    return subprocess.check_output(["git", *args], cwd=ROOT)
-
-
-def git(*args: str) -> str:
-    """Read scalar git results, such as commit SHAs."""
-    return git_raw(*args).decode("utf-8").rstrip("\n")
+from changed_files import ROOT, resolve_changed_files
 
 
 def is_doc(path: str) -> bool:
@@ -33,38 +22,8 @@ def is_doc(path: str) -> bool:
 
 
 def docs_only_change(env: Mapping[str, str]) -> bool:
-    pr = env.get("BUILDKITE_PULL_REQUEST", "false")
-    base = env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "")
-    # Explicit nightly requests should still exercise the full pipeline.
-    if env.get("NIGHTLY") == "1" or env.get("BUILDKITE_SOURCE") == "schedule":
-        return False
-    try:
-        if env.get("BUILDKITE_MERGE_QUEUE_BASE_BRANCH"):
-            ancestor = env.get("BUILDKITE_MERGE_QUEUE_BASE_COMMIT", "")
-            if not ancestor:
-                return False
-            # Confirm the recorded queue base belongs to the proposed merge.
-            ancestor = git("rev-parse", "--verify", f"{ancestor}^{{commit}}")
-            git("merge-base", "--is-ancestor", ancestor, "HEAD")
-        elif pr.isdecimal() and base:
-            git("check-ref-format", "--branch", base)
-            # Always fetch the target: agent refs can be missing or stale.
-            git("fetch", "--no-tags", "origin", f"refs/heads/{base}")
-            ancestor = git("merge-base", "FETCH_HEAD", "HEAD")
-        else:
-            # HEAD^1 only covers the last commit, not necessarily the full push.
-            # Without a verified webhook `before` SHA, do not skip branch CI.
-            return False
-        changed = git_raw("diff", "--name-only", "--no-renames", "-z", ancestor, "HEAD")
-        files = [
-            path.decode("utf-8", errors="surrogateescape")
-            for path in changed.split(b"\0")
-            if path
-        ]
-        return bool(files) and all(is_doc(path) for path in files)
-    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-        print(f"Cannot resolve change diff; running full CI: {exc}", flush=True)
-        return False
+    files = resolve_changed_files(env)
+    return files is not None and all(is_doc(path) for path in files)
 
 
 def main() -> None:

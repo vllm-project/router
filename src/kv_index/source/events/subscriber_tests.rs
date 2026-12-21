@@ -2,6 +2,8 @@
 
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::kv_index::source::binding::tests::{qwen35_payload, qwen_index};
 use crate::kv_index::source::test_support::{event_payload, full_binding, full_store, gpu_remove};
@@ -216,6 +218,193 @@ fn target(name: &str) -> RoutableTarget {
     }
 }
 
+#[test]
+fn warnings_count_committed_events_and_preserve_device_replica_counts() {
+    use crate::kv_index::source::test_support::event_batch;
+    use crate::kv_index::SourceError;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut index = full_binding(target("warning-worker"), BLOCK_SIZE);
+    index.max_entries = 1;
+    index.begin_empty(0);
+    let gpu = store_prompt();
+    let mut host = gpu.clone();
+    host.medium = Some("CPU".into());
+    let missing = full_store(&[6, 7, 8, 9], BLOCK_SIZE, None);
+    let store = |event| KVEvent::BlockStored(event);
+    let remove_gpu = || gpu_remove(Some(0), gpu.block_hashes.clone());
+    let remove_unknown = || {
+        gpu_remove(
+            Some(0),
+            [missing.block_hashes.clone(), missing.block_hashes.clone()].concat(),
+        )
+    };
+
+    // A removal with no matching owner and another with no matching tier.
+    index
+        .apply_batch(
+            0,
+            &event_batch(vec![remove_unknown(), store(host.clone()), remove_gpu()]),
+        )
+        .unwrap();
+    index
+        .apply_batch(
+            1,
+            &event_batch(vec![
+                store(host.clone()),
+                store(gpu.clone()),
+                store(gpu.clone()),
+                remove_gpu(),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(credit(&index), 4);
+    index
+        .apply_batch(2, &event_batch(vec![remove_gpu(), remove_gpu()]))
+        .unwrap();
+
+    // Reject the entire batch after a duplicate; the pending duplicate warning is discarded.
+    assert_eq!(
+        index.apply_batch(3, &event_batch(vec![store(host), store(missing)])),
+        Err(SourceError::Capacity)
+    );
+    index.begin_empty(5);
+    assert_eq!(
+        index.apply_batch(6, &event_batch(vec![])),
+        Err(SourceError::Sequence)
+    );
+    index.begin_empty(5);
+    assert_eq!(
+        index.apply_batch(4, &event_batch(vec![])),
+        Err(SourceError::Sequence)
+    );
+
+    let text = recorder.handle().render();
+    assert!(text.lines().any(|line| {
+        line == r#"vllm_router_kv_events_total{event_type="stored",status="capacity_exhausted"} 1"#
+    }));
+    let mut warnings: Vec<_> = text
+        .lines()
+        .filter(|s| s.starts_with("vllm_router_kv_event_warnings_total{"))
+        .collect();
+    warnings.sort_unstable();
+    assert_eq!(
+        warnings,
+        [
+            "vllm_router_kv_event_warnings_total{kind=\"capacity_exhausted\"} 1",
+            "vllm_router_kv_event_warnings_total{kind=\"duplicate_store\"} 1",
+            "vllm_router_kv_event_warnings_total{kind=\"stale_sequence\"} 1",
+            "vllm_router_kv_event_warnings_total{kind=\"unknown_remove\"} 3",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn verified_replay_overlap_does_not_raise_a_stale_sequence_warning() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let tcp = TcpReplay::new();
+    let index = Arc::new(full_binding(target("live-warning"), BLOCK_SIZE));
+    let _handle = tcp.start(index.clone(), None);
+    let store = batch_payload(&[KVEvent::BlockStored(store_prompt())]);
+    let empty = batch_payload(&[]);
+    tcp.subscribed().await;
+    tcp.history(&tcp.request(0).await, &[(0, &store), (1, &empty)]);
+    wait_until(|| credit(&index) == 4).await;
+    tcp.live(1, &empty);
+    tcp.live(2, &empty);
+    wait_until(|| next_seq(&index) == Some(3)).await;
+    assert!(!recorder.handle().render().contains("stale_sequence"));
+    tcp.live(2, &empty);
+    wait_until(|| {
+        recorder
+            .handle()
+            .render()
+            .contains("vllm_router_kv_event_warnings_total{kind=\"stale_sequence\"} 1")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn replay_gap_remove_rejection_and_quiet_publisher_have_distinct_metrics() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let metrics = recorder.handle();
+    let tcp = TcpReplay::new();
+    let index = Arc::new(full_binding(target("scrape-worker"), BLOCK_SIZE));
+    let (tx, mut signals) = mpsc::channel(8);
+    let _subscriber = tcp.start(index.clone(), Some(tx));
+    tcp.subscribed().await;
+    tcp.history(&tcp.request(0).await, &[]);
+
+    // Removal arrives before its store. Then skip sequence 1 on the live socket.
+    let store = store_prompt();
+    tcp.live(
+        0,
+        &batch_payload(&[gpu_remove(Some(0), store.block_hashes.clone())]),
+    );
+    wait_until(|| next_seq(&index) == Some(1)).await;
+    tcp.live(2, &batch_payload(&[]));
+    assert!(matches!(
+        signal(&mut signals).await,
+        IngestionSignal::Gap {
+            from_seq: 1,
+            to_seq: 1,
+            ..
+        }
+    ));
+    let gap = tcp.request(1).await;
+    tcp.history(
+        &gap,
+        &[(1, &batch_payload(&[KVEvent::BlockStored(store.clone())]))],
+    );
+    wait_until(|| credit(&index) == 4 && next_seq(&index) == Some(3)).await;
+
+    let mut invalid = store;
+    invalid.block_hashes.clear();
+    tcp.live(3, &batch_payload(&[KVEvent::BlockStored(invalid)]));
+    wait_until(|| metrics.render().contains(r#"status="invalid_block"} 1"#)).await;
+    assert_eq!(credit(&index), 0);
+
+    // Finish real ZeroMQ I/O before pausing time. Keep XPUB connected but quiet.
+    tokio::time::pause();
+    let quiet = Duration::from_secs(2);
+    tokio::time::advance(quiet).await;
+    // The reporting task may still need to run after advance returns.
+    wait_until(|| {
+        metrics
+            .render()
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_kv_source_last_event_age_seconds{"))
+            .any(|line| {
+                line.split_ascii_whitespace()
+                    .last()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .is_some_and(|age| age >= quiet.as_secs_f64())
+            })
+    })
+    .await;
+    let text = metrics.render();
+    let mut events: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("vllm_router_kv_events_total{")
+                || line.starts_with("vllm_router_kv_event_warnings_total{")
+        })
+        .collect();
+    events.sort_unstable();
+    assert_eq!(
+        events,
+        [
+            r#"vllm_router_kv_event_warnings_total{kind="unknown_remove"} 1"#,
+            r#"vllm_router_kv_events_total{event_type="removed",status="ok"} 1"#,
+            r#"vllm_router_kv_events_total{event_type="stored",status="invalid_block"} 1"#,
+            r#"vllm_router_kv_events_total{event_type="stored",status="ok"} 1"#,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn emit_drops_when_full_and_records_loss() {
     let (tx, mut rx) = mpsc::channel(1);
@@ -237,6 +426,99 @@ async fn emit_drops_when_full_and_records_loss() {
     ));
     assert!(rx.try_recv().is_err());
     assert!(crate::kv_index::signal_loss_epoch() > before);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sustained_live_burst_lets_other_tasks_run() {
+    const FRAMES: usize = 1024;
+    let ctx = Arc::new(zmq::Context::new());
+    let publisher = ctx.socket(zmq::XPUB).unwrap();
+    publisher.set_linger(0).unwrap();
+    publisher.set_sndhwm((FRAMES * 2) as i32).unwrap();
+    // Inproc sends land in the subscriber's queue without an I/O thread.
+    let endpoint = "inproc://live-burst-fairness";
+    publisher.bind(endpoint).unwrap();
+    let source = EventSource {
+        source: Arc::from("burst"),
+        dp_rank: 0,
+        pub_endpoint: endpoint.into(),
+        replay_endpoint: None,
+        topic: "kv".into(),
+        hwm: Some((FRAMES * 2) as i32),
+    };
+    let (tx, mut signals) = mpsc::channel(FRAMES);
+    let _handle = spawn_observer(source, ctx.clone(), tx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while publisher.recv_multipart(zmq::DONTWAIT).is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observer did not subscribe");
+
+    // Every clear emits one signal, so the other task wakes on the first frame.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let other = tokio::spawn({
+        let seen = seen.clone();
+        async move {
+            let mut turns = 0;
+            while seen.load(Ordering::Relaxed) < FRAMES {
+                let received = signals.recv_many(&mut Vec::new(), FRAMES).await;
+                assert_ne!(received, 0, "observer stopped during the burst");
+                seen.fetch_add(received, Ordering::Relaxed);
+                turns += 1;
+            }
+            turns
+        }
+    });
+    // No await while sending: the whole burst is ready before the observer runs.
+    let clear = batch_payload(&[KVEvent::AllBlocksCleared(Default::default())]);
+    for seq in 0..FRAMES as i64 {
+        publisher
+            .send_multipart(
+                [b"kv".as_slice(), &seq.to_be_bytes(), &clear],
+                zmq::DONTWAIT,
+            )
+            .expect("inproc publisher send must not block or drop");
+    }
+    let Ok(turns) = tokio::time::timeout(Duration::from_secs(5), other).await else {
+        panic!(
+            "burst was not fully received: {}/{FRAMES}",
+            seen.load(Ordering::Relaxed)
+        );
+    };
+    let turns = turns.unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), FRAMES);
+    assert!(
+        turns > 1,
+        "the burst ran to completion before another task got a turn"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn frames_slower_than_max_hold_each_yield() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let other = tokio::spawn({
+        let turns = turns.clone();
+        async move {
+            loop {
+                turns.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let mut pacer = HoldPacer::new();
+    for frame in 0..8 {
+        let before = turns.load(Ordering::Relaxed);
+        // A frame whose decode and index update outlast the cap.
+        std::thread::sleep(MAX_HOLD + Duration::from_millis(1));
+        pacer.frame_applied().await;
+        assert!(
+            turns.load(Ordering::Relaxed) > before,
+            "frame {frame} kept the worker past MAX_HOLD"
+        );
+    }
+    other.abort();
 }
 
 #[tokio::test]
@@ -704,6 +986,8 @@ async fn replay_after_clear_must_fill_later_gaps_before_publishing() {
 
 #[tokio::test]
 async fn invalid_queued_live_sequence_is_rejected_only_once() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let tcp = TcpReplay::new();
     let index = Arc::new(full_binding(target("invalid-live-overlap"), BLOCK_SIZE));
     let _handle = tcp.start_with_recovery(index.clone(), None, true);
@@ -723,6 +1007,9 @@ async fn invalid_queued_live_sequence_is_rejected_only_once() {
     assert_eq!(credit(&index), 0);
     tcp.history(&retry, &[(1, &clear), (2, &store)]);
     wait_until(|| next_seq(&index) == Some(3) && credit(&index) == 4).await;
+    assert!(recorder.handle().render().lines().any(|line| {
+        line == r#"vllm_router_kv_batch_rejections_total{reason="invalid_envelope"} 1"#
+    }));
 }
 
 #[tokio::test]
@@ -983,6 +1270,20 @@ async fn first_live_batch_overlaps_only_the_same_replayed_payload() {
 
 #[tokio::test]
 async fn malformed_live_batch_can_recover_through_replay() {
+    assert_live_batch_rejection(&[0xc1], "decode_failed").await;
+}
+
+#[tokio::test]
+async fn wrong_rank_live_batch_is_rejected_once_before_counting_events() {
+    let clear = KVEvent::AllBlocksCleared(Default::default());
+    let payload = event_payload(1.0, &[clear, KVEvent::BlockStored(store_prompt())], Some(1));
+    assert_live_batch_rejection(&payload, "rank_mismatch").await;
+}
+
+async fn assert_live_batch_rejection(payload: &[u8], reason: &str) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let metrics = recorder.handle();
     let tcp = TcpReplay::new();
     let index = Arc::new(full_binding(target("malformed-live"), BLOCK_SIZE));
     let (tx, mut signals) = mpsc::channel(8);
@@ -995,7 +1296,7 @@ async fn malformed_live_batch_can_recover_through_replay() {
     tcp.live(0, &store);
     wait_until(|| credit(&index) == 4).await;
 
-    tcp.live(1, &[0xc1]);
+    tcp.live(1, payload);
     assert!(matches!(
         signal(&mut signals).await,
         IngestionSignal::Invalidated {
@@ -1005,6 +1306,22 @@ async fn malformed_live_batch_can_recover_through_replay() {
     ));
     let insufficient = tcp.request(0).await;
     assert_eq!(credit(&index), 0);
+    let scrape = metrics.render();
+    let mut outcomes: Vec<_> = scrape
+        .lines()
+        .filter(|line| {
+            line.starts_with("vllm_router_kv_batch_rejections_total{")
+                || line.starts_with("vllm_router_kv_events_total{")
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(
+        outcomes,
+        [
+            format!(r#"vllm_router_kv_batch_rejections_total{{reason="{reason}"}} 1"#),
+            r#"vllm_router_kv_events_total{event_type="stored",status="ok"} 1"#.to_owned(),
+        ]
+    );
     tcp.history(&insufficient, &[(0, &store)]);
 
     let replay = tcp.request(1).await;

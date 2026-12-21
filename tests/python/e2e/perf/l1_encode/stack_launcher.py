@@ -47,6 +47,14 @@ class L1Stack:
         )
 
     def start(self) -> None:
+        if (
+            self._worker is not None
+            and self._worker.alive()
+            and self._router is not None
+            and self._router.alive()
+        ):
+            return
+        self._stop_pair()
         self._launch(self.case.l1_on)
 
     def router_log_text(self) -> str:

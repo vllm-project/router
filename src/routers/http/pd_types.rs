@@ -1,4 +1,6 @@
 use crate::core::Worker;
+use crate::kv_index::observation::KvRouteAttempt;
+use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
     AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
     ValidatedWorkPrices,
@@ -237,9 +239,16 @@ impl PdRequestContext<'_> {
         }
     }
 
-    pub(super) fn marginal_decode_context(&self) -> Option<&HashMap<String, u64>> {
+    pub(super) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
+        match self.prefill_pricing {
+            Some(StagePricing::Validated(prices)) => prices.prefill_prediction(worker_url),
+            _ => None,
+        }
+    }
+
+    pub(super) fn validated_decode_prices(&self) -> Option<&ValidatedWorkPrices<'_>> {
         match self.decode_pricing {
-            Some(StagePricing::Validated(prices)) => Some(prices.tokens()),
+            Some(StagePricing::Validated(prices)) => Some(prices),
             _ => None,
         }
     }
@@ -317,7 +326,10 @@ impl PdLoadManager {
         &self,
         select: impl FnOnce(&Loads) -> Option<PdSelection>,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, true)
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            true,
+        )
     }
 
     /// Admission with Decode occupancy charged now or left to the deferred
@@ -326,32 +338,11 @@ impl PdLoadManager {
     /// whole pool to request counts for the length of every probe.
     pub(super) fn admit_with(
         &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+        select: impl FnOnce(&Loads) -> Option<(PdSelection, Option<KvRoutePrediction>)>,
         reserve_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, reserve_decode)
-    }
-
-    /// Admit the Prefill stage only and leave the Decode commitment open.
-    ///
-    /// The supplied selection still carries a Decode decision, but it is
-    /// provisional: it takes no affinity binding and nothing is charged for it
-    /// until [`Self::commit_decode`] runs. A provisional pick must therefore
-    /// never be dispatched.
-    pub(super) fn admit_deferred(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-    ) -> Option<(PdSelection, PdAttempt)> {
-        self.admit_inner(select, false)
-    }
-
-    fn admit_inner(
-        &self,
-        select: impl FnOnce(&Loads) -> Option<PdSelection>,
-        charge_decode: bool,
-    ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let selection = select(&loads)?;
+        let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -367,7 +358,7 @@ impl PdLoadManager {
         }
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
-        let (decode_endpoint, affinity, decode_state, pending_since) = if charge_decode {
+        let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
             let d = loads
                 .entry((Stage::Decode, decode.endpoint.clone()))
                 .or_default();
@@ -392,9 +383,12 @@ impl PdLoadManager {
             prefill: selection.prefill.endpoint.clone(),
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
+            observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -403,6 +397,18 @@ impl PdLoadManager {
             }),
         }));
         Some((selection, attempt))
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn admit_deferred(
+        &self,
+        select: impl FnOnce(&Loads) -> Option<PdSelection>,
+    ) -> Option<(PdSelection, PdAttempt)> {
+        self.admit_with(
+            |loads| select(loads).map(|selection| (selection, None)),
+            false,
+        )
     }
 
     /// Charge and bind the Decode stage chosen at dispatch time.
@@ -476,12 +482,14 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             prefill_tokens: None,
+            observation: None,
             // The prompt length is unknown here, so the Decode charge is
             // unknown too and the pool stays on request counts for this
             // attempt.
             decode_prompt_tokens: None,
-
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -505,6 +513,8 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
+    draining_prefill: bool,
+    draining_decode: bool,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -516,6 +526,7 @@ struct AttemptState {
 }
 
 struct AttemptInner {
+    observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
     prefill: PdEndpoint,
@@ -529,6 +540,8 @@ struct AttemptInner {
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
+    // Acquire state before loads when an operation needs both. Admission holds
+    // only loads and runs selection before constructing the attempt.
     state: Mutex<AttemptState>,
 }
 
@@ -689,6 +702,13 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
+        self.0.prefill_tokens
+    }
+
+    pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {
+        self.0.observation.as_ref()
+    }
     pub(super) fn attach_workers(
         &self,
         prefill_worker: Arc<dyn Worker>,
@@ -721,6 +741,20 @@ impl PdAttempt {
     pub(super) fn decode_endpoint(&self) -> Option<PdEndpoint> {
         self.0.state.lock().decode_endpoint.clone()
     }
+
+    /// Inspect both stage loads with the expected pending Decode, or before a deferred commit.
+    pub(super) fn check_decode_reservation(
+        &self,
+        reserved: Option<&PdEndpoint>,
+        check: impl FnOnce(&Loads) -> bool,
+    ) -> bool {
+        let state = self.0.state.lock();
+        state.prefill
+            && matches!(state.decode, DecodeState::Pending | DecodeState::Unbound)
+            && state.decode_endpoint.as_ref() == reserved
+            && check(&self.0.loads.lock())
+    }
+
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
     }
@@ -730,13 +764,45 @@ impl PdAttempt {
     pub fn finish_decode(&self) {
         self.0.finish_decode();
     }
+    /// Keep each leg charged until its own cleanup finishes.
+    pub(super) fn drain_leg(
+        &self,
+        stage: Stage,
+        pending: impl std::future::Future + Send + 'static,
+    ) {
+        match stage {
+            Stage::Prefill => self.0.state.lock().draining_prefill = true,
+            Stage::Decode => self.0.state.lock().draining_decode = true,
+        }
+        let attempt = self.clone();
+        tokio::spawn(async move {
+            drop(pending.await);
+            match stage {
+                Stage::Prefill => attempt.finish_prefill(),
+                Stage::Decode => attempt.finish_decode(),
+            }
+        });
+    }
+
     pub fn release(&self) {
-        self.finish_prefill();
-        self.finish_decode();
+        let (prefill, decode) = {
+            let state = self.0.state.lock();
+            (state.draining_prefill, state.draining_decode)
+        };
+        if !prefill {
+            self.finish_prefill();
+        }
+        if !decode {
+            self.finish_decode();
+        }
     }
 
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
-        if self.0.state.lock().decode != DecodeState::Active {
+        let track_decode = {
+            let state = self.0.state.lock();
+            state.decode == DecodeState::Active && !state.draining_decode
+        };
+        if !track_decode {
             self.release();
             return response;
         }
