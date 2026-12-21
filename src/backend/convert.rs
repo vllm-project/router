@@ -57,7 +57,7 @@ pub fn requires_worker_output_text(request: &ChatCompletionRequest) -> bool {
             .is_some_and(|ids| !ids.is_empty()))
 }
 
-/// Wire adapter: OpenAI chat fields → crates.io `vllm-proto` 0.2.
+/// Wire adapter: OpenAI chat fields → the pinned `vllm-proto` schema.
 pub fn chat_to_generate_request(
     request: &ChatCompletionRequest,
     token_ids: Vec<u32>,

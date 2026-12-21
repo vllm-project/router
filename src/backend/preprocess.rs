@@ -1074,8 +1074,6 @@ pub struct TokenizeOut {
     pub encode_backend: &'static str,
     /// Prompt tokens served by L0 or L1 instead of the tokenizer.
     pub cached_tokens: usize,
-    /// Effective rendering parameters, empty for plain-text/token-ID completions.
-    pub effective_template_kwargs: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl TokenizeOut {
@@ -1108,7 +1106,6 @@ fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test-pin",
-                effective_template_kwargs: Default::default(),
                 cached_tokens: 0,
             })
         }),
@@ -1116,16 +1113,40 @@ fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>
     }
 }
 
+/// Tokenize for the plain gRPC adapter. Parsed chat also needs request-local
+/// processor state, so use `EngineFrontend::prepare` for tools and reasoning.
+pub fn tokenize_chat_request_timed(
+    request: &ChatCompletionRequest,
+    frontend: &FrontendHandle,
+) -> Result<TokenizeOut> {
+    if needs_chat_output(request) && !matches!(frontend.0, Frontend::TestIds(_)) {
+        return Err(anyhow!(
+            "active tools or reasoning_effort require EngineFrontend::prepare"
+        ));
+    }
+    tokenize_chat_request_for_count_timed(request, frontend)
+}
+
+type TemplateKwargs = std::collections::HashMap<String, serde_json::Value>;
+
+/// Keep rendering parameters only until the engine gate is built.
+pub(crate) struct ChatPreparation {
+    pub tokenized: TokenizeOut,
+    pub output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    pub template_kwargs: TemplateKwargs,
+}
+
 /// Prepare structured parsing before rendering, retaining the existing encoder caches.
 pub(crate) fn prepare_chat_request_timed(
     request: &mut ChatCompletionRequest,
     frontend: &FrontendHandle,
-) -> Result<(TokenizeOut, Option<Arc<vllm_chat::ChatRequest>>)> {
+) -> Result<ChatPreparation> {
     if !needs_chat_output(request) {
-        return Ok((
-            tokenize_chat_request_for_count_timed(request, frontend)?,
-            None,
-        ));
+        return Ok(ChatPreparation {
+            tokenized: tokenize_chat_request_for_count_timed(request, frontend)?,
+            output_chat: None,
+            template_kwargs: TemplateKwargs::default(),
+        });
     }
     let Frontend::Vllm(vllm) = &frontend.0 else {
         return Err(anyhow!(
@@ -1143,10 +1164,13 @@ pub(crate) fn prepare_chat_request_timed(
         .decode_options
         .skip_special_tokens
         .unwrap_or(request.skip_special_tokens);
-    Ok((
-        tokenize_upstream(&upstream, vllm, started.elapsed().as_secs_f64() * 1000.0)?,
-        Some(original),
-    ))
+    let (tokenized, template_kwargs) =
+        tokenize_upstream(&upstream, vllm, started.elapsed().as_secs_f64() * 1000.0)?;
+    Ok(ChatPreparation {
+        tokenized,
+        output_chat: Some(original),
+        template_kwargs,
+    })
 }
 
 /// Tokenize only, for an exact input-token count.
@@ -1154,7 +1178,7 @@ pub(crate) fn prepare_chat_request_timed(
 /// The HTTP passthrough path never parses the Engine output in the Router, so a
 /// request with active tool calling (or `reasoning_effort`) can still be counted
 /// exactly; only the rendered prompt matters here. Dispatch paths that do parse
-/// the output must use `prepare_chat_request_timed`.
+/// the output must use `EngineFrontend::prepare`.
 pub fn tokenize_chat_request_for_count_timed(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
@@ -1192,7 +1216,6 @@ pub fn tokenize_completion_text(
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test-pin",
-                effective_template_kwargs: Default::default(),
                 cached_tokens: 0,
             })
         }
@@ -1206,7 +1229,6 @@ pub fn tokenize_completion_text(
                 template_ms: 0.0,
                 encode_ms,
                 encode_backend: "vllm-tokenizer",
-                effective_template_kwargs: Default::default(),
                 cached_tokens,
             })
         }
@@ -1297,28 +1319,31 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
         frontend,
         started.elapsed().as_secs_f64() * 1000.0,
     )
+    .map(|(tokens, _)| tokens)
 }
 
 fn tokenize_upstream(
     upstream: &vllm_chat::ChatRequest,
     frontend: &VllmFrontend,
     adapt_ms: f64,
-) -> Result<TokenizeOut> {
+) -> Result<(TokenizeOut, TemplateKwargs)> {
     let encoded = frontend
         .chat_tokenize_timed(upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
     if encoded.token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
     }
-    Ok(TokenizeOut {
-        token_ids: encoded.token_ids,
-        adapt_ms,
-        template_ms: encoded.template_ms,
-        encode_ms: encoded.encode_ms,
-        encode_backend: "vllm-tokenizer",
-        effective_template_kwargs: encoded.effective_template_kwargs,
-        cached_tokens: encoded.cached_tokens,
-    })
+    Ok((
+        TokenizeOut {
+            token_ids: encoded.token_ids,
+            adapt_ms,
+            template_ms: encoded.template_ms,
+            encode_ms: encoded.encode_ms,
+            encode_backend: "vllm-tokenizer",
+            cached_tokens: encoded.cached_tokens,
+        },
+        encoded.effective_template_kwargs,
+    ))
 }
 
 fn spec_messages_to_upstream(

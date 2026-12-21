@@ -13,8 +13,8 @@ use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
 use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::preprocess::{
-    prepare_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
-    TokenizerCache,
+    prepare_chat_request_timed, tokenize_completion_text, ChatPreparation, FrontendHandle,
+    TokenizeOut, TokenizerCache,
 };
 use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
@@ -165,7 +165,11 @@ impl EngineFrontend {
         mut request: ChatCompletionRequest,
     ) -> Result<PreparedRequest, PrepareError> {
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        let (mut tokenized, output_chat) = prepare_chat_request_timed(&mut request, &handle)
+        let ChatPreparation {
+            mut tokenized,
+            output_chat,
+            template_kwargs,
+        } = prepare_chat_request_timed(&mut request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
         let started = Instant::now();
@@ -191,10 +195,8 @@ impl EngineFrontend {
             Some(super::pb::EngineReasoningGate {
                 reasoning_ended,
                 chat_template_kwargs: Some(
-                    super::convert::json_to_proto_struct(&serde_json::json!(
-                        tokenized.effective_template_kwargs
-                    ))
-                    .map_err(PrepareError::Invalid)?,
+                    super::convert::json_to_proto_struct(&serde_json::json!(template_kwargs))
+                        .map_err(PrepareError::Invalid)?,
                 ),
             })
         } else {
@@ -284,7 +286,6 @@ impl EngineFrontend {
                     template_ms: 0.0,
                     encode_ms: 0.0,
                     encode_backend: "completions-token-ids",
-                    effective_template_kwargs: Default::default(),
                     cached_tokens: 0,
                 },
                 CompletionPrompt::Text(text) => tokenize_completion_text(
@@ -335,7 +336,6 @@ impl EngineFrontend {
             template_ms: 0.0,
             encode_ms: 0.0,
             encode_backend: "completions-token-ids",
-            effective_template_kwargs: Default::default(),
             cached_tokens: 0,
         };
         truncate_grpc_prompt(&request, &mut tokenized)?;
@@ -494,7 +494,6 @@ mod tests {
                 template_ms: 0.0,
                 encode_ms: 0.0,
                 encode_backend: "test",
-                effective_template_kwargs: Default::default(),
                 cached_tokens,
             };
             truncate_grpc_prompt(&request, &mut tokenized).unwrap();

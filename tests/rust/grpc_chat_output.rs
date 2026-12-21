@@ -50,6 +50,26 @@ fn frames(model: &TempDir, text: &str) -> Vec<(String, Vec<u32>)> {
 const OUTPUT: &str = "<think>Check weather.</think><tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"北京\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>";
 
 #[tokio::test]
+async fn plain_tokenizer_keeps_its_public_contract() {
+    use vllm_router_rs::backend::preprocess::{tokenize_chat_request_timed, TokenizeOut};
+
+    let model = model();
+    let plain = fixture::chat_request(&model, "Hello", false);
+    let prepared = EngineFrontend::new().prepare(plain.clone()).await.unwrap();
+    // Destructure without `..` to guard the public struct layout for Rust callers.
+    let TokenizeOut {
+        token_ids,
+        adapt_ms: _,
+        template_ms: _,
+        encode_ms: _,
+        encode_backend: _,
+        cached_tokens: _,
+    } = tokenize_chat_request_timed(&plain, &prepared.handle).unwrap();
+    assert_eq!(token_ids, prepared.tokenized.token_ids);
+    assert!(tokenize_chat_request_timed(&request(&model, false), &prepared.handle).is_err());
+}
+
+#[tokio::test]
 async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
