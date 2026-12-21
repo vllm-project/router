@@ -34,6 +34,8 @@ def perf_environment(tmp_path, monkeypatch):
         "PERF_EXTERNAL",
         "PERF_EXTERNAL_BASELINE",
         "VLLM_ROUTER_L1_VERIFY",
+        "VLLM_ROUTER_TOKENIZER",
+        "MOCK_VLLM_RS_BIN",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -207,6 +209,27 @@ def test_grpc_only_retries_when_it_can_start_a_fresh_stack(
     assert bool(list(output_dir.glob("*.json"))) is accepted
 
 
+def _calibrated_l1_case():
+    """Keep retry tests independent of CPU machine calibration data."""
+    case = l1_cases.load_cases()[0]
+    baseline = BaselineConfig.from_case(
+        {
+            "retry": 2,
+            "baseline_metrics": {
+                "wave.summary.encode_ms.avg": {
+                    "baseline": 4,
+                    "direction": "lower",
+                    "improvement_pct": 0,
+                }
+            },
+        },
+        where="synthetic L1 test baseline",
+    )
+    return replace(
+        case, waves=tuple(replace(wave, baseline=baseline) for wave in case.waves)
+    )
+
+
 def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
     monkeypatch,
 ):
@@ -241,7 +264,7 @@ def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
 def test_l1_publication_requires_comparable_workload(
     monkeypatch, setting, value, comparable
 ):
-    case = l1_cases.load_cases()[0]
+    case = _calibrated_l1_case()
     wave = next(w for w in case.waves if w.hit_rate == 0.30 and w.concurrency == 4)
     monkeypatch.setenv(setting, value)
     output_dir = path.get_perf_results_dir("l1_encode") / "on"
@@ -260,13 +283,23 @@ def test_l1_publication_requires_comparable_workload(
     archive = next(path.get_perf_run_dir("l1_encode").rglob("attempt-1.json"))
     archived = json.loads(archive.read_text(encoding="utf-8"))
     assert archived["wave"] == payload["wave"]
+    assert archived["backend"] == "cpu_mock"
+    assert archived["worker_backend"] == "mock_grpc"
+    assert archived["l1_enabled"] is True
+    assert archived["tokenizer_source"] == case.model
     assert ("baseline_comparison" in archived) is comparable
     assert bool(list(output_dir.glob("*.json"))) is comparable
+    if comparable:
+        published = json.loads(
+            next(output_dir.glob("*.json")).read_text(encoding="utf-8")
+        )
+        assert published["backend"] == "cpu_mock"
+        assert published["tokenizer_dir"] == archived["tokenizer_dir"]
 
 
 @pytest.mark.parametrize("warmup", [True, False], ids=["nightly", "cold-baseline"])
 def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
-    case = l1_cases.load_cases()[0]
+    case = _calibrated_l1_case()
     wave = next(w for w in case.waves if w.hit_rate == 0.30 and w.concurrency == 4)
     if not warmup:
         monkeypatch.setenv("PERF_WARMUP", "0")
@@ -321,11 +354,13 @@ def test_l1_retry_starts_fresh_stack(monkeypatch, warmup):
 
 
 def test_l1_next_wave_recovers_after_retry_start_fails(monkeypatch):
-    case = l1_cases.load_cases()[0]
+    case = _calibrated_l1_case()
     waves = [w for w in case.waves if w.hit_rate == 0.30 and w.concurrency in (4, 16)]
     output_dir = path.get_perf_results_dir("l1_encode") / "on"
     output_dir.mkdir(parents=True)
     stack = L1Stack(case, case.model)
+    stack.tokenizer_dir = case.baseline_model
+    stack.tokenizer_source = case.baseline_model
     launches = []
     proc = SimpleNamespace(alive=lambda: True, stop=lambda: None)
 

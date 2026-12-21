@@ -1,6 +1,6 @@
 # E2E performance tests
 
-GPU-backed performance scenarios live in subdirectories (each with its own
+GPU and CPU performance scenarios live in subdirectories (each with its own
 `conftest.py`, cases, and docs). They are not part of the default CI (`ready`) suite.
 
 ## Scenarios
@@ -9,7 +9,7 @@ GPU-backed performance scenarios live in subdirectories (each with its own
 |-----------|-------------|
 | [`grpc/`](grpc/README.md) | Prefix-KV hit/miss via router + vllm-rs / vllm (rust gRPC, rust HTTP, python HTTP) |
 | [`router_policy/`](router_policy/README.md) | TraceLab cold replay: workers → router → bench; cells = 3 policies × 3 concurrency levels |
-| [`l1_encode/`](l1_encode/README.md) | L1 prefix encoding cache (`encode_ms`, `encode_reuse`); one worker, router L1 on then L1 off |
+| [`l1_encode/`](l1_encode/README.md) | CPU L1 encoding (`encode_ms`, `encode_reuse`); Rust mock, real tokenizer, Router L1 on/off |
 
 ## Baseline comparison
 
@@ -27,8 +27,10 @@ positive value enables comparison for that metric.
 | `router_policy` | `jct_s.mean`, `latency_s.mean` | s |
 
 The fixed Rust gRPC baselines come from the dashboard's historical **Python HTTP**
-reference means for Qwen3.8-27B. The L1 On baselines come from the **L1 Off**
-reference means for Qwen3-0.6B. The dashboard analysis used matching loads from
+reference means for Qwen3.8-27B. Historical L1 On baselines came from **L1 Off**
+reference means for Qwen3-0.6B; they were cleared when L1 moved to CPU mock
+workers and the shared Qwen3-4B tokenizer, pending CPU calibration.
+The historical dashboard analysis used matching loads from
 the October 30 through November 28, 2026 window. The configured percentages
 compare each candidate with its reference backend or mode for that load.
 
@@ -99,10 +101,19 @@ pytest tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -v
 
 ## l1_encode
 
-L1 prefix encoding cache (16k, `--shape turns`). `test_qwen3_16k_l1on` and `test_qwen3_16k_l1off` are separate tests. Each starts one worker and one router and keeps them for that test's hit rates and concurrencies. `-s` streams `[vllm-rs]` and `[vllm-router]` logs. Each scenario prints its wave `ttft_ms`, `e2e_ms`, `encode_ms`, `frontend_ms`, and JSON path.
+CPU-only: a real Router and tokenizer run against the in-repo Rust gRPC mock.
+Only tokenizer/config assets are downloaded; no vLLM engine or GPU is needed.
+Results use a distinct `cpu_mock` backend label. See the suite README for the
+existing pytest command, mock build command and tokenizer alignment.
+
+L1 prefix encoding cache (16k, `--shape turns`). `test_qwen3_16k_l1on` and
+`test_qwen3_16k_l1off` start a mock worker and Router for each arm. `-s` streams
+`[mock-grpc]` and `[vllm-router]` logs. Each wave prints `encode_ms`,
+`frontend_ms`, `encode_reuse`, request timing diagnostics, and its JSON path.
 
 ```bash
-# MODEL defaults to Qwen/Qwen3-0.6B; set it to a local directory to override
+# Only tokenizer/config assets are needed; no model weights.
+cargo build --release --bin vllm-router --example mock_vllm_rs_serve
 python -m pytest -sv tests/python/e2e/perf/l1_encode/test_l1_encode.py::test_qwen3_16k_l1on -k "hit0.30 and c4"
 ```
 

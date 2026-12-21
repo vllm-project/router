@@ -68,8 +68,10 @@ steps:
                 - |
                   bash .buildkite/scripts/install_packages.sh rust
                   cargo build --release
+                  cargo build --release --example mock_vllm_rs_serve
         artifact_paths:
           - "target/release/vllm-router"
+          - "target/release/examples/mock_vllm_rs_serve"
         agents:
           queue: "medium_cpu_queue_premerge"
 

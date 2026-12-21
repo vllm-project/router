@@ -2,10 +2,9 @@
   {
     "test_name": "test_qwen3_16k_l1on",
     "retry": 2,
-    "model": "Qwen/Qwen3-0.6B",
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
     "env": {
-      "host": "127.0.0.1",
-      "cuda_visible_devices": "0"
+      "host": "127.0.0.1"
     },
     "router": {
       "bin": "target/release/vllm-router",
@@ -14,17 +13,9 @@
       "l1": "on"
     },
     "worker": {
-      "http_port": 8000,
+      "backend": "mock_grpc",
       "grpc_port": 50051,
-      "cli": [
-        "--tensor-parallel-size", "1",
-        "--max-model-len", "32768",
-        "--max-num-seqs", "16",
-        "--max-num-batched-tokens", "32768",
-        "--gpu-memory-utilization", "0.90",
-        "--enable-prefix-caching",
-        "--default-chat-template-kwargs", "{\"enable_thinking\": false}"
-      ]
+      "bin": "target/release/examples/mock_vllm_rs_serve"
     },
     "bench": {
       "tokens": 16384,
@@ -43,8 +34,8 @@
           "concurrency": 4,
           "requests": 8,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 4.3470166818181815, "direction": "lower", "improvement_pct": -5, "allow_equal": true},
-            "wave.summary.frontend_ms.avg": {"baseline": 4.705202818181818, "direction": "lower", "improvement_pct": -5, "allow_equal": true}
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0, "allow_equal": true}
           }
         },
         {"hit_rate": 0.3, "concurrency": 8, "requests": 16},
@@ -53,8 +44,8 @@
           "concurrency": 16,
           "requests": 32,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 3.215962894886364, "direction": "lower", "improvement_pct": -5, "allow_equal": true},
-            "wave.summary.frontend_ms.avg": {"baseline": 4.315713931818181, "direction": "lower", "improvement_pct": -5, "allow_equal": true}
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0, "allow_equal": true}
           }
         },
         {"hit_rate": 0.99999, "concurrency": 1, "requests": 2},
@@ -63,8 +54,8 @@
           "concurrency": 4,
           "requests": 8,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 2.393350875, "direction": "lower", "improvement_pct": 50},
-            "wave.summary.frontend_ms.avg": {"baseline": 2.517631215909091, "direction": "lower", "improvement_pct": 50}
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
           }
         },
         {"hit_rate": 0.99999, "concurrency": 8, "requests": 16},
@@ -73,8 +64,8 @@
           "concurrency": 16,
           "requests": 32,
           "baseline_metrics": {
-            "wave.summary.encode_ms.avg": {"baseline": 4.860721869318182, "direction": "lower", "improvement_pct": 80},
-            "wave.summary.frontend_ms.avg": {"baseline": 4.983657411931818, "direction": "lower", "improvement_pct": 75}
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
           }
         }
       ]
@@ -87,10 +78,9 @@
       "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
     },
     "retry": 2,
-    "model": "Qwen/Qwen3-0.6B",
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
     "env": {
-      "host": "127.0.0.1",
-      "cuda_visible_devices": "0"
+      "host": "127.0.0.1"
     },
     "router": {
       "bin": "target/release/vllm-router",
@@ -99,17 +89,9 @@
       "l1": "off"
     },
     "worker": {
-      "http_port": 8000,
+      "backend": "mock_grpc",
       "grpc_port": 50051,
-      "cli": [
-        "--tensor-parallel-size", "1",
-        "--max-model-len", "32768",
-        "--max-num-seqs", "16",
-        "--max-num-batched-tokens", "32768",
-        "--gpu-memory-utilization", "0.90",
-        "--enable-prefix-caching",
-        "--default-chat-template-kwargs", "{\"enable_thinking\": false}"
-      ]
+      "bin": "target/release/examples/mock_vllm_rs_serve"
     },
     "bench": {
       "tokens": 16384,
