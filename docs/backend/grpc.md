@@ -63,16 +63,16 @@ passthrough keys return 400 instead of being dropped.
 
 ## Worker authentication
 
-For a configured gRPC worker or authentication proxy that requires bearer
-metadata, set the router's `--api-key`. The router attaches the credential to
-inference, cancellation, model/server/KV discovery, and health checks in
-regular and P/D pools. The configured transport address covers its DP ranks.
-A new address supplied by worker registration, including IGW registration,
-receives no shared credential. Invalid ASCII metadata is rejected during
-configuration of a gRPC pool.
+The router's `grpc://` transport uses plaintext h2c. To send a bearer token to
+a configured gRPC worker or authentication proxy, set both `--api-key` and
+`--allow-plaintext-grpc-worker-auth`. By default, gRPC worker calls carry no
+shared credential. Use the opt-in on a trusted link or behind transport protection.
 
-The router's `grpc://` transport uses h2c. Deploy credentialed gRPC on a
-trusted link or behind transport protection.
+With the opt-in, health, inference, cancellation and control RPCs use the
+configured key for startup-configured gRPC transports and their DP ranks.
+Other registered addresses, including IGW registrations, receive no shared
+credential. The router rejects invalid gRPC ASCII metadata before probing an
+opted-in configured worker.
 
 ## Pool Behavior
 

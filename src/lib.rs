@@ -78,6 +78,7 @@ struct Router {
     wasm_middleware_routes: Vec<String>,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    allow_plaintext_grpc_worker_auth: bool,
     api_key_validation_urls: Vec<String>,
     log_dir: Option<String>,
 
@@ -262,6 +263,7 @@ impl Router {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
             metrics,
@@ -426,7 +428,8 @@ impl Router {
         listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
         mooncake_store_events = None,
         sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
-        worker_canary_interval_secs = 0
+        worker_canary_interval_secs = 0,
+        allow_plaintext_grpc_worker_auth = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -515,6 +518,7 @@ impl Router {
         mooncake_store_events: Option<String>,
         sse_forward_stall_timeout_secs: u64,
         worker_canary_interval_secs: u64,
+        allow_plaintext_grpc_worker_auth: bool,
     ) -> PyResult<Self> {
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
@@ -577,6 +581,7 @@ impl Router {
             enable_program_scheduling,
             intra_node_data_parallel_size,
             api_key,
+            allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             log_dir,
             log_level,

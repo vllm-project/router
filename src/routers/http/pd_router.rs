@@ -1357,6 +1357,7 @@ impl PdRouterBase {
                 .iter()
                 .chain(decode_urls.iter())
                 .map(String::as_str),
+            ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         for urls in [&prefill_base_urls, &decode_urls] {
             if !urls.is_empty() {

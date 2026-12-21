@@ -50,6 +50,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         worker_startup_check_interval_secs: 1,
         intra_node_data_parallel_size: 1,
         api_key: None,
+        allow_plaintext_grpc_worker_auth: false,
         api_key_validation_urls: vec![],
         discovery: None,
         metrics: None,

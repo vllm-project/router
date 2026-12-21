@@ -26,15 +26,17 @@ impl fmt::Debug for WorkerAuth {
 impl WorkerAuth {
     /// Only operator-configured gRPC transports receive the shared key. DP
     /// ranks use the same transport, and registration never extends this set.
+    /// Sending a credential over plaintext gRPC also requires explicit opt-in.
     pub(crate) fn new<'a>(
         key: Option<&str>,
         configured_urls: impl Iterator<Item = &'a str>,
+        allow_plaintext_grpc_worker_auth: bool,
     ) -> Result<Self, String> {
         let Some(key) = key else {
             return Ok(Self::default());
         };
         let grpc_workers: HashSet<_> = configured_urls
-            .filter(|url| is_grpc_url(url))
+            .filter(|url| allow_plaintext_grpc_worker_auth && is_grpc_url(url))
             .map(|url| strip_dp_suffix(url).trim_end_matches('/').to_owned())
             .collect();
         let grpc_bearer = if grpc_workers.is_empty() {
@@ -80,7 +82,7 @@ impl WorkerAuth {
 
 fn bearer_metadata(key: &str) -> Result<AsciiMetadataValue, &'static str> {
     const INVALID: &str = "worker API key is invalid for ASCII gRPC authorization metadata";
-    if !key.is_ascii() {
+    if !key.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
         return Err(INVALID);
     }
     let mut value: AsciiMetadataValue = format!("Bearer {key}").parse().map_err(|_| INVALID)?;
@@ -114,7 +116,15 @@ mod tests {
     #[test]
     fn grpc_credentials_require_a_configured_transport_and_valid_metadata() {
         let url = "grpc://worker:50051";
-        let auth = WorkerAuth::new(Some("test-key"), [url].into_iter()).unwrap();
+        let disabled = WorkerAuth::new(Some("test-key"), [url].into_iter(), false).unwrap();
+        assert!(disabled.key_for(url).is_none());
+        assert!(disabled.grpc_bearer_for(url).is_none());
+        assert_eq!(
+            disabled.key_for("http://worker:8000").as_deref(),
+            Some("test-key")
+        );
+
+        let auth = WorkerAuth::new(Some("test-key"), [url].into_iter(), true).unwrap();
         let mut request = tonic::Request::new(());
         set_bearer_auth(
             &mut request,
@@ -127,8 +137,8 @@ mod tests {
             .unwrap()
             .is_sensitive());
         assert!(auth.key_for("grpc://worker:50052").is_none());
-        for key in ["invalid\nkey", "non-ascii-ü"] {
-            assert!(WorkerAuth::new(Some(key), [url].into_iter()).is_err());
+        for key in ["invalid\nkey", "non-ascii-ü", "bad\tkey"] {
+            assert!(WorkerAuth::new(Some(key), [url].into_iter(), true).is_err());
         }
     }
 }

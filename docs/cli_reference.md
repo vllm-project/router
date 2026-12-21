@@ -278,14 +278,16 @@ has tracing support.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--api-key` | `string` | `unset` | `string` | `unset` | Bearer token for supported HTTP worker calls and [configured gRPC workers](backend/grpc.md#worker-authentication). |
+| `--api-key` | `string` | `unset` | `string` | `unset` | Bearer token for supported HTTP worker calls and [opted-in gRPC workers](backend/grpc.md#worker-authentication). |
+| `--allow-plaintext-grpc-worker-auth` | `flag` | `false` | `flag` | `false` | Allow sending the worker API key to startup-configured plaintext `grpc://` transports. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
 When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
 requests to workers, including health checks, cache flushes, and load queries.
 For P/D, flush and load probes send it only to workers configured at startup.
 Health checks for workers registered through `--enable-igw` remain anonymous.
-Configured gRPC transports use the token for health, inference and control RPCs.
+With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
+the token for health, inference and control RPCs.
 Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of

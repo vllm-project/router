@@ -96,7 +96,7 @@ async fn pd_router_with_pools(
         prefill_policy,
         HashMap::new(),
         KvConnector::Nixl,
-        None,
+        RouterConfig::default(),
     )
     .await
 }
@@ -108,7 +108,7 @@ async fn pd_router_with_kv_sources(
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
     kv_connector: KvConnector,
-    api_key: Option<String>,
+    config: RouterConfig,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
@@ -129,8 +129,7 @@ async fn pd_router_with_kv_sources(
         kv_connector,
         worker_startup_timeout_secs: 5,
         intra_node_data_parallel_size: dp_size,
-        api_key,
-        ..RouterConfig::default()
+        ..config
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let ctx = create_test_context(config);
@@ -311,7 +310,7 @@ async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::MooncakeV2,
-        None,
+        RouterConfig::default(),
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -805,7 +804,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             policy,
             sources,
             KvConnector::Nixl,
-            None,
+            RouterConfig::default(),
         )
         .await;
         let prompt: Vec<u32> = (0..33).collect();
@@ -1130,32 +1129,45 @@ fn slow_decode() -> MockVllmRs {
 
 #[tokio::test]
 async fn grpc_pd_client_disconnect_cancels_decode_stream() {
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        finish_kv_transfer_params: Some(prefill_kv()),
-        ..Default::default()
-    })
-    .await;
-    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
-        ..slow_decode()
-    })
-    .await;
-    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret").await;
+    for allow_plaintext in [false, true] {
+        let authorization = if allow_plaintext {
+            AuthorizationCheck::Bearer("worker-secret".into())
+        } else {
+            AuthorizationCheck::Absent
+        };
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            finish_kv_transfer_params: Some(prefill_kv()),
+            authorization: authorization.clone(),
+            ..Default::default()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization,
+            ..slow_decode()
+        })
+        .await;
+        let router =
+            pd_router_with_api_key(&prefill, &decode, "worker-secret", allow_plaintext).await;
 
-    disconnect_before_first_token(&router, &decode, 0).await;
-    let p = router
-        .worker_registry()
-        .get_by_url(&prefill.grpc_url)
-        .unwrap();
-    assert_eq!(p.load(), 0);
-    // D answered before the drop, so vLLM had registered it: one Abort.
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    assert_eq!(decode.aborts().len(), 1, "{:?}", decode.aborts());
-    assert_eq!(
-        worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
-        0.0,
-        "a client disconnect is not a decode error"
-    );
+        for url in [&prefill.grpc_url, &decode.grpc_url] {
+            let worker = router.worker_registry().get_by_url(url).unwrap();
+            worker.check_health_async().await.unwrap();
+        }
+        disconnect_before_first_token(&router, &decode, 0).await;
+        let p = router
+            .worker_registry()
+            .get_by_url(&prefill.grpc_url)
+            .unwrap();
+        assert_eq!(p.load(), 0);
+        // D answered before the drop, so vLLM had registered it: one Abort.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert_eq!(decode.aborts().len(), 1, "{:?}", decode.aborts());
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
+            0.0,
+            "a client disconnect is not a decode error"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1207,7 +1219,11 @@ async fn grpc_pd_info_endpoints_use_grpc_control() {
         serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
         HashMap::new(),
         KvConnector::Nixl,
-        Some("worker-secret".into()),
+        RouterConfig {
+            api_key: Some("worker-secret".into()),
+            allow_plaintext_grpc_worker_auth: true,
+            ..RouterConfig::default()
+        },
     )
     .await;
     prefill.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
@@ -1278,7 +1294,7 @@ async fn grpc_pd_client_disconnect_during_prefill_cancels_prefill() {
     })
     .await;
     let decode = MockVllmRsServer::spawn().await;
-    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret").await;
+    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret", true).await;
 
     disconnect_during_prefill(&router, &prefill).await;
     assert!(decode.captured().is_empty(), "D is never reached");
@@ -1502,6 +1518,7 @@ async fn pd_router_with_api_key(
     prefill: &MockVllmRsServer,
     decode: &MockVllmRsServer,
     api_key: &str,
+    allow_plaintext_grpc_worker_auth: bool,
 ) -> VllmPDRouter {
     let router = pd_router_with_kv_sources(
         &[prefill],
@@ -1510,7 +1527,11 @@ async fn pd_router_with_api_key(
         PolicyConfig::RoundRobin,
         HashMap::new(),
         KvConnector::Nixl,
-        Some(api_key.to_string()),
+        RouterConfig {
+            api_key: Some(api_key.to_string()),
+            allow_plaintext_grpc_worker_auth,
+            ..RouterConfig::default()
+        },
     )
     .await;
     router.pin_test_token_ids(vec![1, 2, 3]);
@@ -1531,7 +1552,7 @@ async fn grpc_pd_sends_the_api_key_on_both_legs() {
         ..MockVllmRs::default()
     })
     .await;
-    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret").await;
+    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret", true).await;
 
     let response = router.route_chat(None, &chat(false), None).await;
     assert!(response.status().is_success());

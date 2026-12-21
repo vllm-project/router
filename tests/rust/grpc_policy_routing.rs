@@ -679,6 +679,7 @@ async fn api_key_reaches_grpc_health_control_and_generate() {
     let urls = vec![server.grpc_url.clone()];
     let mut cfg = config(urls.clone(), kv_aware());
     cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
     let router = Router::new(urls, &create_test_context(cfg))
         .await
         .expect("the startup grpc health check must pass with the api key");
@@ -729,6 +730,7 @@ async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker(
     let urls = vec![servers[0].grpc_url.clone()];
     let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
     cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
     let ctx = create_test_context(cfg);
     let router = Router::new(urls, &ctx).await.unwrap();
     router.pin_test_token_ids(vec![1]);
@@ -758,33 +760,46 @@ async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker(
     assert_eq!(unconfigured[0].authorization, None);
 }
 
-/// Without `--api-key` no `authorization` metadata is sent at all.
+/// Configuring an API key alone must not enable plaintext gRPC credentials.
 #[tokio::test]
-async fn without_api_key_no_authorization_metadata_is_sent() {
-    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        authorization: AuthorizationCheck::Absent,
-        ..MockVllmRs::default()
-    })
-    .await;
-    let urls = vec![server.grpc_url.clone()];
-    let router = Router::new(urls.clone(), &create_test_context(config(urls, kv_aware())))
-        .await
-        .expect("grpc health must pass without credentials");
-    assert_control_requests(&router, &server).await;
-    router.pin_test_token_ids(vec![1]);
+async fn grpc_workers_receive_no_authorization_without_opt_in() {
+    for api_key in [None, Some("worker-secret".to_string())] {
+        let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await;
+        let urls = vec![server.grpc_url.clone()];
+        let mut cfg = config(urls.clone(), kv_aware());
+        cfg.api_key = api_key;
+        let ctx = create_test_context(cfg);
+        let router = Router::new(urls, &ctx)
+            .await
+            .expect("startup gRPC health must omit credentials without opt-in");
+        assert_control_requests(&router, &server).await;
+        router.pin_test_token_ids(vec![1]);
 
-    complete(
-        &router,
-        std::slice::from_ref(&server),
-        prompt(&[1], json!({})),
-    )
-    .await;
-    let captured = server.captured();
-    assert_eq!(captured.len(), 1);
-    assert_eq!(
-        captured[0].authorization, None,
-        "no authorization metadata may be invented without --api-key"
-    );
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker
+            .check_health_async()
+            .await
+            .expect("periodic health must omit credentials");
+        assert!(router
+            .send_health_check(&server.grpc_url)
+            .await
+            .status()
+            .is_success());
+
+        complete(
+            &router,
+            std::slice::from_ref(&server),
+            prompt(&[1], json!({})),
+        )
+        .await;
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].authorization.is_none());
+    }
 }
 
 #[tokio::test]
@@ -802,6 +817,7 @@ async fn igw_registration_discovery_and_inference_omit_the_shared_api_key() {
     let mut cfg = config(vec![], kv_aware());
     cfg.enable_igw = true;
     cfg.api_key = Some("worker-secret".into());
+    cfg.allow_plaintext_grpc_worker_auth = true;
     let ctx = create_test_context(cfg);
     let manager = RouterManager::new(
         ctx.router_config.clone(),
@@ -851,6 +867,7 @@ async fn wrong_api_key_fails_the_grpc_startup_health_check() {
     let urls = vec![server.grpc_url.clone()];
     let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
     cfg.api_key = Some("other-key".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
     let error = Router::new(urls, &create_test_context(cfg))
         .await
         .expect_err("a wrong key must fail the startup wait");

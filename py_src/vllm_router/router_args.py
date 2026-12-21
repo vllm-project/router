@@ -117,8 +117,10 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Idle worker generation probe interval; appended last to preserve positional slots.
+    # Idle worker generation probe interval; appended to preserve positional slots.
     worker_canary_interval_secs: int = 0
+    # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
+    allow_plaintext_grpc_worker_auth: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -464,6 +466,12 @@ class RouterArgs:
             type=str,
             default=None,
             help="The API key used for authorization with workers. Required when using intra-node data parallel routing (intra_node_data_parallel_size > 1).",
+        )
+        parser.add_argument(
+            f"--{prefix}allow-plaintext-grpc-worker-auth",
+            action="store_true",
+            default=RouterArgs.allow_plaintext_grpc_worker_auth,
+            help="Allow the worker API key on configured plaintext gRPC transports.",
         )
         parser.add_argument(
             f"--{prefix}log-dir",

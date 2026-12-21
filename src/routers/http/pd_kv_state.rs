@@ -866,7 +866,7 @@ mod kv_input_tests {
             let task = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
-            let worker_auth = WorkerAuth::new(configured_key, std::iter::empty()).unwrap();
+            let worker_auth = WorkerAuth::new(configured_key, std::iter::empty(), false).unwrap();
             let state =
                 PdKvState::new_with_statics(reqwest::Client::new(), HashMap::new(), worker_auth);
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
@@ -1084,7 +1084,8 @@ mod kv_input_tests {
             } else {
                 HashMap::new()
             };
-            let worker_auth = WorkerAuth::new(Some("pd-test-key"), std::iter::empty()).unwrap();
+            let worker_auth =
+                WorkerAuth::new(Some("pd-test-key"), std::iter::empty(), false).unwrap();
             let state = PdKvState::new_with_statics(reqwest::Client::new(), sources, worker_auth);
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();

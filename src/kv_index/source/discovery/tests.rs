@@ -1805,7 +1805,8 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
         )]);
         let (mut supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
         supervisor.set_worker_auth(
-            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty()).unwrap(),
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
         );
 
         let mut discovery = supervisor.discover_for_role(&worker, Some(connector)).await;
@@ -2559,7 +2560,8 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
         );
         let mut worker = HashAdmissionWorker::with_native_routes(1, metrics, Some(routes)).await;
         worker.supervisor.set_worker_auth(
-            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty()).unwrap(),
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
         );
         if static_source {
             let (endpoint, replay, _, _) = &worker.sockets[0];

@@ -399,6 +399,7 @@ async fn grpc_hash_confirmation_uses_configured_api_key() {
     .await;
     let context = common::create_test_context(RouterConfig {
         api_key: Some("worker-secret".into()),
+        allow_plaintext_grpc_worker_auth: true,
         policy: PolicyConfig::KvAware {
             router_temperature: 0.0,
             kv_penalty_host: 0.8,
