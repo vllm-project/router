@@ -12,7 +12,7 @@ use super::pd_types::{
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
-use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
+use super::router::prepare_error_status;
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -361,7 +361,7 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         .get::<crate::backend::grpc::GrpcStreamTask>()
         .is_some()
     {
-        hold_request_load_until_body_done(response, RequestLoadGuard::new(None, None))
+        super::producer_stream::own_grpc_producer(response)
     } else {
         attempt.finish_decode();
         response

@@ -11,6 +11,7 @@ mod pd_program_adapter;
 pub mod pd_router;
 pub mod pd_types;
 mod pd_warm_remote;
+mod producer_stream;
 mod program_adapter;
 mod response_usage;
 pub mod router;

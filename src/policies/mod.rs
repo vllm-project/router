@@ -16,6 +16,7 @@ mod least_load;
 mod power_of_two;
 mod random;
 mod registry;
+pub(crate) mod regular;
 mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;

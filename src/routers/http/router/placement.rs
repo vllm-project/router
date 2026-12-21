@@ -1,0 +1,173 @@
+//! Adapt a prepared request and live registry to the regular policy.
+//! A Program target is authoritative. Its only policy operation is the KV
+//! observation on that one worker. It must never fall through to native routing.
+use super::Router;
+use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
+use crate::policies::{
+    kv_aware_ops,
+    regular::{RegularRequest, SelectedWorker},
+    AffinityKey, LoadBalancingPolicy,
+};
+use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::session_affinity::{pin_key, SessionAffinity};
+use axum::http::HeaderMap;
+use std::{borrow::Cow, sync::Arc};
+
+pub(super) struct PlacementKeys {
+    pub kv: Option<AffinityKey>,
+    pub session: Option<String>,
+}
+
+pub(super) enum Destination<'a> {
+    Program {
+        target: &'a str,
+        expected_model: Option<&'a str>,
+    },
+    Native {
+        workers: &'a [Arc<dyn Worker>],
+        excluded: &'a [String],
+        session: Option<&'a str>,
+    },
+}
+
+impl Router {
+    /// Convert axum HeaderMap to policy RequestHeaders (HashMap<String, String>)
+    pub(super) fn headers_to_request_headers(
+        headers: Option<&HeaderMap>,
+    ) -> Option<crate::policies::RequestHeaders> {
+        headers.map(|h| {
+            h.iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|v| (name.as_str().to_lowercase(), v.to_string()))
+                })
+                .collect()
+        })
+    }
+
+    pub(super) fn policy_for_model(&self, model_id: Option<&str>) -> Arc<dyn LoadBalancingPolicy> {
+        match model_id {
+            Some(model) => self.policy_registry.get_policy_or_default(model),
+            None => self.policy_registry.get_default_policy(),
+        }
+    }
+
+    pub(super) fn available_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
+        let workers = match model_id {
+            Some(model) => self.worker_registry.get_by_model_fast(model),
+            None => self.worker_registry.get_all(),
+        };
+        workers
+            .into_iter()
+            .filter(|worker| worker.is_available())
+            .collect()
+    }
+
+    pub(super) fn kv_placement_eligibility(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        model: Option<&str>,
+        lora_name: Option<&str>,
+        skip_read: bool,
+    ) -> Option<Vec<bool>> {
+        if skip_read {
+            return Some(vec![false; workers.len()]);
+        }
+        let supervisor = self.kv_index_supervisor.as_ref()?;
+        let model = model?;
+        if lora_name.is_some()
+            || workers
+                .first()
+                .is_none_or(|worker| crate::backend::is_grpc_url(worker.base_url()))
+        {
+            return None;
+        }
+        supervisor.cache_eligible_workers(workers, model)
+    }
+
+    pub(super) fn session_pin_enabled(&self, policy: &dyn LoadBalancingPolicy) -> bool {
+        self.policy_registry.session_affinity().is_enabled()
+            && SessionAffinity::applies(policy.name())
+    }
+
+    /// Only parse the identity when needed. Native pins use the registered
+    /// model pool, while KV affinity preserves an explicitly named alias.
+    pub(super) fn placement_keys<'a>(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        headers: Option<&HeaderMap>,
+        identity: impl FnOnce() -> IdentityFields<'a>,
+        routing_model: Option<&str>,
+        affinity_model: Option<&str>,
+    ) -> PlacementKeys {
+        let use_kv =
+            self.kv_aware_session_affinity_ttl_secs.is_some() && kv_aware_ops(policy).is_some();
+        let use_pin = self.session_pin_enabled(policy);
+        let identity = (use_kv || use_pin)
+            .then(|| {
+                resolve_affinity_identity(headers, identity())
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        let session = identity.as_ref().filter(|_| use_pin).map(|id| {
+            pin_key(
+                id.source.as_str(),
+                &id.program_id,
+                routing_model.unwrap_or(""),
+            )
+        });
+        let kv = identity
+            .filter(|_| use_kv)
+            .map(|id| AffinityKey::from_identity(id, affinity_model.unwrap_or("default")));
+        PlacementKeys { kv, session }
+    }
+
+    pub(super) fn place<'a>(
+        &self,
+        request: RegularRequest<'_>,
+        destination: Destination<'_>,
+        declared_model: Option<&str>,
+        skip_read: bool,
+        headers: Option<&HeaderMap>,
+        legacy_text: impl FnOnce() -> Option<Cow<'a, str>>,
+    ) -> Option<SelectedWorker> {
+        let eligibility = |workers: &[Arc<dyn Worker>]| {
+            kv_aware_ops(request.policy)?;
+            self.kv_placement_eligibility(workers, declared_model, request.lora_name, skip_read)
+        };
+        match destination {
+            Destination::Program {
+                target,
+                expected_model,
+            } => {
+                // A tokenization RPC can outlive a worker. Check the current
+                // registration and its availability immediately before dispatch.
+                let worker = self.worker_registry.get_by_url(target)?;
+                if !worker.is_available()
+                    || expected_model.is_some_and(|model| {
+                        worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
+                    })
+                {
+                    return None;
+                }
+                let mask = eligibility(std::slice::from_ref(&worker));
+                Some(request.bound(worker, mask.as_deref()))
+            }
+            Destination::Native {
+                workers,
+                excluded,
+                session,
+            } => request.select(
+                workers,
+                eligibility(workers).as_deref(),
+                excluded,
+                &self.policy_registry.session_affinity(),
+                session,
+                || (legacy_text(), Self::headers_to_request_headers(headers)),
+            ),
+        }
+    }
+}
