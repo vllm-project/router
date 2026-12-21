@@ -56,6 +56,23 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
+    /// IGW registers workers later and stores stage policies outside the placeholder mode.
+    pub(crate) async fn create_igw_pd_router(
+        ctx: &Arc<AppContext>,
+    ) -> Result<Box<dyn RouterTrait>, String> {
+        let config = &ctx.router_config;
+        Self::create_vllm_pd_router(
+            &[],
+            &[],
+            None,
+            config.prefill_policy.as_ref(),
+            config.decode_policy.as_ref(),
+            &config.policy,
+            ctx,
+        )
+        .await
+    }
+
     /// Create a vLLM PD router with service discovery and/or static URLs
     pub async fn create_vllm_pd_router(
         prefill_urls: &[(String, Option<u16>)],
@@ -191,10 +208,6 @@ mod tests {
         }
     }
 
-    /// Stage overrides on `RouterConfig` reach the PD router even in IGW mode,
-    /// where `RoutingMode` is a `Regular` placeholder.  Before the fix the IGW
-    /// path in `server.rs` passed `None` for both stage policies, so both
-    /// stages silently fell back to the main `--policy`.
     #[tokio::test]
     async fn igw_stage_policy_overrides_reach_pd_router() {
         let config = RouterConfig {
@@ -208,37 +221,23 @@ mod tests {
                 max_tree_size: 1_000_000,
             }),
             decode_policy: Some(PolicyConfig::ConsistentHash { virtual_nodes: 160 }),
-            mode: RoutingMode::Regular {
-                worker_urls: vec![],
-            },
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
-            AppContext::new(config.clone(), reqwest::Client::new(), 8, None, vec![])
+            AppContext::new(config, reqwest::Client::new(), 8, None, vec![])
                 .expect("test app context"),
         );
-        // Simulate the IGW PD router creation path (server.rs).
-        RouterFactory::create_vllm_pd_router(
-            &[],
-            &[],
-            None,
-            config.prefill_policy.as_ref(),
-            config.decode_policy.as_ref(),
-            &config.policy,
-            &ctx,
-        )
-        .await
-        .expect("PD router creation");
+        RouterFactory::create_igw_pd_router(&ctx)
+            .await
+            .expect("PD router creation");
 
         assert_eq!(
             ctx.policy_registry.get_prefill_policy().name(),
-            "cache_aware",
-            "prefill must use the stage override, not the main policy"
+            "cache_aware"
         );
         assert_eq!(
             ctx.policy_registry.get_decode_policy().name(),
-            "consistent_hash",
-            "decode must use the stage override, not the main policy"
+            "consistent_hash"
         );
     }
 }

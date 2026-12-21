@@ -1402,6 +1402,29 @@ mod tests {
     }
 
     #[test]
+    fn igw_validates_both_stage_overrides() {
+        let invalid = PolicyConfig::CacheAware {
+            cache_threshold: 2.0,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1_000_000,
+        };
+        for (prefill_policy, decode_policy) in
+            [(Some(invalid.clone()), None), (None, Some(invalid))]
+        {
+            let config = RouterConfig {
+                enable_igw: true,
+                prefill_policy,
+                decode_policy,
+                ..RouterConfig::default()
+            };
+            let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+            assert!(error.contains("cache_threshold"), "{error}");
+        }
+    }
+
+    #[test]
     fn test_validate_cache_aware_balance_rel_threshold_bounds() {
         let make_config = |balance_rel_threshold| {
             RouterConfig::new(

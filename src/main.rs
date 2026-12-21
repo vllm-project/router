@@ -167,11 +167,12 @@ struct CliArgs {
         value_name = "URL=ENDPOINT[,ENDPOINT...]"
     )]
     pd_kv_events: Vec<String>,
-    /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
+    /// Prefill policy for the PD router, including IGW mode (defaults to --policy).
+    /// kv_aware uses the prefill load profile.
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     prefill_policy: Option<String>,
 
-    /// Specific policy for decode nodes in PD mode (defaults to --policy).
+    /// Decode policy for the PD router, including IGW mode (defaults to --policy).
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     decode_policy: Option<String>,
 

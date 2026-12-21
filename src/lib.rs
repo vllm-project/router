@@ -30,9 +30,11 @@ use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub enum PolicyType {
     Random,
     RoundRobin,
+    #[cfg_attr(test, default)]
     CacheAware,
     KvAware,
     PowerOfTwo,
@@ -43,6 +45,7 @@ pub enum PolicyType {
 
 #[pyclass]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 struct Router {
     host: String,
     port: u16,
@@ -742,7 +745,29 @@ fn vllm_router_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use config::KvConnector;
+    use config::{KvConnector, PolicyConfig};
+
+    #[test]
+    fn python_igw_stage_policies_survive_config_conversion() {
+        let router = Router {
+            enable_igw: true,
+            vllm_pd_disaggregation: true,
+            policy: PolicyType::RoundRobin,
+            prefill_policy: Some(PolicyType::CacheAware),
+            decode_policy: Some(PolicyType::ConsistentHash),
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let config = router.to_router_config().unwrap();
+        assert!(matches!(
+            config.prefill_policy,
+            Some(PolicyConfig::CacheAware { .. })
+        ));
+        assert!(matches!(
+            config.decode_policy,
+            Some(PolicyConfig::ConsistentHash { .. })
+        ));
+    }
 
     #[test]
     fn python_kv_connector_parsing_reports_valid_values() {
