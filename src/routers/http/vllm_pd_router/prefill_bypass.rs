@@ -1,25 +1,20 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
-use super::super::pd_types::{error_chain, Loads, PdAttempt, PdEndpoint, PdRequestContext, Stage};
+use super::super::pd_types::{Loads, Stage};
 use super::{
-    grpc_decode_outcome, own_grpc_decode, read_response_body, record_grpc_decode_stream_failure,
-    DecodeCommitInput, ResponseBody, VllmPDRouter, PD_BUFFERED_BODY_LIMIT_BYTES,
+    dp_utils, error_chain, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode,
+    read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
+    DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, Method, PdAttempt, PdEndpoint,
+    PdRequestContext, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType, StatusCode,
+    UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info, is_grpc_url, PreparedRequest};
-use crate::config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode};
-use crate::core::Worker;
+use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
+use crate::core::worker::worker_get;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
-use crate::kv_index::observation::UnavailableReason;
-use crate::metrics::RouterMetrics;
-use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::{kv_aware_ops, KvAwarePolicy, PromptHashes};
-use crate::routers::http::{dp_utils, pd_kv_state::PdKvState, vllm_service_discovery::ServiceType};
-use crate::routers::{header_utils, RouterTrait};
+use crate::policies::{KvAwareOps, KvAwarePolicy, PromptHashes};
 use crate::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
-use axum::body::Body;
-use axum::http::{HeaderMap, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
 use futures_util::{stream, FutureExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -88,18 +83,17 @@ impl PdPrefillBypassConfig {
     fn limit(&self, prompt: usize, remaining: usize, load: Option<f64>) -> Option<usize> {
         use PdPrefillBypassPolicy::*;
         let busy = matches!(load.zip(self.p_busy_token_ratio), Some((p, limit)) if p > limit);
-        let mut limit = self.max_tokens.min(prompt).checked_sub(1)?;
-        match self.policy? {
-            BusyPrefill | ShortSuffixOrBusyPrefill if busy => {}
+        let bound = self.max_tokens.min(prompt);
+        let exclusive = match self.policy? {
+            BusyPrefill | ShortSuffixOrBusyPrefill if busy => bound,
             BusyPrefill => return None,
             _ => {
-                let whole = (self.max_ratio * prompt as f64).floor();
-                let exclusive =
-                    whole as usize + usize::from(whole / (prompt as f64) < self.max_ratio);
-                limit = limit.min(exclusive.checked_sub(1)?);
+                let n = prompt as f64;
+                let whole = (self.max_ratio * n).floor();
+                bound.min(whole as usize + usize::from(whole / n < self.max_ratio))
             }
-        }
-        (remaining <= limit).then_some(limit)
+        };
+        (remaining < exclusive).then(|| exclusive - 1)
     }
 }
 
@@ -121,50 +115,44 @@ fn eligible_request(path: &str, request: &Value) -> bool {
     if http_cache_read_fallback(request).is_some() || !supported(request) {
         return false;
     }
+    fn nonempty(items: &Value, valid: fn(&Value) -> bool) -> bool {
+        items
+            .as_array()
+            .is_some_and(|xs| !xs.is_empty() && xs.iter().all(valid))
+    }
+    let prompt = &request["prompt"];
     match path {
-        "/v1/chat/completions" => request["messages"].as_array().is_some_and(|messages| {
-            !messages.is_empty()
-                && messages.iter().all(|m| {
-                    let content = &m["content"];
-                    m["tool_calls"].is_null()
-                        && m["function_call"].is_null()
-                        && (content.is_string()
-                            || content.as_array().is_some_and(|parts| {
-                                !parts.is_empty() && parts.iter().all(|p| p["type"] == "text")
-                            }))
-                })
+        "/v1/chat/completions" => nonempty(&request["messages"], |m| {
+            let content = &m["content"];
+            m["tool_calls"].is_null()
+                && m["function_call"].is_null()
+                && (content.is_string() || nonempty(content, |part| part["type"] == "text"))
         }),
-        "/v1/completions" => match &request["prompt"] {
-            Value::String(_) => true,
-            Value::Array(ids) => !ids.is_empty() && ids.iter().all(Value::is_u64),
-            _ => false,
-        },
+        "/v1/completions" => prompt.is_string() || nonempty(prompt, Value::is_u64),
         _ => false,
     }
 }
 
 // Both HTTP control endpoints share one deadline and the normal P/D body limit reader.
-async fn query_prefill_capacity(state: &PdKvState, base: &str) -> Option<u64> {
+async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>) -> Option<u64> {
     if is_grpc_url(base) {
         let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
-    let base = base.trim_end_matches('/');
     let fetch = async |path: &str| {
-        let probe = state.worker_probe(&format!("{base}/{path}"));
-        let resp = probe.send().await.ok()?;
+        let url = format!("{}/{path}", base.trim_end_matches('/'));
+        let resp = worker_get(client, &url, key).send().await.ok()?;
         let resp = resp.status().is_success().then_some(resp)?;
         let body = read_response_body(resp, 1024 * 1024).await.ok()?;
         let ResponseBody::Buffered(bytes) = body else {
             return None;
         };
         let info: Value = serde_json::from_slice(&bytes).ok()?;
-        let budget = if path == "get_server_info" {
-            info["max_num_batched_tokens"]
+        let budget = match path {
+            "get_server_info" => info["max_num_batched_tokens"]
                 .as_u64()
-                .or(info["max_batched_tokens"].as_u64())
-        } else {
-            info["vllm_config"]["scheduler_config"]["max_num_batched_tokens"].as_u64()
+                .or(info["max_batched_tokens"].as_u64()),
+            _ => info["vllm_config"]["scheduler_config"]["max_num_batched_tokens"].as_u64(),
         };
         budget.filter(|&n| n > 0)
     };
@@ -203,7 +191,7 @@ impl PrefillBypass {
                     registrations.insert(url.to_owned(), owner.clone());
                 };
                 VllmPDRouter::expand_discovery_candidates(instances, Decode, dp_size, bind)
-            }))?;
+            }));
         }
         let feature = Arc::new(self);
         pd.prefill_bypass
@@ -214,7 +202,8 @@ impl PrefillBypass {
         if load_aware {
             let weak = Arc::downgrade(&feature);
             let registry = pd.pd_router.worker_registry.clone();
-            let state = state.clone();
+            let client = pd.pd_router.client.clone();
+            let auth = pd.pd_router.admin_auth.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(REFRESH);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -233,10 +222,10 @@ impl PrefillBypass {
                             targets.entry(worker.base_url().to_owned()).or_default();
                         }
                     }
-                    let (state, budgets) = (&state, &feature.budgets);
+                    let (client, auth, budgets) = (&client, &auth, &feature.budgets);
                     budgets.write().retain(|url, _| targets.contains_key(url));
                     stream::iter(targets).for_each_concurrent(8, |(base, owners)| async move {
-                        let tokens = query_prefill_capacity(state, &base).await;
+                        let tokens = prefill_budget(client, &base, auth.key_for(&base)).await;
                         let sample = Capacity { tokens, revision, owners, observed: Instant::now() };
                         let previous = budgets.write().insert(base.clone(), sample);
                         if tokens.is_none() && previous.is_none_or(|s| s.tokens.is_some()) {
@@ -332,15 +321,16 @@ impl VllmPDRouter {
         {
             return skip_bypass("unverified_kv");
         }
+        let auth = (None, self.pd_router.admin_auth.key_for(base));
         let inputs = state
-            .tokenize(bases, request, path, headers, grpc.map(|(_, p)| p))
+            .tokenize(bases, request, path, auth, grpc.map(|(_, p)| p))
             .await;
         let prompts = &inputs.get(base)?.as_ref().ok()?.prompts;
         let [prompt] = prompts.as_ref() else {
             return skip_bypass("ineligible");
         };
         let candidate = [(decode.as_ref(), prompts.as_ref(), true)];
-        let kv = kv_aware_ops(policy.as_ref())?;
+        let kv = policy.as_any().downcast_ref::<KvAwarePolicy>()?;
         let estimates = kv.estimate_decode_work(&candidate, &mut PromptHashes::new());
         let remaining = usize::try_from(estimates.first()?.additional_tokens?).ok()?;
         if remaining >= config.max_tokens.min(prompt.len()) {
@@ -374,7 +364,7 @@ impl VllmPDRouter {
                 allows(loads)
                     && ctx.affinity_key.as_ref().is_none_or(|key| {
                         let digest = key.staged_digest("decode", ctx.lora_name, ctx.cache_salt);
-                        KvAwarePolicy::allows_decode_pin(policy.as_ref(), workers, &digest)
+                        kv.allows_decode_pin(workers, &digest)
                     })
             };
             let pricing = (&policy, None, None);

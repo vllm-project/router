@@ -65,6 +65,7 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        kv_probe_key: Option<String>,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -89,7 +90,7 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(state.api_key.clone());
+        state.supervisor.set_api_key(kv_probe_key);
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -193,12 +194,8 @@ impl PdKvState {
         });
     }
 
-    pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) -> Result<(), String> {
-        if self.api_key.as_deref().is_some_and(|key| !key.is_empty()) {
-            return Err("ZMQ prefill bypass cannot probe advertised URLs with --api-key".into());
-        }
+    pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
         self.discovered_decodes.get_or_init(|| source);
-        Ok(())
     }
 
     async fn bind_refresh(&self) {
@@ -437,11 +434,12 @@ impl PdKvState {
         let decode_priced_here = decode_expected
             && !decode_requires_render
             && self.all_priceable(decode_workers, request, &allow_credit);
+        let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
-            self.tokenize(prefill_bases, request, route, headers, router_prompts),
+            self.tokenize(prefill_bases, request, route, auth, router_prompts),
             async {
                 if decode_priced_here {
-                    self.tokenize(decode_bases, request, route, headers, router_prompts)
+                    self.tokenize(decode_bases, request, route, auth, router_prompts)
                         .await
                 } else {
                     HashMap::new()
@@ -480,7 +478,7 @@ impl PdKvState {
         bases: Vec<String>,
         request: &Value,
         route: &str,
-        headers: Option<&HeaderMap>,
+        (headers, api_key): (Option<&HeaderMap>, Option<&str>),
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
         match router_prompts {
@@ -492,7 +490,7 @@ impl PdKvState {
                     request,
                     route,
                     headers,
-                    self.api_key.as_deref(),
+                    api_key,
                     self.prefix_preparation_timeout,
                     self.render_images,
                 )
@@ -598,20 +596,16 @@ impl PdKvState {
 
     pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
-        let base = worker.base_url();
-        let revision = self.supervisor.local_prefill_revision(base, rank)?;
-        if self.discovered_decodes.get().is_some() {
-            let targets = self.targets.try_lock().ok()?;
-            let target = targets.get(worker.url())?;
-            if target.revision != revision || target.discovery.as_ref()?.strong_count() == 0 {
-                return None;
-            }
+        let revision = self
+            .supervisor
+            .local_prefill_revision(worker.base_url(), rank)?;
+        if self.discovered_decodes.get().is_none() {
+            return Some(revision);
         }
-        Some(revision)
-    }
-
-    pub(super) fn worker_probe(&self, url: &str) -> reqwest::RequestBuilder {
-        crate::core::worker::worker_get(&self.client, url, self.api_key.as_deref())
+        let targets = self.targets.try_lock().ok()?;
+        let target = targets.get(worker.url())?;
+        let live = target.discovery.as_ref()?.strong_count() > 0;
+        (live && target.revision == revision).then_some(revision)
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.
@@ -646,8 +640,9 @@ impl PdKvState {
             crate::metrics::RouterMetrics::record_kv_placement_lookup("decode_unbound");
             return None;
         }
+        let auth = (headers, self.api_key.as_deref());
         let results = self
-            .tokenize(bases, request, route, headers, router_prompts)
+            .tokenize(bases, request, route, auth, router_prompts)
             .await;
         self.decode_prices_from_results(
             kv,
@@ -1335,6 +1330,7 @@ mod kv_input_tests {
         }
         let state = PdKvState::start(
             reqwest::Client::new(),
+            None,
             None,
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([

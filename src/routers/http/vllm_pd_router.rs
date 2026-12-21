@@ -46,8 +46,6 @@ use uuid::Uuid;
 
 mod prefill_bypass;
 
-use prefill_bypass::PrefillBypass;
-
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
@@ -124,7 +122,7 @@ pub struct VllmPDRouter {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
-    prefill_bypass: std::sync::OnceLock<Arc<PrefillBypass>>,
+    prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
     /// Runtime registration and per-request snapshots are tracked in #209.
@@ -3442,8 +3440,8 @@ impl VllmPDRouter {
                 addr
             );
 
-            // Create underlying PD router with empty worker lists (they'll be discovered dynamically)
-            let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
+            // ZMQ advertisements are not trusted destinations for KV probe credentials.
+            let pd_router = PdRouterBase::new_with_kv_probe_key(vec![], vec![], ctx, None).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -5007,6 +5005,7 @@ mod tests {
         router.pd_router.kv_state = Some(
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
+                None,
                 None,
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

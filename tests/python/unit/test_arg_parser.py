@@ -62,24 +62,7 @@ class TestListenBacklogArg:
 
 
 class TestKvLauncherArgs:
-    @pytest.mark.parametrize(
-        ("flags", "errors"),
-        [
-            (
-                "--mooncake-store-events invalid-endpoint",
-                [
-                    "ValueError: Configuration validation failed",
-                    "--mooncake-store-events",
-                ],
-            ),
-            (
-                "--vllm-pd-disaggregation --vllm-discovery-address=127.0.0.1:* "
-                "--decode-policy=kv_aware --pd-bypass-policy=short_suffix --api-key=test-key",
-                ["ZMQ prefill bypass cannot probe advertised URLs with --api-key"],
-            ),
-        ],
-    )
-    def test_invalid_kv_options_reach_native_config(self, flags, errors):
+    def test_mooncake_store_events_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.
         result = subprocess.run(
             [
@@ -87,9 +70,8 @@ class TestKvLauncherArgs:
                 "-c",
                 "from vllm_router.launch_router import parse_router_args\n"
                 "from vllm_router.router import Router\n"
-                "import sys\n"
-                "Router.from_args(parse_router_args(sys.argv[1:])).start()",
-                *flags.split(),
+                "args = parse_router_args(['--mooncake-store-events', 'invalid-endpoint'])\n"
+                "Router.from_args(args).start()",
             ],
             capture_output=True,
             text=True,
@@ -97,8 +79,8 @@ class TestKvLauncherArgs:
             check=False,
         )
         assert result.returncode != 0
-        for error in errors:
-            assert error in result.stderr
+        assert "ValueError: Configuration validation failed" in result.stderr
+        assert "--mooncake-store-events" in result.stderr
 
     def test_defaults(self):
         args = parse_router_args([])

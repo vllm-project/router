@@ -16,15 +16,16 @@ mod test_pd_routing {
     };
     use parking_lot::Mutex;
     use serde_json::{json, Value};
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::time::Instant;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{task::JoinHandle, time::Instant};
     use vllm_router_rs::config::{
         CircuitBreakerConfig, ConnectionMode, PolicyConfig, RetryConfig, RouterConfig, RoutingMode,
     };
     use vllm_router_rs::core::BasicWorker;
     use vllm_router_rs::routers::{RouterFactory, RouterTrait};
-    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy as Policy};
+    use vllm_router_rs::server::{
+        AppContext, PdPrefillBypassConfig, PdPrefillBypassPolicy as Policy,
+    };
 
     async fn mock_pd_router(
         decode: axum::routing::MethodRouter,
@@ -42,7 +43,7 @@ mod test_pd_routing {
         Box<dyn vllm_router_rs::routers::RouterTrait>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (router, _, server, _) = start_pd(pd_app(decode, push), None).await;
+        let (router, (_, server, _)) = start_pd(pd_app(decode, push), None).await;
         (router, server)
     }
 
@@ -94,15 +95,9 @@ mod test_pd_routing {
             .route("/d/v1/completions", decode)
     }
 
-    async fn start_pd(
-        app: Router,
-        case: Option<&Case>,
-    ) -> (
-        Box<dyn RouterTrait>,
-        Arc<vllm_router_rs::server::AppContext>,
-        tokio::task::JoinHandle<()>,
-        String,
-    ) {
+    type PdFixture = (Arc<AppContext>, JoinHandle<()>, String);
+
+    async fn start_pd(app: Router, case: Option<&Case>) -> (Box<dyn RouterTrait>, PdFixture) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -116,6 +111,7 @@ mod test_pd_routing {
             _ => (vec![p], vec![d], None),
         };
         let config = RouterConfig {
+            api_key: case.map(|_| "probe-key".into()),
             mode: RoutingMode::VllmPrefillDecode {
                 prefill_urls,
                 decode_urls,
@@ -137,11 +133,9 @@ mod test_pd_routing {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
-        let context = Arc::new(
-            vllm_router_rs::server::AppContext::new(config, client, 64, None, vec![]).unwrap(),
-        );
+        let context = Arc::new(AppContext::new(config, client, 64, None, vec![]).unwrap());
         let router = RouterFactory::create_router(&context).await.unwrap();
-        (router, context, server, base)
+        (router, (context, server, base))
     }
 
     #[derive(Default)]
@@ -221,22 +215,27 @@ mod test_pd_routing {
         layout["nixl_pull_local_prefill"] = json!(true);
         let caps = Arc::new(Mutex::new(layout));
         let report = caps.clone();
+        let expected = (!matches!(case, Case::Replacement(_))).then_some("Bearer probe-key");
+        let info = move |headers: HeaderMap| async move {
+            let auth = headers.get("authorization").map(|v| v.to_str().unwrap());
+            assert_eq!(auth, expected);
+            Json(json!({"vllm_config":{
+                "model_config":{"model":"mock-model"}, "cache_config":{"block_size":16},
+                "scheduler_config":{"max_num_batched_tokens":32}
+            }}))
+        };
         let capabilities = move || async move { Json(report.lock().clone()) };
         let models = Json(json!({"data":[{"id":"mock-model"}]}));
-        let info = Json(json!({"vllm_config":{
-            "model_config":{"model":"mock-model"}, "cache_config":{"block_size":16},
-            "scheduler_config":{"max_num_batched_tokens":32}
-        }}));
         let app = pd_app(post(bypass_decode), false)
             .route("/bound/v1/completions", post(bypass_decode))
             .route("/bound/health", get("ok"))
             .route("/d/kv_event_sources", get(Json(sources)))
             .route("/d/v1/models", get(models))
             .route("/d/kv_routing_capabilities", get(capabilities))
-            .route("/p/server_info", get(info.clone()))
+            .route("/p/server_info", get(info))
             .route("/d/server_info", get(info))
             .layer(Extension(calls.clone()));
-        let (router, context, server, base) = start_pd(app, Some(&case)).await;
+        let (router, (context, server, base)) = start_pd(app, Some(&case)).await;
         let config = PdPrefillBypassConfig {
             policy: Some(policy),
             p_busy_token_ratio: Some(0.8),
@@ -320,9 +319,8 @@ mod test_pd_routing {
                 caps.lock()["nixl_pull_local_prefill"] = json!(true);
                 wait_for("warm", &["local"]).await;
             } else {
-                let outcome = |result: &str| {
-                    format!(r#"vllm_router_pd_prefill_bypass_total{{result="{result}"}} 1"#)
-                };
+                let metric = "vllm_router_pd_prefill_bypass_total";
+                let outcome = |result: &str| format!(r#"{metric}{{result="{result}"}} 1"#);
                 for (stream, user) in [(true, "live"), (true, "broken"), (false, "broken")] {
                     let recorder =
                         metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

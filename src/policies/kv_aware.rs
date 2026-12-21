@@ -1810,16 +1810,9 @@ impl KvAwarePolicy {
     }
 
     /// A provisional pin must not replace a live binding to another Decode worker.
-    pub(crate) fn allows_decode_pin(
-        policy: &dyn LoadBalancingPolicy,
-        workers: &[Arc<dyn Worker>],
-        digest: &[u8; 32],
-    ) -> bool {
-        let Some(kv) = kv_aware_policy(policy) else {
-            return false;
-        };
-        kv.affinity.get(digest).is_none_or(|record| {
-            record.is_expired(Instant::now()) || kv.binding_position(&record, workers).is_some()
+    pub(crate) fn allows_decode_pin(&self, workers: &[Arc<dyn Worker>], digest: &[u8; 32]) -> bool {
+        self.affinity.get(digest).is_none_or(|record| {
+            record.is_expired(Instant::now()) || self.binding_position(&record, workers).is_some()
         })
     }
 
