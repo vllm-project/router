@@ -561,7 +561,7 @@ async fn stream_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output,
+        mut on_first_output,
         fail_on_abort: _,
         abort,
         observer,
@@ -578,7 +578,6 @@ async fn stream_openai(
                 .map(|t| decode_stream(&**t, prompt_ids.as_ref(), skip_special));
             let mut first = true;
             let mut first_token_logged = false;
-            let mut first_output_seen = false;
             let mut prompt_tokens = n_prompt_tokens as u32;
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
@@ -686,13 +685,8 @@ async fn stream_openai(
                             }
                             first = false;
                         }
-                        if !tx.is_closed() {
-                            notify_first_output(
-                                &msg,
-                                &text,
-                                &mut first_output_seen,
-                                on_first_output.as_ref(),
-                            );
+                        if on_first_output.is_some() && !tx.is_closed() {
+                            notify_first_output(&msg, generated_output, &mut on_first_output);
                         }
                         if finish.is_some() {
                             if let Some(observer) = &observer {
@@ -794,7 +788,7 @@ async fn collect_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output,
+        mut on_first_output,
         fail_on_abort,
         abort,
         observer,
@@ -808,7 +802,6 @@ async fn collect_openai(
     let mut prompt_tokens = prompt_ids.len() as u32;
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
-    let mut first_output_seen = false;
     let mut stream = stream.enumerate();
     loop {
         let (index, item) = match tokio::time::timeout(request_timeout, stream.next()).await {
@@ -845,12 +838,13 @@ async fn collect_openai(
                             return (StatusCode::BAD_GATEWAY, error).into_response();
                         }
                     };
-                notify_first_output(
-                    &msg,
-                    &delta,
-                    &mut first_output_seen,
-                    on_first_output.as_ref(),
-                );
+                if on_first_output.is_some() {
+                    notify_first_output(
+                        &msg,
+                        has_generated_output(&msg, &delta),
+                        &mut on_first_output,
+                    );
+                }
                 if stages.get("first_token_ms").is_none() && !delta.is_empty() {
                     stages["first_token_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -941,20 +935,19 @@ async fn collect_openai(
 
 fn notify_first_output(
     msg: &super::pb::GenerateResponse,
-    text: &str,
-    first_output_seen: &mut bool,
-    callback: Option<&FirstOutputCallback>,
+    generated_output: bool,
+    callback: &mut Option<FirstOutputCallback>,
 ) {
+    if !generated_output {
+        return;
+    }
     let aborted = msg
         .outputs
         .as_ref()
         .and_then(|output| output.finish_info.as_ref())
         .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
-    if !*first_output_seen && !aborted && has_generated_output(msg, text) {
-        *first_output_seen = true;
-        if let Some(callback) = callback {
-            callback();
-        }
+    if let Some(callback) = callback.take_if(|_| !aborted) {
+        callback();
     }
 }
 
@@ -1031,8 +1024,12 @@ mod tests {
         let callback: FirstOutputCallback = Arc::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
-        let mut first_output_seen = false;
-        notify_first_output(&prompt_info, "", &mut first_output_seen, Some(&callback));
+        let mut pending = Some(callback);
+        notify_first_output(
+            &prompt_info,
+            has_generated_output(&prompt_info, ""),
+            &mut pending,
+        );
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
 
         let output = GenerateResponse {
@@ -1044,8 +1041,8 @@ mod tests {
             }),
         };
         assert!(has_generated_output(&output, ""));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
         assert_eq!(decode_started.load(Ordering::Relaxed), 1);
     }
 
@@ -1068,9 +1065,9 @@ mod tests {
         let callback: FirstOutputCallback = Arc::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
-        let mut first_output_seen = false;
-        notify_first_output(&aborted, "", &mut first_output_seen, Some(&callback));
-        assert!(!first_output_seen);
+        let mut pending = Some(callback);
+        notify_first_output(&aborted, has_generated_output(&aborted, ""), &mut pending);
+        assert!(pending.is_some());
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
     }
 

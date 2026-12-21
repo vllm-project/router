@@ -1215,6 +1215,13 @@ impl Router {
     ) {
         let policy = policies.get_policy_or_default(worker.model_id());
         let default = policies.get_default_policy();
+        register_kv_target_for_policy(
+            policy.as_ref(),
+            worker,
+            registration,
+            fallback_info,
+            history_enabled,
+        );
         if !Arc::ptr_eq(&policy, &default) {
             register_kv_target_for_policy(
                 default.as_ref(),
@@ -1224,13 +1231,6 @@ impl Router {
                 history_enabled,
             );
         }
-        register_kv_target_for_policy(
-            policy.as_ref(),
-            worker,
-            registration,
-            fallback_info,
-            history_enabled,
-        );
     }
 
     pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
@@ -4003,7 +4003,7 @@ impl RouterTrait for Router {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_typed_request(headers, body, "/v1/completions", model_id)
+        self.route_prepared_request(headers, body, "/v1/completions", model_id, None)
             .await
     }
 

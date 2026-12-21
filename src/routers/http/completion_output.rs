@@ -36,6 +36,9 @@ impl CompletionOutputObserver {
 
     pub(super) fn observe(&mut self, chunk: &[u8]) -> bool {
         self.observe_with(chunk, |event_type, data| {
+            if event_type == Some(b"error".as_slice()) {
+                return ControlFlow::Continue(());
+            }
             if serde_json::from_slice::<Value>(data)
                 .is_ok_and(|value| inspect_completion_load(event_type, &value))
             {

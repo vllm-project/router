@@ -253,7 +253,10 @@ mod tests {
             let captured = kv.capture_history_registrations(std::slice::from_ref(&worker), model);
             assert_eq!(
                 captured
-                    .registration_id(worker.as_ref(), &kv.binding_for_worker(worker.as_ref()))
+                    .registration_id(
+                        worker.as_ref(),
+                        kv.binding_for_worker(worker.as_ref()).registered().unwrap()
+                    )
                     .is_some(),
                 expected,
                 "{case}"

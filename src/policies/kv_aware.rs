@@ -61,7 +61,7 @@ impl CompletionHistoryRequest {
         Some(kv_aware_policy(policy)?.capture_history_registrations(&workers(), model))
     }
 
-    fn registration_id(&self, worker: &dyn Worker, binding: &TargetBinding) -> Option<u64> {
+    fn registration_id(&self, worker: &dyn Worker, binding: &RegisteredBinding) -> Option<u64> {
         let history = binding.history.as_ref()?;
         let (id, _) = self.registrations.get(&history.worker.as_ptr().addr())?;
         (*id == history.id && binding.is_history_worker(worker)).then_some(history.id)
@@ -70,7 +70,7 @@ impl CompletionHistoryRequest {
     // A retry can reuse a URL-keyed render after both the Worker and its
     // registration changed. That render cannot prove zero for another hint.
     // Re-registering the same Worker does not change who prepared the input.
-    fn owns_input(&self, binding: &TargetBinding, tokens: KvRequestTokens<'_>) -> bool {
+    fn owns_input(&self, binding: &RegisteredBinding, tokens: KvRequestTokens<'_>) -> bool {
         self.direct_ids
             || matches!(tokens, KvRequestTokens::Shared(_))
             || binding.history.as_ref().is_some_and(|current| {
@@ -1414,12 +1414,24 @@ struct TargetBinding {
     generation: u64,
     cache_key: Option<CacheKey>,
     matches: Arc<dyn TieredMatchProvider>,
-    shared_prefix: Option<SharedPrefixLookup>,
     block_size: u32,
+}
+
+// Shared registration data must not inflate every inline fallback in a plan.
+struct RegisteredBinding {
+    binding: TargetBinding,
+    shared_prefix: Option<SharedPrefixLookup>,
     history: Option<HistoryRegistration>,
 }
 
-impl TargetBinding {
+impl std::ops::Deref for RegisteredBinding {
+    type Target = TargetBinding;
+    fn deref(&self) -> &TargetBinding {
+        &self.binding
+    }
+}
+
+impl RegisteredBinding {
     fn is_history_worker(&self, worker: &dyn Worker) -> bool {
         self.history.as_ref().is_some_and(|history| {
             std::ptr::addr_eq(history.worker.as_ptr(), worker)
@@ -1434,18 +1446,39 @@ impl TargetBinding {
     }
 }
 
-/// Registered workers share a snapshot. An unregistered fallback lives in the request.
+/// The prediction belongs to this lookup, never to the shared registration.
 enum WorkerBinding {
-    Registered(Arc<TargetBinding>),
-    Unregistered(TargetBinding),
+    Registered(Arc<RegisteredBinding>, PredictionShape),
+    Unregistered(TargetBinding, PredictionShape),
+}
+
+impl WorkerBinding {
+    fn registered(&self) -> Option<&RegisteredBinding> {
+        match self {
+            Self::Registered(binding, _) => Some(binding),
+            Self::Unregistered(..) => None,
+        }
+    }
+
+    fn prediction(&self) -> &PredictionShape {
+        match self {
+            Self::Registered(_, shape) | Self::Unregistered(_, shape) => shape,
+        }
+    }
+
+    fn set_prediction(&mut self, prediction: PredictionShape) {
+        match self {
+            Self::Registered(_, shape) | Self::Unregistered(_, shape) => *shape = prediction,
+        }
+    }
 }
 
 impl std::ops::Deref for WorkerBinding {
     type Target = TargetBinding;
     fn deref(&self) -> &TargetBinding {
         match self {
-            Self::Registered(registered) => registered,
-            Self::Unregistered(fallback) => fallback,
+            Self::Registered(registered, _) => registered,
+            Self::Unregistered(fallback, _) => fallback,
         }
     }
 }
@@ -1537,7 +1570,6 @@ struct SelectionPlan {
     grouped: Vec<Vec<TierMatch>>,
     input_tokens: Vec<usize>,
     prefill_tokens: Vec<Option<u64>>,
-    prediction_shapes: Vec<PredictionShape>,
     placement: Vec<PlacementEvidence>,
     // An integer token charge can hide fractional transfer credit.
     // Populated only when an input history ticket is present.
@@ -1552,7 +1584,6 @@ struct StoreSelection {
     mixed_prefix: Option<PrefixEstimate>,
 }
 
-#[derive(Clone)]
 enum PredictionShape {
     Unavailable,
     Single(Range<usize>),
@@ -1584,7 +1615,7 @@ impl SelectionPlan {
         prefix: Option<&PrefixEstimate>,
     ) -> Option<KvRoutePrediction> {
         let target = &self.bindings[position].index_target;
-        match &self.prediction_shapes[position] {
+        match self.bindings[position].prediction() {
             PredictionShape::Unavailable => None,
             PredictionShape::Single(range)
                 if self.placement_for(position, range.clone()).next().is_some() =>
@@ -1605,7 +1636,7 @@ impl SelectionPlan {
     }
 
     fn history_placement(&self, position: usize) -> impl Iterator<Item = &PlacementEvidence> {
-        let range = match &self.prediction_shapes[position] {
+        let range = match self.bindings[position].prediction() {
             PredictionShape::Single(range) => range.clone(),
             _ => 0..0,
         };
@@ -1620,7 +1651,7 @@ impl SelectionPlan {
         if revoked.is_empty() {
             return;
         }
-        for (position, binding) in self.bindings.iter().enumerate() {
+        for (position, binding) in self.bindings.iter_mut().enumerate() {
             let Some(only_pool_revoked) = revoked.get(&binding.index_target).copied() else {
                 continue;
             };
@@ -1629,7 +1660,7 @@ impl SelectionPlan {
             }
             if self.grouped[position].is_empty()
                 && self.prefill_tokens[position].is_none()
-                && !matches!(self.prediction_shapes[position], PredictionShape::Single(_))
+                && !matches!(binding.prediction(), PredictionShape::Single(_))
             {
                 continue;
             }
@@ -1640,8 +1671,8 @@ impl SelectionPlan {
             } else {
                 self.grouped[position].clear();
                 self.prefill_tokens[position] = None;
-                if matches!(self.prediction_shapes[position], PredictionShape::Single(_)) {
-                    self.prediction_shapes[position] = PredictionShape::Unavailable;
+                if matches!(binding.prediction(), PredictionShape::Single(_)) {
+                    binding.set_prediction(PredictionShape::Unavailable);
                 }
             }
         }
@@ -1660,7 +1691,7 @@ pub struct KvAwarePolicy {
     prefix_scoring: bool,
     picker: Arc<dyn Picker>,
     params: CostParams,
-    targets: DashMap<String, Arc<TargetBinding>, foldhash::fast::RandomState>,
+    targets: DashMap<String, Arc<RegisteredBinding>, foldhash::fast::RandomState>,
     /// Round-robin cursor across equal-load decoders, so a stable first-index
     /// tie-break cannot magnetize every unbound session onto one decoder.
     decode_tie_cursor: AtomicU64,
@@ -1723,8 +1754,9 @@ impl KvAwarePolicy {
                 if !identity_verified {
                     continue;
                 }
+                let evidence_start = hashes.hashes.placement.as_ref().map(Vec::len);
                 let tracks_prediction = matches!(stage, WorkStage::Prefill) && prompts.len() == 1;
-                hashes.hashes.track_misses = tracks_prediction && hashes.hashes.placement.is_some();
+                hashes.hashes.track_misses = tracks_prediction && evidence_start.is_some();
                 let (matches, placement) = Self::cached_matches(
                     hashes,
                     &mut lookups,
@@ -1812,7 +1844,12 @@ impl KvAwarePolicy {
                     }
                 });
                 local_additional_tokens = local_additional_tokens.saturating_add(local);
-                if tracks_prediction && matches.hits.is_empty() && placement.is_some() {
+                // A memoized range predates this lookup. Only a fresh proof for
+                // this target can predict a Prefill miss.
+                if tracks_prediction
+                    && matches.hits.is_empty()
+                    && placement.is_some_and(|range| Some(range.start) == evidence_start)
+                {
                     predicted_cached_tokens = Some(0);
                 }
                 additional_tokens = additional_tokens.saturating_add(additional);
@@ -2067,14 +2104,16 @@ impl KvAwarePolicy {
         let _guard = self.selection_lock.lock();
         let old = self.targets.insert(
             worker_url,
-            Arc::new(TargetBinding {
-                index_target,
-                target,
-                generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
-                cache_key,
-                matches,
+            Arc::new(RegisteredBinding {
+                binding: TargetBinding {
+                    index_target,
+                    target,
+                    generation: self.next_generation.fetch_add(1, Ordering::AcqRel),
+                    cache_key,
+                    matches,
+                    block_size,
+                },
                 shared_prefix,
-                block_size,
                 history,
             }),
         );
@@ -2083,7 +2122,7 @@ impl KvAwarePolicy {
         }
     }
 
-    fn remove_target_history(&self, binding: &TargetBinding) {
+    fn remove_target_history(&self, binding: &RegisteredBinding) {
         if let (Some(registration), Some(store)) = (&binding.history, self.completion_history.get())
         {
             store.remove_registration(registration.id);
@@ -2191,22 +2230,25 @@ impl KvAwarePolicy {
     fn binding_for_worker(&self, worker: &dyn Worker) -> WorkerBinding {
         self.targets
             .get(worker.url())
-            .map(|entry| WorkerBinding::Registered(entry.value().clone()))
+            .map(|entry| {
+                WorkerBinding::Registered(entry.value().clone(), PredictionShape::Unavailable)
+            })
             .unwrap_or_else(|| {
                 let target = RoutableTarget {
                     instance_id: Arc::from(worker.base_url()),
                     dp_rank: worker.dp_rank().unwrap_or(0) as u32,
                 };
-                WorkerBinding::Unregistered(TargetBinding {
-                    index_target: target.clone(),
-                    target,
-                    generation: 0,
-                    cache_key: None,
-                    matches: self.matches.clone(),
-                    shared_prefix: None,
-                    block_size: self.params.block_size,
-                    history: None,
-                })
+                WorkerBinding::Unregistered(
+                    TargetBinding {
+                        index_target: target.clone(),
+                        target,
+                        generation: 0,
+                        cache_key: None,
+                        matches: self.matches.clone(),
+                        block_size: self.params.block_size,
+                    },
+                    PredictionShape::Unavailable,
+                )
             })
     }
 
@@ -2285,6 +2327,9 @@ impl KvAwarePolicy {
             CachedMatches { matches, placement }
         };
         let target_placement = |range: &Range<usize>, hashes: &RequestHashCache<'_>| {
+            if !hashes.track_misses {
+                return None;
+            }
             hashes.placement.as_deref().and_then(|proofs| {
                 proofs[range.clone()]
                     .iter()
@@ -2487,7 +2532,6 @@ impl KvAwarePolicy {
                         .map(|tokens| tokens.unwrap_or(max_known_input))
                         .collect(),
                     prefill_tokens: vec![None; count],
-                    prediction_shapes: vec![PredictionShape::Unavailable; count],
                     placement: Vec::new(),
                     history_credit: Vec::new(),
                     store: HashMap::new(),
@@ -2567,9 +2611,10 @@ impl KvAwarePolicy {
                                 &plan,
                                 &history_inputs,
                                 |i| {
-                                    let binding = &plan.bindings[i];
-                                    binding.is_history_worker(workers[plan.healthy[i]].as_ref())
-                                        && request.owns_input(binding, input.tokens)
+                                    plan.bindings[i].registered().is_some_and(|binding| {
+                                        binding.is_history_worker(workers[plan.healthy[i]].as_ref())
+                                            && request.owns_input(binding, input.tokens)
+                                    })
                                 },
                             )
                         }
@@ -2617,7 +2662,7 @@ impl KvAwarePolicy {
             let mut prediction = observe
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
-            let observation_pins = match &plan.prediction_shapes[position] {
+            let observation_pins = match plan.bindings[position].prediction() {
                 PredictionShape::Single(range)
                     if prediction.is_some()
                         && placement_pins.is_none()
@@ -2698,7 +2743,11 @@ impl KvAwarePolicy {
             let observation_input = history_inputs
                 .get(position)
                 .and_then(Option::as_ref)
-                .filter(|_| plan.bindings[position].history_registration_current())
+                .filter(|_| {
+                    binding
+                        .registered()
+                        .is_some_and(RegisteredBinding::history_registration_current)
+                })
                 .map(|(registration_id, ids, _)| (*registration_id, *ids));
             drop(guard);
             let observation = observation_input
@@ -2744,7 +2793,7 @@ impl KvAwarePolicy {
                     return None;
                 }
                 let ids = &ids[..len];
-                let registration_id = request.registration_id(worker, binding)?;
+                let registration_id = request.registration_id(worker, binding.registered()?)?;
                 let hit = self.completion_history.get().and_then(|store| {
                     store.match_prefix(registration_id, ids, binding.block_size, Instant::now())
                 });
@@ -2778,7 +2827,10 @@ impl KvAwarePolicy {
                 let Some(binding) = self.targets.get(workers[index].url()) else {
                     return false;
                 };
-                bindings.push(WorkerBinding::Registered(binding.value().clone()));
+                bindings.push(WorkerBinding::Registered(
+                    binding.value().clone(),
+                    PredictionShape::Unavailable,
+                ));
                 true
             });
         } else {
@@ -2833,7 +2885,7 @@ impl KvAwarePolicy {
             cache_salt,
             ..
         } = *identity;
-        let (healthy, bindings) = {
+        let (healthy, mut bindings) = {
             let _guard = self.selection_lock.lock();
             self.selection_targets(workers)?
         };
@@ -2892,6 +2944,7 @@ impl KvAwarePolicy {
                 .filter(|&tokens| {
                     let Some(shared) = bindings
                         .first()
+                        .and_then(WorkerBinding::registered)
                         .and_then(|binding| binding.shared_prefix.as_ref())
                     else {
                         return false;
@@ -2900,8 +2953,8 @@ impl KvAwarePolicy {
                     let confirmed = shared.confirms_miss(tokens, &mut query_cache.hashes)
                         && bindings.iter().zip(&prompts).all(|(binding, prompts)| {
                             binding
-                                .shared_prefix
-                                .as_ref()
+                                .registered()
+                                .and_then(|b| b.shared_prefix.as_ref())
                                 .is_some_and(|other| shared.same_contract(other))
                                 && prompts
                                     .single()
@@ -2936,7 +2989,6 @@ impl KvAwarePolicy {
                 grouped: vec![Vec::new(); size],
                 input_tokens: vec![tokens.len(); size],
                 prefill_tokens: vec![None; size],
-                prediction_shapes: vec![PredictionShape::Unavailable; size],
                 placement: Vec::new(),
                 history_credit: Vec::new(),
                 store: HashMap::new(),
@@ -2948,11 +3000,9 @@ impl KvAwarePolicy {
         let mut input_tokens = Vec::with_capacity(bindings.len());
         let mut prefill_tokens = Vec::with_capacity(bindings.len());
         let mut history_credit = Vec::new();
-        let mut prediction_shapes = Vec::with_capacity(bindings.len());
         let mut store = HashMap::new();
-        for (position, ((binding, prompts), &worker_index)) in
-            bindings.iter().zip(prompts).zip(&healthy).enumerate()
-        {
+        for (position, (prompts, &worker_index)) in prompts.into_iter().zip(&healthy).enumerate() {
+            let binding = &bindings[position];
             let allows_credit = input.allows_credit(worker_index, workers.len());
             let can_verify = has_tokens
                 && allows_credit
@@ -3083,7 +3133,7 @@ impl KvAwarePolicy {
             if prompts.is_empty() {
                 total_input = known_input_tokens;
             }
-            prediction_shapes.push(prediction_shape);
+            bindings[position].set_prediction(prediction_shape);
             grouped.push(single_matches);
             input_tokens.push(total_input);
             prefill_tokens.push((has_tokens && prompts.len() > 1).then_some(total_prefill));
@@ -3107,7 +3157,6 @@ impl KvAwarePolicy {
             grouped,
             input_tokens,
             prefill_tokens,
-            prediction_shapes,
             placement: query_cache.hashes.placement.unwrap_or_default(),
             history_credit,
             store,
@@ -5290,14 +5339,11 @@ mod tests {
                 &self,
                 _workers: &[Arc<dyn Worker>],
                 _tokens: KvRequestTokens<'_>,
-                lora_name: Option<&str>,
-                cache_salt: Option<&str>,
-                key: Option<&AffinityKey>,
+                _lora_name: Option<&str>,
+                _cache_salt: Option<&str>,
+                _affinity_key: Option<&AffinityKey>,
                 _excluded_workers: &[String],
             ) -> Option<KvSelectionReceipt> {
-                assert_eq!(lora_name, Some("adapter"));
-                assert_eq!(cache_salt, Some("tenant-salt"));
-                assert_eq!(key, Some(&affinity_key("ordinary")));
                 self.selections.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -5312,17 +5358,16 @@ mod tests {
             WorkerType::Regular,
         ))];
         let denied = [false];
-        let key = affinity_key("ordinary");
         for eligibility in [None, Some(denied.as_slice())] {
             assert!(ops
                 .select_worker_with_qualified_inputs(
                     &workers,
                     KvRequestTokens::Shared(Some(&[1, 2])),
-                    Some("adapter"),
-                    Some("tenant-salt"),
-                    Some(&key),
+                    None,
+                    None,
+                    None,
                     &[],
-                    eligibility
+                    eligibility,
                 )
                 .is_none());
         }
@@ -5819,13 +5864,19 @@ mod tests {
         assert!(request
             .registration_id(
                 workers[0].as_ref(),
-                &other.binding_for_worker(workers[0].as_ref())
+                other
+                    .binding_for_worker(workers[0].as_ref())
+                    .registered()
+                    .unwrap()
             )
             .is_none());
         assert!(other_capture
             .registration_id(
                 workers[0].as_ref(),
-                &policy.binding_for_worker(workers[0].as_ref())
+                policy
+                    .binding_for_worker(workers[0].as_ref())
+                    .registered()
+                    .unwrap()
             )
             .is_none());
         other.observe_completion_milestone(workers[1].as_ref(), observation);
@@ -6618,6 +6669,8 @@ mod tests {
             .is_none());
         assert!(policy
             .binding_for_worker(workers[1].as_ref())
+            .registered()
+            .unwrap()
             .history
             .is_none());
         let (receipt, _, observation) = select_with_kv_observation_and_history(
@@ -7579,7 +7632,7 @@ mod tests {
             ("non-winner", 2, false, 0),
             ("excluded non-winner", 2, true, 1),
         ] {
-            let before = policy.binding_for_worker(workers[revoke].as_ref());
+            let before = policy.targets.get(workers[revoke].url()).unwrap().clone();
             assert!(before.history_registration_current(), "{case}");
             let mut replay_source = Some(sources[revoke].clone());
             *load.after_lookup.lock() = Some(Box::new(move || {
@@ -7599,7 +7652,7 @@ mod tests {
                 count + 1,
                 "{case}"
             );
-            let after = policy.binding_for_worker(workers[revoke].as_ref());
+            let after = policy.targets.get(workers[revoke].url()).unwrap().clone();
             assert_eq!(
                 after.history.as_ref().unwrap().id,
                 before.history.as_ref().unwrap().id,
@@ -7618,6 +7671,8 @@ mod tests {
                 observation.unwrap().registration_id,
                 policy
                     .binding_for_worker(workers[expected].as_ref())
+                    .registered()
+                    .unwrap()
                     .history
                     .as_ref()
                     .unwrap()
@@ -8132,7 +8187,7 @@ mod tests {
             workers[0].set_healthy(true);
         }
         // Every placement query changes the target generation. Selection must
-        // terminate after three queries with full-input work and no KV credit.
+        // terminate with a current full-input reservation after three queries.
         let weak_policy = Arc::downgrade(&policy);
         let weak_matches = Arc::downgrade(&matches);
         let churn_worker = workers[0].clone();

@@ -1,4 +1,4 @@
-//! Request-level generation eligibility and Completion forwarding.
+//! Request-level Completion preparation and forwarding, separate from attempts.
 
 use axum::{
     body::Bytes,
