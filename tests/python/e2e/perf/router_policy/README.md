@@ -57,7 +57,7 @@ Use a local model directory to run with a custom model offline.
 CI points `HF_HOME` at its mounted model cache. Workers also inherit
 `XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, and `TRITON_CACHE_DIR`.
 
-`<run_suffix>` is local time `YYYYMMDD_HHMMSS` (same format as grpc and l1_encode) unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
+`<run_suffix>` is local time `YYYYMMDD_HHMMSS` unless you set **`AGENTX_RUN_SUFFIX`** (same suffix for all cells in one matrix, e.g. `export AGENTX_RUN_SUFFIX=20251029_171300`). The run directory is generated automatically from the case ID and run suffix.
 
 The controller generates a fresh UTC result timestamp (`YYYYMMDD_HHMMSS_ffffff`)
 for each pytest cell execution and records it in the JSON `timestamp` field.
@@ -181,8 +181,10 @@ all outputs have at most one token) or JCT durations are unavailable. Its
 The initial `before` metrics snapshot fails fast. The final `after` snapshot
 collects endpoint failures in `snapshot_errors` and continues scraping the
 remaining endpoints. Any final-snapshot error sets `ok=false` in the retained result, while replay statistics and validation are retained in calibration.
-Worker counters and cache ratios are `null` when required snapshot files are
-unavailable.
+Calibration uses only final metrics successfully collected and saved in this
+execution. When a fixed `AGENTX_RUN_SUFFIX` reuses a diagnostic directory,
+older files in `after/` cannot supply missing values. Worker counters and
+cache ratios are `null` when required metrics are unavailable.
 
 Before publication, `replay_validation` checks the persisted requests against
 AgentInfer's `result/replay-source-analysis.json` and `result/replay-plan.json`,

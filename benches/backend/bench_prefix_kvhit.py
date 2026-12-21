@@ -56,7 +56,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -635,9 +635,20 @@ def maybe_write_result(
 
 
 def default_output_dir(settings: dict[str, Any], *, results_parent: Path) -> str:
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    """Reserve a sortable results directory, even for simultaneous sessions."""
     label = settings["backend_label"]
-    return str(results_parent / f"{label}_{stamp}")
+    if not label or Path(label).name != label:
+        raise ValueError("backend_label must be a single directory name")
+    results_parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc)
+    while True:
+        directory = results_parent / f"{label}_{stamp:%Y%m%d_%H%M%S_%f}"
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            stamp += timedelta(microseconds=1)
+        else:
+            return str(directory)
 
 
 def main() -> None:

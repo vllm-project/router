@@ -5,16 +5,25 @@ import subprocess
 import sys
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from benches.backend import bench_prefix_kvhit as bench
 from tests.python.e2e.perf import path
-from tests.python.e2e.perf.baseline import BaselineConfig, BaselineRegression
+from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
+    BaselineConfig,
+    BaselineRegression,
+)
 from tests.python.e2e.perf.grpc import case_loader as grpc_cases
+from tests.python.e2e.perf.grpc import conftest as grpc_fixtures
 from tests.python.e2e.perf.grpc import test_prefix_kvhit_perf as grpc_test
 from tests.python.e2e.perf.l1_encode import case_loader as l1_cases
+from tests.python.e2e.perf.l1_encode import conftest as l1_fixtures
 from tests.python.e2e.perf.l1_encode import test_l1_encode as l1_test
 from tests.python.e2e.perf.l1_encode.stack_launcher import L1Stack
 
@@ -101,6 +110,43 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
     with pytest.raises(ValueError, match="duplicate wave artifact ID") as error:
         load(duplicate_case)
     assert artifact_id in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "suite,label,wave_id",
+    [
+        ("grpc", "python_http", "hit099_c4_r8"),
+        ("l1_encode", "l1on", "hit0.30_c4_r8"),
+    ],
+)
+def test_sessions_at_the_same_instant_retain_both_reports(
+    monkeypatch, suite, label, wave_id
+):
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    monkeypatch.setattr(bench, "datetime", clock)
+    root = path.get_perf_results_dir(suite)
+    attempt = BaselineAttempt(1, 1, ())
+    for diagnostic in (False, True):
+        if suite == "grpc":
+            case = SimpleNamespace(backend=label)
+            directory = Path(grpc_fixtures.perf_output_dir.__wrapped__(case, bench))
+        else:
+            case = SimpleNamespace(l1_on=True)
+            directory = l1_fixtures.l1_output_dir.__wrapped__(case, bench)
+        with attempt.archive_wave(
+            {},
+            suite=suite,
+            results_dir=directory,
+            wave_id=wave_id,
+            diagnostic_only=diagnostic,
+        ):
+            pass
+
+    reports = sorted(root.glob(f"{label}_*/{wave_id}.json"))
+    assert [
+        json.loads(p.read_text(encoding="utf-8"))["diagnostic_only"] for p in reports
+    ] == [False, True]
 
 
 @pytest.mark.parametrize("runs", [None, "1", "3"])

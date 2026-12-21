@@ -474,7 +474,9 @@ def test_snapshot_uses_router_metrics_port_and_checks_http_status(
 
 
 @pytest.mark.parametrize("prefill_count", [0, 1], ids=["pd_merge", "pd_disagg"])
-@pytest.mark.parametrize("fault", ["engine", "router", "connection", "directory"])
+@pytest.mark.parametrize(
+    "fault", ["engine", "router", "connection", "directory", "write"]
+)
 def test_final_snapshot_failure_retains_failed_calibration(
     tmp_path, monkeypatch, prefill_count, fault, capsys
 ):
@@ -541,6 +543,29 @@ def test_final_snapshot_failure_retains_failed_calibration(
 
     if fault == "directory":
         (tmp_path / "after").write_text("not a directory", encoding="utf-8")
+    else:
+        # Ungated reruns with a fixed suffix share the previous snapshot directory.
+        (tmp_path / "after").mkdir()
+        (tmp_path / "after/engine0.prom").write_text(
+            metrics.replace("request_success_total 1", "request_success_total 7"),
+            encoding="utf-8",
+        )
+        (tmp_path / "after/router.prom").write_text(
+            'vllm_router_kv_placement_lookups_total{result="hit"} 7\n',
+            encoding="utf-8",
+        )
+        if fault == "router":
+            case.policy = "kv_aware"
+            case.scenario = f"{prefix}_kv_aware"
+        if fault == "write":
+            write_text = Path.write_text
+
+            def fail_worker_write(path, text, **kwargs):
+                if path == tmp_path / "after/engine0.prom":
+                    raise OSError("worker snapshot write failed")
+                return write_text(path, text, **kwargs)
+
+            monkeypatch.setattr(Path, "write_text", fail_worker_write)
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         run = SimpleNamespace(
             case=case,
@@ -548,7 +573,7 @@ def test_final_snapshot_failure_retains_failed_calibration(
             clients=client,
             ports={"router": 30000, "metrics": 30001, "http": [30002, 30003]},
         )
-        errors = snapshot(run, tmp_path / "after", strict=False)
+        final_metrics, errors = snapshot(run, tmp_path / "after", strict=False)
         assert len(errors) == 1
         with pytest.raises(SystemExit, match="1"):
             log_summary.write_calibration(
@@ -559,6 +584,7 @@ def test_final_snapshot_failure_retains_failed_calibration(
                 wall_seconds=1,
                 stalled=False,
                 snapshot_errors=errors,
+                final_metrics=final_metrics,
             )
     stats = json.loads((tmp_path / "calibration.json").read_text(encoding="utf-8"))
     assert stats["ok"] is False
@@ -579,9 +605,15 @@ def test_final_snapshot_failure_retains_failed_calibration(
             "http://127.0.0.1:30001/metrics",
         }
         assert (tmp_path / "after/engine1.prom").is_file()
-    if fault in {"engine", "connection", "directory"}:
+    if fault in {"engine", "connection", "directory", "write"}:
         assert stats["worker_requests"][0] is None
         assert stats["cache_hit_rate"] is None
+        assert stats["prefill"]["workers"][0]["new_prompt_tokens"] is None
+    if fault != "directory":
+        assert stats["worker_requests"][1] == 1
+    if fault == "router":
+        assert stats["router_policy_checks"]["placement_lookups"]["hit"] == 0
+        assert stats["router_policy_checks"]["errors"]
 
 
 @pytest.mark.parametrize(

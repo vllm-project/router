@@ -188,12 +188,23 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name):
-    total = 0.0
+def _metric_lines(
+    path: Path, captured: dict[str, str] | None = None
+) -> list[str] | None:
+    """With live capture data, never fall back to files from an earlier run."""
+    if captured is not None:
+        text = captured.get(path.name)
+        return text.splitlines() if text is not None else None
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        return path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+
+
+def sum_metric(lines: list[str] | None, name: str) -> float | None:
+    if lines is None:
+        return None
+    total = 0.0
     for line in lines:
         match = METRIC.match(line)
         if match and match.group(1) == name:
@@ -201,13 +212,11 @@ def sum_metric(path, name):
     return total
 
 
-def _prefill_counters(path: Path) -> dict[str, float | None]:
+def _prefill_counters(lines: list[str] | None) -> dict[str, float | None]:
     """Read token counters, preserving missing or invalid samples as unknown."""
 
     counters: dict[str, float | None] = dict.fromkeys(PREFILL_COUNTERS.values())
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    if lines is None:
         return counters
     invalid: set[str] = set()
     for line in lines:
@@ -234,15 +243,21 @@ def _prefill_counters(path: Path) -> dict[str, float | None]:
     return counters
 
 
-def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
+def _prefill_metrics(
+    run: RouterPolicyStack, final_metrics: dict[str, str] | None
+) -> dict[str, Any]:
     """Summarize interval counters for Prefill workers (all workers when merged)."""
 
     worker_count = run.case.prefill_count or run.case.worker_count
     workers: list[dict[str, Any]] = []
     unavailable: list[str] = []
     for i in range(worker_count):
-        before = _prefill_counters(run.out / "before" / f"engine{i}.prom")
-        after = _prefill_counters(run.out / "after" / f"engine{i}.prom")
+        before = _prefill_counters(
+            _metric_lines(run.out / "before" / f"engine{i}.prom")
+        )
+        after = _prefill_counters(
+            _metric_lines(run.out / "after" / f"engine{i}.prom", final_metrics)
+        )
         worker: dict[str, Any] = {"worker_index": i}
         for field in PREFILL_COUNTERS.values():
             start, end = before[field], after[field]
@@ -286,7 +301,9 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
     }
 
 
-def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
+def _router_policy_checks(
+    run: RouterPolicyStack, final_metrics: dict[str, str] | None
+) -> dict[str, Any]:
     """Check index/affinity activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
@@ -310,10 +327,7 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
 
     counters: dict[str, float | None] = dict.fromkeys(selectors, 0.0)
     snapshot = run.out / "after/router.prom"
-    try:
-        lines = snapshot.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
+    lines = _metric_lines(snapshot, final_metrics) or []
     for line in lines:
         match = PROM_SAMPLE.fullmatch(line.strip())
         if not match:
@@ -512,6 +526,7 @@ def write_calibration(
     wall_seconds: float,
     stalled: bool,
     snapshot_errors: list[str] | None = None,
+    final_metrics: dict[str, str] | None = None,
     baseline: BaselineAttempt | None = None,
 ) -> None:
     """Write calibration.json from the replay rows, then print the summary."""
@@ -554,10 +569,8 @@ def write_calibration(
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
-        before, after = (
-            run.out / "before" / f"engine{i}.prom",
-            run.out / "after" / f"engine{i}.prom",
-        )
+        before = _metric_lines(run.out / "before" / f"engine{i}.prom")
+        after = _metric_lines(run.out / "after" / f"engine{i}.prom", final_metrics)
         start = sum_metric(before, "vllm:request_success_total")
         end = sum_metric(after, "vllm:request_success_total")
         worker_requests.append(
@@ -604,8 +617,8 @@ def write_calibration(
         "worker_requests": worker_requests,
         "cache_hit_rate": cache_hit_rate,
         "snapshot_errors": list(snapshot_errors or []),
-        "prefill": _prefill_metrics(run),
-        "router_policy_checks": _router_policy_checks(run),
+        "prefill": _prefill_metrics(run, final_metrics),
+        "router_policy_checks": _router_policy_checks(run, final_metrics),
         "replay_validation": replay_validator(result_dir, rows, task_num=case.task_num),
     }
     missing_metrics = [

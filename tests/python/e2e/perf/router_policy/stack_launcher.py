@@ -615,14 +615,17 @@ def _require_resolved_kv_events(run: RouterPolicyStack) -> None:
             raise RuntimeError(f"{label} still advertises port 0: {unresolved}")
 
 
-def snapshot(run: RouterPolicyStack, dest: Path, *, strict: bool = True) -> list[str]:
-    """Scrape metrics; the final snapshot collects errors for calibration."""
+def snapshot(
+    run: RouterPolicyStack, dest: Path, *, strict: bool = True
+) -> tuple[dict[str, str], list[str]]:
+    """Return only metrics saved by this scrape, even if the directory is reused."""
+    captured = {}
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         if strict:
             raise
-        return [f"metrics snapshot failed for {dest}: {exc}"]
+        return captured, [f"metrics snapshot failed for {dest}: {exc}"]
     ports = run.ports
     endpoints = {
         f"engine{i}.prom": f"http://127.0.0.1:{ports['http'][i]}/metrics"
@@ -634,12 +637,14 @@ def snapshot(run: RouterPolicyStack, dest: Path, *, strict: bool = True) -> list
         try:
             response = run.clients.get(url)
             response.raise_for_status()
-            (dest / filename).write_text(response.text, encoding="utf-8")
+            text = response.text
+            (dest / filename).write_text(text, encoding="utf-8")
+            captured[filename] = text
         except (httpx.HTTPError, OSError) as exc:
             if strict:
                 raise
             errors.append(f"metrics snapshot failed for {url}: {exc}")
-    return errors
+    return captured, errors
 
 
 def run_router_policy_cell(
@@ -872,7 +877,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             replay.wait(timeout=120)
         except subprocess.TimeoutExpired:
             graceful_stop(replay, 30, process_group=True, kill_grace=15)
-        snapshot_errors = snapshot(run, run.out / "after", strict=False)
+        final_metrics, snapshot_errors = snapshot(run, run.out / "after", strict=False)
         replay_rc = replay.returncode
         if replay_rc not in (0, None):
             print(f"REPLAY exit code {replay_rc}", flush=True)
@@ -885,6 +890,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             wall_seconds=time.monotonic() - started,
             stalled=stalled,
             snapshot_errors=snapshot_errors,
+            final_metrics=final_metrics,
             baseline=baseline,
         )
     finally:

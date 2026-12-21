@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,9 +14,6 @@ from tests.python.e2e.perf.l1_encode.stack_launcher import L1Stack
 from tests.python.e2e.perf.path import get_perf_results_dir
 
 _DIR = Path(__file__).resolve().parent
-# Dashboard copies tests/python/e2e/results only.
-RESULTS_DIR = get_perf_results_dir("l1_encode")
-
 BENCH_SCRIPT = _DIR.parents[4] / "benches" / "backend" / "bench_prefix_kvhit.py"
 
 
@@ -71,14 +67,16 @@ def l1_case(request):
 
 
 @pytest.fixture(scope="class")
-def l1_output_dir(l1_case):
+def l1_output_dir(l1_case, bench_mod):
     """One directory per L1 arm and session: ``l1on_<stamp>`` or ``l1off_<stamp>``."""
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     arm = "l1on" if l1_case.l1_on else "l1off"
-    path = RESULTS_DIR / f"{arm}_{stamp}"
-    path.mkdir(parents=True, exist_ok=True)
+    path = Path(
+        bench_mod.default_output_dir(
+            {"backend_label": arm}, results_parent=get_perf_results_dir("l1_encode")
+        )
+    )
     _progress(f"results directory: {path.resolve()}")
-    yield path
+    return path
 
 
 @pytest.fixture(scope="class")

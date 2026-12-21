@@ -40,7 +40,7 @@ Model path or HF id: set `"model"` in `cases/<name>.json`, or `export MODEL=...`
 export MODEL=/path/to/model   # required unless case JSON defines model
 export VLLM_RS=/path/to/vllm-rs          # rust_grpc
 export ROUTER_BIN=$PWD/target/release/vllm-router   # optional
-# results JSON: tests/python/e2e/results/perf/grpc/<backend>_<YYYYMMDD_HHMMSS>/hit<rate>_c<concurrency>_r<requests>.json
+# results JSON: tests/python/e2e/results/perf/grpc/<backend>_<YYYYMMDD_HHMMSS_ffffff>/hit<rate>_c<concurrency>_r<requests>.json
 
 pytest tests/python/e2e/perf/grpc --perf-case=rust_grpc
 pytest tests/python/e2e/perf/grpc --perf-case=rust_http
@@ -140,8 +140,10 @@ Each hit-rate/concurrency/request-count combination is collected once.
 For independent samples, unset `RUNS` and run the same pytest command once per
 sample. With `RUNS>1`, pytest exits with a usage error before collecting waves.
 Leaving `RUNS` unset or setting `RUNS=1` keeps the single-run behavior.
-Results are written directly under `<backend>_<YYYYMMDD_HHMMSS>/`. Only missed
-baseline targets trigger retries, which use the `-retry-N` JSON suffix.
+Each pytest session reserves its own `<backend>_<YYYYMMDD_HHMMSS_ffffff>/`
+directory in UTC. If the directory already exists, the session tries the next
+microsecond. Only missed baseline targets trigger retries, which use the
+`-retry-N` JSON suffix in the same directory.
 
 One wave equals:
 
