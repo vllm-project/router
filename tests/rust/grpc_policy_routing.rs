@@ -670,6 +670,29 @@ async fn assert_control_requests(router: &Router, server: &MockVllmRsServer) {
 }
 
 #[tokio::test]
+async fn public_worker_api_key_keeps_grpc_health_anonymous() {
+    use vllm_router_rs::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
+
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..Default::default()
+    })
+    .await;
+    let key: Arc<str> = Arc::from("worker-secret");
+    let basic = BasicWorker::new(server.grpc_url.clone(), WorkerType::Regular)
+        .with_worker_api_key(Some(key.clone()));
+    let rank = DPAwareWorker::new(server.grpc_url.clone(), 1, 2, WorkerType::Regular)
+        .with_worker_api_key(Some(key));
+
+    let basic_health = basic.check_health_async().await;
+    let rank_health = rank.check_health_async().await;
+    assert!(
+        basic_health.is_ok() && rank_health.is_ok(),
+        "BasicWorker {basic_health:?}, DPAwareWorker {rank_health:?}"
+    );
+}
+
+#[tokio::test]
 async fn api_key_reaches_grpc_health_control_and_generate() {
     let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
         authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),

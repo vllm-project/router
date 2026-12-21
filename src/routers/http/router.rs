@@ -834,7 +834,7 @@ impl Router {
                     .with_labels(labels)
                     .with_circuit_breaker_config(core_cb_config.clone())
                     .with_health_config(health_config.clone())
-                    .with_worker_api_key(worker_api_key.clone()),
+                    .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             } else {
                 Arc::new(
@@ -842,7 +842,7 @@ impl Router {
                         .with_labels(labels)
                         .with_circuit_breaker_config(core_cb_config.clone())
                         .with_health_config(health_config.clone())
-                        .with_worker_api_key(worker_api_key.clone()),
+                        .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             };
             ctx.worker_registry.register(worker_arc.clone());
@@ -3432,7 +3432,7 @@ impl Router {
                             .with_labels(labels)
                             .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                             .with_health_config(self.health_config.clone())
-                            .with_worker_api_key(worker_api_key.clone());
+                            .with_selected_worker_api_key(worker_api_key.clone());
 
                             let _membership = self.kv_membership.lock();
                             if self.worker_registry.get_by_url(dp_url).is_some() {
@@ -3529,7 +3529,7 @@ impl Router {
                                 .with_labels(labels)
                                 .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                                 .with_health_config(self.health_config.clone())
-                                .with_worker_api_key(worker_api_key.clone());
+                                .with_selected_worker_api_key(worker_api_key.clone());
 
                         let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());

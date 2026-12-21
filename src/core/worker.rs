@@ -452,7 +452,8 @@ impl WorkerLoad {
 pub struct BasicWorker {
     metadata: WorkerMetadata,
     dp_size: Option<usize>,
-    api_key: Option<Arc<str>>,
+    http_api_key: Option<Arc<str>>,
+    grpc_health_api_key: Option<Arc<str>>,
     load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
@@ -495,7 +496,8 @@ impl BasicWorker {
         Self {
             metadata,
             dp_size: None,
-            api_key: None,
+            http_api_key: None,
+            grpc_health_api_key: None,
             load: Arc::new(WorkerLoad::new(&url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -522,9 +524,18 @@ impl BasicWorker {
         self
     }
 
-    /// Bind a bearer credential to this worker's health and HTTP generation probes.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
-        self.api_key = api_key;
+        self.http_api_key = api_key;
+        self
+    }
+
+    /// Use only the key selected by WorkerAuth for this worker's transport.
+    pub(crate) fn with_selected_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        match self.metadata.connection_mode {
+            ConnectionMode::Http => self.http_api_key = api_key,
+            ConnectionMode::Grpc => self.grpc_health_api_key = api_key,
+        }
         self
     }
 
@@ -585,7 +596,7 @@ impl Worker for BasicWorker {
     }
 
     fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        worker_http_auth(request, self.api_key.as_deref())
+        worker_http_auth(request, self.http_api_key.as_deref())
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
@@ -614,7 +625,7 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
                 crate::backend::health::check_grpc_health_with_auth(
                     self.url(),
-                    self.api_key.as_deref(),
+                    self.grpc_health_api_key.as_deref(),
                     timeout,
                 )
                 .await
@@ -740,9 +751,14 @@ impl DPAwareWorker {
         self
     }
 
-    /// Bind a bearer credential to this worker's health and HTTP generation probes.
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
     pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
         self.base_worker = self.base_worker.with_worker_api_key(api_key);
+        self
+    }
+
+    pub(crate) fn with_selected_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.base_worker = self.base_worker.with_selected_worker_api_key(api_key);
         self
     }
 
