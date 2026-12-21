@@ -536,8 +536,14 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode)),
-        None => Arc::new(BasicWorker::new(url, WorkerType::Decode).with_dp_size(size)),
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
+        None => Arc::new(
+            BasicWorker::new(url, WorkerType::Decode)
+                .with_dp_size(size)
+                .with_discovery_metrics(),
+        ),
     })
 }
 
@@ -867,6 +873,15 @@ mod tests {
             discovered_decode_instance_by_id(&services, 1, &selected_id),
             Some(("new-d:8000".into(), "new-zmq".into()))
         );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        worker.increment_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://new-d:8000"} 1"#));
     }
 
     #[tokio::test]

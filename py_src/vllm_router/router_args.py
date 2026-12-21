@@ -5,6 +5,8 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_WORKER_METRIC_LABELS = ("slot", "url")
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -24,8 +26,9 @@ class RouterArgs:
 
     # Routing policy
     policy: str = "cache_aware"
-    prefill_policy: Optional[str] = None  # Specific policy for prefill nodes in PD mode
-    decode_policy: Optional[str] = None  # Specific policy for decode nodes in PD mode
+    # PD stage overrides also apply to workers registered through IGW.
+    prefill_policy: Optional[str] = None
+    decode_policy: Optional[str] = None
     router_temperature: float = 0.0
     kv_penalty_host: float = 0.8
     kv_penalty_external: float = 0.6
@@ -117,12 +120,13 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Append new options to preserve positional slots.
+    # Idle worker generation probe interval.
     worker_canary_interval_secs: int = 0
     pd_bypass_d_max_tokens: Optional[int] = 2048
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
+    worker_metric_label: str = "slot"
     moriio_peer: List[str] = dataclasses.field(default_factory=list)
 
     @staticmethod
@@ -212,7 +216,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
+            help="Prefill policy for the PD router, including IGW mode. Defaults to --policy",
         )
         parser.add_argument(
             f"--{prefix}decode-policy",
@@ -228,7 +232,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for decode nodes in PD mode. Defaults to --policy",
+            help="Decode policy for the PD router, including IGW mode. Defaults to --policy",
         )
 
         parser.add_argument(
@@ -581,6 +585,12 @@ class RouterArgs:
             help="Host address to bind the Prometheus metrics server",
         )
         parser.add_argument(
+            f"--{prefix}worker-metric-label",
+            choices=_WORKER_METRIC_LABELS,
+            default=RouterArgs.worker_metric_label,
+            help="Label registered worker metrics by reusable slot or worker URL",
+        )
+        parser.add_argument(
             f"--{prefix}request-id-headers",
             type=str,
             nargs="*",
@@ -786,6 +796,8 @@ class RouterArgs:
                 raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
             if ratio is not None and not 0 <= ratio < float("inf"):
                 raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
+        if self.worker_metric_label not in _WORKER_METRIC_LABELS:
+            raise ValueError("worker_metric_label must be 'slot' or 'url'")
 
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
@@ -813,8 +825,10 @@ class RouterArgs:
 
         # Validate configuration based on mode
         if self.vllm_pd_disaggregation:
-            # Validate PD configuration - skip URL requirements if using service discovery
-            if not self.service_discovery and not self.vllm_discovery_address:
+            # IGW can register workers through POST /workers after startup.
+            if not (
+                self.enable_igw or self.service_discovery or self.vllm_discovery_address
+            ):
                 if not self.prefill_urls:
                     raise ValueError("PD disaggregation mode requires --prefill")
                 if not self.decode_urls:
@@ -823,8 +837,8 @@ class RouterArgs:
             # Warn about policy usage in PD mode
             if self.prefill_policy and self.decode_policy and self.policy:
                 logger.warning(
-                    "Both --prefill-policy and --decode-policy are specified. "
-                    "The main --policy flag will be ignored for PD mode."
+                    "--prefill-policy and --decode-policy override --policy "
+                    "for both stages of the PD router."
                 )
             elif self.prefill_policy and not self.decode_policy and self.policy:
                 logger.info(
