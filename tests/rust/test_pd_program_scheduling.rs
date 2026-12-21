@@ -18,12 +18,14 @@ use vllm_router_rs::{
 struct MockState {
     prefill: bool,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     body_gate: Option<Arc<tokio::sync::Semaphore>>,
     push: bool,
 }
 struct Mock {
     url: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -44,7 +46,9 @@ async fn mock_with_options(
 ) -> Mock {
     let dp_size = if body_gate.is_some() { 1 } else { 2 };
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let release_failure = Arc::new(tokio::sync::Notify::new());
     let state = MockState {
+        release_failure: release_failure.clone(),
         prefill,
         calls: calls.clone(),
         body_gate,
@@ -63,7 +67,12 @@ async fn mock_with_options(
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    Mock { url, calls, task }
+    Mock {
+        url,
+        calls,
+        task,
+        release_failure,
+    }
 }
 async fn generate(
     State(state): State<MockState>,
@@ -80,6 +89,9 @@ async fn generate(
     let fail = failed_phase == Some(if state.prefill { "prefill" } else { "decode" });
     state.calls.lock().unwrap().push((rank, request));
     if fail {
+        if state.prefill && state.push {
+            state.release_failure.notified().await;
+        }
         let status = if state.prefill {
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         } else {
@@ -145,18 +157,40 @@ async fn program_failures_preserve_phase_and_status_and_allow_readmission() {
             let d = mock(false).await;
             let router = router(&p, &d, true).await;
             if push {
-                let response = router
-                    .route_completion(None, &request(true), Some("test"))
-                    .await;
-                assert!(response.status().is_success());
-                axum::body::to_bytes(response.into_body(), 4096)
-                    .await
-                    .unwrap();
+                // Push identities are cached per rank. Exercise both before the failing turn.
+                for _ in 0..2 {
+                    let response = router
+                        .route_completion(None, &request(true), Some("test"))
+                        .await;
+                    assert!(response.status().is_success());
+                    axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                }
+                let mut ranks: Vec<_> = p
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(rank, _)| rank.clone())
+                    .collect();
+                ranks.sort();
+                assert_eq!(ranks, ["0", "1"]);
             }
             let mut value = serde_json::to_value(request(true)).unwrap();
             value["mock_error_phase"] = json!(phase);
             let failed = serde_json::from_value(value).unwrap();
-            let response = router.route_completion(None, &failed, Some("test")).await;
+            let turn = router.route_completion(None, &failed, Some("test"));
+            let response = if push && phase == "prefill" {
+                let release = async {
+                    wait_calls(&p, 3).await;
+                    wait_calls(&d, 3).await;
+                    p.release_failure.notify_one();
+                };
+                tokio::join!(turn, release).0
+            } else {
+                turn.await
+            };
             assert_eq!(
                 response.status().as_u16(),
                 if phase == "prefill" { 503 } else { 429 }

@@ -85,6 +85,25 @@ async fn failed_prefill_releases_load_before_slow_profiling_cleanup() {
     }
 }
 
+fn assert_stage_load(handle: &PrometheusHandle, f: &Fixture, expected: u64) {
+    let rendered = handle.render();
+    for (name, url) in [
+        ("vllm_router_pd_prefill_occupancy", &f._p.url),
+        ("vllm_router_pd_active_decode_requests", &f._d.url),
+    ] {
+        let samples: Vec<u64> = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with(&format!("{name}{{"))
+                    && line.contains(&format!("worker=\"{url}\""))
+            })
+            .map(|line| line.split_whitespace().nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert!(!samples.is_empty(), "missing {name} for {url}");
+        assert_eq!(samples.iter().sum::<u64>(), expected, "{name} for {url}");
+    }
+}
+
 #[tokio::test]
 async fn failed_prefill_headers_release_decode_before_error_body_eof() {
     use std::sync::atomic::Ordering;
@@ -113,6 +132,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
             _ = &mut request => panic!("P and D must remain blocked"),
             _ = async { f.control.p_seen.notified().await; f.control.d_seen.notified().await; } => {}
         }
+        assert_stage_load(&handle, &f, 1);
         f.control.p_release.notify_one();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -136,6 +156,7 @@ async fn failed_prefill_headers_release_decode_before_error_body_eof() {
         })
         .await
         .expect("failed P headers must release local D and loads before body EOF");
+        assert_stage_load(&handle, &f, 0);
         f.assert_no_load();
         f.control.p_body_release.notify_one();
         assert_eq!(request.await.status(), 422);
@@ -459,9 +480,11 @@ async fn competing_profiling_start_does_not_time_out_successful_decode() {
     let f = Fixture::profiled(Duration::from_secs(1)).await;
     f.control.prefill_pull.store(true, Ordering::SeqCst);
     f.control.d_wait.store(true, Ordering::SeqCst);
+    // Keep client construction outside A's one-second upstream deadline.
     let chat = |url: String| {
+        let client = f.client.clone();
         tokio::spawn(async move {
-            let response = reqwest::Client::new()
+            let response = client
                 .post(format!("{url}/v1/chat/completions"))
                 .json(&json!({"model":"test", "messages":[{"role":"user","content":"test"}]}))
                 .send()

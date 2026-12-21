@@ -454,6 +454,7 @@ pub struct Fixture {
     pub _p: Server,
     pub _d: Server,
     pub gateway: Server,
+    pub client: reqwest::Client,
     pub context: Arc<AppContext>,
     pub router: Arc<dyn RouterTrait>,
     pub control: Arc<Controls>,
@@ -591,6 +592,7 @@ impl Fixture {
             _p: p,
             _d: d,
             gateway,
+            client: reqwest::Client::new(),
             context,
             router,
             control,
@@ -609,7 +611,7 @@ impl Fixture {
             body["logprobs"] = json!(1);
             body["echo"] = json!(true);
         }
-        reqwest::Client::new()
+        self.client
             .post(format!("{}{path}", self.gateway.url))
             .header("x-request-id", "public-test-id")
             .json(&body)

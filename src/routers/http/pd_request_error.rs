@@ -323,6 +323,17 @@ pub(super) async fn capture_upstream_error(
     {
         headers.insert(header::RETRY_AFTER, value.clone());
     }
+    // Retain all challenges or allowed methods only for the matching status.
+    let status_header = match status {
+        StatusCode::UNAUTHORIZED => Some(header::WWW_AUTHENTICATE),
+        StatusCode::METHOD_NOT_ALLOWED => Some(header::ALLOW),
+        _ => None,
+    };
+    if let Some(name) = status_header {
+        for value in upstream.get_all(&name) {
+            headers.append(name.clone(), value.clone());
+        }
+    }
     // Honor an explicit opt-out without enabling retries for other errors.
     if upstream.get("x-should-retry").is_some_and(|v| v == "false") {
         headers.insert("x-should-retry", HeaderValue::from_static("false"));
@@ -714,6 +725,38 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
+    #[tokio::test]
+    async fn status_headers_are_scoped_and_respect_connection() {
+        for (status, connection, challenges, methods) in [
+            (401, "close", 2, 0),
+            (405, "close", 0, 1),
+            (401, "WWW-Authenticate", 0, 0),
+            (405, "allow", 0, 0),
+            (503, "close", 0, 0),
+        ] {
+            let response = http::Response::builder()
+                .status(status)
+                .header("connection", connection)
+                .header("www-authenticate", "Bearer")
+                .header("www-authenticate", "Basic")
+                .header("allow", "GET, POST")
+                .body(Bytes::new())
+                .unwrap();
+            let response = capture_upstream_error(PdPhase::Decode, response.into())
+                .await
+                .into_response();
+            let headers = response.headers();
+            assert_eq!(
+                headers.get_all(header::WWW_AUTHENTICATE).iter().count(),
+                challenges
+            );
+            assert_eq!(headers.get_all(header::ALLOW).iter().count(), methods);
+            if methods > 0 {
+                assert_eq!(headers[header::ALLOW], "GET, POST");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn retry_opt_out_and_long_delays_are_end_to_end_only() {
         for (status, opt_out, connection, keep_delay, keep_opt_out) in [
