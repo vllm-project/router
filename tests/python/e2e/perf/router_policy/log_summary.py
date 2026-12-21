@@ -107,27 +107,43 @@ def _publish_cell_summary(text: str) -> None:
     print(text, end="" if text.endswith("\n") else "\n", flush=True)
 
 
+def _warn_result_error(out: Path, exc: Exception) -> None:
+    print(
+        f"[perf] Could not save performance result for {out}: {exc}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def emit_run_summary(
     run: RouterPolicyStack,
     stats: dict,
     *,
     replay_rc: int | None,
     stalled: bool,
+    regression: BaselineRegression | None = None,
 ) -> None:
     """Print STATS / ARTIFACTS next to the replay process result."""
 
     out = run.out
     workers = run.case.worker_count
-    summary_extra = _write_results_summary_from_calibration(out)
-    failed = False
+    failed = not stats.get("ok")
+    try:
+        summary_extra = _write_results_summary_from_calibration(out)
+    except (OSError, TypeError, ValueError) as exc:
+        if not failed:
+            raise
+        _warn_result_error(out, exc)
+        summary_extra = []
     buf = io.StringIO()
     with redirect_stdout(buf):
         print("\n--- cell summary ---", flush=True)
         print("STATS " + json.dumps(stats), flush=True)
         print_artifacts(out, workers, extras=summary_extra)
-        if not stats.get("ok"):
-            failed = True
+        if failed:
             diagnostics = []
+            if regression is not None:
+                diagnostics.append(str(regression))
             if replay_rc not in (0, None):
                 diagnostics.append(f"replay failed (exit {replay_rc})")
             if stats.get("missing_latency_metrics"):
@@ -155,6 +171,8 @@ def emit_run_summary(
             for diagnostic in diagnostics or ["cell was not ok"]:
                 print(f"DIAGNOSTIC {diagnostic}", flush=True)
     _publish_cell_summary(buf.getvalue())
+    if regression is not None:
+        raise regression
     if failed:
         raise SystemExit(1)
 
@@ -643,17 +661,10 @@ def write_calibration(
             stats["baseline_regressions"] = exc.failures
     try:
         stats = write_result_json(calibration, stats)
-        if regression is not None:
-            _write_results_summary_from_calibration(run.out)
     except (OSError, TypeError, ValueError) as exc:
         if regression is None:
             raise
-        print(
-            f"[perf] Could not save performance result for {run.out}: {exc}",
-            file=sys.stderr,
-            flush=True,
-        )
-    if regression is not None:
+        _warn_result_error(run.out, exc)
         print_failure_diagnostics(run, hint=str(regression))
         raise regression
     emit_run_summary(
@@ -661,4 +672,5 @@ def write_calibration(
         stats,
         replay_rc=replay_rc,
         stalled=stalled,
+        regression=regression,
     )

@@ -36,6 +36,11 @@ def _assert_failed_result(run):
     )
 
 
+def _summary_stats(summary):
+    (line,) = [line for line in summary.splitlines() if line.startswith("STATS ")]
+    return json.loads(line.removeprefix("STATS "))
+
+
 @pytest.mark.parametrize("comparison", [None, [], "legacy"])
 @pytest.mark.parametrize("attempt", [None, 2])
 def test_legacy_comparison_does_not_mask_explicit_attempt(
@@ -333,7 +338,7 @@ def calibration_run(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("passes_on_retry", [True, False])
 def test_baseline_retry_retains_each_calibration_without_overwriting(
-    calibration_run, passes_on_retry
+    calibration_run, passes_on_retry, capsys
 ):
     run = calibration_run
     config = BaselineConfig.from_case(
@@ -406,12 +411,21 @@ def test_baseline_retry_retains_each_calibration_without_overwriting(
     second = published.with_stem(published.stem + "-retry-1")
     assert json.loads(second.read_text(encoding="utf-8"))["ok"] is passes_on_retry
     assert attempts == [1, 2]
-    for number in attempts:
+    summaries = capsys.readouterr().out.split("--- cell summary ---")[1:]
+    for number, report, summary in zip(
+        attempts, (published, second), summaries, strict=True
+    ):
         calibration = run.out / f"attempt-{number}" / "calibration.json"
         stats = json.loads(calibration.read_text(encoding="utf-8"))
         assert stats["ok"] is (passes_on_retry and number == 2)
         assert stats["diagnostic_only"] is False
         assert stats["baseline_comparison"]["attempt"] == number
+        assert f"results_json: {report.resolve()}" in summary
+        assert _summary_stats(summary) == stats
+        if not stats["ok"]:
+            assert (
+                f"DIAGNOSTIC Attempt {number}/2 missed performance targets" in summary
+            )
 
 
 @pytest.mark.parametrize("fault", ["snapshot", "replay", "coverage"])
@@ -1386,6 +1400,40 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     assert prefill["unavailable_metrics"] == []
 
 
+@pytest.mark.parametrize(
+    "replay_rc,snapshot_errors,diagnostic",
+    [
+        (42, [], "replay failed (exit 42)"),
+        (0, ["metrics snapshot failed"], "metrics snapshot failed"),
+    ],
+    ids=["replay", "snapshot"],
+)
+def test_results_copy_error_preserves_failure_summary(
+    prefill_run, replay_rc, snapshot_errors, diagnostic, capsys
+):
+    run = prefill_run
+    (run.out / "published").write_text("blocks results directory", encoding="utf-8")
+    with pytest.raises(SystemExit) as failure:
+        log_summary.write_calibration(
+            run,
+            replay_validator=accepted_replay,
+            result_dir=run.out / "result",
+            replay_rc=replay_rc,
+            wall_seconds=1,
+            stalled=False,
+            snapshot_errors=snapshot_errors,
+        )
+    assert failure.value.code == 1
+    captured = capsys.readouterr()
+    assert "Could not save performance result" in captured.err
+    assert f"DIAGNOSTIC {diagnostic}" in captured.out
+    assert f"cell_dir: {run.out.resolve()}" in captured.out
+    assert "results_json:" not in captured.out
+    stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
+    assert stats["ok"] is False
+    assert _summary_stats(captured.out) == stats
+
+
 @pytest.mark.parametrize("passes", [False, True])
 def test_results_copy_error_preserves_threshold_retries(prefill_run, passes, capsys):
     run = prefill_run
@@ -1424,7 +1472,10 @@ def test_results_copy_error_preserves_threshold_retries(prefill_run, passes, cap
     stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
     assert stats["ok"] is passes
     if not passes:
-        assert "Could not save performance result" in capsys.readouterr().err
+        captured = capsys.readouterr()
+        assert "Could not save performance result" in captured.err
+        assert "results_json:" not in captured.out
+        assert captured.out.count("STATS ") == len(attempts)
 
 
 def test_nonfinite_calibration_is_strict_json(prefill_run):

@@ -101,7 +101,17 @@ also applies to both Prefill and Decode in PD cells. The newer `instance_topic`
 option is not used because vLLM 0.30.0 does not support it. The effective flags
 and topic are retained in `engine*.log.command.json`.
 
-When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); for passed and failed measurements, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<timestamp>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
+After replay and stack cleanup, [`log_summary.py`](log_summary.py) writes
+`calibration.json` and copies the report to the results directory described
+above. Each measured attempt, including a missed baseline target, prints
+`STATS` and `ARTIFACTS` under `--- cell summary ---`. The artifacts list includes
+`cell_dir` and, when the copy succeeds, `results_json` for that attempt.
+
+If the copy fails after a measurement has already failed, the runner warns on
+stderr and still prints the stats and original diagnostics. A baseline miss
+remains eligible for retry. A copy error after a passing measurement fails the test.
+
+Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`.
 
 Layout matches **`perf/grpc`**: case JSON + [`case_loader.py`](case_loader.py) + [`stack_launcher.py`](stack_launcher.py). [`log_summary.py`](log_summary.py) writes the stats and prints the cell summary.
 
