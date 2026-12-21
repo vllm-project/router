@@ -3,7 +3,8 @@
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
     KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    RendezvousHashPolicy, RoundRobinPolicy, SMetricPolicy, StickyLeastLoadedPolicy,
+    TransferCredits,
 };
 use crate::config::PolicyConfig;
 use std::sync::Arc;
@@ -73,6 +74,7 @@ impl PolicyFactory {
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
             PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
+            PolicyConfig::SMetric { config } => Arc::new(SMetricPolicy::new((**config).clone())),
         }
     }
 
@@ -90,6 +92,7 @@ impl PolicyFactory {
             }
             "least_load" | "leastload" => Some(Arc::new(LeastLoadPolicy::new())),
             "rendezvous_hash" | "rendezvoushash" => Some(Arc::new(RendezvousHashPolicy::new())),
+            "smetric" => Some(Arc::new(SMetricPolicy::default())),
             _ => None,
         }
     }

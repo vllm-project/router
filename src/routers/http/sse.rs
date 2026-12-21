@@ -1,15 +1,15 @@
 //! SSE framing shared by local response consumers; payload semantics stay local.
 
 #[derive(Default)]
-pub(super) struct FrameScanner {
+pub(crate) struct FrameScanner {
     line_has_bytes: bool,
-    pub(super) skip_lf: bool,
+    pub(crate) skip_lf: bool,
 }
 
 impl FrameScanner {
     // CR, LF and CRLF all terminate lines. Process CR immediately and remember
     // to ignore its optional LF, including when it arrives in a later chunk.
-    pub(super) fn frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
+    pub(crate) fn frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
         let mut offset = 0;
         while offset < bytes.len() {
             let byte = bytes[offset];
@@ -39,7 +39,7 @@ impl FrameScanner {
 }
 
 /// Split complete frame lines while retaining the original line terminators.
-pub(super) fn sse_lines(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(crate) fn sse_lines(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     std::iter::from_fn(move || {
         if bytes.is_empty() {
             return None;

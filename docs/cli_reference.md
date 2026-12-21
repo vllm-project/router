@@ -14,7 +14,7 @@ Both install an executable named `vllm-router`. Check which executable is on
 your `PATH` before copying flags between installations. Their options are
 similar, but they are not interchangeable. In particular:
 
-- Rust accepts `rendezvous_hash`; Python does not. Both support `kv_aware` in regular and P/D routing. Rust also exposes backend
+- Rust accepts `rendezvous_hash` and `smetric` (`--smetric-config`); Python does not. Both support `kv_aware` in regular and P/D routing. Rust also exposes backend
   selection, tracing, API-key validation URLs, history storage and profiling.
 - Python exposes `--mini-lb`, queue settings and the token bucket refill rate.
   The Rust CLI fixes queue size at `100`, queue timeout at `60` seconds, and
@@ -103,15 +103,16 @@ and the Rust OpenAI backend use different configuration paths. See
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
-| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | PD prefill policy; unset inherits `--policy`. |
+| `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash, smetric` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
+| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash, smetric` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | PD prefill policy; unset inherits `--policy`. |
 | `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | PD decode policy; unset inherits `--policy`. |
+| `--smetric-config` | `std::path::PathBuf` | `unset` | — | — | Optional JSON configuration file for `smetric`; requires `--policy smetric` or `--prefill-policy smetric` and uses built-in defaults matching `examples/configs/smetric.json` when omitted. |
 | `--router-temperature` | `f64` | `0.0` | `float` | `0.0` | KV-aware selection temperature for regular routing and PD prefill; zero selects the lowest-cost worker. |
 | `--kv-penalty-host` | `f64` | `0.8` | `float` | `0.8` | Host-tier KV transfer credit for kv_aware. |
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. |
+| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. Policies that manage their own placement (`kv_aware`, `sticky_least_loaded`, `consistent_hash`, `rendezvous_hash`, `smetric`) are excluded. |
 | `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
 | `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
@@ -132,6 +133,8 @@ consistent-hash virtual-node count, which is `160`. In the regular router,
 
 Without service discovery, `power_of_two` requires at least two workers. A
 PD stage using an explicit power-of-two policy needs two workers for that stage.
+`smetric` is a prefill-stage policy and is rejected for `--decode-policy smetric`,
+in OpenAI backend mode, with `--enable-program-scheduling`, or with vLLM ZMQ discovery.
 
 ## Prefill/decode disaggregation
 

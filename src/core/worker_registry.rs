@@ -94,6 +94,14 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.register_replacing(worker).0
+    }
+
+    /// Register a worker and return any distinct worker it replaced at the same URL.
+    pub fn register_replacing(
+        &self,
+        worker: Arc<dyn Worker>,
+    ) -> (WorkerId, Option<Arc<dyn Worker>>) {
         let _mutation = self.mutation_lock.lock();
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
@@ -177,7 +185,8 @@ impl WorkerRegistry {
 
         self.notify_worker_state_change();
 
-        worker_id
+        let replaced = previous.filter(|old| !Arc::ptr_eq(old, &worker));
+        (worker_id, replaced)
     }
 
     /// Publish the replacement while holding the affected model pools' write locks.
@@ -948,5 +957,33 @@ mod tests {
         let llama_workers_after = registry.get_by_model_fast("llama-3");
         assert_eq!(llama_workers_after.len(), 1);
         assert_eq!(llama_workers_after[0].url(), "http://worker2:8080");
+    }
+
+    #[test]
+    fn test_register_replacing_returns_distinct_previous() {
+        let registry = WorkerRegistry::new();
+        let first: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://worker1:8080".to_string(),
+            WorkerType::Regular,
+        ));
+        let second: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://worker1:8080".to_string(),
+            WorkerType::Regular,
+        ));
+
+        let (id1, prev1) = registry.register_replacing(first.clone());
+        assert!(prev1.is_none());
+
+        let (id_same, prev_same) = registry.register_replacing(first.clone());
+        assert_eq!(id_same, id1);
+        assert!(prev_same.is_none());
+
+        let (id2, prev2) = registry.register_replacing(second.clone());
+        assert_eq!(id2, id1);
+        assert!(Arc::ptr_eq(&prev2.expect("replaced worker"), &first));
+        assert!(Arc::ptr_eq(
+            &registry.get_by_url("http://worker1:8080").unwrap(),
+            &second
+        ));
     }
 }

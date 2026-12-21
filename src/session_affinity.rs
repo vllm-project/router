@@ -2,7 +2,7 @@
 //!
 //! The module stores the worker for a session key. It calls the policy only
 //! when that pin is missing, expired, or the worker is gone. `kv_aware`,
-//! `sticky_least_loaded`, and the key-owner policies do not use it.
+//! `sticky_least_loaded`, `smetric`, and the key-owner policies do not use it.
 //!
 //! A pin belongs to one worker registration. A worker removed and added again
 //! at the same URL is a new instance: its old pins neither match nor count.
@@ -190,7 +190,7 @@ impl SessionAffinity {
     pub fn applies(policy_name: &str) -> bool {
         !matches!(
             policy_name,
-            "kv_aware" | "consistent_hash" | "rendezvous_hash" | "sticky_least_loaded"
+            "kv_aware" | "consistent_hash" | "rendezvous_hash" | "sticky_least_loaded" | "smetric"
         )
     }
 
@@ -568,6 +568,7 @@ mod tests {
         assert!(!SessionAffinity::applies("consistent_hash"));
         assert!(!SessionAffinity::applies("rendezvous_hash"));
         assert!(!SessionAffinity::applies("sticky_least_loaded"));
+        assert!(!SessionAffinity::applies("smetric"));
         assert!(SessionAffinity::applies("round_robin"));
         assert!(SessionAffinity::applies("random"));
         assert!(SessionAffinity::applies("least_load"));

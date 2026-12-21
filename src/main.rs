@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
-    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, SMetricConfig, TraceConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, PdPrefillBypassConfig, PdPrefillBypassPolicy, ServerConfig};
@@ -126,8 +126,13 @@ struct CliArgs {
     worker_urls: Vec<String>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
-    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
+    #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash", "smetric"])]
     policy: String,
+
+    /// Optional JSON file of SMetric parameters; defaults to `SMetricConfig::default()` when
+    /// `--policy smetric` or `--prefill-policy smetric` is selected without `--smetric-config`.
+    #[arg(long)]
+    smetric_config: Option<std::path::PathBuf>,
 
     /// Enable Program-level scheduling independently of the request-level
     /// load-balancing policy. Defaults to verified exact counts with estimation fallback.
@@ -168,7 +173,7 @@ struct CliArgs {
     )]
     pd_kv_events: Vec<String>,
     /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
-    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
+    #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash", "smetric"])]
     prefill_policy: Option<String>,
 
     /// Specific policy for decode nodes in PD mode (defaults to --policy).
@@ -215,8 +220,8 @@ struct CliArgs {
 
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
-    /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
-    /// `rendezvous_hash` keep their own placement.
+    /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, `rendezvous_hash`,
+    /// and `smetric` keep their own placement.
     #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
     session_affinity: String,
 
@@ -503,7 +508,7 @@ impl CliArgs {
     }
 
     /// Convert policy string to PolicyConfig
-    fn parse_policy(&self, policy_str: &str) -> PolicyConfig {
+    fn parse_policy(&self, policy_str: &str, smetric: Option<&SMetricConfig>) -> PolicyConfig {
         match policy_str {
             "random" => PolicyConfig::Random,
             "round_robin" => PolicyConfig::RoundRobin,
@@ -530,8 +535,93 @@ impl CliArgs {
             "sticky_least_loaded" => PolicyConfig::StickyLeastLoaded,
             "least_load" => PolicyConfig::LeastLoad,
             "rendezvous_hash" => PolicyConfig::RendezvousHash,
+            "smetric" => PolicyConfig::SMetric {
+                config: Box::new(smetric.cloned().unwrap_or_default()),
+            },
             _ => PolicyConfig::RoundRobin, // Fallback
         }
+    }
+
+    fn load_smetric_config(&self) -> ConfigResult<Option<SMetricConfig>> {
+        const MAX_SMETRIC_CONFIG_BYTES: usize = 1024 * 1024;
+        let uses_smetric = if self.vllm_pd_disaggregation
+            && !self.enable_igw
+            && !matches!(self.backend, Backend::Openai)
+        {
+            let prefill_is_smetric = self
+                .prefill_policy
+                .as_deref()
+                .unwrap_or(self.policy.as_str())
+                == "smetric";
+            let decode_is_smetric = self
+                .decode_policy
+                .as_deref()
+                .unwrap_or(self.policy.as_str())
+                == "smetric";
+            prefill_is_smetric || decode_is_smetric
+        } else {
+            self.policy == "smetric"
+        };
+        if !uses_smetric {
+            if self.smetric_config.is_some() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason:
+                        "--smetric-config requires --policy smetric or --prefill-policy smetric"
+                            .into(),
+                });
+            }
+            return Ok(None);
+        }
+        let config = if let Some(path) = &self.smetric_config {
+            use std::io::Read as _;
+
+            let file =
+                std::fs::File::open(path).map_err(|error| ConfigError::ValidationFailed {
+                    reason: format!(
+                        "Failed to read --smetric-config '{}': {error}",
+                        path.display()
+                    ),
+                })?;
+            let mut raw = Vec::new();
+            file.take((MAX_SMETRIC_CONFIG_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|error| ConfigError::ValidationFailed {
+                    reason: format!(
+                        "Failed to read --smetric-config '{}': {error}",
+                        path.display()
+                    ),
+                })?;
+            if raw.len() > MAX_SMETRIC_CONFIG_BYTES {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "--smetric-config '{}' exceeds maximum size of {} bytes",
+                        path.display(),
+                        MAX_SMETRIC_CONFIG_BYTES
+                    ),
+                });
+            }
+            let raw = String::from_utf8(raw).map_err(|error| ConfigError::ValidationFailed {
+                reason: format!(
+                    "Failed to read --smetric-config '{}': {error}",
+                    path.display()
+                ),
+            })?;
+            serde_json::from_str(&raw).map_err(|error| ConfigError::ValidationFailed {
+                reason: format!(
+                    "Failed to parse --smetric-config '{}': {error}",
+                    path.display()
+                ),
+            })?
+        } else {
+            let config = SMetricConfig::default();
+            tracing::info!(
+                ?config,
+                "Using default SMetricConfig (--smetric-config not provided)"
+            );
+            config
+        };
+        config.validate()?;
+        Ok(Some(config))
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -547,6 +637,8 @@ impl CliArgs {
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
+        let smetric_config = self.load_smetric_config()?;
+
         // Determine routing mode
         let mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
@@ -608,8 +700,14 @@ impl CliArgs {
             RoutingMode::VllmPrefillDecode {
                 prefill_urls: prefill_urls.clone(),
                 decode_urls: final_decode_urls,
-                prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
-                decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
+                prefill_policy: self
+                    .prefill_policy
+                    .as_ref()
+                    .map(|p| self.parse_policy(p, smetric_config.as_ref())),
+                decode_policy: self
+                    .decode_policy
+                    .as_ref()
+                    .map(|p| self.parse_policy(p, smetric_config.as_ref())),
                 discovery_address: self.vllm_discovery_address.clone(),
             }
         } else {
@@ -637,7 +735,7 @@ impl CliArgs {
         .load(&mode)?;
 
         // Main policy
-        let mut policy = self.parse_policy(&self.policy);
+        let mut policy = self.parse_policy(&self.policy, smetric_config.as_ref());
         if let PolicyConfig::KvAware {
             static_kv_event_sources: configured,
             ..
@@ -1313,6 +1411,205 @@ mod tests {
                 CliArgs::parse_pd_kv_events(&[bad.to_string()]).is_err(),
                 "should reject '{bad}'"
             );
+        }
+    }
+
+    fn parse_cli_to_router_config(args: &[&str]) -> ConfigResult<RouterConfig> {
+        let (prefill, other) =
+            split_prefill_args_from_others(args.iter().map(|s| (*s).to_string()))
+                .expect("split prefill args");
+        CliArgs::try_parse_from(other)
+            .expect("clap parse")
+            .to_router_config(prefill)
+    }
+
+    #[test]
+    fn smetric_cli_valid_defaults_pd_and_example_config() {
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/configs/smetric.json");
+        let ex = example.to_str().unwrap();
+
+        for args in [
+            vec![
+                "vllm-router",
+                "--worker-urls",
+                "http://w:8001",
+                "--policy",
+                "smetric",
+            ],
+            vec![
+                "vllm-router",
+                "--worker-urls",
+                "http://w:8001",
+                "--policy",
+                "smetric",
+                "--smetric-config",
+                ex,
+            ],
+        ] {
+            let config = parse_cli_to_router_config(&args).unwrap();
+            vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+            assert!(
+                matches!(
+                    &config.policy,
+                    PolicyConfig::SMetric { config } if config.as_ref() == &SMetricConfig::default()
+                ),
+                "args={args:?}"
+            );
+        }
+
+        let pd = parse_cli_to_router_config(&[
+            "vllm-router",
+            "--vllm-pd-disaggregation",
+            "--prefill",
+            "http://p:8001",
+            "--decode",
+            "http://d:8002",
+            "--prefill-policy",
+            "smetric",
+            "--decode-policy",
+            "round_robin",
+        ])
+        .unwrap();
+        vllm_router_rs::config::ConfigValidator::validate(&pd).unwrap();
+        assert!(matches!(
+            &pd.mode,
+            RoutingMode::VllmPrefillDecode {
+                prefill_policy: Some(PolicyConfig::SMetric { config }),
+                decode_policy: Some(PolicyConfig::RoundRobin),
+                ..
+            } if config.as_ref() == &SMetricConfig::default()
+        ));
+
+        let reg = parse_cli_to_router_config(&[
+            "vllm-router",
+            "--worker-urls",
+            "http://w:8001",
+            "--policy",
+            "round_robin",
+            "--prefill-policy",
+            "smetric",
+        ])
+        .unwrap();
+        vllm_router_rs::config::ConfigValidator::validate(&reg).unwrap();
+        assert!(matches!(reg.policy, PolicyConfig::RoundRobin));
+    }
+
+    #[test]
+    fn smetric_cli_rejects_invalid_flags_modes_and_files() {
+        let err = CliArgs::try_parse_from([
+            "vllm-router",
+            "--vllm-pd-disaggregation",
+            "--decode",
+            "http://d:8002",
+            "--decode-policy",
+            "smetric",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+
+        let example =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/configs/smetric.json");
+        let ex = example.to_str().unwrap();
+        for args in [
+            vec![
+                "vllm-router",
+                "--worker-urls",
+                "http://w:8001",
+                "--policy",
+                "round_robin",
+                "--smetric-config",
+                ex,
+            ],
+            vec![
+                "vllm-router",
+                "--enable-igw",
+                "--vllm-pd-disaggregation",
+                "--policy",
+                "round_robin",
+                "--prefill-policy",
+                "smetric",
+                "--smetric-config",
+                ex,
+            ],
+            vec![
+                "vllm-router",
+                "--backend",
+                "openai",
+                "--vllm-pd-disaggregation",
+                "--worker-urls",
+                "http://api:8000",
+                "--policy",
+                "round_robin",
+                "--prefill-policy",
+                "smetric",
+                "--smetric-config",
+                ex,
+            ],
+            vec![
+                "vllm-router",
+                "--vllm-pd-disaggregation",
+                "--prefill",
+                "http://p:8001",
+                "--decode",
+                "http://d:8002",
+                "--policy",
+                "smetric",
+                "--prefill-policy",
+                "round_robin",
+                "--decode-policy",
+                "round_robin",
+                "--smetric-config",
+                ex,
+            ],
+        ] {
+            let err = parse_cli_to_router_config(&args).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::IncompatibleConfig { .. }),
+                "args={args:?} err={err}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, needle) in [
+            ("missing.json", None, "Failed to read"),
+            (
+                "invalid.json",
+                Some(b"{not valid json".to_vec()),
+                "Failed to parse",
+            ),
+            (
+                "zero_slo.json",
+                Some(br#"{"ttft_slo_secs": 0.0, "ttft_slo_secs_per_1k_tokens": 0.0}"#.to_vec()),
+                "ttft_slo_secs",
+            ),
+            (
+                "oversized.json",
+                Some(vec![b' '; 1024 * 1024 + 1]),
+                "exceeds maximum size",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            if let Some(bytes) = bytes {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let err = parse_cli_to_router_config(&[
+                "vllm-router",
+                "--worker-urls",
+                "http://w:8001",
+                "--policy",
+                "smetric",
+                "--smetric-config",
+                path.to_str().unwrap(),
+            ])
+            .unwrap_err();
+            assert!(err.to_string().contains(needle), "file={name} err={err}");
+            if name == "oversized.json" {
+                assert!(
+                    matches!(&err, ConfigError::ValidationFailed { .. }),
+                    "{err}"
+                );
+            }
         }
     }
 }

@@ -7,9 +7,11 @@
 use super::{
     CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
     KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    RendezvousHashPolicy, RoundRobinPolicy, SMetricConfig, SMetricPolicy, StickyLeastLoadedPolicy,
+    TransferCredits,
 };
 use crate::config::types::PolicyConfig;
+use crate::core::Worker;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -39,6 +41,9 @@ pub struct PolicyRegistry {
 
     /// Hard session pin for stateless policies. Off until the CLI turns it on.
     session_affinity: Arc<crate::session_affinity::SessionAffinity>,
+
+    /// Optional SMetric configuration template reused when creating per-model SMetric policies.
+    smetric_template: Arc<RwLock<Option<SMetricConfig>>>,
 }
 
 impl PolicyRegistry {
@@ -53,6 +58,10 @@ impl PolicyRegistry {
         affinity_ttl: Option<Duration>,
     ) -> Self {
         let kv_affinity_table = Arc::new(KvAffinityTable::with_ttl(affinity_ttl));
+        let smetric_template = match &default_policy_config {
+            PolicyConfig::SMetric { config } => Some((**config).clone()),
+            _ => None,
+        };
         let default_policy =
             Self::create_policy_from_config(&default_policy_config, &kv_affinity_table);
 
@@ -64,7 +73,14 @@ impl PolicyRegistry {
             decode_policy: Arc::new(RwLock::new(None)),
             kv_affinity_table,
             session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
+            smetric_template: Arc::new(RwLock::new(smetric_template)),
         }
+    }
+
+    /// Store or update the SMetric configuration template reused for per-model SMetric policies.
+    pub(crate) fn set_smetric_template(&self, config: SMetricConfig) {
+        let mut template = self.smetric_template.write().unwrap();
+        *template = Some(config);
     }
 
     /// Turn on the hard session pin. Each request checks its own model's
@@ -139,6 +155,44 @@ impl PolicyRegistry {
         policy
     }
 
+    /// Collect all registered policies (default, per-model, prefill, decode),
+    /// cloned with locks released and deduplicated by pointer identity.
+    fn all_unique_policies(&self) -> Vec<Arc<dyn LoadBalancingPolicy>> {
+        let mut policies = vec![self.get_default_policy()];
+        {
+            let model_policies = self.model_policies.read().unwrap();
+            policies.extend(model_policies.values().cloned());
+        }
+        if let Some(policy) = self.prefill_policy.read().unwrap().as_ref() {
+            policies.push(Arc::clone(policy));
+        }
+        if let Some(policy) = self.decode_policy.read().unwrap().as_ref() {
+            policies.push(Arc::clone(policy));
+        }
+        let mut unique: Vec<Arc<dyn LoadBalancingPolicy>> = Vec::with_capacity(policies.len());
+        for policy in policies {
+            if !unique.iter().any(|seen| Arc::ptr_eq(seen, &policy)) {
+                unique.push(policy);
+            }
+        }
+        unique
+    }
+
+    /// Notify stateful policies of worker removal and update model worker counts.
+    pub(crate) fn notify_worker_removed(&self, worker: &Arc<dyn Worker>) {
+        for policy in self.all_unique_policies() {
+            policy.on_worker_removed(worker);
+        }
+        self.on_worker_removed(worker.model_id());
+    }
+
+    /// Notify stateful policies when worker KV caches are flushed.
+    pub(crate) fn notify_cache_flushed(&self) {
+        for policy in self.all_unique_policies() {
+            policy.on_cache_flushed();
+        }
+    }
+
     /// Called when a worker is removed
     pub fn on_worker_removed(&self, model_id: &str) {
         let should_cleanup = {
@@ -163,14 +217,18 @@ impl PolicyRegistry {
 
         // Clean up policy if this was the last worker
         if should_cleanup {
-            let mut policies = self.model_policies.write().unwrap();
-            if let Some(policy) = policies.remove(model_id) {
+            let removed = {
+                let mut policies = self.model_policies.write().unwrap();
+                policies.remove(model_id)
+            };
+            if let Some(policy) = removed {
                 info!(
                     "Removed policy {} for model {} (last worker removed)",
                     policy.name(),
                     model_id
                 );
-                // Policy will be dropped here, cleaning up any resources
+                // Drop outside the write lock so policy teardown (e.g. joining
+                // background threads) never blocks concurrent registry access.
                 drop(policy);
             }
         }
@@ -230,6 +288,10 @@ impl PolicyRegistry {
             "sticky_least_loaded" => Arc::new(StickyLeastLoadedPolicy::new()),
             "least_load" => Arc::new(LeastLoadPolicy::new()),
             "rendezvous_hash" => Arc::new(RendezvousHashPolicy::new()),
+            "smetric" => {
+                let template = self.smetric_template.read().unwrap().clone();
+                Arc::new(template.map(SMetricPolicy::new).unwrap_or_default())
+            }
             _ => {
                 warn!("Unknown policy type '{}', using default", policy_type);
                 Arc::clone(&self.default_policy)
@@ -285,6 +347,7 @@ impl PolicyRegistry {
             PolicyConfig::StickyLeastLoaded => Arc::new(StickyLeastLoadedPolicy::new()),
             PolicyConfig::LeastLoad => Arc::new(LeastLoadPolicy::new()),
             PolicyConfig::RendezvousHash => Arc::new(RendezvousHashPolicy::new()),
+            PolicyConfig::SMetric { config } => Arc::new(SMetricPolicy::new((**config).clone())),
         }
     }
 
@@ -442,5 +505,109 @@ mod tests {
         // Get default directly
         let default = registry.get_default_policy();
         assert_eq!(default.name(), "round_robin");
+    }
+
+    #[derive(Debug, Default)]
+    struct SpyPolicy(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    );
+    impl LoadBalancingPolicy for SpyPolicy {
+        fn on_worker_removed(&self, _: &Arc<dyn Worker>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn on_cache_flushed(&self) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn select_worker_with_headers(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: Option<&str>,
+            _: Option<&crate::policies::RequestHeaders>,
+        ) -> Option<usize> {
+            None
+        }
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn test_notify_worker_removed_and_cache_flushed_fan_out_deduplicated() {
+        use crate::core::{BasicWorker, WorkerType};
+        use std::sync::atomic::Ordering;
+
+        let spies: [Arc<SpyPolicy>; 4] = std::array::from_fn(|_| Arc::new(SpyPolicy::default()));
+        let dyn_spy = |i: usize| -> Arc<dyn LoadBalancingPolicy> { spies[i].clone() };
+        let registry = PolicyRegistry {
+            model_policies: Arc::new(RwLock::new(HashMap::from([
+                ("model-a".into(), dyn_spy(1)),
+                ("model-b".into(), dyn_spy(2)),
+                // Aliases verify Arc::ptr_eq deduplication across slots.
+                ("model-a-alias".into(), dyn_spy(1)),
+                ("model-default".into(), dyn_spy(0)),
+            ]))),
+            model_worker_counts: Arc::new(RwLock::new(HashMap::new())),
+            default_policy: dyn_spy(0),
+            prefill_policy: Arc::new(RwLock::new(Some(dyn_spy(1)))),
+            decode_policy: Arc::new(RwLock::new(Some(dyn_spy(3)))),
+            kv_affinity_table: Arc::new(KvAffinityTable::with_ttl(None)),
+            session_affinity: Arc::new(crate::session_affinity::SessionAffinity::off()),
+            smetric_template: Arc::new(RwLock::new(None)),
+        };
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://worker:8000".into(),
+            WorkerType::Regular,
+        ));
+        assert_eq!(worker.model_id(), "unknown");
+        registry.notify_worker_removed(&worker);
+        registry.notify_cache_flushed();
+        for spy in &spies {
+            assert_eq!(
+                (spy.0.load(Ordering::SeqCst), spy.1.load(Ordering::SeqCst)),
+                (1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_policy_from_type_smetric_reuses_template() {
+        let custom = SMetricConfig {
+            ttft_slo_secs: 2.5,
+            ttft_slo_secs_per_1k_tokens: 0.25,
+            attention_crossover_tokens: 8192.0,
+            prefill_rate: Some(4096.0),
+            max_tree_size: 1024,
+            eviction_interval_secs: 0,
+        };
+        let cfg_of = |p: Arc<dyn LoadBalancingPolicy>| {
+            p.as_any()
+                .downcast_ref::<SMetricPolicy>()
+                .unwrap()
+                .config()
+                .clone()
+        };
+
+        let registry = PolicyRegistry::new(PolicyConfig::SMetric {
+            config: Box::new(custom.clone()),
+        });
+        assert_eq!(
+            cfg_of(registry.on_worker_added("model-a", Some("smetric"))),
+            custom
+        );
+
+        let pd_registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert_eq!(
+            cfg_of(pd_registry.on_worker_added("model-default", Some("smetric"))),
+            SMetricConfig::default()
+        );
+        pd_registry.set_smetric_template(custom.clone());
+        assert_eq!(
+            cfg_of(pd_registry.on_worker_added("model-templated", Some("smetric"))),
+            custom
+        );
     }
 }

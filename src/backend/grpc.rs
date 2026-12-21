@@ -321,17 +321,10 @@ impl GrpcEngineBackend {
                     .into_response());
             }
         };
-        let finish = response.outputs.and_then(|outputs| outputs.finish_info);
-        if finish
-            .as_ref()
-            .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
-        {
-            warn!(%engine_request_id, "prefill Generate finished aborted");
-            return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
-        }
-        Ok(finish
-            .and_then(|finish| finish.kv_transfer_params)
-            .map(|params| proto_struct_to_json(&params)))
+        extract_prefill_kv_params(response).map_err(|reason| {
+            warn!(%engine_request_id, reason, "prefill Generate returned invalid completion");
+            (StatusCode::BAD_GATEWAY, format!("grpc Generate: {reason}")).into_response()
+        })
     }
 
     pub(crate) async fn dispatch_prepared(
@@ -561,7 +554,7 @@ async fn stream_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output: _,
+        mut on_first_output,
         fail_on_abort: _,
         abort,
         observer,
@@ -632,7 +625,13 @@ async fn stream_openai(
                                     return false;
                                 }
                             };
-                        let generated_output = has_generated_output(&msg, &text);
+                        let aborted = is_aborted_response(&msg);
+                        let generated_output = !aborted && has_generated_output(&msg, &text);
+                        if generated_output {
+                            if let Some(callback) = on_first_output.take() {
+                                callback();
+                            }
+                        }
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -930,18 +929,34 @@ async fn collect_openai(
     resp
 }
 
+fn extract_prefill_kv_params(
+    response: super::pb::GenerateResponse,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    let Some(finish) = response.outputs.and_then(|outputs| outputs.finish_info) else {
+        return Err("missing finish_info");
+    };
+    if finish.finish_reason == FinishReason::Aborted as i32 {
+        return Err("prefill aborted");
+    }
+    Ok(finish
+        .kv_transfer_params
+        .map(|params| proto_struct_to_json(&params)))
+}
+
+fn is_aborted_response(msg: &super::pb::GenerateResponse) -> bool {
+    msg.outputs
+        .as_ref()
+        .and_then(|output| output.finish_info.as_ref())
+        .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
+}
+
 fn notify_first_output(
     msg: &super::pb::GenerateResponse,
     text: &str,
     first_output_seen: &mut bool,
     callback: Option<&FirstOutputCallback>,
 ) {
-    let aborted = msg
-        .outputs
-        .as_ref()
-        .and_then(|output| output.finish_info.as_ref())
-        .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
-    if !*first_output_seen && !aborted && has_generated_output(msg, text) {
+    if !*first_output_seen && !is_aborted_response(msg) && has_generated_output(msg, text) {
         *first_output_seen = true;
         if let Some(callback) = callback {
             callback();
@@ -1107,5 +1122,59 @@ mod tests {
 
         // No observer still reports the aborted round as failed.
         assert!(!record_finish_outcome(None, Some("abort")));
+    }
+
+    #[test]
+    fn extract_prefill_kv_params_requires_non_aborted_finish_info() {
+        let empty = GenerateResponse::default();
+        assert_eq!(extract_prefill_kv_params(empty), Err("missing finish_info"));
+
+        let no_finish = GenerateResponse {
+            outputs: Some(SequenceOutput::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            extract_prefill_kv_params(no_finish),
+            Err("missing finish_info")
+        );
+
+        let aborted = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                finish_info: Some(super::super::pb::FinishInfo {
+                    finish_reason: FinishReason::Aborted as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_prefill_kv_params(aborted), Err("prefill aborted"));
+
+        let ok_without_kv = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                finish_info: Some(super::super::pb::FinishInfo {
+                    finish_reason: FinishReason::Stop as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_prefill_kv_params(ok_without_kv), Ok(None));
+
+        let kv = serde_json::json!({"remote_engine_id": "p0"});
+        let proto_kv = super::super::convert::json_to_proto_struct(&kv).unwrap();
+        let ok_with_kv = GenerateResponse {
+            outputs: Some(SequenceOutput {
+                finish_info: Some(super::super::pb::FinishInfo {
+                    finish_reason: FinishReason::Stop as i32,
+                    kv_transfer_params: Some(proto_kv),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(extract_prefill_kv_params(ok_with_kv), Ok(Some(kv)));
     }
 }

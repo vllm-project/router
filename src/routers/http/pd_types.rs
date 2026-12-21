@@ -2,8 +2,8 @@ use crate::core::Worker;
 use crate::kv_index::observation::KvRouteAttempt;
 use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
-    AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
-    ValidatedWorkPrices,
+    AffinityKey, AffinityRecord, PdWorkPrices, PolicyRequestGuard, PolicyRequestInput,
+    PrefillWorkEstimate, RequestHeaders, ValidatedWorkPrices,
 };
 use axum::body::Body;
 use futures_util::StreamExt;
@@ -206,6 +206,8 @@ pub struct PdRequestContext<'a> {
     pub(super) prefill_pricing: Option<StagePricing<'a>>,
     /// Marginal Decode context per candidate, validated at its own commit.
     pub(super) decode_pricing: Option<StagePricing<'a>>,
+    /// Borrowed request inputs passed to lifecycle-aware prefill policies.
+    pub policy_input: Option<PolicyRequestInput<'a>>,
     pub route: &'a str,
     /// True when this admission is a health probe: it takes a pair but starts
     /// no sequence, so it must not reserve Decode occupancy.
@@ -282,6 +284,7 @@ pub struct StageDecision {
 pub struct PdSelection {
     pub prefill: StageDecision,
     pub decode: StageDecision,
+    pub prefill_guard: Option<Arc<dyn PolicyRequestGuard>>,
 }
 
 #[derive(Debug, Default)]

@@ -15,6 +15,7 @@ the policy is the same for `grpc://host:port`.
 | `power_of_two` | Load-sensitive workloads | No | Yes |
 | `cache_aware` | Prefix caching optimization | Yes (cache-based) | Yes |
 | `kv_aware` | KV reuse and stage-aware load scoring | Optional | Yes |
+| `smetric` | Text-based agent workloads with a TTFT budget | Yes (conditional cache affinity) | Yes |
 
 ---
 
@@ -271,11 +272,49 @@ Multiple router replicas need ingress stickiness to preserve affinity.
 
 ---
 
+## SMetric
+
+The `smetric` policy routes text-based workloads by balancing queued prefill work with TTFT-gated prefix cache reuse, supporting colocated HTTP/gRPC pools (`--policy smetric`) and disaggregated P/D prefill pools (`--prefill-policy smetric`).
+
+### Configuration
+
+```bash
+# Colocated (--smetric-config is optional)
+vllm-router --policy smetric --smetric-config examples/configs/smetric.json \
+  --worker-urls http://worker1:8000 http://worker2:8000
+
+# Disaggregated P/D prefill
+vllm-router --vllm-pd-disaggregation --prefill-policy smetric --decode-policy round_robin \
+  --prefill http://prefill1:8000 --prefill http://prefill2:8000 --decode http://decode1:8001
+```
+
+### Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `ttft_slo_secs` | `1.0` | Base TTFT budget in seconds |
+| `ttft_slo_secs_per_1k_tokens` | `0.0625` | Additional TTFT budget in seconds per 1,000 prompt tokens |
+| `attention_crossover_tokens` | `16384.0` | Context length where quadratic attention cost equals linear prefill cost (`0` for linear) |
+| `prefill_rate` | `unset` | Fixed prefill rate in linear-token equivalents/s (omit to learn P90 online from streaming / P/D traffic; set explicitly for pure non-streaming colocated workloads) |
+| `max_tree_size` | `67,108,864` (`2^26`) | Character budget per worker per model (`>= 256`) |
+| `eviction_interval_secs` | `30` | Interval in seconds for prefix-tree eviction (`0` disables periodic eviction and stops new inserts once `max_tree_size` is reached) |
+
+Trees are trimmed to `max_tree_size` during periodic eviction; this character budget is not a strict memory cap. Supplying `--smetric-config` replaces the full configuration (omitted TTFT fields default to `0.0`) and requires at least one positive TTFT SLO field.
+
+### Behavior & Limits
+
+- Applies to text-only `/v1/chat/completions`, `/v1/completions`, and `/generate` (optional `x-session-turn` header with `0`/`1` disables affinity on the first turn); unsupported, multimodal, and token-ID inputs fall back to least-inflight.
+- Commits prefixes after observed output, resets trees on `POST /flush_cache`, and caps indexed prefixes at `131,072` characters per prompt.
+- Rust launcher only; incompatible with `--enable-program-scheduling`, OpenAI backend mode, P/D decode stage (`--decode-policy smetric`), and vLLM ZMQ discovery; skipped by `--session-affinity hard`.
+
+---
+
 ## Choosing a Policy
 
 | Workload or routing goal | Recommended policy |
 |--------------------------|--------------------|
 | Repeated prefixes with compatible worker KV events, when both KV reuse and worker load matter | `kv_aware` |
+| Text-based multi-turn or agent workloads with a TTFT latency budget | `smetric` |
 | Repeated prefixes (for example, a shared system prompt) without compatible worker KV events | `cache_aware` |
 | Send requests with the same session ID to the same worker | `consistent_hash` |
 | Uneven worker load, such as when request complexity varies | `power_of_two` |
@@ -298,8 +337,9 @@ vllm-router \
 ```
 
 This allows optimizing each stage independently:
-- **Prefill**: Use `consistent_hash` for cache locality or
-  [`kv_aware`](#kv-aware) for event-based prefix reuse.
+- **Prefill**: Use `consistent_hash` for cache locality, [`smetric`](#smetric)
+  for TTFT-gated prefill work balancing, or [`kv_aware`](#kv-aware) for
+  event-based prefix reuse.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).
 

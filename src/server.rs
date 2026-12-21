@@ -1,5 +1,5 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{HistoryBackend, PolicyConfig, RouterConfig, TraceConfig},
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -1168,12 +1168,17 @@ pub async fn startup_with_prefill_bypass(
             }
 
             // 2. HTTP vLLM PD Router
+            let igw_pd_decode_policy = config
+                .router_config
+                .policy
+                .is_smetric()
+                .then_some(PolicyConfig::RoundRobin);
             match RouterFactory::create_vllm_pd_router(
                 &[],
                 &[],
                 None,
                 None,
-                None,
+                igw_pd_decode_policy.as_ref(),
                 &config.router_config.policy,
                 &app_context,
             )
