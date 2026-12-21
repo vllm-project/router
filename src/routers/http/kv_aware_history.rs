@@ -246,9 +246,7 @@ impl HistoryOutput {
         let Some(value) = value else {
             return ControlFlow::Continue(());
         };
-        if value.get("error").is_some_and(|error| !error.is_null())
-            || value.get("object").and_then(Value::as_str) == Some("error")
-        {
+        if super::response_usage::is_failed_response(value) {
             return ControlFlow::Break(false);
         }
         let Some(choices) = value.get("choices").and_then(Value::as_array) else {
@@ -256,8 +254,7 @@ impl HistoryOutput {
         };
         let mut output = false;
         for choice in choices {
-            let reason = choice.get("finish_reason").and_then(Value::as_str);
-            if matches!(reason, Some("abort" | "error")) {
+            if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
                 return ControlFlow::Break(false);
             }
             // Reasoning, tools, roles and prompt metadata are not generated text.
@@ -291,20 +288,31 @@ mod tests {
         use serde_json::json;
 
         use WorkerPoolKind::{Grpc, Http};
-        for (case, pool, prompt, truncate, direct) in [
+        for (case, pool, prompt, option, direct) in [
             ("HTTP text", Http, json!("prompt"), None, Some(false)),
             ("HTTP IDs", Http, json!([1, 2]), None, Some(true)),
-            ("truncated IDs", Http, json!([1, 2]), Some(1), Some(false)),
+            (
+                "truncated IDs",
+                Http,
+                json!([1, 2]),
+                Some(("truncate_prompt_tokens", json!(1))),
+                Some(false),
+            ),
+            (
+                "IDs with suffix",
+                Http,
+                json!([1, 2]),
+                Some(("suffix", json!("tail"))),
+                Some(false),
+            ),
             ("gRPC IDs", Grpc, json!([1, 2]), None, Some(true)),
             ("gRPC text", Grpc, json!("prompt"), None, None),
         ] {
-            let mut request: CompletionRequest =
-                serde_json::from_value(json!({"model": "model", "prompt": prompt})).unwrap();
-            if let Some(limit) = truncate {
-                request
-                    .other
-                    .insert("truncate_prompt_tokens".into(), json!(limit));
+            let mut body = json!({"model": "model", "prompt": prompt});
+            if let Some((field, value)) = option {
+                body[field] = value;
             }
+            let request: CompletionRequest = serde_json::from_value(body).unwrap();
             let capture = KvAwareHistoryHook::capture(
                 true,
                 Some(pool),
@@ -322,6 +330,12 @@ mod tests {
         const TEXT: &[u8] = b"data: {\"choices\":[{\"text\":\"generated\"}]}\n\n";
         for (case, first, second, expected) in [
             ("text", TEXT, TEXT, [(true, true), (false, false)]),
+            (
+                "JSON error before text",
+                b"data: {\"type\":\"error\",\"message\":\"backend failed\",\"code\":\"server_error\"}\n\n".as_slice(),
+                TEXT,
+                [(false, false), (true, false)],
+            ),
             (
                 "SSE error before text",
                 b"event: error\ndata: {\"choices\":[{\"text\":\"error\"}]}\n\n".as_slice(),

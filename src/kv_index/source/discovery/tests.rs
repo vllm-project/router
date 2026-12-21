@@ -117,7 +117,7 @@ fn changed_layout_rebinds_without_waiting_for_the_descriptor_interval() {
     assert!(!lifecycle.refresh_due());
 }
 
-use super::lifecycle::{HashFence, SourceAction};
+use super::lifecycle::{HashFence, RankRead, SourceAction};
 use super::probe::worker_descriptor;
 use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust, BoundSource};
 use super::*;
@@ -2229,6 +2229,71 @@ async fn registration_checks_hashes_per_rank() {
 }
 
 #[tokio::test]
+async fn completion_history_does_not_infer_single_rank_from_filtered_subscribers() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        concat!(
+            "vllm:cache_config_info{engine=\"0\",prefix_caching_hash_algo=\"sha256_cbor\"} 1.0\n",
+            "vllm:cache_config_info{engine=\"1\",prefix_caching_hash_algo=\"sha256\"} 1.0\n",
+        ),
+    )
+    .await;
+    let supervisor = &worker.supervisor;
+    let info = supervisor.on_worker_added(&worker.url).await.unwrap();
+    assert_eq!(info.ranks, [0]);
+    assert_history_prefix(&worker, &info, 0);
+}
+
+fn assert_history_prefix(worker: &HashAdmissionWorker, info: &WorkerKvInfo, expected: usize) {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::{
+        select_with_kv_observation_and_history, KvAwareOps, KvAwarePolicy, KvRequestTokens,
+        QualifiedKvInput, SelectionIdentity,
+    };
+
+    let registration = worker
+        .supervisor
+        .worker_registration_for_worker(&worker.url)
+        .unwrap();
+    let policy = KvAwarePolicy::default();
+    let handle: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(worker.url.clone(), WorkerType::Regular));
+    policy.register_history_worker(
+        &handle,
+        Some(info),
+        registration.provider,
+        registration.current,
+    );
+    let workers = std::slice::from_ref(&handle);
+    let prompt = [1; 33];
+    let model = info.cache_key.as_ref().unwrap().model.as_ref();
+    let capture = policy.capture_completion_history(workers, model);
+    let (mut receipt, _, observation) = select_with_kv_observation_and_history(
+        &policy,
+        workers,
+        QualifiedKvInput {
+            tokens: KvRequestTokens::Shared(Some(&prompt)),
+            eligibility: None,
+        },
+        SelectionIdentity::default(),
+        &[],
+        capture.as_ref(),
+    )
+    .unwrap();
+    assert_eq!(receipt.new_prefill_tokens, 33);
+    if let Some(observation) = observation {
+        policy.observe_completion_milestone(handle.as_ref(), observation);
+    }
+    receipt.slot.take().unwrap().release();
+    handle.decrement_load();
+    assert_eq!(handle.load(), 0);
+    assert_eq!(
+        policy.observed_completion_prefix(handle.as_ref(), &prompt),
+        expected
+    );
+}
+
+#[tokio::test]
 async fn pinned_static_admission_and_fencing_use_the_single_local_engine_report() {
     use crate::policies::TieredMatchProvider;
 
@@ -2399,7 +2464,10 @@ async fn load_only_registration_replaces_binding_and_preserves_model_aliases() {
 #[tokio::test]
 async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     use crate::core::{BasicWorker, Worker, WorkerType};
-    use crate::policies::{KvAwareOps, KvAwarePolicy, KvRequestTokens, SelectionIdentity};
+    use crate::policies::{
+        select_with_kv_observation_and_history, KvAwareOps, KvAwarePolicy, KvRequestTokens,
+        QualifiedKvInput, SelectionIdentity,
+    };
 
     let worker = HashAdmissionWorker::start(2, METRICS_ONLY).await;
     let supervisor = &worker.supervisor;
@@ -2411,7 +2479,9 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     let previous = supervisor.lifecycle_for_worker(url);
     let registration = supervisor.worker_registration_for_worker(url).unwrap();
     let provider = registration.provider.unwrap();
-    let current = registration.current.unwrap();
+    assert!(registration.current.is_none()); // Multiple dispatch ranks cannot train history.
+                                             // Exercise the per-rank fence directly, independently of dispatch eligibility.
+    let current = supervisor.installed.workers.lock()[url].provider.clone();
     assert!(current.current(0));
     assert!(current.current(1));
     let prompt = [1; 17];
@@ -2433,8 +2503,7 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     }
     wait_for(|| hit(0) && hit(1)).await;
 
-    // Exercise the Regular policy's single-rank binding to rank zero with
-    // the very same provider that serves the supervisor's peer rank.
+    // Model a pinned rank-zero consumer to check revocation of an in-flight ticket.
     let policy = KvAwarePolicy::default();
     let worker_handle: Arc<dyn Worker> =
         Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular));
@@ -2450,16 +2519,18 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     let model = info.cache_key.as_ref().unwrap().model.as_ref();
     let captured = policy.capture_completion_history(workers, model).unwrap();
     let select = |capture| {
-        let (mut receipt, observation) = policy
-            .select_with_history(
-                workers,
-                KvRequestTokens::Shared(Some(&prompt)),
-                None,
-                Some(capture),
-                SelectionIdentity::default(),
-                &[],
-            )
-            .unwrap();
+        let (mut receipt, _, observation) = select_with_kv_observation_and_history(
+            &policy,
+            workers,
+            QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(&prompt)),
+                eligibility: None,
+            },
+            SelectionIdentity::default(),
+            &[],
+            Some(capture),
+        )
+        .unwrap();
         receipt.slot.take().unwrap().release();
         worker_handle.decrement_load();
         observation
@@ -3083,6 +3154,54 @@ fn placement_evidence_comes_from_the_accepted_retry() {
     }
 
     lifecycle.state.lock().trusted = true;
+    // Revoking the layout must fence a local miss even without a stream change.
+    {
+        use crate::kv_index::routing_provider::{PlacementEvidence, PlacementPinError};
+        let mut cache = RequestHashCache::for_single_target();
+        cache.placement = Some(Vec::new());
+        cache.track_misses = true;
+        cache.pin_miss_layout = true;
+        lifecycle.match_rank(&source, &mut cache, |cache| {
+            source.lookup_placement(&[99; 33], 16, None, 0, cache)
+        });
+        let proofs = cache.placement.unwrap();
+        assert_eq!(proofs.len(), 1);
+        assert!(!proofs[0].is_pool());
+        assert!(PlacementEvidence::try_pin_all(proofs.iter()).is_ok());
+        // A later successful probe cannot extend the deadline of a captured miss.
+        let past = Instant::now() - Duration::from_secs(6);
+        lifecycle.state.lock().verified_at = past;
+        let mut delayed = RequestHashCache::for_single_target();
+        delayed.placement = Some(Vec::new());
+        delayed.track_misses = true;
+        delayed.pin_miss_layout = true;
+        let (miss, grant) = lifecycle
+            .read_rank(
+                &source,
+                None,
+                || past,
+                RankRead::TrackedMiss,
+                || source.lookup_placement(&[99; 33], 16, None, 0, &mut delayed),
+            )
+            .unwrap();
+        miss.publish(&source, &mut delayed, grant);
+        lifecycle.state.lock().verified_at = Instant::now();
+        assert!(matches!(
+            PlacementEvidence::try_pin_all(delayed.placement.as_ref().unwrap().iter()),
+            Err(PlacementPinError::Revoked)
+        ));
+        lifecycle.state.lock().verified_at = past;
+        assert!(lifecycle.expire_if_needed());
+        assert!(matches!(
+            PlacementEvidence::try_pin_all(proofs.iter()),
+            Err(PlacementPinError::Revoked)
+        ));
+        assert_eq!(
+            lifecycle.observe_layout(&StaticHybridMatch::Matches),
+            SourceAction::Recover
+        );
+        assert!(lifecycle.finish_layout_recovery(true));
+    }
     // A peer enables shared page evidence instead of the single-source snapshot.
     let peer = full_binding(
         RoutableTarget {
@@ -3145,7 +3264,7 @@ fn rank_credit_does_not_cross_revocation_and_empty_replay() {
     let tokens = vec![42; 17];
     let mut cache = crate::kv_index::RequestHashCache::for_single_target();
     let mut calls = 0;
-    let scored = lifecycle.read_rank(&source, None, Instant::now, || {
+    let scored = lifecycle.read_rank(&source, None, Instant::now, RankRead::Local, || {
         calls += 1;
         if calls == 1 {
             lifecycle.state.lock().trusted = false;
@@ -3193,6 +3312,7 @@ fn renewed_grants_do_not_price_pages_seen_only_after_expiry() {
             &source,
             Some(clock.get()),
             || clock.get(),
+            RankRead::Local,
             || {
                 calls += 1;
                 if calls == 2 && !repeat {
@@ -3300,4 +3420,210 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "qwen35"));
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
+}
+
+#[tokio::test]
+async fn external_dp_uses_the_only_reported_engine_for_local_zero() {
+    for (metrics, expected) in [
+        (
+            "vllm:cache_config_info{engine=\"3\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+            3,
+        ),
+        ("vllm:cache_config_info{engine=\"2\"} 1\n", 0),
+        (
+            "vllm:cache_config_info{engine=\"0\"} 1\nvllm:cache_config_info{engine=\"3\"} 1\n",
+            0,
+        ),
+        ("", 0),
+    ] {
+        let worker = HashAdmissionWorker::start(1, metrics).await;
+        let source = worker.sources.lock()["0"].clone();
+        *worker.sources.lock() = serde_json::json!({"3": source});
+        let info = worker
+            .supervisor
+            .on_worker_added(&worker.url)
+            .await
+            .unwrap();
+        assert_eq!(info.ranks, [3]);
+        let provider = worker
+            .supervisor
+            .match_provider_for_worker(&worker.url)
+            .unwrap();
+        assert_eq!(provider.index_rank(0), Some(expected));
+        assert_eq!(provider.index_rank(2), (expected != 3).then_some(2));
+        assert_eq!(provider.index_rank(3), (expected != 3).then_some(3));
+        assert_history_prefix(&worker, &info, if expected == 3 { 32 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn rejected_rank_zero_must_not_alias_the_surviving_rank() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        concat!(
+            "vllm:cache_config_info{engine=\"0\",prefix_caching_hash_algo=\"sha256\"} 1\n",
+            "vllm:cache_config_info{engine=\"1\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+        ),
+    )
+    .await;
+    let info = worker
+        .supervisor
+        .on_worker_added(&worker.url)
+        .await
+        .unwrap();
+    assert_eq!(info.ranks, [1]);
+    let provider = worker
+        .supervisor
+        .match_provider_for_worker(&worker.url)
+        .unwrap();
+    assert_eq!(provider.index_rank(0), Some(0));
+}
+
+#[tokio::test]
+async fn external_dp_rebinds_local_zero_after_rank_change() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let supervisor = &worker.supervisor;
+    let url = worker.url.as_str();
+    let source = worker.sources.lock()["0"].clone();
+    for rank in [3, 5, 0] {
+        *worker.metrics.lock() =
+            METRICS_ONLY.replace("engine=\"0\"", &format!("engine=\"{rank}\""));
+        *worker.sources.lock() = serde_json::json!({rank.to_string(): source.clone()});
+        assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [rank]);
+        let provider = supervisor.match_provider_for_worker(url).unwrap();
+        assert_eq!(provider.index_rank(0), Some(rank));
+        assert!(supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+    }
+    supervisor.on_worker_removed(url);
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(!supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+}
+
+#[tokio::test]
+async fn initial_source_retry_backs_off_and_stops_on_unsupported_endpoints() {
+    use super::lifecycle::REFRESH_INTERVAL;
+    use axum::{http::StatusCode, routing::get};
+    use std::sync::atomic::AtomicUsize;
+    for (failures, terminal) in [
+        (0, StatusCode::NOT_FOUND),
+        (0, StatusCode::METHOD_NOT_ALLOWED),
+        (2, StatusCode::NOT_FOUND),
+        (2, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (url, task) = spawn_metrics_only_worker(axum::Router::new().route(
+            "/kv_event_sources",
+            get(move || async move {
+                if count.fetch_add(1, Ordering::Relaxed) < failures {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    terminal
+                }
+            }),
+        ))
+        .await;
+        let _server = AbortTestServer(task);
+        let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        supervisor.on_worker_added(&url).await.unwrap();
+        let lifecycle = supervisor.lifecycle_for_worker(&url);
+        supervisor.refresh_discovered_workers().await;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if failures == 0 { 1 } else { 2 }
+        );
+        for _ in 0..2 {
+            lifecycle.state.lock().checked = Some(Instant::now() - REFRESH_INTERVAL);
+            supervisor.refresh_discovered_workers().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), failures + 1);
+        assert!(supervisor.match_provider_for_worker(&url).is_none());
+        supervisor.on_worker_removed(&url);
+    }
+}
+
+#[tokio::test]
+async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
+    let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
+    let worker = HashAdmissionWorker::start(1, "").await;
+    let supervisor = &worker.supervisor;
+    let url = &worker.url;
+    let source = worker.sources.lock()["0"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    supervisor.on_worker_added(url).await.unwrap();
+    let rank = || {
+        supervisor
+            .match_provider_for_worker(url)
+            .unwrap()
+            .index_rank(0)
+            .unwrap()
+    };
+    assert_eq!(rank(), 0);
+    let multiple = format!("{matching}\n{METRICS_ONLY}");
+    for (report, expected) in [
+        (&matching[..], 3),
+        ("", 3),
+        (METRICS_ONLY, 0),
+        ("", 0),
+        (&matching, 3),
+        (&multiple, 0),
+    ] {
+        let previous = rank();
+        *worker.metrics.lock() = report.to_owned();
+        supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+        let changes = supervisor.refresh_discovered_workers().await;
+        assert_eq!(changes.contains_key(url), previous != expected, "{report}");
+        assert_eq!(rank(), expected, "{report}");
+    }
+    // Exercise the P/D supervisor separately, including its refresh schedule.
+    supervisor.on_worker_removed(url);
+    let (pd, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
+    let bases = HashSet::from([url.clone()]);
+    for (report, expected) in [(&matching[..], 3), (METRICS_ONLY, 0), (&matching, 3)] {
+        *worker.metrics.lock() = report.to_owned();
+        let registrations = pd.refresh_workers(&bases, &HashSet::new(), &bases).await;
+        let provider = registrations[url].provider.as_ref().unwrap();
+        assert_eq!(provider.index_rank(0), Some(expected));
+        let lifecycle = pd.lifecycle_for_worker(url);
+        lifecycle.state.lock().checked =
+            Some(std::time::Instant::now() - super::lifecycle::CONTROL_TIMEOUT);
+        assert_eq!(lifecycle.refresh_due(), expected == 0);
+        lifecycle.state.lock().checked = None;
+    }
+}
+
+#[tokio::test]
+async fn external_dp_same_rank_hash_change_revokes_and_readmits() {
+    let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
+    let mismatch = matching.replace("sha256_cbor", "sha256");
+    let worker = HashAdmissionWorker::start(1, &mismatch).await;
+    let source = worker.sources.lock()["0"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    let url = worker.url.as_str();
+    let supervisor = &worker.supervisor;
+    assert!(supervisor
+        .on_worker_added(url)
+        .await
+        .unwrap()
+        .cache_key
+        .is_none());
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let due_soon = || {
+        lifecycle.state.lock().checked = Some(Instant::now() - CONTROL_TIMEOUT);
+        lifecycle.refresh_due()
+    };
+    assert!(due_soon());
+    supervisor.refresh_discovered_workers().await;
+    assert!(!due_soon(), "persistent mismatch must back off");
+    for (metrics, eligible) in [(&matching, true), (&mismatch, false), (&matching, true)] {
+        *worker.metrics.lock() = metrics.clone();
+        supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            supervisor.workers_have_cache_bindings([(url, 0)].into_iter()),
+            eligible
+        );
+        assert!(!supervisor.workers_have_cache_bindings([(url, 3)].into_iter()));
+    }
 }

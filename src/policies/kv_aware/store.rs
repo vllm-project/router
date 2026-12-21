@@ -38,17 +38,17 @@ impl HistoryObservation {
 }
 
 pub(crate) struct HistoryHit {
-    length: usize,
-    expires: Instant,
+    // A shorter prefix may still be valid when the longest one expires.
+    matches: Vec<(usize, Instant)>,
 }
 
 impl HistoryHit {
     pub(crate) fn len_at(&self, now: Instant) -> usize {
-        if self.expires > now {
-            self.length
-        } else {
-            0
-        }
+        self.matches
+            .iter()
+            .filter_map(|&(length, expires)| (expires > now).then_some(length))
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -143,15 +143,16 @@ impl CompletionHistory {
             .filter(|(_, expires)| *expires > now)
             .map(|(r, expires)| (Arc::clone(&r.prefix), *expires))
             .collect();
-        prefixes
+        let matches: Vec<_> = prefixes
             .into_iter()
             .filter_map(|(prefix, expires)| {
                 let overlap = prefix.iter().zip(ids).take_while(|(a, b)| a == b).count();
                 let block = block_size as usize;
                 let length = overlap / block * block;
-                (length != 0).then_some(HistoryHit { length, expires })
+                (length != 0).then_some((length, expires))
             })
-            .max_by_key(|hit| (hit.length, hit.expires))
+            .collect();
+        (!matches.is_empty()).then_some(HistoryHit { matches })
     }
 }
 
@@ -213,6 +214,20 @@ mod tests {
             vec![(HistoryObservation::new(1, &[9, 8, 7, 6]), now + TTL)],
         );
         assert!(collision.match_prefix(1, &[1, 2, 3, 4], 2, now).is_none());
+    }
+
+    #[test]
+    fn completion_history_keeps_a_shorter_live_match_at_the_selection_deadline() {
+        let history = CompletionHistory::default();
+        let now = Instant::now();
+        let ids = [7; 64];
+        history.insert(HistoryObservation::new(1, &ids), 16, now);
+        history.insert(HistoryObservation::new(1, &ids[..48]), 16, now + TTL / 2);
+        let before = now + TTL - Duration::from_millis(1);
+        let hit = history.match_prefix(1, &ids, 16, before).unwrap();
+        assert_eq!(hit.len_at(before), 64);
+        assert_eq!(hit.len_at(now + TTL), 48);
+        assert_eq!(hit.len_at(now + TTL + TTL / 2), 0);
     }
 
     #[test]

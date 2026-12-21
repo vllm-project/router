@@ -78,12 +78,12 @@ impl KvIndexSupervisor {
         targets.all(|(base, rank)| {
             lifecycles.get(base).is_some_and(|lifecycle| {
                 lifecycle.active.load(Ordering::Acquire)
-                    && lifecycle
-                        .state
-                        .lock()
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.cache_key.is_some() && info.ranks.contains(&rank))
+                    && lifecycle.state.lock().info.as_ref().is_some_and(|info| {
+                        info.cache_key.is_some()
+                            && lifecycle
+                                .index_rank(rank)
+                                .is_some_and(|index| info.ranks.contains(&index))
+                    })
             })
         })
     }
@@ -184,8 +184,8 @@ impl KvIndexSupervisor {
         self.worker_registrations()
     }
 
-    /// Ordinary serving re-probes automatically discovered layouts whose
-    /// monitor revoked trust.
+    /// Ordinary serving rechecks external rank ownership even for trusted
+    /// layouts: engine metrics can change without a publisher change.
     pub(crate) async fn refresh_discovered_workers(&self) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
         let refresh = {
@@ -194,7 +194,11 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.state.lock().hash_fence.is_active() {
+                    let needs_probe = {
+                        let state = lifecycle.state.lock();
+                        state.retry_sources || state.hash_fence.is_active()
+                    };
+                    if lifecycle.external_rank.is_some() || needs_probe {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()

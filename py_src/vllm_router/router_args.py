@@ -117,6 +117,8 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
+    # Idle worker generation probe interval; appended after the SSE setting to preserve positional slots.
+    worker_canary_interval_secs: int = 0
     kv_aware_completion_history: bool = False
 
     @staticmethod
@@ -662,6 +664,12 @@ class RouterArgs:
             type=str,
             default=RouterArgs.health_check_endpoint,
             help="Health check endpoint path",
+        )
+        parser.add_argument(
+            f"--{prefix}worker-canary-interval-secs",
+            type=int,
+            default=RouterArgs.worker_canary_interval_secs,
+            help="Probe idle standalone HTTP workers every N seconds (0 disables canaries)",
         )
         parser.add_argument(
             f"--{prefix}max-concurrent-requests",

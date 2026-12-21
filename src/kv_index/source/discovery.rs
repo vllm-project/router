@@ -216,6 +216,8 @@ struct WorkerSubs {
     worker_origin: Option<String>,
     replay_endpoints: Vec<String>,
     live_sources: Vec<LiveSource>,
+    // Unlike ranks, this describes the endpoint before subscriber admission.
+    single_publisher: bool,
     ranks: Vec<u32>,
     indexer: Arc<KvBlockIndexer>,
     provider: Arc<LayoutWorkerProvider>,

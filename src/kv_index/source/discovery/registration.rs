@@ -85,6 +85,20 @@ impl KvIndexSupervisor {
         let sources = match discovery.sources {
             Ok(s) => s,
             Err(unavailable) => {
+                // A sibling add must not cancel or accelerate an existing retry.
+                // Only a refresh can disarm it on an unsupported endpoint.
+                if full_attention_http && observed.is_none() && unavailable.probe.retryable() {
+                    if let Some(lifecycle) = &expected_lifecycle {
+                        let mut state = lifecycle.state.lock();
+                        if !state.retry_sources
+                            && state.info.is_none()
+                            && state.descriptor.is_none()
+                        {
+                            state.retry_sources = true;
+                            state.checked = None;
+                        }
+                    }
+                }
                 match unavailable.probe {
                     SourcesProbe::Unsupported => debug!(
                         "kv_index {}: engine does not expose KV event sources; no subscribers",
@@ -198,6 +212,7 @@ impl KvIndexSupervisor {
             .as_ref()
             .and_then(|old| old.state.lock().readmission_hash(report));
         let mut bindings = HashMap::new();
+        let publisher_rank = event_sources.first().map(|ev| ev.dp_rank);
         let reported_ranks = event_sources.len();
         let mut incompatible_ranks = 0;
         let mut incompatible_hash = None;
@@ -326,7 +341,36 @@ impl KvIndexSupervisor {
         }
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
-        let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), !load_only, descriptor));
+        let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
+        // Keep the original single publisher even if hash admission rejected it.
+        // A later metrics report can restore credit without a worker re-add.
+        lifecycle.external_rank = publisher_rank.filter(|rank| {
+            *rank != 0
+                && sources.len() == 1
+                && !grpc
+                && (self.full_attention_http || self.http_pd)
+                && !self.static_pd_sources.contains_key(worker_url)
+                && self.resolved_static_source(worker_url).is_none()
+        });
+        lifecycle.external_rank_verified = discovery
+            .engine_cache_configs
+            .as_ref()
+            .is_some_and(|configs| lifecycle.reports_external_rank(configs));
+        lifecycle.external_hash = discovery
+            .engine_cache_configs
+            .as_ref()
+            .and_then(|configs| lifecycle.external_hash_report(configs))
+            .map(str::to_owned);
+        if let Some(rank) = lifecycle.external_rank {
+            debug!(
+                worker_url,
+                rank,
+                verified = lifecycle.external_rank_verified,
+                load_only,
+                "Evaluated external DP publisher for local rank zero"
+            );
+        }
+        let lifecycle = Arc::new(lifecycle);
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
         }
@@ -428,6 +472,7 @@ impl KvIndexSupervisor {
                 worker_origin,
                 replay_endpoints,
                 live_sources,
+                single_publisher: sources.len() == 1,
                 ranks: ranks.clone(),
                 indexer,
                 handles,

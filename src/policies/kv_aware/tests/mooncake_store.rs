@@ -207,7 +207,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     assert!(cold.history_credit[0].is_none());
 
     source.local.begin_empty(0);
-    assert!(!zero_plan().history_credit[0].as_ref().unwrap().credited);
+    assert_eq!(zero_plan().history_credit[0], Some(false));
     warm_full(&source.local, 0, &prompt[..16]);
     let worker = &workers[0];
     let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
@@ -221,10 +221,22 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
         .prepare_selection(&workers, input, &identity, true, false, false)
         .unwrap();
     register_empty_history_worker(&policy, &workers[1], &target("b", 0), 16);
+    // One lookup for A's worker + Store hit, and one for B's tracked miss.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let guard = metrics::set_default_local_recorder(&recorder);
     let mut single_plan = policy
         .prepare_selection(&workers, single, &identity, true, true, true)
         .unwrap();
-    assert!(single_plan.history_credit[0].as_ref().unwrap().credited);
+    drop(guard);
+    let metrics = recorder.handle().render();
+    for sample in [
+        r#"vllm_router_kv_index_requests_total{result="hit"} 1"#,
+        r#"vllm_router_kv_index_requests_total{result="miss"} 1"#,
+        r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 2"#,
+    ] {
+        assert!(metrics.lines().any(|line| line == sample), "{metrics}");
+    }
+    assert_eq!(single_plan.history_credit[0], Some(true));
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
@@ -296,7 +308,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     single_plan.discard_revoked_credit();
     // Losing A's Store proof must not shift B's tracked miss to another lookup.
     assert!(single_plan.history_credit[0].is_none());
-    assert!(!single_plan.history_credit[1].as_ref().unwrap().credited);
+    assert_eq!(single_plan.history_credit[1], Some(false));
     assert!(PlacementEvidence::try_pin_all(single_plan.history_placement(1)).is_ok());
     assert_eq!(plan.prefill_tokens[0], Some(34));
     let view = policy.candidate_views(all_workers, &single_plan);
