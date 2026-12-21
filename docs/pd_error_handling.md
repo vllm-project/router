@@ -12,13 +12,11 @@ may preserve the worker's original error code and message details.
 If no upstream HTTP status is received, the router returns 504 for
 timeouts and 502 for other transport failures.
 
-This behavior applies to `/v1/chat/completions`, `/v1/completions`,
-and `/v1/responses`. Check `error.message` for the failing stage
-(`prefill` or `decode`) when available.
-
-This applies to direct and service-discovery HTTP P/D routing and to cold HTTP
-Program chat and completion requests. Program warm-remote, gRPC P/D, and
-worker-management requests have separate error handling.
+This behavior applies to `/v1/chat/completions`, `/v1/completions`, and
+`/v1/responses` with direct or service-discovery HTTP P/D routing, and to cold
+HTTP Program chat and completion requests. Program warm-remote, gRPC P/D, and
+worker-management requests have separate error handling. Check `error.message`
+for the failing stage (`prefill` or `decode`) when available.
 
 | HTTP status | `error.type` | What to do |
 | --- | --- | --- |
