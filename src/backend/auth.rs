@@ -56,15 +56,17 @@ impl WorkerAuth {
     }
 
     pub(crate) fn key_for(&self, url: &str) -> Option<Arc<str>> {
-        if is_grpc_url(url) {
-            return self.grpc_key_for(url);
-        }
-        self.0.as_ref().map(|credential| credential.key.clone())
+        let credential = if is_grpc_url(url) {
+            self.configured_grpc_credential(url)?
+        } else {
+            self.0.as_deref()?
+        };
+        Some(credential.key.clone())
     }
 
-    pub(crate) fn grpc_key_for(&self, url: &str) -> Option<Arc<str>> {
+    pub(crate) fn grpc_key_for(&self, url: &str) -> Option<&str> {
         self.configured_grpc_credential(url)
-            .map(|credential| credential.key.clone())
+            .map(|credential| credential.key.as_ref())
     }
 
     pub(super) fn grpc_bearer_for(&self, url: &str) -> Option<&AsciiMetadataValue> {

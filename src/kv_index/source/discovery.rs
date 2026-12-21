@@ -79,6 +79,9 @@ pub struct ServerInfo {
     /// Engine revision used to interpret versioned cache lookup rules.
     #[serde(skip)]
     pub(crate) vllm_version: Option<(u32, u32)>,
+    /// Only a native KV capability report can opt a worker into local prefill.
+    #[serde(skip)]
+    nixl_pull_local_prefill: bool,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
@@ -394,6 +397,19 @@ impl KvIndexSupervisor {
         }
         self.static_sources = static_sources;
         self
+    }
+
+    pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
+        let lifecycles = self.lifecycles.lock();
+        let lifecycle = lifecycles.get(base)?;
+        let rank = lifecycle.index_rank(rank)?;
+        let state = lifecycle.state.lock();
+        let descriptor = state.descriptor.as_ref()?;
+        (!self.static_pd_sources.contains_key(base)
+            && lifecycle.trusted_at(&state, std::time::Instant::now)
+            && descriptor.server_info.nixl_pull_local_prefill
+            && state.info.as_ref()?.ranks.contains(&rank))
+        .then_some(state.revision)
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations
@@ -947,7 +963,7 @@ async fn discover_worker(
             .as_ref()
             .ok()
             .zip(layout.as_ref().ok().and_then(Option::as_ref))
-            .and_then(|(server, layout)| {
+            .and_then(|(server, (layout, _))| {
                 let [rank] = layout.ranks.as_slice() else {
                     return None;
                 };
@@ -986,7 +1002,7 @@ async fn discover_worker(
             .flat_map(|id| id.iter().cloned())
             .chain(served_model_aliases.iter().cloned())
             .collect();
-        let server_info = server.map(|server| ServerInfo {
+        let mut server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
             kv_block_size: (server.kv_block_size != 0).then_some(server.kv_block_size),
@@ -997,6 +1013,7 @@ async fn discover_worker(
             served_model_aliases,
             ..Default::default()
         });
+        let layout = native_layout(&mut server_info, layout);
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
@@ -1168,7 +1185,8 @@ async fn discover_full_attention_http_worker(
         query_worker_metadata_and_models(client, worker_url, api_key),
         fetch_native_sources(client, worker_url, api_key, CONTROL_TIMEOUT),
     );
-    let server_info = server.server_info;
+    let mut server_info = server.server_info;
+    let layout = native_layout(&mut server_info, layout);
     let model_id = server_info
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
@@ -1178,6 +1196,16 @@ async fn discover_full_attention_http_worker(
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;
     discovery
+}
+
+fn native_layout(
+    server: &mut Result<ServerInfo, String>,
+    report: Result<Option<probe::NativeLayout>, String>,
+) -> Result<Option<CacheCapabilities>, String> {
+    if let (Ok(info), Ok(Some((_, enabled)))) = (server, &report) {
+        info.nixl_pull_local_prefill = *enabled;
+    }
+    Ok(report?.map(|(layout, _)| layout))
 }
 
 fn native_worker_discovery(

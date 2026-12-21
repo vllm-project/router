@@ -673,6 +673,14 @@ fn build_dp_workers(
 }
 
 impl PdRouterBase {
+    pub(super) fn probe_key(&self, url: &str) -> Option<&str> {
+        if crate::backend::is_grpc_url(url) {
+            self.worker_auth.grpc_key_for(url)
+        } else {
+            self.admin_auth.key_for(url)
+        }
+    }
+
     /// Prepare Prefill inputs for the cache_aware/no-KV path. KV-aware pools use
     /// `PdKvState::prepare_stages`, which shares one hash cache across stages.
     pub(super) async fn prepare_prefill_inputs(
@@ -1474,6 +1482,7 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     worker_auth.clone(),
+                    PdKvState::uses_zmq(&ctx.router_config.mode),
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),
