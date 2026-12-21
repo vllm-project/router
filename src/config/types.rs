@@ -1223,6 +1223,8 @@ pub enum PolicyConfig {
     /// sessions are routed to the least-loaded replica (ties broken by
     /// consistent hashing). Session expiry is configured via the
     /// `VLLM_ROUTER_SLL_SESSION_EXPIRATION_IN_S` environment variable.
+    /// `VLLM_ROUTER_SLL_PARENT_SESSION_HEADER` names a request header that lets
+    /// a new session inherit its parent session's replica.
     #[serde(rename = "sticky_least_loaded")]
     StickyLeastLoaded,
 

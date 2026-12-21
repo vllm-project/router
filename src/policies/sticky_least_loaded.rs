@@ -38,6 +38,28 @@
 //! tool schemas and sampling fields count as prompt. A session's recorded
 //! prompt advances when it is placed, so a turn that is sent again after a
 //! failed or cancelled prefill counts as a hit with no growth.
+//!
+//! Parent sessions (off by default): with
+//! `VLLM_ROUTER_SLL_PARENT_SESSION_HEADER` naming a request header (for
+//! example `x-dynamo-parent-session-id`), a new session whose header names a
+//! live session goes to that parent's replica, so an agent's sub-agents reuse
+//! the prefix the parent left in that replica's cache. The header's value must
+//! be the parent's session id as this policy reads it (the first of
+//! `x-session-id`, `x-user-id`, `x-tenant-id`, `x-correlation-id`, ... that
+//! the parent's requests carried). The child gets its own session entry and
+//! expiry, and never refreshes the parent's. A child is placed as usual
+//! instead when the parent's replica holds more sessions than the fewest any
+//! healthy replica holds plus `max(1, 10% of their mean)`, so a large fan-out
+//! cannot pile onto one replica. A fixed slack of one session would refuse all
+//! but the first child or two once replicas hold hundreds of sessions each.
+//! Inheritance applies wherever the policy places sessions: regular routing
+//! and either P/D stage.
+//!
+//! On a P/D prefill stage, use inheritance with prefill token mode. Under the
+//! session-count rule, the small sessions of sub-agents raise their parent
+//! replica's session count, so later large sessions are steered away from it
+//! and prefill work becomes uneven; in token mode the placement follows the
+//! work instead. An inherited placement is charged its whole prompt.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -63,6 +85,10 @@ pub const SESSION_EXPIRATION_ENV: &str = "VLLM_ROUTER_SLL_SESSION_EXPIRATION_IN_
 /// Environment variable selecting what a P/D prefill stage places new
 /// sessions by: `sessions` (default) or `tokens`.
 pub const PREFILL_LOAD_ENV: &str = "VLLM_ROUTER_SLL_PREFILL_LOAD";
+
+/// Environment variable naming the request header that carries a new
+/// session's parent session id. Unset or empty: sessions do not inherit.
+pub const PARENT_SESSION_HEADER_ENV: &str = "VLLM_ROUTER_SLL_PARENT_SESSION_HEADER";
 
 /// Request body bytes per estimated prompt token, the router's default
 /// tokens-per-byte ratio (0.25) when it does not tokenize.
@@ -137,15 +163,20 @@ pub struct StickyLeastLoadedPolicy {
     state: Mutex<SllState>,
     session_expiration: Duration,
     prefill_load: PrefillLoad,
+    /// Lowercase name of the header carrying a new session's parent session
+    /// id; `None` turns inheritance off.
+    parent_session_header: Option<String>,
 }
 
 impl StickyLeastLoadedPolicy {
     /// Create a new policy, reading the session expiration from the environment
-    /// (falling back to [`DEFAULT_SESSION_EXPIRATION_SECS`]) and the P/D
-    /// prefill placement from `VLLM_ROUTER_SLL_PREFILL_LOAD`.
+    /// (falling back to [`DEFAULT_SESSION_EXPIRATION_SECS`]), the P/D
+    /// prefill placement from `VLLM_ROUTER_SLL_PREFILL_LOAD` and the parent
+    /// session header from `VLLM_ROUTER_SLL_PARENT_SESSION_HEADER`.
     pub fn new() -> Self {
         Self::with_expiration_secs(Self::expiration_secs_from_env())
             .with_prefill_load(Self::prefill_load_from_env())
+            .with_parent_session_header(std::env::var(PARENT_SESSION_HEADER_ENV).ok().as_deref())
     }
 
     /// Create a new policy with an explicit session expiration (in seconds).
@@ -158,7 +189,23 @@ impl StickyLeastLoadedPolicy {
             }),
             session_expiration: Duration::from_secs(secs),
             prefill_load: PrefillLoad::default(),
+            parent_session_header: None,
         }
+    }
+
+    /// Let a new session inherit the replica of the parent session named in
+    /// `header`. `None` or an empty name turns inheritance off.
+    pub fn with_parent_session_header(mut self, header: Option<&str>) -> Self {
+        self.parent_session_header = header
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty());
+        if let Some(name) = &self.parent_session_header {
+            info!(
+                "SLL: a new session inherits the replica of the parent session named in '{}'",
+                name
+            );
+        }
+        self
     }
 
     /// Set what a P/D prefill stage places new sessions by.
@@ -278,6 +325,31 @@ impl StickyLeastLoadedPolicy {
         best.map(|(idx, _)| idx).unwrap_or(candidates[0].index)
     }
 
+    /// The replica of `parent`, when that session is live on one of the
+    /// healthy `candidates` and the replica holds at most the fewest sessions
+    /// of any candidate plus `max(1, 10% of their mean)`.
+    fn parent_replica(
+        &self,
+        state: &SllState,
+        parent: &str,
+        candidates: &[Candidate],
+        now: Instant,
+    ) -> Option<usize> {
+        let entry = state.sessions.get(parent)?;
+        if now.duration_since(entry.last_access) >= self.session_expiration {
+            return None;
+        }
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.url == entry.worker_url)?;
+        let count = |url: &str| state.active_counts.get(url).copied().unwrap_or(0);
+        let fewest = candidates.iter().map(|c| count(&c.url)).min()?;
+        let mean = candidates.iter().map(|c| count(&c.url)).sum::<usize>() as f64
+            / candidates.len() as f64;
+        (count(&candidate.url) as f64 <= fewest as f64 + (0.1 * mean).max(1.0))
+            .then_some(candidate.index)
+    }
+
     fn record_selection(&self, worker: &Arc<dyn Worker>) {
         worker.increment_processed();
         RouterMetrics::record_processed_request(worker.url());
@@ -349,6 +421,15 @@ impl StickyLeastLoadedPolicy {
             }
         };
 
+        // A session that is live (tracked and not expired) never inherits: if
+        // its replica went away it is placed again as usual. An expired session
+        // counts as new whether or not the periodic sweep has removed it yet,
+        // so the TTL alone decides, not sweep timing.
+        let known = state
+            .sessions
+            .get(&session_id)
+            .is_some_and(|entry| now.duration_since(entry.last_access) < self.session_expiration);
+
         // Existing session: route to the same replica if it's still healthy and
         // the session hasn't expired. The sweep runs at most once per
         // SWEEP_INTERVAL_SECS, so check the expiration here too.
@@ -395,8 +476,19 @@ impl StickyLeastLoadedPolicy {
             );
         }
 
-        // New session: assign to least-loaded replica (tie-broken by hashing).
-        let idx = Self::select_least_loaded(&state.active_counts, &candidates, &session_id);
+        // New session: its parent's replica when it names a live parent within
+        // the bound, else the least-loaded replica (tie-broken by hashing).
+        let parent = self
+            .parent_session_header
+            .as_deref()
+            .filter(|_| !known)
+            .and_then(|name| headers?.get(name))
+            .filter(|parent| !parent.is_empty());
+        let inherited =
+            parent.and_then(|parent| self.parent_replica(&state, parent, &candidates, now));
+        let idx = inherited.unwrap_or_else(|| {
+            Self::select_least_loaded(&state.active_counts, &candidates, &session_id)
+        });
         let worker_url = workers[idx].url().to_string();
         state.sessions.insert(
             session_id.clone(),
@@ -412,8 +504,14 @@ impl StickyLeastLoadedPolicy {
 
         self.record_selection(&workers[idx]);
         info!(
-            "SLL: new session '{}' -> replica '{}' (active sessions on replica: {})",
-            session_id, worker_url, new_count
+            "SLL: new session '{}' -> replica '{}'{} (active sessions on replica: {})",
+            session_id,
+            worker_url,
+            parent
+                .filter(|_| inherited.is_some())
+                .map(|parent| format!(" of parent '{parent}'"))
+                .unwrap_or_default(),
+            new_count
         );
         Some((idx, prompt.map(PrefillCharge::whole)))
     }
@@ -883,5 +981,230 @@ mod tests {
             workers[1 - first].increment_load();
             assert_eq!(pick("b"), 1 - first);
         }
+    }
+
+    const PARENT_HEADER: &str = "x-dynamo-parent-session-id";
+
+    fn inheriting_policy() -> StickyLeastLoadedPolicy {
+        StickyLeastLoadedPolicy::with_expiration_secs(DEFAULT_SESSION_EXPIRATION_SECS)
+            .with_parent_session_header(Some("X-Dynamo-Parent-Session-ID"))
+    }
+
+    fn child_headers(session_id: &str, parent: &str) -> RequestHeaders {
+        let mut headers = header_with_session(session_id);
+        headers.insert(PARENT_HEADER.to_string(), parent.to_string());
+        headers
+    }
+
+    fn route(
+        policy: &StickyLeastLoadedPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &RequestHeaders,
+    ) -> usize {
+        policy
+            .select_worker_with_headers(workers, None, Some(headers))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_parent_session_header_is_opt_in() {
+        for header in [None, Some(""), Some("  ")] {
+            let policy =
+                StickyLeastLoadedPolicy::with_expiration_secs(1).with_parent_session_header(header);
+            assert_eq!(policy.parent_session_header, None, "{header:?}");
+        }
+
+        // Off: a child that names its parent is placed by session counts.
+        let policy = StickyLeastLoadedPolicy::with_expiration_secs(DEFAULT_SESSION_EXPIRATION_SECS);
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        assert_eq!(
+            route(&policy, &workers, &child_headers("child", "parent")),
+            1 - parent
+        );
+    }
+
+    #[test]
+    fn test_child_session_inherits_parent_replica() {
+        let policy = inheriting_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+
+        // Session counts would send the child to the other replica.
+        assert_eq!(
+            route(&policy, &workers, &child_headers("child", "parent")),
+            parent
+        );
+        assert_eq!(policy.active_count_for(workers[parent].url()), 2);
+        assert_eq!(policy.active_session_count(), 2);
+
+        // The child is a session of its own: it stays when the parent ends.
+        policy.finish_session("parent");
+        assert_eq!(
+            route(&policy, &workers, &header_with_session("child")),
+            parent
+        );
+        assert_eq!(policy.active_count_for(workers[parent].url()), 1);
+    }
+
+    #[test]
+    fn test_child_inheritance_is_bounded_by_session_counts() {
+        let policy = inheriting_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+
+        // Fewest 0 and mean below 10: the slack is one session. The first
+        // child fits (the parent's replica holds 1 <= 0 + 1), the second does
+        // not (2 > 0 + 1).
+        assert_eq!(
+            route(&policy, &workers, &child_headers("c1", "parent")),
+            parent
+        );
+        assert_eq!(
+            route(&policy, &workers, &child_headers("c2", "parent")),
+            1 - parent
+        );
+
+        // With more sessions the slack is 10% of the mean.
+        let policy = inheriting_policy();
+        for i in 0..40 {
+            route(&policy, &workers, &header_with_session(&format!("s{i}")));
+        }
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        let mut inherited = 0;
+        for i in 0..10 {
+            if route(
+                &policy,
+                &workers,
+                &child_headers(&format!("c{i}"), "parent"),
+            ) == parent
+            {
+                inherited += 1;
+            }
+        }
+        // From 21 vs 20 sessions, a child inherits while the parent's replica
+        // holds at most the fewest plus 10% of the mean (about 2): the others
+        // go to the other replica, which lets later children inherit again.
+        assert_eq!(inherited, 6);
+        assert_eq!(policy.active_count_for(workers[parent].url()), 27);
+        assert_eq!(policy.active_count_for(workers[1 - parent].url()), 24);
+    }
+
+    #[test]
+    fn test_child_without_a_usable_parent_is_placed_as_usual() {
+        let policy = inheriting_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+
+        // Unknown parent and self-reference: session counts decide.
+        assert_eq!(
+            route(&policy, &workers, &child_headers("orphan", "nobody")),
+            1 - parent
+        );
+        let policy = inheriting_policy();
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        assert_eq!(
+            route(&policy, &workers, &child_headers("self", "self")),
+            1 - parent
+        );
+
+        // Parent on an unhealthy replica.
+        let policy = inheriting_policy();
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        workers[parent].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &child_headers("child", "parent")),
+            1 - parent
+        );
+        workers[parent].set_healthy(true);
+
+        // Expired parent, before the sweep removes it.
+        let policy = StickyLeastLoadedPolicy::with_expiration_secs(10)
+            .with_parent_session_header(Some(PARENT_HEADER));
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        policy
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("parent")
+            .unwrap()
+            .last_access = Instant::now() - Duration::from_secs(20);
+        assert_eq!(
+            route(&policy, &workers, &child_headers("child", "parent")),
+            1 - parent
+        );
+    }
+
+    #[test]
+    fn test_known_session_placed_again_does_not_inherit() {
+        let policy = inheriting_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        let child = route(&policy, &workers, &header_with_session("child"));
+        assert_ne!(child, parent);
+
+        // The session's worker goes away. It is placed again by the usual
+        // rule, on the idle worker, although it now names a live parent whose
+        // worker is within the bound.
+        workers[child].set_healthy(false);
+        let moved = route(&policy, &workers, &child_headers("child", "parent"));
+        assert!(moved != parent && moved != child);
+        workers[child].set_healthy(true);
+    }
+
+    /// An expired session is new on both sides of the periodic sweep: it may
+    /// inherit its live parent's replica whether or not the sweep has removed
+    /// its stale entry yet.
+    #[test]
+    fn test_expired_session_inherits_before_and_after_the_sweep() {
+        for swept in [false, true] {
+            let policy = StickyLeastLoadedPolicy::with_expiration_secs(10)
+                .with_parent_session_header(Some(PARENT_HEADER));
+            let workers = make_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
+            let parent = route(&policy, &workers, &header_with_session("parent"));
+            let child = route(&policy, &workers, &header_with_session("child"));
+            assert_ne!(child, parent);
+
+            {
+                let mut state = policy.state.lock().unwrap();
+                state.sessions.get_mut("child").unwrap().last_access =
+                    Instant::now() - Duration::from_secs(20);
+                if swept {
+                    // The next request runs the sweep, which removes the entry.
+                    state.last_sweep =
+                        Instant::now() - Duration::from_secs(SWEEP_INTERVAL_SECS + 1);
+                }
+            }
+
+            assert_eq!(
+                route(&policy, &workers, &child_headers("child", "parent")),
+                parent,
+                "swept: {swept}"
+            );
+            assert_eq!(policy.active_count_for(workers[parent].url()), 2);
+            assert_eq!(policy.active_count_for(workers[child].url()), 0);
+        }
+    }
+
+    #[test]
+    fn test_child_does_not_refresh_parent_or_move_existing_sessions() {
+        let policy = inheriting_policy();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let parent = route(&policy, &workers, &header_with_session("parent"));
+        let before = policy.state.lock().unwrap().sessions["parent"].last_access;
+        route(&policy, &workers, &child_headers("child", "parent"));
+        assert_eq!(
+            policy.state.lock().unwrap().sessions["parent"].last_access,
+            before
+        );
+
+        // A session already placed keeps its replica whatever parent it names.
+        let other = route(&policy, &workers, &header_with_session("other"));
+        assert_eq!(other, 1 - parent);
+        assert_eq!(
+            route(&policy, &workers, &child_headers("other", "parent")),
+            other
+        );
     }
 }

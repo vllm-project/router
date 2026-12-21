@@ -151,6 +151,17 @@ mod sticky_least_loaded_pd_tests {
         /// Send one /v1/completions turn and return the (prefill, decode)
         /// worker ports that served it.
         async fn completion(&self, session_id: Option<&str>, prompt: &str) -> (u16, u16) {
+            self.completion_with_parent(session_id, None, prompt).await
+        }
+
+        /// As [`Self::completion`], naming a parent session in
+        /// `x-dynamo-parent-session-id`.
+        async fn completion_with_parent(
+            &self,
+            session_id: Option<&str>,
+            parent: Option<&str>,
+            prompt: &str,
+        ) -> (u16, u16) {
             let before = self.served_counts();
             let mut request = Request::builder()
                 .method("POST")
@@ -158,6 +169,9 @@ mod sticky_least_loaded_pd_tests {
                 .header("content-type", "application/json");
             if let Some(session_id) = session_id {
                 request = request.header("x-session-id", session_id);
+            }
+            if let Some(parent) = parent {
+                request = request.header("x-dynamo-parent-session-id", parent);
             }
             let body = json!({"model": "mock-model", "prompt": prompt, "max_tokens": 4});
             let request = request
@@ -325,6 +339,32 @@ mod sticky_least_loaded_pd_tests {
         assert_eq!(sessions_on(&prefill_urls[busy]), 1);
         assert_eq!(sessions_on(&prefill_urls[1 - busy]), 3);
 
+        fx.stop().await;
+    }
+
+    /// Parent inheritance on the request path: a child that names its parent
+    /// in the configured header reaches the parent's prefill worker, which the
+    /// session-count rule would avoid.
+    #[tokio::test]
+    async fn test_pd_child_session_follows_its_parent_on_prefill() {
+        let fx = PdFixture::start().await;
+        for (inherit, expect_same_worker) in [(false, false), (true, true)] {
+            let header = inherit.then_some("x-dynamo-parent-session-id");
+            fx.context.policy_registry.set_prefill_policy(Arc::new(
+                StickyLeastLoadedPolicy::with_expiration_secs(7200)
+                    .with_parent_session_header(header),
+            )
+                as Arc<dyn LoadBalancingPolicy>);
+            let (parent, _) = fx.completion(Some("parent"), "parent turn").await;
+            let (child, _) = fx
+                .completion_with_parent(Some("child"), Some("parent"), "child turn")
+                .await;
+            assert_eq!(
+                child == parent,
+                expect_same_worker,
+                "inheritance {inherit}: parent on {parent}, child on {child}"
+            );
+        }
         fx.stop().await;
     }
 
