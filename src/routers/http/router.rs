@@ -1519,7 +1519,8 @@ impl Router {
 
     /// Build the pre-dispatch input-token fact for one attempt.
     ///
-    /// A prepared chat carries the exact IDs the Engine will receive. A
+    /// A prepared chat carries the exact IDs the Engine will receive, except
+    /// gRPC EPD media not yet expanded by the encoder stage. A
     /// token-ID prompt already *is* the Engine input, so the client array
     /// length is the exact fact even on the transparent HTTP path. Every other
     /// shape returns `None` and keeps the byte estimator.
@@ -1539,10 +1540,8 @@ impl Router {
         if !scheduler.prepared_token_pool_enabled(model_pool) {
             return None;
         }
-        if let Some(prepared) = prepared {
-            let tokens = prepared
-                .exact_prompt_tokens()
-                .unwrap_or(prepared.tokenized.token_ids.len());
+        let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
+        if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
                 let fingerprint = prepared_chat_fingerprint(
                     prepared.request.as_ref(),
