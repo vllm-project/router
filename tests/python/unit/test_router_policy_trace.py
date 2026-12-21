@@ -77,6 +77,7 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
         baseline.check({"jct_s": {"mean": 0.5 if passed else 2}})
 
     monkeypatch.setattr(case_loader, "urlopen", download)
+    monkeypatch.setattr(stack_launcher, "prepare_model", lambda _: tmp_path / "model")
     monkeypatch.setattr(
         stack_launcher,
         "open_cell",
