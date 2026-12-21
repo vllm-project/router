@@ -306,15 +306,13 @@ mod client_drop_races_the_handoff {
             rig.consumer.expect_aborted().await;
             rig.expect_cancel().await;
         }
-        // Just after: PD sent its 2xx headers and streams.
+        // Just after: PD sent its 2xx headers. The client reads no body.
         {
             let mut rig = Rig::new(Path::CombinedPd).await;
             rig.consumer.set_mode(Mode::StallBody);
             let response = answer(rig.send(two_images_stream())).await;
             assert_eq!(response.status(), StatusCode::OK, "[client]");
-            let mut body = response.into_body().into_data_stream();
-            next_chunk(&mut body).await;
-            drop(body); // [local drop]: the response body
+            drop(response); // [local drop]: the response, before a body poll
             rig.consumer.expect_aborted().await;
             rig.expect_no_cancel().await;
         }
@@ -365,27 +363,28 @@ mod client_drop_races_the_handoff {
             rig.decode.expect_aborted().await;
             rig.expect_cancel().await;
         }
-        // P has sent its whole 2xx reply; D has not sent its headers.
+        // P has sent its whole 2xx reply, and the router has read it.
+        // D has not sent its headers.
         {
             let mut rig = Rig::new(Path::SplitPdConcurrent).await;
             rig.decode.set_mode(Mode::HoldThenReply);
             let mut client = rig.send(two_images());
             rig.consumer.expect_completed().await;
             rig.decode.wait_requests(1).await;
+            rig.wait_load(&rig.consumer, 0).await;
+            rig.expect_load(&rig.decode, 1);
             expect_waiting(&mut client).await;
             disconnect(client).await;
             rig.decode.expect_aborted().await;
             rig.expect_cancel().await;
         }
-        // Just after: D sent its headers and streams.
+        // Just after: D sent its headers. The client reads no body.
         {
             let mut rig = Rig::new(Path::SplitPdConcurrent).await;
             rig.decode.set_mode(Mode::StallBody);
             let response = answer(rig.send(two_images_stream())).await;
             assert_eq!(response.status(), StatusCode::OK, "[client]");
-            let mut body = response.into_body().into_data_stream();
-            next_chunk(&mut body).await;
-            drop(body); // [local drop]: the response body
+            drop(response); // [local drop]: the response, before a body poll
             rig.decode.expect_aborted().await;
             rig.expect_no_cancel().await;
         }

@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
@@ -82,6 +82,7 @@ pub struct Mock(Arc<MockState>);
 pub struct MockState {
     name: &'static str,
     role: Role,
+    url: OnceLock<String>,
     mode: Mutex<Mode>,
     requests: Mutex<Vec<Value>>,
     stalls: Mutex<usize>,
@@ -97,6 +98,7 @@ impl Mock {
         Self(Arc::new(MockState {
             name,
             role,
+            url: OnceLock::new(),
             mode: Mutex::new(Mode::Reply),
             requests: Mutex::default(),
             stalls: Mutex::default(),
@@ -110,6 +112,12 @@ impl Mock {
 
     pub fn name(&self) -> &'static str {
         self.0.name
+    }
+
+    /// The URL that `serve` or `serve_raw` gave the mock.
+    pub fn url(&self) -> &str {
+        let url = self.0.url.get();
+        url.unwrap_or_else(|| panic!("{} is not served", self.0.name))
     }
 
     /// Sets the mode for the requests that arrive from now on.
@@ -430,6 +438,7 @@ pub async fn serve(mock: &Mock) -> (String, JoinHandle<()>) {
         .with_state(mock.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    mock.0.url.set(url.clone()).expect("a mock is served once");
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (url, server)
 }
@@ -438,6 +447,7 @@ pub async fn serve(mock: &Mock) -> (String, JoinHandle<()>) {
 pub async fn serve_raw(mock: &Mock) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    mock.0.url.set(url.clone()).expect("a mock is served once");
     let mock = mock.clone();
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
