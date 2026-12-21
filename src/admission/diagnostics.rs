@@ -3,7 +3,7 @@
 //! Snapshot construction is intentionally on demand and never runs on the
 //! request-admission or periodic scheduling hot paths.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::ProgramSchedulerState;
 use super::{ProgramState, ProgramStatus};
 use crate::config::types::PredictionMode;
@@ -182,9 +182,9 @@ pub struct ProgramSchedulerDiagnostic {
     pub ranks: Vec<RankDiagnostic>,
 }
 
-impl ProgramScheduler {
+impl Admission {
     /// Refresh bounded-cardinality gauges only from the periodic tick path.
-    pub(crate) fn publish_metrics(&self, state: &ProgramSchedulerState) {
+    pub(super) fn publish_metrics(&self, state: &ProgramSchedulerState) {
         let now = Instant::now();
         RouterMetrics::set_workflow_prediction_profile_keys(
             state.prediction_profiles.return_key_count(),
@@ -205,8 +205,8 @@ impl ProgramScheduler {
                 }
             } else if program.waiting_requests > 0 {
                 if let Some(counts) = state
-                    .decisions
-                    .get(program.reference)
+                    .runtime
+                    .decision(program.reference)
                     .and_then(|decision| decision.last_target.as_deref())
                     .and_then(|target_id| rank_counts.get_mut(target_id))
                 {
@@ -253,7 +253,7 @@ impl ProgramScheduler {
         let mut programs_by_target =
             std::collections::HashMap::<&str, Vec<ProgramDiagnostic>>::new();
         for runtime in state.runtime.iter_views() {
-            let Some(decision) = state.decisions.get(runtime.reference) else {
+            let Some(decision) = state.runtime.decision(runtime.reference) else {
                 continue;
             };
             let Some(target_id) = decision.last_target.as_deref() else {
@@ -277,21 +277,21 @@ impl ProgramScheduler {
                         ProgramStatus::Reasoning => "reasoning",
                         ProgramStatus::Acting => "acting",
                     },
-                    expected_resume: runtime.expected_resume,
-                    task_id: decision.task_id.clone(),
-                    session_id: decision.session_id.clone(),
-                    agent_id: decision.agent_id.clone(),
-                    parent_program_id: decision.parent_program_id.clone(),
+                    expected_resume: decision.latest.expected_resume,
+                    task_id: decision.latest.task_id.clone(),
+                    session_id: decision.latest.session_id.clone(),
+                    agent_id: decision.latest.agent_id.clone(),
+                    parent_program_id: decision.latest.parent_program_id.clone(),
                     root_program_id: state.lineage.root_readonly(
                         runtime.reference.model_pool(),
                         runtime.reference.program_id(),
                     ),
-                    blocks_parent: decision.blocks_parent,
-                    agent_role: decision.agent_role.clone(),
-                    spawn_reason: decision.spawn_reason.clone(),
-                    workflow_profile_id: decision.workflow_profile_id.clone(),
-                    profile_version: decision.profile_version.clone(),
-                    step_id: decision.step_id,
+                    blocks_parent: decision.latest.blocks_parent,
+                    agent_role: decision.latest.agent_role.clone(),
+                    spawn_reason: decision.latest.spawn_reason.clone(),
+                    workflow_profile_id: decision.latest.workflow_profile_id.clone(),
+                    profile_version: decision.latest.profile_version.clone(),
+                    step_id: decision.latest.step_id,
                     request_id: request_hints.and_then(|hints| hints.request_id.clone()),
                     request_priority: request_hints.map_or(0, |hints| hints.priority),
                     request_deadline_seconds: request_hints
@@ -299,30 +299,34 @@ impl ProgramScheduler {
                         .map(|deadline| deadline.as_secs_f64()),
                     expected_output_tokens: request_hints
                         .and_then(|hints| hints.expected_output_tokens)
-                        .or(decision.output_token_reservation),
+                        .or(decision.budget.output_token_reservation),
                     kv_retention_ttl_seconds: request_hints
                         .and_then(|hints| hints.kv_retention_ttl)
                         .map(|ttl| ttl.as_secs_f64()),
-                    home_target: decision.home_target.clone(),
+                    home_target: decision.home.recorded().map(str::to_owned),
                     last_target: decision.last_target.clone(),
                     placement: runtime.placement.map(str::to_string),
-                    context_tokens: decision.context.tokens(),
-                    legacy_estimated_context_tokens: decision.context.tokens(),
-                    context_token_source: decision.context.source().as_str(),
-                    shadow_context_tokens: decision.context.shadow_tokens(),
+                    context_tokens: decision.budget.context.tokens(),
+                    legacy_estimated_context_tokens: decision.budget.context.tokens(),
+                    context_token_source: decision.budget.context.source().as_str(),
+                    shadow_context_tokens: decision.budget.context.shadow_tokens(),
                     context_token_fingerprint: decision
+                        .budget
                         .context
                         .fingerprint()
                         .map(|fingerprint| fingerprint.as_hex()),
-                    shared_prefix_tokens: decision.shared_prefix_tokens,
+                    shared_prefix_tokens: decision.budget.shared_prefix_tokens,
                     shared_prefix_freshness_remaining_seconds: decision
+                        .budget
                         .shared_prefix_fresh_until
                         .map(|deadline| deadline.saturating_duration_since(now).as_secs_f64()),
                     logical_tokens: decision
+                        .budget
                         .context
                         .tokens()
                         .saturating_add(self.config.progress_ttl.decode_buffer_tokens),
                     private_tokens: decision
+                        .budget
                         .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
                         .round() as usize,
                     in_flight_requests: runtime.in_flight_requests,
@@ -336,22 +340,25 @@ impl ProgramScheduler {
                         .acting_since
                         .map(|started| now.saturating_duration_since(started).as_secs_f64()),
                     queued_seconds: decision
-                        .queued_at
+                        .wait
+                        .since
                         .map(|queued| now.saturating_duration_since(queued).as_secs_f64()),
                     ttl_remaining_seconds: decision
                         .ttl_deadline
                         .map(|deadline| deadline.saturating_duration_since(now).as_secs_f64()),
                     force_resume_remaining_seconds: decision
-                        .force_resume_deadline
+                        .wait
+                        .force_at
                         .map(|deadline| deadline.saturating_duration_since(now).as_secs_f64()),
                     force_resume_timeout_seconds: decision
-                        .force_resume_timeout
+                        .wait
+                        .force_after
                         .map(|timeout| timeout.as_secs_f64()),
-                    force_resume_active_remaining_rounds: decision
-                        .force_resume_active_remaining_rounds,
-                    force_resume_pool_remaining_rounds: decision.force_resume_pool_remaining_rounds,
+                    force_resume_active_remaining_rounds: decision.wait.active_remaining_rounds,
+                    force_resume_pool_remaining_rounds: decision.wait.pool_remaining_rounds,
                     force_resume_request_throughput_per_second: decision
-                        .force_resume_request_throughput_per_second,
+                        .wait
+                        .request_throughput_per_second,
                     predicted_return_probability: decision
                         .pending_return_prediction
                         .as_ref()
@@ -618,6 +625,7 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::program_scheduling::ProgramScheduler;
     use crate::program_scheduling::{
         ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ProgressTtlConfig,
     };
@@ -729,7 +737,7 @@ mod tests {
         };
         scheduler.sync_targets("model", std::slice::from_ref(&target));
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             let observation = state.observations.get_mut(&target.id).unwrap();
             observation.observed_at = Some(Instant::now() - std::time::Duration::from_secs(4));
             observation.estimated_active_program_tokens = Some(250.0);

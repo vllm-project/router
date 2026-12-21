@@ -17,6 +17,7 @@ use crate::protocols::spec::{
 pub mod factory;
 pub mod header_utils;
 pub mod http;
+pub(crate) mod program;
 pub mod router_manager;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

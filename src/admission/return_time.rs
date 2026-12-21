@@ -1,23 +1,23 @@
 //! Identity-conditioned return-time shadow prediction.
 
 use super::prediction_profile::{ReturnPrediction, ReturnTimeKey};
-use super::scheduler_state::ProgramDecisionState;
+use super::scheduler_state::TurnMetadata;
 use crate::config::types::PredictionProfileConfig;
 
-pub(crate) fn keys_for_decision(
-    decision: &ProgramDecisionState,
+pub(super) fn keys_for_turn(
+    turn: &TurnMetadata,
     model_pool: &str,
     config: &PredictionProfileConfig,
 ) -> Vec<ReturnTimeKey> {
     let exact = ReturnTimeKey {
-        workflow_profile_id: decision.workflow_profile_id.clone(),
-        profile_version: decision.profile_version.clone(),
+        workflow_profile_id: turn.workflow_profile_id.clone(),
+        profile_version: turn.profile_version.clone(),
         model_pool: Some(model_pool.to_string()),
-        agent_role: decision.agent_role.clone(),
-        spawn_reason: decision.spawn_reason.clone(),
-        blocks_parent: Some(decision.blocks_parent),
-        expected_resume: Some(decision.expected_resume),
-        step_bucket: Some(decision.step_id / config.step_bucket_size),
+        agent_role: turn.agent_role.clone(),
+        spawn_reason: turn.spawn_reason.clone(),
+        blocks_parent: Some(turn.blocks_parent),
+        expected_resume: Some(turn.expected_resume),
+        step_bucket: Some(turn.step_id / config.step_bucket_size),
     };
     let mut keys = vec![exact.clone()];
 

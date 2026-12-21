@@ -4,17 +4,18 @@
 //! A policy decides when to call admit, resume, pause, or release.
 
 use super::request_pool::RequestPool;
+use super::scheduler_state::ProgramDecisionState;
 use super::{
     ContextTokens, ProgramDispatch, ProgramIdentity, ProgramRef, ProgramRequestHandle,
     ProgramRequestHints, ProgramState, ProgramStatus, ProgramUsageObservation,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Mutable protocol-neutral Program runtime owned by ProgramScheduler.
 #[derive(Debug, Default)]
 pub struct ProgramRuntime {
-    programs: HashMap<RuntimeKey, RuntimeProgram>,
+    programs: HashMap<ProgramRef, Program>,
     last_generations: HashMap<RuntimeKey, u64>,
     released_generations_at: HashMap<RuntimeKey, Instant>,
     request_pool: RequestPool,
@@ -23,6 +24,58 @@ pub struct ProgramRuntime {
 }
 
 impl ProgramRuntime {
+    pub(super) fn current(&self, identity: &ProgramIdentity) -> Option<&ProgramRef> {
+        let key = RuntimeKey::from(identity);
+        let generation = *self.last_generations.get(&key)?;
+        let reference = ProgramRef::new(key.model_pool, key.program_id, generation);
+        self.programs.get_key_value(&reference).map(|(id, _)| id)
+    }
+
+    pub(super) fn decision(&self, program: &ProgramRef) -> Option<&ProgramDecisionState> {
+        self.programs.get(program)?.decision.as_deref()
+    }
+
+    pub(super) fn decision_mut(
+        &mut self,
+        program: &ProgramRef,
+    ) -> Option<&mut ProgramDecisionState> {
+        self.programs.get_mut(program)?.decision.as_deref_mut()
+    }
+
+    pub(super) fn scheduled(&self, program: &ProgramRef) -> &ProgramDecisionState {
+        self.scheduled_entry(program).1
+    }
+
+    /// Borrow the canonical ID as well as the decision, e.g. for stable
+    /// ordering without cloning the strings of every queued Program.
+    pub(super) fn scheduled_entry(
+        &self,
+        program: &ProgramRef,
+    ) -> (&ProgramRef, &ProgramDecisionState) {
+        let (id, record) = self.programs.get_key_value(program).expect("live Program");
+        (
+            id,
+            record
+                .decision
+                .as_deref()
+                .expect("admission owns this live Program"),
+        )
+    }
+
+    pub(super) fn attach_decision(&mut self, program: &ProgramRef, decision: ProgramDecisionState) {
+        let entry = self.programs.get_mut(program).expect("registered Program");
+        debug_assert!(entry.decision.is_none());
+        entry.decision = Some(Box::new(decision));
+    }
+
+    pub(super) fn decisions_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&ProgramRef, &mut ProgramDecisionState)> {
+        self.programs
+            .iter_mut()
+            .filter_map(|(id, program)| Some((id, program.decision.as_deref_mut()?)))
+    }
+
     /// Materialize or update a Program, then retain the arriving request.
     pub fn retain_request(
         &mut self,
@@ -33,43 +86,34 @@ impl ProgramRuntime {
     ) -> ProgramRequestHandle {
         let context = context.into();
         let key = RuntimeKey::from(identity);
-        self.released_generations_at.remove(&key);
-        let program_ref = if let Some(program) = self.programs.get_mut(&key) {
-            program.expected_resume = identity.expected_resume();
-            program.context = program.context.max_with(context);
-            program.reference.clone()
-        } else {
-            let generation = self
-                .last_generations
-                .get(&key)
-                .copied()
-                .map_or(0, |generation| generation.saturating_add(1));
-            self.last_generations.insert(key.clone(), generation);
-            let reference = ProgramRef::new(
-                identity.model_pool().to_string(),
-                identity.program_id().to_string(),
-                generation,
-            );
-            self.programs.insert(
-                key,
-                RuntimeProgram {
-                    reference: reference.clone(),
+        let released = self.released_generations_at.remove(&key).is_some();
+        let generation = self.last_generations.entry(key).or_default();
+        if released {
+            *generation = generation.saturating_add(1);
+        }
+        let program_ref = ProgramRef::new(
+            identity.model_pool().to_string(),
+            identity.program_id().to_string(),
+            *generation,
+        );
+        let program = self
+            .programs
+            .entry(program_ref.clone())
+            .or_insert_with(|| Program {
+                runtime: RuntimeState {
                     state: ProgramState::Paused,
                     status: ProgramStatus::Reasoning,
-                    expected_resume: identity.expected_resume(),
                     placement: None,
                     placement_epoch: 0,
                     placement_start_request_pending: false,
                     context,
-                    in_flight_requests: 0,
-                    active_attempts: HashSet::new(),
+                    active_attempts: HashMap::new(),
                 },
-            );
-            reference
-        };
-        if let Some(program) = self.programs.get_mut(&RuntimeKey::from(identity)) {
-            program.status = ProgramStatus::Reasoning;
-        }
+                decision: None,
+            });
+        let runtime = &mut program.runtime;
+        runtime.status = ProgramStatus::Reasoning;
+        runtime.context = runtime.context.max_with(context);
         self.request_pool.retain(
             program_ref,
             arrived_at,
@@ -77,6 +121,20 @@ impl ProgramRuntime {
             routing_text,
             identity.request_hints().clone(),
         )
+    }
+
+    pub(super) fn has_in_flight(&self, program: &ProgramRef) -> bool {
+        self.programs
+            .get(program)
+            .is_some_and(|p| !p.runtime.active_attempts.is_empty())
+    }
+
+    pub(super) fn is_front(&self, handle: &ProgramRequestHandle) -> bool {
+        self.request_pool.front(handle).is_some()
+    }
+
+    pub(super) fn front_arrived_at(&self, program: &ProgramRef) -> Option<Instant> {
+        self.request_pool.head(program).map(|head| head.arrived_at)
     }
 
     /// Commit the front retained request to `target_id`.
@@ -89,11 +147,28 @@ impl ProgramRuntime {
         target_id: String,
         dispatched_at: Instant,
     ) -> Option<ProgramDispatch> {
-        let key = RuntimeKey::from(handle.program());
-        let program = self.programs.get_mut(&key)?;
-        if &program.reference != handle.program() {
+        let dispatch = self.take_dispatch(handle, target_id, dispatched_at)?;
+        self.notify_front(handle.program());
+        Some(dispatch)
+    }
+
+    /// The coordinator decides when the new head is runnable. Serial PD
+    /// successors receive their first signal at settlement.
+    pub(super) fn take_dispatch(
+        &mut self,
+        handle: &ProgramRequestHandle,
+        target_id: String,
+        dispatched_at: Instant,
+    ) -> Option<ProgramDispatch> {
+        let program = &mut self.programs.get_mut(handle.program())?.runtime;
+        if program.state == ProgramState::Active
+            && program.placement.as_deref() != Some(target_id.as_str())
+        {
             return None;
         }
+        // A rejected tail or a cancelled handle must leave the placement and
+        // its first-dispatch marker intact. All fallible checks precede mutation.
+        let request = self.request_pool.take_front(handle)?;
         let starts_placement = match program.state {
             ProgramState::Paused => {
                 self.next_placement_epoch = self.next_placement_epoch.saturating_add(1);
@@ -102,26 +177,20 @@ impl ProgramRuntime {
                 program.placement_epoch = self.next_placement_epoch;
                 true
             }
-            ProgramState::Active => {
-                if program.placement.as_deref() != Some(target_id.as_str()) {
-                    return None;
-                }
-                program.placement_start_request_pending
-            }
+            ProgramState::Active => program.placement_start_request_pending,
         };
         program.placement_start_request_pending = false;
-        let request = self.request_pool.take_front(handle)?;
         program.status = ProgramStatus::Reasoning;
         self.next_attempt_id = self
             .next_attempt_id
             .checked_add(1)
             .expect("Program attempt ID exhausted");
-        program.active_attempts.insert(self.next_attempt_id);
-        program.in_flight_requests = program.in_flight_requests.saturating_add(1);
-        self.request_pool.notify_front(&program.reference);
+        program
+            .active_attempts
+            .insert(self.next_attempt_id, request.hints.expected_output_tokens);
         Some(ProgramDispatch::new(
             self.next_attempt_id,
-            program.reference.clone(),
+            handle.program().clone(),
             target_id,
             program.placement_epoch,
             request.arrived_at,
@@ -144,9 +213,9 @@ impl ProgramRuntime {
             return None;
         }
         self.next_attempt_id = self.next_attempt_id.checked_add(1)?;
-        let program = self.programs.get_mut(&RuntimeKey::from(old.program()))?;
-        program.active_attempts.remove(&old.attempt_id());
-        program.active_attempts.insert(self.next_attempt_id);
+        let program = &mut self.programs.get_mut(old.program())?.runtime;
+        let budget = program.active_attempts.remove(&old.attempt_id())?;
+        program.active_attempts.insert(self.next_attempt_id, budget);
         let mut replacement = ProgramDispatch::new(
             self.next_attempt_id,
             old.program().clone(),
@@ -170,12 +239,12 @@ impl ProgramRuntime {
     /// Test an exact live attempt before accepting PD metadata.
     pub fn is_live_attempt(&self, dispatch: &ProgramDispatch) -> bool {
         self.programs
-            .get(&RuntimeKey::from(dispatch.program()))
-            .is_some_and(|p| {
-                p.reference == *dispatch.program()
-                    && p.placement.as_deref() == Some(dispatch.target_id.as_str())
+            .get(dispatch.program())
+            .is_some_and(|program| {
+                let p = &program.runtime;
+                p.placement.as_deref() == Some(dispatch.target_id.as_str())
                     && p.placement_epoch == dispatch.placement_epoch()
-                    && p.active_attempts.contains(&dispatch.attempt_id())
+                    && p.active_attempts.contains_key(&dispatch.attempt_id())
             })
     }
 
@@ -185,14 +254,17 @@ impl ProgramRuntime {
         dispatch: &ProgramDispatch,
         usage: ProgramUsageObservation,
     ) -> bool {
-        let key = RuntimeKey::from(dispatch.program());
-        let Some(program) = self.programs.get_mut(&key) else {
+        let Some(Program {
+            runtime: program, ..
+        }) = self.programs.get_mut(dispatch.program())
+        else {
             return false;
         };
-        if &program.reference != dispatch.program()
-            || program.placement_epoch != dispatch.placement_epoch()
-            || program.in_flight_requests == 0
-            || !program.active_attempts.remove(&dispatch.attempt_id())
+        if program.placement_epoch != dispatch.placement_epoch()
+            || program
+                .active_attempts
+                .remove(&dispatch.attempt_id())
+                .is_none()
         {
             return false;
         }
@@ -200,8 +272,8 @@ impl ProgramRuntime {
         program.context = program
             .context
             .max_with(ContextTokens::estimated(prompt_tokens));
-        program.in_flight_requests -= 1;
-        if program.in_flight_requests == 0 && self.request_pool.program_len(&program.reference) == 0
+        if program.active_attempts.is_empty()
+            && self.request_pool.program_len(dispatch.program()) == 0
         {
             program.status = ProgramStatus::Acting;
         }
@@ -210,17 +282,24 @@ impl ProgramRuntime {
 
     /// Cancel one retained request and report whether it was present.
     pub fn cancel_request(&mut self, handle: &ProgramRequestHandle) -> bool {
-        let Some(was_front) = self.request_pool.cancel(handle) else {
+        let Some(was_front) = self.withdraw_request(handle) else {
             return false;
         };
         if was_front {
-            self.request_pool.notify_front(handle.program());
+            self.notify_front(handle.program());
         }
-        let key = RuntimeKey::from(handle.program());
-        if let Some(program) = self.programs.get_mut(&key) {
-            if &program.reference == handle.program()
-                && program.in_flight_requests == 0
-                && self.request_pool.program_len(&program.reference) == 0
+        true
+    }
+
+    /// Admission decides whether the replacement head can make progress.
+    pub(super) fn withdraw_request(&mut self, handle: &ProgramRequestHandle) -> Option<bool> {
+        let was_front = self.request_pool.cancel(handle)?;
+        if let Some(Program {
+            runtime: program, ..
+        }) = self.programs.get_mut(handle.program())
+        {
+            if program.active_attempts.is_empty()
+                && self.request_pool.program_len(handle.program()) == 0
             {
                 program.status = ProgramStatus::Acting;
                 if program.state == ProgramState::Active {
@@ -229,19 +308,18 @@ impl ProgramRuntime {
                 }
             }
         }
-        true
+        Some(was_front)
     }
 
     /// Pause an idle active Program and clear its runtime placement.
     pub fn pause_idle(&mut self, program_ref: &ProgramRef) -> bool {
-        let key = RuntimeKey::from(program_ref);
-        let Some(program) = self.programs.get_mut(&key) else {
+        let Some(Program {
+            runtime: program, ..
+        }) = self.programs.get_mut(program_ref)
+        else {
             return false;
         };
-        if &program.reference != program_ref
-            || program.state != ProgramState::Active
-            || program.in_flight_requests != 0
-        {
+        if program.state != ProgramState::Active || !program.active_attempts.is_empty() {
             return false;
         }
         program.state = ProgramState::Paused;
@@ -251,13 +329,13 @@ impl ProgramRuntime {
 
     /// Activate one paused Program without consuming its retained request.
     pub(crate) fn activate(&mut self, program_ref: &ProgramRef, target_id: String) -> bool {
-        let key = RuntimeKey::from(program_ref);
-        let Some(program) = self.programs.get_mut(&key) else {
+        let Some(Program {
+            runtime: program, ..
+        }) = self.programs.get_mut(program_ref)
+        else {
             return false;
         };
-        if &program.reference != program_ref
-            || program.state != ProgramState::Paused
-            || self.request_pool.program_len(program_ref) == 0
+        if program.state != ProgramState::Paused || self.request_pool.program_len(program_ref) == 0
         {
             return false;
         }
@@ -272,21 +350,17 @@ impl ProgramRuntime {
 
     /// Release an idle Program generation with no retained requests.
     pub fn release_idle(&mut self, program_ref: &ProgramRef, now: Instant) -> bool {
-        let key = RuntimeKey::from(program_ref);
-        let releasable = self.programs.get(&key).is_some_and(|program| {
-            &program.reference == program_ref
-                && program.in_flight_requests == 0
-                && self.request_pool.program_len(program_ref) == 0
-        });
-        if !releasable {
+        if self
+            .programs
+            .get(program_ref)
+            .is_none_or(|p| !p.runtime.active_attempts.is_empty())
+            || self.request_pool.program_len(program_ref) != 0
+        {
             return false;
         }
-        let Some(program) = self.programs.remove(&key) else {
-            return false;
-        };
-        self.last_generations
-            .insert(key.clone(), program.reference.generation());
-        self.released_generations_at.insert(key, now);
+        self.programs.remove(program_ref);
+        self.released_generations_at
+            .insert(RuntimeKey::from(program_ref), now);
         true
     }
 
@@ -299,10 +373,7 @@ impl ProgramRuntime {
         let expired = self
             .released_generations_at
             .iter()
-            .filter(|(key, released_at)| {
-                !self.programs.contains_key(*key)
-                    && now.saturating_duration_since(**released_at) >= retention
-            })
+            .filter(|(_, released_at)| now.saturating_duration_since(**released_at) >= retention)
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in expired {
@@ -317,15 +388,16 @@ impl ProgramRuntime {
         program_ref: &ProgramRef,
         removed_targets: &[String],
     ) -> bool {
-        let key = RuntimeKey::from(program_ref);
-        let Some(program) = self.programs.get_mut(&key) else {
+        let Some(Program {
+            runtime: program, ..
+        }) = self.programs.get_mut(program_ref)
+        else {
             return false;
         };
-        if &program.reference != program_ref
-            || program
-                .placement
-                .as_ref()
-                .is_none_or(|target| !removed_targets.contains(target))
+        if program
+            .placement
+            .as_ref()
+            .is_none_or(|target| !removed_targets.contains(target))
         {
             return false;
         }
@@ -334,7 +406,6 @@ impl ProgramRuntime {
         program.placement = None;
         program.placement_epoch = self.next_placement_epoch;
         program.placement_start_request_pending = false;
-        program.in_flight_requests = 0;
         program.active_attempts.clear();
         true
     }
@@ -342,17 +413,33 @@ impl ProgramRuntime {
     /// Current state and demand status for diagnostics and policy snapshots.
     pub fn state(&self, program_ref: &ProgramRef) -> Option<(ProgramState, ProgramStatus)> {
         self.programs
-            .get(&RuntimeKey::from(program_ref))
-            .filter(|program| &program.reference == program_ref)
+            .get(program_ref)
+            .map(|p| &p.runtime)
             .map(|program| (program.state, program.status))
     }
 
     /// Current target that owns logical capacity for this Program.
     pub fn placement(&self, program_ref: &ProgramRef) -> Option<&str> {
         self.programs
-            .get(&RuntimeKey::from(program_ref))
-            .filter(|program| &program.reference == program_ref)
+            .get(program_ref)
+            .map(|p| &p.runtime)
             .and_then(|program| program.placement.as_deref())
+    }
+
+    /// Overlapping regular turns share one logical reservation. Its output
+    /// component must cover each live attempt, even if the newest one is small.
+    pub(super) fn active_output_budget(
+        &self,
+        program: &ProgramRef,
+        default: usize,
+    ) -> Option<usize> {
+        self.programs
+            .get(program)?
+            .runtime
+            .active_attempts
+            .values()
+            .map(|hint| hint.unwrap_or(default))
+            .max()
     }
 
     /// Number of requests currently retained in RequestPool.
@@ -373,6 +460,10 @@ impl ProgramRuntime {
         self.request_pool.front_hints(program_ref)
     }
 
+    pub(super) fn front_facts(&self, program: &ProgramRef) -> Option<ContextTokens> {
+        self.request_pool.head(program).map(|head| head.context)
+    }
+
     /// Prompt estimate belonging to the Program's front retained turn.
     pub(crate) fn front_request_context(&self, program_ref: &ProgramRef) -> Option<usize> {
         self.request_pool.front_context_tokens(program_ref)
@@ -384,7 +475,10 @@ impl ProgramRuntime {
     ) -> Vec<(ProgramRef, ContextTokens)> {
         let changes = self.request_pool.update_contexts(update);
         for (reference, context) in &changes {
-            if let Some(program) = self.programs.get_mut(&RuntimeKey::from(reference)) {
+            if let Some(Program {
+                runtime: program, ..
+            }) = self.programs.get_mut(reference)
+            {
                 program.context = program.context.max_with(*context);
             }
         }
@@ -394,29 +488,54 @@ impl ProgramRuntime {
     /// Immutable lifecycle view used by scheduling decisions under one lock.
     pub(crate) fn view(&self, program_ref: &ProgramRef) -> Option<RuntimeProgramView> {
         self.programs
-            .get(&RuntimeKey::from(program_ref))
-            .filter(|program| &program.reference == program_ref)
+            .get(program_ref)
+            .map(|p| &p.runtime)
             .map(|program| RuntimeProgramView {
                 state: program.state,
                 status: program.status,
                 placement: program.placement.clone(),
-                in_flight_requests: program.in_flight_requests,
-                waiting_requests: self.request_pool.program_len(&program.reference),
+                in_flight_requests: program.active_attempts.len(),
+                waiting_requests: self.request_pool.program_len(program_ref),
             })
     }
 
     /// Borrow all live Program lifecycle facts without imposing order.
     pub(crate) fn iter_views(&self) -> impl Iterator<Item = RuntimeProgramViewRef<'_>> {
-        self.programs.values().map(|program| RuntimeProgramViewRef {
-            reference: &program.reference,
-            state: program.state,
-            status: program.status,
-            expected_resume: program.expected_resume,
-            placement: program.placement.as_deref(),
-            estimated_context_tokens: program.context.tokens(),
-            in_flight_requests: program.in_flight_requests,
-            waiting_requests: self.request_pool.program_len(&program.reference),
-        })
+        self.views_matching(None)
+    }
+
+    /// Filter before touching the RequestPool. In a full rank, checking
+    /// active usage should not require a FIFO lookup per waiting Program.
+    pub(super) fn views_in(
+        &self,
+        state: ProgramState,
+    ) -> impl Iterator<Item = RuntimeProgramViewRef<'_>> {
+        self.views_matching(Some(state))
+    }
+
+    fn views_matching(
+        &self,
+        state: Option<ProgramState>,
+    ) -> impl Iterator<Item = RuntimeProgramViewRef<'_>> {
+        self.programs
+            .iter()
+            .filter(move |(_, program)| state.is_none_or(|s| s == program.runtime.state))
+            .map(
+                |(
+                    reference,
+                    Program {
+                        runtime: program, ..
+                    },
+                )| RuntimeProgramViewRef {
+                    reference,
+                    state: program.state,
+                    status: program.status,
+                    placement: program.placement.as_deref(),
+                    estimated_context_tokens: program.context.tokens(),
+                    in_flight_requests: program.active_attempts.len(),
+                    waiting_requests: self.request_pool.program_len(reference),
+                },
+            )
     }
 
     /// Wake the front retained request after an accepted transition.
@@ -441,7 +560,6 @@ pub(crate) struct RuntimeProgramViewRef<'a> {
     pub(crate) reference: &'a ProgramRef,
     pub(crate) state: ProgramState,
     pub(crate) status: ProgramStatus,
-    pub(crate) expected_resume: bool,
     pub(crate) placement: Option<&'a str>,
     pub(crate) estimated_context_tokens: usize,
     pub(crate) in_flight_requests: usize,
@@ -473,17 +591,24 @@ impl From<&ProgramRef> for RuntimeKey {
 }
 
 #[derive(Debug)]
-struct RuntimeProgram {
-    reference: ProgramRef,
+struct Program {
+    runtime: RuntimeState,
+    // The public standalone runtime does not perform scheduling. Admission
+    // attaches its private state to the same generation during registration.
+    decision: Option<Box<ProgramDecisionState>>,
+}
+
+#[derive(Debug)]
+struct RuntimeState {
     state: ProgramState,
     status: ProgramStatus,
-    expected_resume: bool,
     placement: Option<String>,
     placement_epoch: u64,
     placement_start_request_pending: bool,
     context: ContextTokens,
-    in_flight_requests: usize,
-    active_attempts: HashSet<u64>,
+    // Retain per-attempt demand so out-of-order completions cannot erase a
+    // different live turn's estimate on the same logical seat.
+    active_attempts: HashMap<u64, Option<usize>>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -576,6 +701,29 @@ mod tests {
         );
         assert!(runtime.last_generations.is_empty());
         assert!(runtime.released_generations_at.is_empty());
+    }
+
+    #[test]
+    fn rejecting_a_tail_request_cannot_start_or_consume_a_placement() {
+        for preactivated in [false, true] {
+            let mut runtime = ProgramRuntime::default();
+            let program = identity("fifo");
+            let now = Instant::now();
+            let first = runtime.retain_request(&program, CT::estimated(100), None, now);
+            let tail = runtime.retain_request(&program, CT::estimated(110), None, now);
+            if preactivated {
+                assert!(runtime.activate(first.program(), "rank-0".into()));
+            }
+            assert!(runtime.admit_front(&tail, "rank-0".into(), now).is_none());
+            assert_eq!(
+                runtime.placement(first.program()),
+                preactivated.then_some("rank-0")
+            );
+            assert_eq!(runtime.retained_request_count(), 2);
+            let dispatch = runtime.admit_front(&first, "rank-0".into(), now).unwrap();
+            assert!(dispatch.placement_start_request());
+            assert_eq!(dispatch.placement_epoch(), 1);
+        }
     }
 
     #[test]

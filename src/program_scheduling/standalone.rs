@@ -1,17 +1,17 @@
 //! Compatibility interface for standalone binding users.
 
-mod contract;
-mod policy;
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+use super::ProgramRef;
+use super::{
+    ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy, ProgramIdentity,
+};
 mod table;
-
-use super::{ProgramIdentity, ProgramRef};
-pub use contract::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy};
 use table::BindingTable;
 
 /// Stable Program binding table plus one selected initial-binding policy.
 ///
-/// ProgramScheduler serializes calls to this object with its state lock. The
-/// table records home affinity only; it does not record runtime placement.
+/// Only this facade can write to the home table. The selector receives no
+/// handle to the table or the scheduler, including during topology changes.
 #[derive(Debug)]
 pub struct ProgramBindings {
     policy: Box<dyn ProgramBindingPolicy>,
@@ -19,10 +19,12 @@ pub struct ProgramBindings {
 }
 
 impl ProgramBindings {
-    /// Construct a binding table using one of the behavior-compatible policies.
+    /// Construct a standalone binding table with the requested initial policy.
     pub fn new(strategy: ProgramBindingStrategy, hash_virtual_nodes: u32) -> Self {
+        let policy = super::binding::initial_policy(strategy, hash_virtual_nodes);
+
         Self {
-            policy: policy::initial_policy(strategy, hash_virtual_nodes),
+            policy,
             table: BindingTable::default(),
         }
     }
@@ -34,8 +36,19 @@ impl ProgramBindings {
         candidates: &[ProgramBindingCandidate],
         routing_text: Option<&str>,
     ) -> Option<String> {
-        self.table
-            .bind(self.policy.as_mut(), identity, candidates, routing_text)
+        if let Some(target) = self.table.binding(identity) {
+            if candidates
+                .iter()
+                .any(|candidate| candidate.target_id == target)
+            {
+                return Some(target.to_owned());
+            }
+        }
+        let mut ordered = candidates.to_vec();
+        ordered.sort_by(|left, right| left.target_id.cmp(&right.target_id));
+        let target = self.policy.select(identity, &ordered, routing_text)?;
+        self.table.commit(identity, &target);
+        Some(target)
     }
 
     /// Look up the home backend without making a new policy decision.
@@ -48,22 +61,16 @@ impl ProgramBindings {
         self.table.release(identity)
     }
 
-    pub(crate) fn release_program(&mut self, program: &ProgramRef) -> Option<String> {
-        self.table.release_program(program)
-    }
-
     /// Invalidate bindings whose backend disappeared from discovery.
     pub fn remove_target(&mut self, target_id: &str) -> usize {
         self.table.remove_target(target_id)
     }
 
-    pub(crate) fn commit_placement(&self, program: &ProgramRef, text: &str, target_id: &str) {
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn commit_placement(&self, program: &ProgramRef, text: &str, target_id: &str) {
         self.policy
             .commit_placement(program.model_pool(), text, target_id);
-    }
-
-    pub(crate) fn remove_affinity_target(&self, model_pool: &str, target_id: &str) {
-        self.policy.remove_target(model_pool, target_id);
     }
 }
 

@@ -1,4 +1,4 @@
-//! ProgramScheduler orchestration and backend observation epochs.
+//! Program admission and backend observation epochs.
 //!
 //! Rank-local and global decision algorithms live in sibling modules. This
 //! file owns atomic state access, target discovery, and observation rebasing.
@@ -12,24 +12,21 @@ use super::{
     ProgramSchedulerConfig, ProgramState, ProgramStatus, ProgramTarget, ProgressTtlPolicyMath,
 };
 use crate::config::types::PredictionMode;
-use crate::metrics::RouterMetrics;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-/// Router-owned Program scheduler.
+/// Owns the logical ledger. No selector, executor or I/O handle is stored here.
 #[derive(Debug)]
-pub struct ProgramScheduler {
-    pub(crate) config: ProgramSchedulerConfig,
-    pub(crate) policy: ProgressTtlPolicyMath,
-    pub(crate) state: Mutex<ProgramSchedulerState>,
+pub(crate) struct Admission {
+    pub(super) config: ProgramSchedulerConfig,
+    pub(super) policy: ProgressTtlPolicyMath,
+    pub(super) state: Mutex<ProgramSchedulerState>,
 }
 
-impl ProgramScheduler {
-    /// Construct an opt-in scheduler without changing native Router policy.
-    pub fn new(config: ProgramSchedulerConfig) -> Self {
+impl Admission {
+    pub(crate) fn new(config: ProgramSchedulerConfig) -> Self {
         let policy = ProgressTtlPolicyMath::new(config.progress_ttl.clone());
         let mut state = ProgramSchedulerState::new(&config);
         if config.prediction_profile.mode != PredictionMode::Off {
@@ -70,6 +67,23 @@ impl ProgramScheduler {
             factors.map_or(0, |f| f.average_context_growth_tokens().ceil() as usize),
             self.config.progress_ttl.max_acting_ttl.as_secs_f64(),
         )
+    }
+
+    /// Output reservation applied when a request carries no explicit budget.
+    pub(crate) fn decode_buffer_tokens(&self) -> usize {
+        self.config.progress_ttl.decode_buffer_tokens
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn prediction_snapshot(
+        &self,
+    ) -> Option<super::prediction_profile::PredictionProfileFile> {
+        self.state
+            .lock()
+            .prediction_profiles
+            .snapshot()
+            .map(|(_, snapshot)| snapshot)
     }
 
     pub fn pd_explicit_ttl_enabled(&self) -> bool {
@@ -171,194 +185,6 @@ impl ProgramScheduler {
         self.config.enable_key
     }
 
-    /// Whether initial Program binding needs the request text for prefix affinity.
-    pub fn uses_cache_aware_binding(&self) -> bool {
-        self.config.binding_strategy == super::ProgramBindingStrategy::CacheAware
-    }
-
-    /// Synchronize one model pool's concrete backend and internal-DP targets.
-    pub fn sync_targets(&self, model_pool: &str, targets: &[ProgramTarget]) {
-        self.sync_target_snapshot(model_pool, Arc::from(targets));
-    }
-
-    /// Synchronize a cached immutable target snapshot.
-    pub fn sync_target_snapshot(&self, model_pool: &str, targets: Arc<[ProgramTarget]>) {
-        self.sync_target_snapshots([(model_pool.to_string(), targets)]);
-    }
-
-    /// Atomically synchronize cached target snapshots for multiple model pools.
-    pub fn sync_target_snapshots(
-        &self,
-        snapshots: impl IntoIterator<Item = (String, Arc<[ProgramTarget]>)>,
-    ) {
-        let mut state = self.state.lock();
-        for (model_pool, targets) in snapshots {
-            self.sync_target_snapshot_locked(&mut state, &model_pool, targets);
-        }
-    }
-
-    fn sync_target_snapshot_locked(
-        &self,
-        state: &mut ProgramSchedulerState,
-        model_pool: &str,
-        targets: Arc<[ProgramTarget]>,
-    ) {
-        if state
-            .model_target_snapshots
-            .get(model_pool)
-            .is_some_and(|current| Arc::ptr_eq(current, &targets))
-        {
-            return;
-        }
-        let incoming = targets
-            .iter()
-            .cloned()
-            .map(|target| (target.id.clone(), target))
-            .collect::<BTreeMap<_, _>>();
-        let current_ids = incoming.keys().cloned().collect::<BTreeSet<_>>();
-        let unchanged = state
-            .model_targets
-            .get(model_pool)
-            .is_some_and(|ids| ids == &current_ids)
-            && incoming
-                .iter()
-                .all(|(target_id, target)| state.targets.get(target_id) == Some(target));
-        if unchanged {
-            state
-                .model_target_snapshots
-                .insert(model_pool.to_string(), targets);
-            return;
-        }
-        state.target_snapshot_revision = state
-            .target_snapshot_revision
-            .checked_add(1)
-            .expect("Program target snapshot revision exhausted");
-        state
-            .model_target_snapshots
-            .insert(model_pool.to_string(), targets);
-        let previous_ids = state
-            .model_targets
-            .insert(model_pool.to_string(), current_ids.clone())
-            .unwrap_or_default();
-        state.targets.extend(incoming);
-        state
-            .global_queues
-            .entry(model_pool.to_string())
-            .or_default();
-        for target_id in &current_ids {
-            state.rank_queues.entry(target_id.clone()).or_default();
-            state.rank_factors.entry(target_id.clone()).or_default();
-            state.observations.entry(target_id.clone()).or_default();
-        }
-
-        let removed = previous_ids
-            .difference(&current_ids)
-            .cloned()
-            .collect::<Vec<_>>();
-        for target_id in &removed {
-            state.bindings.remove_target(target_id);
-            state.bindings.remove_affinity_target(model_pool, target_id);
-            state.rank_queues.remove(target_id);
-            state.rank_factors.remove(target_id);
-            state.observations.remove(target_id);
-        }
-        let affected = state
-            .runtime
-            .iter_views()
-            .filter(|program| program.reference.model_pool() == model_pool)
-            .filter_map(|program| {
-                let decision = state.decisions.get(program.reference)?;
-                let needs_rebinding = decision
-                    .last_target
-                    .as_ref()
-                    .is_none_or(|target| !current_ids.contains(target));
-                needs_rebinding.then(|| {
-                    (
-                        program.reference.clone(),
-                        program.expected_resume,
-                        program.waiting_requests,
-                        decision
-                            .last_target
-                            .as_ref()
-                            .is_some_and(|target| removed.contains(target)),
-                        decision.placement_key.clone(),
-                        decision.placement_hash_key.clone(),
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        for (
-            program,
-            expected_resume,
-            waiting_requests,
-            target_disappeared,
-            placement_key,
-            placement_hash_key,
-        ) in affected
-        {
-            let placement_invalidated = state.runtime.invalidate_placement(&program, &removed);
-            if target_disappeared {
-                if let Some(target) = state
-                    .decisions
-                    .get(&program)
-                    .and_then(|decision| decision.last_target.as_deref())
-                {
-                    RouterMetrics::record_agent_aware_transition(target, "health_failover");
-                }
-            }
-            state.bindings.release_program(&program);
-            for queue in state.rank_queues.values_mut() {
-                queue.retain(|queued| queued != &program);
-            }
-            for queue in state.global_queues.values_mut() {
-                queue.retain(|queued| queued != &program);
-            }
-            let identity = ProgramIdentity::for_rebinding(
-                &program,
-                placement_hash_key,
-                placement_key,
-                expected_resume,
-            );
-            let candidates = self.binding_candidates(state, &identity, Instant::now());
-            let replacement = state.bindings.bind(&identity, &candidates, None);
-            if let Some(decision) = state.decisions.get_mut(&program) {
-                decision.home_target = replacement.clone();
-                decision.last_target = replacement.clone();
-                if placement_invalidated || target_disappeared {
-                    let now = Instant::now();
-                    decision.paused_at = Some(now);
-                    decision.pause_when_idle = false;
-                    decision.ttl_deadline = None;
-                    decision.segment_started_at = None;
-                    Self::restart_shared_prefix_freshness(decision, now);
-                }
-            }
-            if waiting_requests > 0 {
-                if self.config.global_queue {
-                    state
-                        .global_queues
-                        .entry(model_pool.to_string())
-                        .or_default()
-                        .push_back(program);
-                } else if let Some(target) = replacement {
-                    state
-                        .rank_queues
-                        .entry(target)
-                        .or_default()
-                        .push_back(program);
-                }
-            }
-        }
-        let referenced = state
-            .model_targets
-            .values()
-            .flat_map(|target_ids| target_ids.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        state
-            .targets
-            .retain(|target_id, _| referenced.contains(target_id));
-    }
-
     /// Current target snapshot for one model pool.
     pub fn targets(&self, model_pool: &str) -> Vec<ProgramTarget> {
         let state = self.state.lock();
@@ -404,18 +230,17 @@ impl ProgramScheduler {
                 )
             })
             .collect::<HashMap<_, _>>();
-        for program in state.runtime.iter_views() {
-            if program.state != ProgramState::Active {
-                continue;
-            }
+        for program in state.runtime.views_in(ProgramState::Active) {
             let Some(target_id) = program.placement else {
                 continue;
             };
             let Some(checkpoint) = checkpoints.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens = state.decisions.get(program.reference).map(|decision| {
-                decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+            let private_tokens = state.runtime.decision(program.reference).map(|decision| {
+                decision
+                    .budget
+                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
             });
             match program.status {
                 ProgramStatus::Reasoning => {
@@ -529,12 +354,26 @@ impl ProgramScheduler {
         }
     }
 
-    pub(crate) fn binding_candidates(
+    pub(super) fn binding_candidates(
         &self,
         state: &ProgramSchedulerState,
         identity: &ProgramIdentity,
         now: Instant,
     ) -> Vec<ProgramBindingCandidate> {
+        self.binding_candidates_for(state, identity, now, CandidateScope::Existing)
+    }
+
+    pub(super) fn binding_candidates_for(
+        &self,
+        state: &ProgramSchedulerState,
+        identity: &ProgramIdentity,
+        now: Instant,
+        scope: CandidateScope,
+    ) -> Vec<ProgramBindingCandidate> {
+        let mut estimated_context_tokens = match scope {
+            CandidateScope::New(tokens) => tokens,
+            CandidateScope::Existing => 0,
+        };
         let Some(target_ids) = state.model_targets.get(identity.model_pool()) else {
             return Vec::new();
         };
@@ -542,9 +381,9 @@ impl ProgramScheduler {
             .iter()
             .map(|target_id| (target_id.as_str(), BindingRuntimeSummary::default()))
             .collect::<HashMap<_, _>>();
-        let mut estimated_context_tokens = 0;
         for program in state.runtime.iter_views() {
-            if program.reference.model_pool() == identity.model_pool()
+            if matches!(scope, CandidateScope::Existing)
+                && program.reference.model_pool() == identity.model_pool()
                 && program.reference.program_id() == identity.program_id()
             {
                 estimated_context_tokens = program.estimated_context_tokens;
@@ -555,13 +394,14 @@ impl ProgramScheduler {
                     .and_then(|target_id| summaries.get_mut(target_id))
                 {
                     summary.active_programs += 1;
-                    if let Some(decision) = state.decisions.get(program.reference) {
-                        summary.router_usage +=
-                            decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                    if let Some(decision) = state.runtime.decision(program.reference) {
+                        summary.router_usage += decision
+                            .budget
+                            .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                     }
                 }
             }
-            let Some(decision) = state.decisions.get(program.reference) else {
+            let Some(decision) = state.runtime.decision(program.reference) else {
                 continue;
             };
             let Some(target_id) = decision.last_target.as_deref() else {
@@ -570,8 +410,9 @@ impl ProgramScheduler {
             let Some(summary) = summaries.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens =
-                decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+            let private_tokens = decision
+                .budget
+                .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
             if program.state == ProgramState::Active || program.status == ProgramStatus::Reasoning {
                 summary.accounted_programs += 1;
                 summary.accounted_tokens += private_tokens;
@@ -589,15 +430,12 @@ impl ProgramScheduler {
             .saturating_add(self.config.progress_ttl.decode_buffer_tokens)
             as f64;
         let capacity = self.config.progress_ttl.token_capacity;
-        state
-            .model_targets
-            .get(identity.model_pool())
-            .into_iter()
-            .flatten()
+        target_ids
+            .iter()
             .map(|target_id| {
                 let summary = &summaries[target_id.as_str()];
                 let target_usage = self
-                    .observed_target_usage(state, target_id, now)
+                    .observed_usage_with(state, target_id, now, || summary.router_usage)
                     .unwrap_or(summary.router_usage);
                 let immediately_admissible = summary.active_programs.saturating_add(1)
                     <= self.config.max_active_programs_per_target
@@ -624,14 +462,14 @@ impl ProgramScheduler {
             .collect()
     }
 
-    pub(crate) fn ensure_decision_state(
+    pub(super) fn ensure_decision_state(
         &self,
         state: &mut ProgramSchedulerState,
         identity: &ProgramIdentity,
         reference: ProgramRef,
         context: impl Into<ContextTokens>,
         now: Instant,
-        routing_text: Option<&str>,
+        home_target: Option<String>,
     ) {
         let context = context.into();
         let _ = state.lineage.observe(
@@ -640,71 +478,23 @@ impl ProgramScheduler {
             identity.parent_program_id(),
             identity.root_program_id(),
         );
-        let preserve_front = self.config.pd_mode
-            && state.runtime.view(&reference).is_some_and(|p| {
-                // A newly retained tail request must not change the current
-                // front or in-flight turn's budget or context scope in either
-                // direction.
-                p.in_flight_requests > 0 || p.waiting_requests > 1
-            });
-        if let Some(decision) = state.decisions.get_mut(&reference) {
+        let preserve_front = state
+            .runtime
+            .view(&reference)
+            .is_some_and(|p| p.in_flight_requests > 0 || p.waiting_requests > 1);
+        if let Some(decision) = state.runtime.decision_mut(&reference) {
             if !preserve_front {
-                if self.config.pd_mode {
-                    // A new PD front turn uses its own context even when it is
-                    // smaller than the previous turn.
-                    decision.context = context;
-                    decision.context_shrink_observations = 0;
-                } else {
-                    let current_tokens = decision.context.tokens();
-                    decision.context = decision.context.max_with(context);
-                    // A shrink confirmation must survive arrivals that demand
-                    // *less* context: only growth (or an equal arrival) proves
-                    // the Program is still at the larger size.
-                    if context.tokens() >= current_tokens {
-                        decision.context_shrink_observations = 0;
-                    }
-                }
+                decision.budget.arrive(
+                    context,
+                    identity.request_hints().expected_output_tokens,
+                    self.config.pd_mode,
+                );
             }
-            decision.task_id = identity.task_id().map(str::to_string);
-            decision.session_id = identity.session_id().map(str::to_string);
-            decision.agent_id = identity.agent_id().map(str::to_string);
-            decision.parent_program_id = identity.parent_program_id().map(str::to_string);
-            decision.blocks_parent = identity.blocks_parent();
-            decision.expected_resume = identity.expected_resume();
-            decision.agent_role = identity.agent_role().map(str::to_string);
-            decision.spawn_reason = identity.spawn_reason().map(str::to_string);
-            decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
-            decision.profile_version = identity.profile_version().map(str::to_string);
-            if !preserve_front {
-                decision.output_token_reservation = identity.request_hints().expected_output_tokens;
-            }
-            decision.step_id = identity
-                .step_id()
-                .unwrap_or_else(|| decision.step_id.saturating_add(1));
+            decision.latest.update(identity);
             return;
         }
-        let candidates = self.binding_candidates(state, identity, now);
-        let home_target = state.bindings.bind(identity, &candidates, routing_text);
-        let mut decision = ProgramDecisionState::new(
-            identity.placement_key().to_string(),
-            identity.placement_hash_key().to_string(),
-            home_target,
-            context,
-            now,
-        );
-        decision.task_id = identity.task_id().map(str::to_string);
-        decision.session_id = identity.session_id().map(str::to_string);
-        decision.agent_id = identity.agent_id().map(str::to_string);
-        decision.parent_program_id = identity.parent_program_id().map(str::to_string);
-        decision.blocks_parent = identity.blocks_parent();
-        decision.expected_resume = identity.expected_resume();
-        decision.agent_role = identity.agent_role().map(str::to_string);
-        decision.spawn_reason = identity.spawn_reason().map(str::to_string);
-        decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
-        decision.profile_version = identity.profile_version().map(str::to_string);
-        decision.output_token_reservation = identity.request_hints().expected_output_tokens;
-        decision.step_id = identity.step_id().unwrap_or(0);
-        state.decisions.insert(reference, decision);
+        let decision = ProgramDecisionState::new(identity, home_target, context, now);
+        state.runtime.attach_decision(&reference, decision);
     }
 
     pub(crate) fn observation_is_fresh(
@@ -740,7 +530,7 @@ impl ProgramScheduler {
         CapacityAccountingSource::BackendObservation
     }
 
-    pub(crate) fn report_capacity_accounting_transitions(
+    pub(super) fn report_capacity_accounting_transitions(
         &self,
         state: &mut ProgramSchedulerState,
         now: Instant,
@@ -781,31 +571,47 @@ impl ProgramScheduler {
         }
     }
 
-    pub(crate) fn target_usage(
+    pub(super) fn target_usage(
         &self,
         state: &ProgramSchedulerState,
         target_id: &str,
         now: Instant,
     ) -> f64 {
-        if let Some(tokens) = self.observed_target_usage(state, target_id, now) {
-            return tokens;
-        }
+        self.observed_target_usage(state, target_id, now)
+            .unwrap_or_else(|| self.logical_target_usage(state, target_id))
+    }
+
+    fn logical_target_usage(&self, state: &ProgramSchedulerState, target_id: &str) -> f64 {
         state
             .runtime
-            .iter_views()
-            .filter(|program| {
-                program.state == ProgramState::Active && program.placement == Some(target_id)
+            .views_in(ProgramState::Active)
+            .filter(|program| program.placement == Some(target_id))
+            .filter_map(|program| state.runtime.decision(program.reference))
+            .map(|decision| {
+                decision
+                    .budget
+                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
             })
-            .filter_map(|program| state.decisions.get(program.reference))
-            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
             .sum()
     }
 
-    pub(crate) fn observed_target_usage(
+    pub(super) fn observed_target_usage(
         &self,
         state: &ProgramSchedulerState,
         target_id: &str,
         now: Instant,
+    ) -> Option<f64> {
+        self.observed_usage_with(state, target_id, now, || {
+            self.logical_target_usage(state, target_id)
+        })
+    }
+
+    pub(super) fn observed_usage_with(
+        &self,
+        state: &ProgramSchedulerState,
+        target_id: &str,
+        now: Instant,
+        logical: impl FnOnce() -> f64,
     ) -> Option<f64> {
         if self.config.pd_mode {
             let observation = state
@@ -816,17 +622,7 @@ impl ProgramScheduler {
                 .kv_cache_usage
                 .zip(self.config.progress_ttl.token_capacity)
                 .map(|(usage, capacity)| usage * capacity as f64)?;
-            let logical: f64 = state
-                .runtime
-                .iter_views()
-                .filter(|program| {
-                    program.state == ProgramState::Active && program.placement == Some(target_id)
-                })
-                .filter_map(|program| state.decisions.get(program.reference))
-                .map(|decision| {
-                    decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-                })
-                .sum();
+            let logical = logical();
             // D metrics do not say which Program reservations they already
             // cover. The default adds both, so admission never runs ahead of
             // KV that may still be in prefill or between turns. With exclusive
@@ -931,7 +727,7 @@ impl ProgramScheduler {
     /// Whether P KV pressure currently exceeds the configured watermark.
     ///
     /// Unknown or stale samples keep the guard disengaged.
-    pub(crate) fn prefill_pressure_high(&self, state: &ProgramSchedulerState) -> bool {
+    pub(super) fn prefill_pressure_high(&self, state: &ProgramSchedulerState) -> bool {
         if !self.config.pd_mode || self.config.pd_prefill_kv_high <= 0.0 {
             return false;
         }
@@ -947,7 +743,7 @@ impl ProgramScheduler {
     /// Under P KV pressure the cap tightens to the P prefill permits so the
     /// shared P cache is not thrashed; otherwise the configured (or auto)
     /// limit applies.
-    pub(crate) fn effective_active_cap(&self, state: &ProgramSchedulerState) -> usize {
+    pub(super) fn effective_active_cap(&self, state: &ProgramSchedulerState) -> usize {
         if self.prefill_pressure_high(state) {
             return self
                 .config
@@ -958,7 +754,7 @@ impl ProgramScheduler {
         self.config.max_active_programs_per_target
     }
 
-    pub(crate) fn adjust_usage(
+    pub(super) fn adjust_usage(
         state: &mut ProgramSchedulerState,
         target_id: &str,
         delta_tokens: f64,
@@ -969,6 +765,13 @@ impl ProgramScheduler {
             .or_default()
             .active_program_token_delta += delta_tokens;
     }
+}
+
+/// A new legacy arrival has no runtime record yet. Rebinding uses an
+/// existing generation.
+pub(super) enum CandidateScope {
+    New(usize),
+    Existing,
 }
 
 #[derive(Debug, Default)]
@@ -1000,9 +803,24 @@ struct ObservationCheckpoint {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::program_scheduling::ProgramScheduler;
     use crate::program_scheduling::ProgressTtlConfig;
     use crate::program_scheduling::{ProgramBindingStrategy, ProgramIdentity};
     use serde_json::json;
+
+    #[test]
+    fn metrics_endpoints_stay_out_of_admission() {
+        let urls = std::collections::BTreeMap::from([(
+            "grpc://worker:1".to_owned(),
+            "http://worker:2".to_owned(),
+        )]);
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+            metrics_base_urls: urls.clone(),
+            ..Default::default()
+        });
+        assert_eq!(scheduler.metrics_base_urls(), urls);
+        assert!(scheduler.test_ledger().config.metrics_base_urls.is_empty());
+    }
 
     #[tokio::test]
     async fn shrink_confirmation_survives_smaller_arrivals() {
@@ -1033,9 +851,12 @@ mod tests {
             .await
             .unwrap();
         {
-            let mut state = scheduler.state.lock();
-            let decision = state.decisions.get_mut(first.program()).expect("decision");
-            decision.context_shrink_observations = 2;
+            let mut state = scheduler.test_ledger().state.lock();
+            let decision = state
+                .runtime
+                .decision_mut(first.program())
+                .expect("decision");
+            decision.budget.context_shrink_observations = 2;
         }
         // A smaller arrival is exactly what compaction looks like; it must not
         // erase the confirmations that are still being collected.
@@ -1047,10 +868,10 @@ mod tests {
             .acquire(identity, smaller, std::slice::from_ref(&target), None)
             .await
             .unwrap();
-        let state = scheduler.state.lock();
-        let decision = state.decisions.get(first.program()).expect("decision");
-        assert_eq!(decision.context.tokens(), 100_000);
-        assert_eq!(decision.context_shrink_observations, 2);
+        let state = scheduler.test_ledger().state.lock();
+        let decision = state.runtime.decision(first.program()).expect("decision");
+        assert_eq!(decision.budget.context.tokens(), 100_000);
+        assert_eq!(decision.budget.context_shrink_observations, 2);
     }
 
     #[test]
@@ -1066,8 +887,8 @@ mod tests {
         scheduler.sync_targets("model", std::slice::from_ref(&target));
         let epoch = scheduler.begin_observation(std::slice::from_ref(&target));
         {
-            let mut state = scheduler.state.lock();
-            ProgramScheduler::adjust_usage(&mut state, "rank-0", 50.0);
+            let mut state = scheduler.test_ledger().state.lock();
+            Admission::adjust_usage(&mut state, "rank-0", 50.0);
         }
         scheduler.apply_observations(
             epoch,
@@ -1081,9 +902,11 @@ mod tests {
                 observed_at: Instant::now(),
             }],
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(
-            scheduler.target_usage(&state, "rank-0", Instant::now()),
+            scheduler
+                .test_ledger()
+                .target_usage(&state, "rank-0", Instant::now()),
             550.0
         );
     }
@@ -1111,7 +934,7 @@ mod tests {
                 observed_at: Instant::now(),
             }],
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert!(!state.targets.contains_key(&target.id));
         assert!(!state.observations.contains_key(&target.id));
     }
@@ -1140,7 +963,7 @@ mod tests {
                 observed_at: Instant::now(),
             }],
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(
             state
                 .observations
@@ -1186,7 +1009,7 @@ mod tests {
             .unwrap()
         };
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let first = identity("first");
         let first_handle = state.runtime.retain_request(
             &first,
@@ -1218,13 +1041,17 @@ mod tests {
             Some("cold-b"),
         );
         assert_eq!(
-            state.decisions[first_handle.program()]
+            state
+                .runtime
+                .scheduled(first_handle.program())
                 .last_target
                 .as_deref(),
             Some("rank-0")
         );
         assert_eq!(
-            state.decisions[second_handle.program()]
+            state
+                .runtime
+                .scheduled(second_handle.program())
                 .last_target
                 .as_deref(),
             Some("rank-1")
@@ -1255,7 +1082,7 @@ mod tests {
             .unwrap()
         };
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let explicit = identity(Some(7));
         let handle = state.runtime.retain_request(
             &explicit,
@@ -1286,7 +1113,7 @@ mod tests {
             now,
             None,
         );
-        assert_eq!(state.decisions[handle.program()].step_id, 8);
+        assert_eq!(state.runtime.scheduled(handle.program()).latest.step_id, 8);
     }
 
     #[tokio::test]
@@ -1321,14 +1148,18 @@ mod tests {
             .await
             .unwrap();
         scheduler.sync_targets("model", std::slice::from_ref(&new_target));
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(state.runtime.placement(dispatch.program()), None);
         assert_eq!(
             state.runtime.state(dispatch.program()),
             Some((ProgramState::Paused, ProgramStatus::Reasoning))
         );
         assert_eq!(
-            state.decisions[dispatch.program()].last_target.as_deref(),
+            state
+                .runtime
+                .scheduled(dispatch.program())
+                .last_target
+                .as_deref(),
             Some("rank-1")
         );
     }

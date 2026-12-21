@@ -310,6 +310,10 @@ name = "test_pd_routing"
 path = "tests/rust/test_pd_routing.rs"
 
 [[test]]
+name = "test_program_boundaries"
+path = "tests/rust/test_program_boundaries.rs"
+
+[[test]]
 name = "test_prompt_input"
 path = "tests/rust/test_prompt_input.rs"
 

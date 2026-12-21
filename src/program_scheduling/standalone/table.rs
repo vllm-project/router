@@ -1,36 +1,17 @@
 //! Long-lived home bindings. Never stores a runtime placement or policy state.
 
-use super::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramIdentity, ProgramRef};
+use crate::program_scheduling::ProgramIdentity;
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
-pub(crate) struct BindingTable {
+pub(super) struct BindingTable {
     bindings: HashMap<ProgramBindingKey, String>,
 }
 
 impl BindingTable {
-    /// Return an existing binding, or establish one for a new generation.
-    pub fn bind(
-        &mut self,
-        policy: &mut dyn ProgramBindingPolicy,
-        identity: &ProgramIdentity,
-        candidates: &[ProgramBindingCandidate],
-        routing_text: Option<&str>,
-    ) -> Option<String> {
-        let key = ProgramBindingKey::from(identity);
-        if let Some(target_id) = self.bindings.get(&key) {
-            if candidates
-                .iter()
-                .any(|candidate| candidate.target_id == *target_id)
-            {
-                return Some(target_id.clone());
-            }
-        }
-        let mut ordered = candidates.to_vec();
-        ordered.sort_by(|left, right| left.target_id.cmp(&right.target_id));
-        let target_id = policy.select(identity, &ordered, routing_text)?;
-        self.bindings.insert(key, target_id.clone());
-        Some(target_id)
+    pub(super) fn commit(&mut self, identity: &ProgramIdentity, target: &str) {
+        self.bindings
+            .insert(ProgramBindingKey::from(identity), target.to_owned());
     }
 
     /// Look up the home backend without making a new policy decision.
@@ -43,14 +24,6 @@ impl BindingTable {
     /// Release the binding for one Program generation.
     pub fn release(&mut self, identity: &ProgramIdentity) -> Option<String> {
         self.bindings.remove(&ProgramBindingKey::from(identity))
-    }
-
-    /// Release by exact runtime reference after lifecycle termination.
-    pub(crate) fn release_program(&mut self, program: &ProgramRef) -> Option<String> {
-        self.bindings.remove(&ProgramBindingKey {
-            model_pool: program.model_pool().to_string(),
-            program_id: program.program_id().to_string(),
-        })
     }
 
     /// Invalidate bindings whose backend disappeared from discovery.

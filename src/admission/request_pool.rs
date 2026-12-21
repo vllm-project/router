@@ -81,13 +81,13 @@ impl RequestPool {
     }
 
     /// Return the front request only when `handle` still names that request.
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn front(&self, handle: &ProgramRequestHandle) -> Option<&PendingProgramRequest> {
-        self.requests
-            .get(handle.program())
-            .and_then(VecDeque::front)
+    pub(super) fn front(&self, handle: &ProgramRequestHandle) -> Option<&PendingProgramRequest> {
+        self.head(handle.program())
             .filter(|request| request.id == handle.request_id)
+    }
+
+    pub(super) fn head(&self, program: &ProgramRef) -> Option<&PendingProgramRequest> {
+        self.requests.get(program).and_then(VecDeque::front)
     }
 
     /// Remove and return the front request named by `handle`.
@@ -152,39 +152,30 @@ impl RequestPool {
 
     /// Request-scoped scheduling hints for the Program's front request.
     pub(crate) fn front_hints(&self, program: &ProgramRef) -> Option<&ProgramRequestHints> {
-        self.requests
-            .get(program)
-            .and_then(VecDeque::front)
-            .map(|request| &request.hints)
+        self.head(program).map(|request| &request.hints)
     }
 
     /// Prompt estimate belonging to the Program's front (oldest) retained turn.
     pub(crate) fn front_context_tokens(&self, program: &ProgramRef) -> Option<usize> {
-        self.requests
-            .get(program)
-            .and_then(VecDeque::front)
-            .map(|request| request.context.tokens())
+        self.head(program).map(|request| request.context.tokens())
     }
 
-    /// Replace retained facts atomically; report the largest changed demand per Program.
+    /// Update the whole FIFO, but only a changed head can invalidate a current
+    /// placement. A tail will be charged when it reaches the front.
     pub(crate) fn update_contexts(
         &mut self,
         mut update: impl FnMut(&ProgramRef, ContextTokens) -> ContextTokens,
     ) -> Vec<(ProgramRef, ContextTokens)> {
         let mut changes = Vec::new();
         for (program, requests) in &mut self.requests {
-            let mut changed_context: Option<ContextTokens> = None;
-            for request in requests {
+            for (index, request) in requests.iter_mut().enumerate() {
                 let context = update(program, request.context);
                 if context != request.context {
                     request.context = context;
-                    changed_context = Some(
-                        changed_context.map_or(context, |previous| previous.max_with(context)),
-                    );
+                    if index == 0 {
+                        changes.push((program.clone(), context));
+                    }
                 }
-            }
-            if let Some(context) = changed_context {
-                changes.push((program.clone(), context));
             }
         }
         changes

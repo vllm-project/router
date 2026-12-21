@@ -283,7 +283,7 @@ impl PdProgramRuntime {
             self.estimator
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
-        let default_output = self.scheduler.config.progress_ttl.decode_buffer_tokens;
+        let default_output = self.scheduler.decode_buffer_tokens();
         reserve_output_budget(&mut identity, request, path, default_output);
         let dispatch = self
             .scheduler

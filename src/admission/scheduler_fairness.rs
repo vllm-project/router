@@ -3,9 +3,10 @@
 //! These mechanisms bound starvation while ordinary local resume remains
 //! configurable as FCFS or MRU.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
-use super::{ProgramRef, ProgramState, ProgramStatus};
+use super::{ProgramRef, ProgramResumeOrder, ProgramState, ProgramStatus};
+use std::cmp::{Ordering, Reverse};
 use std::time::{Duration, Instant};
 
 struct ForceResumeEstimate {
@@ -26,15 +27,94 @@ impl ForceResumeEstimate {
     }
 }
 
-impl ProgramScheduler {
+/// Smaller keys run first. The field order is the entire tie-break policy.
+/// Build once per head while holding the same ledger snapshot as capacity.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ResumeKey<'a> {
+    forced: Reverse<bool>,
+    priority: Reverse<i64>,
+    yielded: bool,
+    recent: Reverse<Option<Instant>>,
+    since: Option<Instant>,
+    program: &'a str,
+    pool: &'a str,
+}
+
+impl Admission {
+    pub(super) fn resume_key<'a>(
+        &self,
+        state: &'a ProgramSchedulerState,
+        program: &ProgramRef,
+        now: Instant,
+        order: ProgramResumeOrder,
+    ) -> ResumeKey<'a> {
+        let (id, decision) = state.runtime.scheduled_entry(program);
+        let forced = decision.wait.force_at.is_some_and(|at| at <= now);
+        let priority = state
+            .runtime
+            .front_request_hints(id)
+            .map_or(0, |h| h.priority);
+        ResumeKey {
+            forced: Reverse(forced),
+            priority: Reverse(priority),
+            yielded: decision.last_pause_reason == Some(ProgramPauseReason::MaxSegmentYield),
+            recent: Reverse(match order {
+                ProgramResumeOrder::Mru => decision.last_request_finished_at,
+                ProgramResumeOrder::Fcfs => None,
+            }),
+            since: decision.wait.since,
+            program: id.program_id(),
+            pool: id.model_pool(),
+        }
+    }
+
+    pub(super) fn local_resume_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+        now: Instant,
+    ) -> Ordering {
+        let key = |program| self.resume_key(state, program, now, self.config.resume_order);
+        key(left).cmp(&key(right))
+    }
+
+    /// Successful admission clears the one-shot yield penalty.
+    pub(super) fn order_resume_candidates(
+        &self,
+        state: &ProgramSchedulerState,
+        queued: &mut [ProgramRef],
+        now: Instant,
+    ) {
+        queued.sort_by_cached_key(|p| self.resume_key(state, p, now, self.config.resume_order));
+    }
+
+    /// Cross-rank escape uses FCFS regardless of local order.
+    pub(super) fn order_cross_rank_candidates(
+        &self,
+        state: &ProgramSchedulerState,
+        queued: &mut [ProgramRef],
+        now: Instant,
+    ) {
+        queued.sort_by_cached_key(|p| self.resume_key(state, p, now, ProgramResumeOrder::Fcfs));
+    }
+
     /// Freeze the current work-ahead estimate when a Program enters a rank queue.
-    pub(crate) fn set_force_resume_deadline(
+    pub(super) fn set_force_resume_deadline(
         &self,
         state: &mut ProgramSchedulerState,
         target_id: &str,
         candidate: &ProgramRef,
         now: Instant,
     ) {
+        let Some(arrived_at) = state.runtime.front_arrived_at(candidate) else {
+            return;
+        };
+        // A replacement head owns its original arrival time and hint. A preceding
+        // head's expired protection must not bias the work-ahead estimate.
+        if let Some(decision) = state.runtime.decision_mut(candidate) {
+            decision.wait.force_at = None;
+        }
         let estimate = if self.config.global_queue {
             self.global_force_resume_timeout(state, candidate, now)
         } else {
@@ -46,13 +126,12 @@ impl ProgramScheduler {
             .and_then(|hints| hints.deadline)
             .unwrap_or(estimate.timeout)
             .min(self.config.queue_timeout);
-        if let Some(decision) = state.decisions.get_mut(candidate) {
-            decision.force_resume_deadline = Some(now + timeout);
-            decision.force_resume_timeout = Some(timeout);
-            decision.force_resume_active_remaining_rounds = estimate.active_remaining_rounds;
-            decision.force_resume_pool_remaining_rounds = estimate.pool_remaining_rounds;
-            decision.force_resume_request_throughput_per_second =
-                estimate.request_throughput_per_second;
+        if let Some(decision) = state.runtime.decision_mut(candidate) {
+            decision.wait.force_at = arrived_at.checked_add(timeout);
+            decision.wait.force_after = Some(timeout);
+            decision.wait.active_remaining_rounds = estimate.active_remaining_rounds;
+            decision.wait.pool_remaining_rounds = estimate.pool_remaining_rounds;
+            decision.wait.request_throughput_per_second = estimate.request_throughput_per_second;
         }
     }
 
@@ -87,11 +166,10 @@ impl ProgramScheduler {
         }
         let active_remaining = state
             .runtime
-            .iter_views()
-            .filter(|program| program.state == ProgramState::Active)
+            .views_in(ProgramState::Active)
             .filter_map(|program| {
                 let rounds = target_rounds.get(program.placement?)?;
-                let decision = state.decisions.get(program.reference)?;
+                let decision = state.runtime.decision(program.reference)?;
                 let floor = usize::from(program.status == ProgramStatus::Reasoning) as f64;
                 Some((*rounds - decision.rounds_since_activation as f64).max(floor))
             })
@@ -99,10 +177,8 @@ impl ProgramScheduler {
         let fallback_rounds =
             target_rounds.values().sum::<f64>() / target_rounds.len().max(1) as f64;
         let mut queued = state
-            .global_queues
-            .get(candidate.model_pool())
-            .into_iter()
-            .flatten()
+            .waiters
+            .group(candidate.model_pool())
             .filter(|program| {
                 state.runtime.view(program).is_some_and(|runtime| {
                     runtime.state == ProgramState::Paused
@@ -116,7 +192,7 @@ impl ProgramScheduler {
         let pool_remaining = queued
             .into_iter()
             .take_while(|program| program != candidate)
-            .filter_map(|program| state.decisions.get(&program))
+            .filter_map(|program| state.runtime.decision(&program))
             .map(|decision| {
                 decision
                     .last_target
@@ -157,30 +233,26 @@ impl ProgramScheduler {
         }
         let active_remaining = state
             .runtime
-            .iter_views()
-            .filter(|program| {
-                program.state == ProgramState::Active && program.placement == Some(target_id)
-            })
+            .views_in(ProgramState::Active)
+            .filter(|program| program.placement == Some(target_id))
             .filter_map(|program| {
-                state.decisions.get(program.reference).map(|decision| {
+                state.runtime.decision(program.reference).map(|decision| {
                     let floor = usize::from(program.status == ProgramStatus::Reasoning) as f64;
                     (target_rounds - decision.rounds_since_activation as f64).max(floor)
                 })
             })
             .sum::<f64>();
         let mut queued = state
-            .rank_queues
-            .get(target_id)
-            .into_iter()
-            .flatten()
+            .waiters
+            .group(target_id)
             .filter(|program| {
                 state.runtime.view(program).is_some_and(|runtime| {
                     runtime.state == ProgramState::Paused
                         && runtime.status == ProgramStatus::Reasoning
                         && runtime.waiting_requests > 0
                 }) && state
-                    .decisions
-                    .get(program)
+                    .runtime
+                    .decision(program)
                     .and_then(|decision| decision.last_target.as_deref())
                     == Some(target_id)
             })
@@ -205,7 +277,7 @@ impl ProgramScheduler {
     }
 
     /// Yield an idle Program at the soft segment limit only for a local waiter.
-    pub(crate) fn yield_completed_segment(
+    pub(super) fn yield_completed_segment(
         &self,
         state: &mut ProgramSchedulerState,
         program: &ProgramRef,
@@ -214,7 +286,7 @@ impl ProgramScheduler {
         let Some(runtime) = state.runtime.view(program) else {
             return false;
         };
-        let Some(decision) = state.decisions.get(program) else {
+        let Some(decision) = state.runtime.decision(program) else {
             return false;
         };
         if runtime.state != ProgramState::Active
@@ -228,10 +300,8 @@ impl ProgramScheduler {
         };
         let mut queued = if self.config.global_queue {
             let mut queued = state
-                .global_queues
-                .get(program.model_pool())
-                .into_iter()
-                .flatten()
+                .waiters
+                .group(program.model_pool())
                 .filter(|waiter| {
                     state.runtime.view(waiter).is_some_and(|runtime| {
                         runtime.state == ProgramState::Paused
@@ -243,17 +313,15 @@ impl ProgramScheduler {
                 .collect::<Vec<_>>();
             self.order_resume_candidates(state, &mut queued, now);
             queued.retain(|waiter| {
-                state.decisions.get(waiter).is_some_and(|candidate| {
+                state.runtime.decision(waiter).is_some_and(|candidate| {
                     candidate.last_target.as_deref() == Some(target_id.as_str())
                 })
             });
             queued
         } else {
             let mut queued = state
-                .rank_queues
-                .get(&target_id)
-                .into_iter()
-                .flatten()
+                .waiters
+                .group(&target_id)
                 .filter(|waiter| {
                     state.runtime.view(waiter).is_some_and(|runtime| {
                         runtime.state == ProgramState::Paused
@@ -269,24 +337,29 @@ impl ProgramScheduler {
         let Some(waiter) = queued.drain(..).find(|waiter| waiter != program) else {
             return false;
         };
-        let waiter_required = state.decisions.get(&waiter).map_or(0.0, |decision| {
-            decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+        let waiter_required = state.runtime.decision(&waiter).map_or(0.0, |decision| {
+            decision
+                .budget
+                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
         });
         let future_relief = state
             .runtime
-            .iter_views()
+            .views_in(ProgramState::Active)
             .filter(|runtime| {
-                runtime.state == ProgramState::Active
-                    && runtime.status == ProgramStatus::Reasoning
+                runtime.status == ProgramStatus::Reasoning
                     && runtime.placement == Some(target_id.as_str())
             })
             .filter_map(|runtime| {
                 state
-                    .decisions
-                    .get(runtime.reference)
+                    .runtime
+                    .decision(runtime.reference)
                     .filter(|decision| decision.pause_when_idle)
             })
-            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
+            .map(|decision| {
+                decision
+                    .budget
+                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+            })
             .sum::<f64>();
         waiter_required > future_relief
             && self.pause_idle(state, program, ProgramPauseReason::MaxSegmentYield, now)
@@ -297,6 +370,7 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::program_scheduling::ProgramScheduler;
     use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
     use serde_json::json;
 
@@ -319,7 +393,7 @@ mod tests {
         .unwrap();
         scheduler.sync_targets("model", &[target]);
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
             crate::program_scheduling::ContextTokens::estimated(100),
@@ -334,15 +408,16 @@ mod tests {
             now,
             None,
         );
-        state
-            .rank_queues
-            .entry("rank-0".into())
-            .or_default()
-            .push_back(handle.program().clone());
-        scheduler.set_force_resume_deadline(&mut state, "rank-0", handle.program(), now);
+        state.waiters.insert("rank-0", handle.program());
+        scheduler.test_ledger().set_force_resume_deadline(
+            &mut state,
+            "rank-0",
+            handle.program(),
+            now,
+        );
         assert_eq!(
-            state.decisions[handle.program()].force_resume_deadline,
-            Some(now + scheduler.config.force_resume_timeout)
+            state.runtime.scheduled(handle.program()).wait.force_at,
+            Some(now + scheduler.test_ledger().config.force_resume_timeout)
         );
     }
 }

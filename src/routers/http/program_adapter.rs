@@ -705,8 +705,7 @@ mod tests {
             ProgramCompletion::new(scheduler.clone(), dispatch, estimator, calibration);
         completion.finish(true);
 
-        let state = scheduler.state.lock();
-        let (_, snapshot) = state.prediction_profiles.snapshot().unwrap();
+        let snapshot = scheduler.prediction_snapshot().unwrap();
         assert!(snapshot
             .return_time_profiles
             .iter()
