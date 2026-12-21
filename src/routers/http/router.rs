@@ -84,7 +84,7 @@ use tracing::{debug, error, info, warn};
 /// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
 /// socket buffers, and nothing here caps how large a single upstream chunk can
 /// be. Size it as a queue depth, not as an RSS ceiling.
-const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
+pub(crate) const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
 
 /// The forwarding outcome, shared by the producer and the response body.
 ///
@@ -142,6 +142,10 @@ pub(crate) struct SseForward {
 }
 
 impl SseForward {
+    pub(crate) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     // Detached producers must release the traffic guard even if the worker
     // goes silent. Prefer upstream EOF to a simultaneous client disconnect.
     async fn next_chunk<S: Stream + Unpin>(
@@ -733,7 +737,10 @@ impl Router {
         } else {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
-        };
+        }
+        .with_sse_stall_timeout(Duration::from_secs(
+            ctx.router_config.sse_forward_stall_timeout_secs,
+        ));
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
             Self::wait_for_healthy_workers(

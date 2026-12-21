@@ -349,7 +349,7 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
     use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
     let model = fixture::named_model("Qwen3-");
     let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
-    let ids = tokenizer.encode("hello ", false).unwrap();
+    let piece = |i: usize| format!("hello {i} ");
     let request: ChatCompletionRequest = serde_json::from_value(json!({
         "model":model.path().to_str().unwrap(),"messages":[{"role":"user","content":"Call weather"}],
         "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
@@ -368,7 +368,15 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
         })
         .await;
         let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            frames: Some(vec![("ignored".into(), ids.clone()); count]),
+            frames: Some(
+                (0..count)
+                    .map(|i| {
+                        let text = piece(i);
+                        let ids = tokenizer.encode(&text, false).unwrap();
+                        (text, ids)
+                    })
+                    .collect(),
+            ),
             aborted_finishes_remaining: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 usize::from(fail_decode),
             )),
@@ -385,7 +393,7 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
         )
         .await;
         // Nobody reads the body before route_chat returns. A failed D must
-        // cancel P even when the parser has filled its ordinary 16-frame queue.
+        // cancel P even when the parser has filled its ordinary forwarding queue.
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(8),
             router.route_chat(None, &request, None),
@@ -421,7 +429,7 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
                         .map(str::to_owned)
                 })
                 .collect();
-            assert_eq!(content, "hello ".repeat(count));
+            assert_eq!(content, (0..count).map(piece).collect::<String>());
             assert_eq!(body.matches("[DONE]").count(), 1);
             assert!(prefill.aborts().is_empty() && decode.aborts().is_empty());
         }

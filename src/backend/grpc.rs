@@ -254,6 +254,7 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
     gated: Arc<capabilities::GatedChannels>,
+    pub(super) sse_stall_timeout: Duration,
     connect_timeout: Duration,
     request_timeout: Duration,
 }
@@ -285,6 +286,9 @@ impl GrpcEngineBackend {
         Self {
             clients: Arc::new(DashMap::new()),
             gated: Arc::default(),
+            sse_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             connect_timeout,
             request_timeout,
         }
@@ -557,7 +561,14 @@ impl GrpcEngineBackend {
             observer,
         };
         if let Some(processor) = output_processor {
-            return chat_output::respond(stream, reply, processor, request.stream).await;
+            let forward = request.stream.then(|| {
+                crate::routers::http::router::sse_forward_channel(
+                    self.sse_stall_timeout,
+                    worker_url,
+                    "/v1/chat/completions",
+                )
+            });
+            return chat_output::respond(stream, reply, processor, forward).await;
         }
         if request.stream {
             stream_openai(stream, reply, n_prompt_tokens).await

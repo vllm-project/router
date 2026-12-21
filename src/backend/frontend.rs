@@ -92,6 +92,11 @@ impl EngineFrontend {
         }
     }
 
+    pub(crate) fn with_sse_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.grpc.sse_stall_timeout = timeout;
+        self
+    }
+
     /// Enable L0 with a shared budget across models.
     pub fn with_tokenizer_cache(
         request_timeout: Duration,

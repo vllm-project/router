@@ -3726,7 +3726,10 @@ impl VllmPDRouter {
                     .map_err(|error| format!("tokenizer cache: {error}"))?
             } else {
                 crate::backend::EngineFrontend::with_request_timeout(request_timeout)
-            };
+            }
+            .with_sse_stall_timeout(std::time::Duration::from_secs(
+                ctx.router_config.sse_forward_stall_timeout_secs,
+            ));
 
             // Create underlying PD router with provided worker lists
             let grpc_workers: Vec<String> = prefill_urls

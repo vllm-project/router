@@ -290,8 +290,14 @@ sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
 
-**Parsed SSE backpressure.** During concurrent P/D, the router reads ahead
-while Prefill is pending so a full 16-frame queue does not immediately hide
+**Parsed SSE backpressure.** Each wait for queue space is bounded by
+`--sse-forward-stall-timeout-secs`. A stalled reader releases the parser
+and cancels unfinished work. If the reader resumes, it receives queued
+frames followed by an SSE error without `[DONE]`. A client stall does
+not count as a worker failure.
+
+During concurrent P/D, the router reads ahead
+while Prefill is pending so a full eight-frame queue does not immediately hide
 a Decode failure. It replays the buffered frames in order when Prefill
 succeeds. An observed Decode failure cancels pending Prefill and the client
 receives the stream error. At 256 KiB of staged data per request, including
