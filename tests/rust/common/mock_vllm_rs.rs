@@ -70,6 +70,7 @@ pub struct MockVllmRs {
     pub aborted_finishes_remaining: Arc<AtomicUsize>,
     /// Request ids received by `Control.Abort`.
     pub aborts: Arc<Mutex<Vec<String>>>,
+    pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
@@ -136,6 +137,7 @@ impl Default for MockVllmRs {
             stream_failures_remaining: Arc::new(AtomicUsize::new(0)),
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
+            abort_gate: None,
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
@@ -435,6 +437,7 @@ macro_rules! mock_control {
                     .lock()
                     .unwrap()
                     .extend(request.into_inner().request_ids);
+                if let Some(gate) = &self.abort_gate { gate.acquire().await.unwrap().forget(); }
                 Ok(Response::new(pb::AbortResponse {}))
             }
 
