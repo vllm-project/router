@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("worker_canary_interval_secs")
+            names.index("pd_bypass_d_max_tokens")
+            > names.index("worker_canary_interval_secs")
             > names.index("sse_forward_stall_timeout_secs")
             > names.index("mooncake_store_events")
             > backlog
@@ -85,6 +86,9 @@ class TestKvLauncherArgs:
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None
         assert args.pd_kv_events == []
+        assert args.pd_bypass_policy is None
+        assert args.pd_bypass_d_max_tokens == 2048
+        assert args.pd_bypass_d_max_ratio == 0.7
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
 
@@ -107,11 +111,15 @@ class TestKvLauncherArgs:
                 sources[0],
                 f"--{prefix}pd-kv-events",
                 sources[1],
+                f"--{prefix}pd-bypass-policy=busy_prefill",
+                f"--{prefix}pd-bypass-p-busy-ratio=0.8",
             ]
         )
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.pd_kv_events == sources
+        assert args.pd_bypass_policy == "busy_prefill"
+        assert args.pd_bypass_p_busy_ratio == 0.8
 
     def test_native_constructor_forwarding(self):
         sources = ["http://p:8000=tcp://p:5557,tcp://p:5559"]
@@ -122,6 +130,10 @@ class TestKvLauncherArgs:
             decode_urls=["http://d:8000"],
             kv_aware_session_affinity_ttl_secs=1800,
             pd_kv_events=sources,
+            pd_bypass_policy="short_suffix_or_busy_prefill",
+            pd_bypass_p_busy_ratio=0.8,
+            pd_bypass_d_max_tokens=512,
+            pd_bypass_d_max_ratio=0.25,
         )
         with patch("vllm_router.router._Router") as native_router:
             router = Router.from_args(args)
@@ -129,6 +141,10 @@ class TestKvLauncherArgs:
         kwargs = native_router.call_args.kwargs
         assert kwargs["kv_aware_session_affinity_ttl_secs"] == 1800
         assert kwargs["pd_kv_events"] == sources
+        assert kwargs["pd_bypass_policy"] == "short_suffix_or_busy_prefill"
+        assert kwargs["pd_bypass_p_busy_ratio"] == 0.8
+        assert kwargs["pd_bypass_d_max_tokens"] == 512
+        assert kwargs["pd_bypass_d_max_ratio"] == 0.25
         assert kwargs["policy"] == policy_from_str("kv_aware")
         assert router._router is native_router.return_value
 
@@ -225,7 +241,7 @@ class TestSessionAffinityArgs:
         import dataclasses
 
         names = [field.name for field in dataclasses.fields(RouterArgs)]
-        last_existing = names.index("worker_canary_interval_secs")
+        last_existing = names.index("pd_bypass_p_busy_ratio")
         for name in (
             "prefill_session_affinity",
             "decode_session_affinity",
@@ -298,6 +314,10 @@ class TestSessionAffinityArgs:
         )
         canary_at = names.index("worker_canary_interval_secs")
         assert names[canary_at + 1 :] == [
+            "pd_bypass_d_max_tokens",
+            "pd_bypass_d_max_ratio",
+            "pd_bypass_policy",
+            "pd_bypass_p_busy_ratio",
             "prefill_session_affinity",
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",

@@ -6,7 +6,7 @@ use crate::config::KvConnector;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -94,11 +94,15 @@ pub struct DiscoveredInstance {
     pub generation: u64,
 }
 
+// Each registration owns its sender handle until replacement, including across heartbeats.
+type Instances = Mutex<HashMap<String, (ServiceInstance, Arc<[u8]>)>>;
+type Snapshot<T> = (String, T, Option<usize>);
+
 /// Service registry maintaining prefill and decode instances
 #[derive(Debug)]
 pub struct ServiceRegistry {
-    prefill_instances: Arc<Mutex<HashMap<String, ServiceInstance>>>,
-    decode_instances: Arc<Mutex<HashMap<String, ServiceInstance>>>,
+    prefill_instances: Arc<Instances>,
+    decode_instances: Arc<Instances>,
     shutdown_tx: Option<broadcast::Sender<()>>,
     /// Set on first MoRI-IO registration; subsequent mismatches are rejected.
     pub moriio_transfer_mode: Arc<OnceLock<MoriIOTransferMode>>,
@@ -189,18 +193,19 @@ impl ServiceRegistry {
     /// Insert or refresh one registration. A heartbeat keeps the generation.
     /// An address that is absent gets a new one.
     fn upsert_instance(
-        instances: &Mutex<HashMap<String, ServiceInstance>>,
+        instances: &Instances,
         next_generation: &AtomicU64,
         http_address: String,
         mut instance: ServiceInstance,
+        sender: Arc<[u8]>,
     ) -> bool {
         let mut guard = instances.lock().unwrap();
         let is_new = !guard.contains_key(&http_address);
         instance.generation = match guard.get(&http_address) {
-            Some(existing) => existing.generation,
+            Some((existing, _)) => existing.generation,
             None => Self::issue_generation(next_generation),
         };
-        guard.insert(http_address, instance);
+        guard.insert(http_address, (instance, sender));
         is_new
     }
 
@@ -287,8 +292,8 @@ impl ServiceRegistry {
     async fn handle_registration_message(
         message_data: &[u8],
         remote_address: &[u8],
-        prefill_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
-        decode_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
+        prefill_instances: &Instances,
+        decode_instances: &Instances,
         kv_connector: KvConnector,
         moriio_transfer_mode: &Arc<OnceLock<MoriIOTransferMode>>,
         next_generation: &AtomicU64,
@@ -330,16 +335,34 @@ impl ServiceRegistry {
             _ => {}
         }
 
+        let register = |instances: &Instances| {
+            let mut instances = instances.lock().unwrap();
+            if let Some((old, sender)) = instances.get_mut(&data.http_address) {
+                if old.expires_at > current_time
+                    && sender.as_ref() == remote_address
+                    && old.zmq_address == instance.zmq_address
+                    && old.tp_size == tp_size
+                    && old.dp_size == dp_size
+                {
+                    old.expires_at = instance.expires_at;
+                    return false;
+                }
+            }
+            let mut instance = instance.clone();
+            instance.generation = match instances.get(&data.http_address) {
+                Some((existing, _)) => existing.generation,
+                None => Self::issue_generation(next_generation),
+            };
+            instances
+                .insert(
+                    data.http_address.clone(),
+                    (instance, Arc::from(remote_address)),
+                )
+                .is_none()
+        };
         match data.service_type.as_str() {
             "P" => {
-                let is_new = Self::upsert_instance(
-                    prefill_instances,
-                    next_generation,
-                    data.http_address.clone(),
-                    instance,
-                );
-
-                if is_new {
+                if register(prefill_instances) {
                     info!(
                         "🔵Add Prefill [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -352,14 +375,7 @@ impl ServiceRegistry {
                 }
             }
             "D" => {
-                let is_new = Self::upsert_instance(
-                    decode_instances,
-                    next_generation,
-                    data.http_address.clone(),
-                    instance,
-                );
-
-                if is_new {
+                if register(decode_instances) {
                     info!(
                         "🔵Add Decode [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -382,8 +398,8 @@ impl ServiceRegistry {
 
     /// Clean up expired service instances
     async fn cleanup_expired_instances(
-        prefill_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
-        decode_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
+        prefill_instances: &Instances,
+        decode_instances: &Instances,
     ) {
         let current_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -395,12 +411,12 @@ impl ServiceRegistry {
             let mut prefill = prefill_instances.lock().unwrap();
             let expired_keys: Vec<_> = prefill
                 .iter()
-                .filter(|(_, instance)| instance.expires_at <= current_time)
+                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some(instance) = prefill.remove(&key) {
+                if let Some((instance, _)) = prefill.remove(&key) {
                     info!(
                         "🔴Remove Prefill [HTTP:{}, ZMQ:{}, expired]",
                         key, instance.zmq_address
@@ -414,12 +430,12 @@ impl ServiceRegistry {
             let mut decode = decode_instances.lock().unwrap();
             let expired_keys: Vec<_> = decode
                 .iter()
-                .filter(|(_, instance)| instance.expires_at <= current_time)
+                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some(instance) = decode.remove(&key) {
+                if let Some((instance, _)) = decode.remove(&key) {
                     info!(
                         "🔴Remove Decode [HTTP:{}, ZMQ:{}, expired]",
                         key, instance.zmq_address
@@ -448,14 +464,14 @@ impl ServiceRegistry {
             dp_size: Some(1),
             generation: 0,
         };
-
         match service_type {
             ServiceType::Prefill => {
                 Self::upsert_instance(
                     &self.prefill_instances,
                     &self.next_generation,
                     http_address.clone(),
-                    instance,
+                    instance.clone(),
+                    Arc::<[u8]>::from([]),
                 );
                 info!(
                     "🔵Manual register Prefill [HTTP:{}, ZMQ:{}]",
@@ -467,7 +483,8 @@ impl ServiceRegistry {
                     &self.decode_instances,
                     &self.next_generation,
                     http_address.clone(),
-                    instance,
+                    instance.clone(),
+                    Arc::<[u8]>::from([]),
                 );
                 info!(
                     "🔵Manual register Decode [HTTP:{}, ZMQ:{}]",
@@ -486,7 +503,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|i| (i.tp_size, i.dp_size.unwrap_or(1)))
+            .map(|(i, _)| (i.tp_size, i.dp_size.unwrap_or(1)))
             .unwrap_or((1, 1))
     }
 
@@ -500,11 +517,33 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .iter()
-            .map(|(http, instance)| DiscoveredInstance {
+            .map(|(http, (instance, _))| DiscoveredInstance {
                 http_address: http.clone(),
                 zmq_address: instance.zmq_address.clone(),
                 dp_size: instance.dp_size,
                 generation: instance.generation,
+            })
+            .collect()
+    }
+
+    pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
+        self.snapshots(role, |_, sender| Arc::downgrade(sender))
+    }
+
+    fn snapshots<T>(
+        &self,
+        service_type: ServiceType,
+        value: impl Fn(&ServiceInstance, &Arc<[u8]>) -> T,
+    ) -> Vec<Snapshot<T>> {
+        let instances = match service_type {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        };
+        let guard = instances.lock().unwrap();
+        guard
+            .iter()
+            .map(|(http, (instance, sender))| {
+                (http.clone(), value(instance, sender), instance.dp_size)
             })
             .collect()
     }
@@ -541,7 +580,7 @@ impl ServiceRegistry {
             ServiceType::Decode => &self.decode_instances,
         };
         let guard = instances.lock().unwrap();
-        guard.get(http_address).and_then(|i| i.dp_size)
+        guard.get(http_address).and_then(|(i, _)| i.dp_size)
     }
 
     #[cfg(test)]
@@ -565,7 +604,13 @@ impl ServiceRegistry {
             ServiceType::Prefill => &self.prefill_instances,
             ServiceType::Decode => &self.decode_instances,
         };
-        Self::upsert_instance(instances, &self.next_generation, http_address, instance);
+        Self::upsert_instance(
+            instances,
+            &self.next_generation,
+            http_address,
+            instance,
+            Arc::<[u8]>::from([]),
+        );
     }
 
     /// Drop one registration the way expiry cleanup does, so the next
@@ -590,7 +635,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|instance| instance.zmq_address.clone())
+            .map(|(instance, _)| instance.zmq_address.clone())
     }
 
     /// Get instance count for debugging
