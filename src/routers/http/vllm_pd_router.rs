@@ -11,8 +11,7 @@ use super::pd_request_error::{
 };
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage,
-    StagePricing,
+    PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
 };
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
@@ -283,6 +282,59 @@ fn cache_aware_prefill_tokens(
 /// Prefill control responses must fit in memory to extract transfer metadata.
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Walk the same JSON tokens as Value without retaining a tree while Decode
+/// is pending. IgnoredAny skips string decoding, number and depth checks.
+fn validate_prefill_json(bytes: &[u8]) -> serde_json::Result<()> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+
+    #[derive(Clone, Copy)]
+    struct Validate;
+
+    impl<'de> DeserializeSeed<'de> for Validate {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Validate {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(self)?.is_some() {}
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while map.next_entry_seed(self, self)?.is_some() {}
+            Ok(())
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    Validate.deserialize(&mut parser)?;
+    parser.end()
+}
 
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
 async fn read_prefill_body(
@@ -866,7 +918,7 @@ impl VllmPDRouter {
                 .is_some_and(Self::valid_mooncake_v2_handoff)
     }
 
-    fn invalid_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
+    fn invalid_grpc_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
         const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
         warn!(prefill_url = prefill, path, "{MESSAGE}");
         RouterMetrics::record_pd_prefill_error(prefill);
@@ -2809,11 +2861,10 @@ impl VllmPDRouter {
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
-            return Ok(Self::invalid_mooncake_v2_handoff(
-                &prefill_base_url,
-                path,
-                request_metrics.start,
-            ));
+            // Keep the existing backend-error observation and skip Decode.
+            request_metrics.record();
+            RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            return Ok(PdRequestError::InvalidMooncakeHandoff.into_response());
         }
 
         if self.epd.is_some()
@@ -3043,7 +3094,7 @@ impl VllmPDRouter {
         };
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
             attempt.release();
-            return Self::invalid_mooncake_v2_handoff(&prefill_base_url, path, start_time);
+            return Self::invalid_grpc_mooncake_v2_handoff(&prefill_base_url, path, start_time);
         }
 
         // Prefill is done, so the decode pool can be read live. The committed
@@ -3338,7 +3389,7 @@ impl VllmPDRouter {
             if early_decode.is_none() {
                 // Reject malformed control data promptly without retaining a
                 // large logprobs tree while Decode headers are pending.
-                serde_json::from_slice::<serde::de::IgnoredAny>(&bytes).map_err(malformed)?;
+                validate_prefill_json(&bytes).map_err(malformed)?;
                 early_decode = Some(d.as_mut().await);
             }
             Ok(serde_json::from_slice(&bytes).map_err(malformed)?)
@@ -5214,6 +5265,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prefill_validation_matches_value_without_building_the_tree() {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for input in [
+            br#"{"key":[true,false,null,-1,0,1.2e10,"\ud83d\ude00"]}"#.as_slice(),
+            br#"{"\ud800":0}"#,
+            br#"{"id":"\ud800"}"#,
+            b"[1e999]",
+            b"{} {}",
+            b"[\x22\xff\x22]",
+            deep.as_bytes(),
+        ] {
+            assert_eq!(
+                validate_prefill_json(input).is_ok(),
+                serde_json::from_slice::<Value>(input).is_ok(),
+                "{input:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn prefill_body_limit_rejects_oversized_responses() {
         let url = spawn_test_server(axum::Router::new().fallback(|| async {
@@ -6891,6 +6962,9 @@ mod tests {
             }
             gates.entered.send("P").unwrap();
             gates.p.acquire().await.unwrap().forget();
+            if body["prompt"] == "invalid-surrogate" {
+                return r#"{"id":"\ud800"}"#.into_response();
+            }
             if body["prompt"] == "malformed-prefill" {
                 return "<html>".into_response();
             }
@@ -7196,6 +7270,11 @@ mod tests {
                     "prefill-client-error",
                     Stage::Prefill,
                     StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "invalid-surrogate",
+                    Stage::Prefill,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                 ),
                 (
                     "malformed-prefill",
@@ -8980,6 +9059,17 @@ mod tests {
         for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
             let response = dispatch_reservation_test_request(&router, path).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["type"], "server_error");
+            assert_eq!(body["error"]["code"], "502");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("prefill"));
             assert_eq!(decode.load(), 0);
         }
         assert_eq!(decode_calls.load(Ordering::Relaxed), 0);

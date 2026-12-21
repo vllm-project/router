@@ -88,6 +88,7 @@ pub(super) enum PdRequestError {
     UpstreamHttp(Box<UpstreamHttpError>),
     Transport(TransportError),
     Protocol { phase: PdPhase },
+    InvalidMooncakeHandoff,
     Internal(InternalErrorReason),
 }
 impl PdRequestError {
@@ -110,6 +111,7 @@ impl PdRequestError {
             Self::Transport(e) => Some(e.phase),
             Self::Protocol { phase }
             | Self::Internal(InternalErrorReason::RequestBuilder { phase }) => Some(*phase),
+            Self::InvalidMooncakeHandoff => Some(PdPhase::Prefill),
             Self::Internal(_) => None,
         }
     }
@@ -120,7 +122,7 @@ impl PdRequestError {
                 kind: TransportErrorKind::Timeout,
                 ..
             }) => StatusCode::GATEWAY_TIMEOUT,
-            Self::Transport(_) => StatusCode::BAD_GATEWAY,
+            Self::Transport(_) | Self::InvalidMooncakeHandoff => StatusCode::BAD_GATEWAY,
             Self::Protocol { .. } | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -146,6 +148,10 @@ impl PdRequestError {
             Self::Transport(TransportError { phase, .. }) => (
                 "upstream_transport_error",
                 format!("Unable to communicate with the upstream {phase} service."),
+            ),
+            Self::InvalidMooncakeHandoff => (
+                "upstream_protocol_error",
+                "Upstream prefill returned no valid Mooncake V2 KV handoff.".into(),
             ),
             Self::Protocol { phase } => (
                 "upstream_protocol_error",
@@ -189,6 +195,7 @@ impl IntoResponse for PdRequestError {
             Self::UpstreamHttp(e) => e.phase.to_string(),
             Self::Transport(e) => e.phase.to_string(),
             Self::Protocol { phase } => phase.to_string(),
+            Self::InvalidMooncakeHandoff => PdPhase::Prefill.to_string(),
             Self::Internal(_) => "router".to_owned(),
         };
         metrics::counter!("vllm_router_pd_phase_errors_total", "phase" => phase, "error_type" => kind).increment(1);
@@ -258,14 +265,18 @@ fn bounded_diagnostic(value: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{}{ELLIPSIS}", &value[..end]))
 }
 
+fn valid_delay(text: &str) -> bool {
+    text.bytes().all(|c| c.is_ascii_digit()) && text.parse::<u64>().is_ok()
+}
+
 // Accept only delay-seconds or a round-tripped HTTP-date. chrono is already a
 // direct dependency; no dependency/lockfile change is needed for this header.
 fn valid_retry_after(value: &HeaderValue) -> bool {
     let Ok(text) = value.to_str() else {
         return false;
     };
-    if !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()) {
-        return text.parse::<u64>().is_ok();
+    if valid_delay(text) {
+        return true;
     }
     [
         "%a, %d %b %Y %H:%M:%S GMT",
@@ -322,6 +333,12 @@ pub(super) async fn capture_upstream_error(
         .filter(|v| valid_retry_after(v))
     {
         headers.insert(header::RETRY_AFTER, value.clone());
+    }
+    if let Some(value) = upstream
+        .get("retry-after-ms")
+        .filter(|v| v.to_str().is_ok_and(valid_delay))
+    {
+        headers.insert("retry-after-ms", value.clone());
     }
     // Retain all challenges or allowed methods only for the matching status.
     let status_header = match status {
@@ -468,7 +485,7 @@ where
 /// Dropping an unfinished request does not add a terminal observation.
 pub(super) struct RequestMetrics<'a> {
     route: &'a str,
-    pub(super) start: std::time::Instant,
+    start: std::time::Instant,
     recorded: bool,
 }
 impl<'a> RequestMetrics<'a> {
@@ -754,6 +771,36 @@ mod tests {
             if methods > 0 {
                 assert_eq!(headers[header::ALLOW], "GET, POST");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_after_ms_is_validated_after_connection_filtering() {
+        for (value, connection, keep) in [
+            ("2200", "close", true),
+            ("0", "close", true),
+            ("2200", "Retry-After-Ms", false),
+            ("-1", "close", false),
+            ("18446744073709551616", "close", false),
+            ("NaN", "close", false),
+            ("", "close", false),
+        ] {
+            let upstream = http::Response::builder()
+                .status(429)
+                .header("retry-after-ms", value)
+                .header("connection", connection)
+                .body(Bytes::new())
+                .unwrap();
+            let response = capture_upstream_error(PdPhase::Decode, upstream.into())
+                .await
+                .into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after-ms")
+                    .map(HeaderValue::as_bytes),
+                keep.then_some(value.as_bytes())
+            );
         }
     }
 

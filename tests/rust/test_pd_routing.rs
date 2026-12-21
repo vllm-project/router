@@ -170,6 +170,15 @@ mod test_pd_routing {
                 [("x-vllm-error-code", "local_prefill_limit_exceeded")],
             )
                 .into_response(),
+            "limited" => Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", "7")
+                .header("retry-after-ms", "2200")
+                .header("content-type", "text/plain")
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >()))
+                .unwrap(),
             "untagged" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
             "live" | "broken" => {
                 // Deliver headers first, then finish or abort the upstream body.
@@ -308,6 +317,25 @@ mod test_pd_routing {
                 multi["extra_body"] = json!({"n": 2});
                 assert_eq!(send(multi).await.status(), StatusCode::OK);
                 assert_eq!(take(), ["P", "D"]);
+                for stream in [false, true] {
+                    let mut request = completion("limited");
+                    request["stream"] = json!(stream);
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        let response = send(request).await;
+                        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                        assert_eq!(response.headers()["retry-after"], "7");
+                        assert_eq!(response.headers()["retry-after-ms"], "2200");
+                        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(body["error"]["type"], "rate_limit_error");
+                        assert_eq!(take(), ["local"]);
+                        assert_eq!(decode.load(), 0);
+                    })
+                    .await
+                    .expect("bypass must not wait for a stalled text error");
+                }
                 let refused = send(completion("untagged")).await;
                 assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
                 assert_eq!(take(), ["local"]);
