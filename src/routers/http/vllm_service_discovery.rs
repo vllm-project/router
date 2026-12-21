@@ -5,7 +5,7 @@
 use crate::config::KvConnector;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -53,8 +53,8 @@ pub struct MoriIOServiceRegistration {
     pub transfer_mode: String, // "READ" or "WRITE"
     #[serde(default = "default_one")]
     pub tp_size: usize,
-    #[serde(default = "default_one")]
-    pub dp_size: usize,
+    #[serde(default)]
+    pub dp_size: Option<usize>,
 }
 
 fn default_one() -> usize {
@@ -77,14 +77,18 @@ pub struct ServiceInstance {
     pub zmq_address: String,
     pub expires_at: u64, // Unix timestamp
     pub tp_size: usize,
-    pub dp_size: usize,
+    pub dp_size: Option<usize>,
 }
+
+// Each registration owns its sender handle until replacement, including across heartbeats.
+type Instances = Mutex<HashMap<String, (ServiceInstance, Arc<[u8]>)>>;
+type Snapshot<T> = (String, T, Option<usize>);
 
 /// Service registry maintaining prefill and decode instances
 #[derive(Debug)]
 pub struct ServiceRegistry {
-    prefill_instances: Arc<Mutex<HashMap<String, ServiceInstance>>>,
-    decode_instances: Arc<Mutex<HashMap<String, ServiceInstance>>>,
+    prefill_instances: Arc<Instances>,
+    decode_instances: Arc<Instances>,
     shutdown_tx: Option<broadcast::Sender<()>>,
     /// Set on first MoRI-IO registration; subsequent mismatches are rejected.
     pub moriio_transfer_mode: Arc<OnceLock<MoriIOTransferMode>>,
@@ -104,7 +108,7 @@ fn parse_registration(
     ServiceRegistration,
     Option<MoriIOTransferMode>,
     usize,
-    usize,
+    Option<usize>,
 )> {
     if matches!(kv_connector, KvConnector::MoriIO) {
         let reg: MoriIOServiceRegistration = match rmp_serde::from_slice(message_data) {
@@ -140,7 +144,7 @@ fn parse_registration(
         Some((reg.base, Some(mode), reg.tp_size, reg.dp_size))
     } else {
         match rmp_serde::from_slice(message_data) {
-            Ok(data) => Some((data, None, 1, 1)),
+            Ok(data) => Some((data, None, 1, None)),
             Err(e) => {
                 warn!("Failed to parse service registration: {}", e);
                 None
@@ -247,8 +251,8 @@ impl ServiceRegistry {
     async fn handle_registration_message(
         message_data: &[u8],
         remote_address: &[u8],
-        prefill_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
-        decode_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
+        prefill_instances: &Instances,
+        decode_instances: &Instances,
         kv_connector: KvConnector,
         moriio_transfer_mode: &Arc<OnceLock<MoriIOTransferMode>>,
     ) {
@@ -288,13 +292,25 @@ impl ServiceRegistry {
             _ => {}
         }
 
+        let register = |instances: &Instances| {
+            let mut instances = instances.lock().unwrap();
+            if let Some((old, sender)) = instances.get_mut(&data.http_address) {
+                if old.expires_at > current_time
+                    && sender.as_ref() == remote_address
+                    && old.zmq_address == instance.zmq_address
+                    && old.tp_size == tp_size
+                    && old.dp_size == dp_size
+                {
+                    old.expires_at = instance.expires_at;
+                    return false;
+                }
+            }
+            let entry = (instance, Arc::from(remote_address));
+            instances.insert(data.http_address.clone(), entry).is_none()
+        };
         match data.service_type.as_str() {
             "P" => {
-                let mut prefill = prefill_instances.lock().unwrap();
-                let is_new = !prefill.contains_key(&data.http_address);
-                prefill.insert(data.http_address.clone(), instance);
-
-                if is_new {
+                if register(prefill_instances) {
                     info!(
                         "🔵Add Prefill [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -307,11 +323,7 @@ impl ServiceRegistry {
                 }
             }
             "D" => {
-                let mut decode = decode_instances.lock().unwrap();
-                let is_new = !decode.contains_key(&data.http_address);
-                decode.insert(data.http_address.clone(), instance);
-
-                if is_new {
+                if register(decode_instances) {
                     info!(
                         "🔵Add Decode [HTTP:{}, ZMQ:{}]",
                         data.http_address, data.zmq_address
@@ -334,8 +346,8 @@ impl ServiceRegistry {
 
     /// Clean up expired service instances
     async fn cleanup_expired_instances(
-        prefill_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
-        decode_instances: &Arc<Mutex<HashMap<String, ServiceInstance>>>,
+        prefill_instances: &Instances,
+        decode_instances: &Instances,
     ) {
         let current_time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -347,12 +359,12 @@ impl ServiceRegistry {
             let mut prefill = prefill_instances.lock().unwrap();
             let expired_keys: Vec<_> = prefill
                 .iter()
-                .filter(|(_, instance)| instance.expires_at <= current_time)
+                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some(instance) = prefill.remove(&key) {
+                if let Some((instance, _)) = prefill.remove(&key) {
                     info!(
                         "🔴Remove Prefill [HTTP:{}, ZMQ:{}, expired]",
                         key, instance.zmq_address
@@ -366,12 +378,12 @@ impl ServiceRegistry {
             let mut decode = decode_instances.lock().unwrap();
             let expired_keys: Vec<_> = decode
                 .iter()
-                .filter(|(_, instance)| instance.expires_at <= current_time)
+                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some(instance) = decode.remove(&key) {
+                if let Some((instance, _)) = decode.remove(&key) {
                     info!(
                         "🔴Remove Decode [HTTP:{}, ZMQ:{}, expired]",
                         key, instance.zmq_address
@@ -397,8 +409,9 @@ impl ServiceRegistry {
             zmq_address: zmq_address.clone(),
             expires_at: current_time + DEFAULT_PING_SECONDS,
             tp_size: 1,
-            dp_size: 1,
+            dp_size: Some(1),
         };
+        let instance = (instance, Arc::<[u8]>::from([]));
 
         match service_type {
             ServiceType::Prefill => {
@@ -429,8 +442,105 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|i| (i.tp_size, i.dp_size))
+            .map(|(i, _)| (i.tp_size, i.dp_size.unwrap_or(1)))
             .unwrap_or((1, 1))
+    }
+
+    /// Snapshot all registered endpoints and their optional DP sizes under a
+    /// single registry lock for request-path candidate construction.
+    pub fn get_instance_snapshots(
+        &self,
+        service_type: ServiceType,
+    ) -> Vec<(String, String, Option<usize>)> {
+        self.snapshots(service_type, |i, _| i.zmq_address.clone())
+    }
+
+    pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
+        self.snapshots(role, |_, sender| Arc::downgrade(sender))
+    }
+
+    fn snapshots<T>(
+        &self,
+        service_type: ServiceType,
+        value: impl Fn(&ServiceInstance, &Arc<[u8]>) -> T,
+    ) -> Vec<Snapshot<T>> {
+        let instances = match service_type {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        };
+        let guard = instances.lock().unwrap();
+        guard
+            .iter()
+            .map(|(http, (i, sender))| (http.clone(), value(i, sender), i.dp_size))
+            .collect()
+    }
+
+    /// All registered endpoints of one service type as `(http_address, zmq_address)`.
+    /// Program scheduling only needs the endpoints; DP sizes stay available
+    /// through `get_instance_snapshots` and `get_reported_dp_size`.
+    pub fn get_prefill_instances(&self) -> Vec<(String, String)> {
+        Self::instance_pairs(self.get_instance_snapshots(ServiceType::Prefill))
+    }
+
+    /// All registered decode endpoints as `(http_address, zmq_address)`.
+    pub fn get_decode_instances(&self) -> Vec<(String, String)> {
+        Self::instance_pairs(self.get_instance_snapshots(ServiceType::Decode))
+    }
+
+    fn instance_pairs(snapshots: Vec<(String, String, Option<usize>)>) -> Vec<(String, String)> {
+        snapshots
+            .into_iter()
+            .map(|(http, zmq, _)| (http, zmq))
+            .collect()
+    }
+
+    /// DP size the registration supplied, if any. Distinguishes an explicit
+    /// `dp_size=1` from an unreported size so callers fall back to the router
+    /// configuration only when the engine said nothing.
+    pub fn get_reported_dp_size(
+        &self,
+        http_address: &str,
+        service_type: ServiceType,
+    ) -> Option<usize> {
+        let instances = match service_type {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        };
+        let guard = instances.lock().unwrap();
+        guard.get(http_address).and_then(|(i, _)| i.dp_size)
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn register_test_instance(
+        &self,
+        http_address: String,
+        zmq_address: String,
+        service_type: ServiceType,
+        tp_size: usize,
+        dp_size: Option<usize>,
+    ) {
+        let instance = ServiceInstance {
+            zmq_address,
+            expires_at: u64::MAX,
+            tp_size,
+            dp_size,
+        };
+        let instance = (instance, Arc::<[u8]>::from([]));
+        match service_type {
+            ServiceType::Prefill => {
+                self.prefill_instances
+                    .lock()
+                    .unwrap()
+                    .insert(http_address, instance);
+            }
+            ServiceType::Decode => {
+                self.decode_instances
+                    .lock()
+                    .unwrap()
+                    .insert(http_address, instance);
+            }
+        }
     }
 
     /// Get ZMQ address for a given HTTP address
@@ -443,25 +553,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|instance| instance.zmq_address.clone())
-    }
-
-    /// Get all available prefill instances as `(http_address, zmq_address)`.
-    pub fn get_prefill_instances(&self) -> Vec<(String, String)> {
-        let guard = self.prefill_instances.lock().unwrap();
-        guard
-            .iter()
-            .map(|(http, instance)| (http.clone(), instance.zmq_address.clone()))
-            .collect()
-    }
-
-    /// Get all available decode instances as `(http_address, zmq_address)`.
-    pub fn get_decode_instances(&self) -> Vec<(String, String)> {
-        let guard = self.decode_instances.lock().unwrap();
-        guard
-            .iter()
-            .map(|(http, instance)| (http.clone(), instance.zmq_address.clone()))
-            .collect()
+            .map(|(instance, _)| instance.zmq_address.clone())
     }
 
     /// Get instance count for debugging
@@ -485,7 +577,8 @@ impl Drop for ServiceRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -543,5 +636,27 @@ mod tests {
         assert!(result.is_some());
         let (_, mode, _, _) = result.unwrap();
         assert_eq!(mode, Some(MoriIOTransferMode::Write));
+    }
+
+    #[test]
+    fn test_moriio_registration_dp_size_defaults_to_none() {
+        // Omitted dp_size must surface as None (not 1) so the router can
+        // distinguish "engine reported a single rank" from "engine did not
+        // report" when applying the intra-node DP fallback — the difference
+        // that decides whether a single-DP engine gets phantom-expanded.
+        let bytes = make_moriio_msgpack("P", "WRITE");
+        let reg: MoriIOServiceRegistration = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(reg.dp_size, None);
+
+        let mut payload = serde_json::json!({
+            "type": "D",
+            "http_address": "1.2.3.4:8001",
+            "zmq_address": "host:1.2.3.4,handshake:6301,notify:61005",
+            "transfer_mode": "WRITE",
+        });
+        payload["dp_size"] = serde_json::json!(4);
+        let bytes = rmp_serde::to_vec_named(&payload).unwrap();
+        let reg: MoriIOServiceRegistration = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(reg.dp_size, Some(4));
     }
 }

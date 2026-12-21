@@ -14,6 +14,16 @@ struct InnerStore {
     user_index: HashMap<String, Vec<ResponseId>>,
 }
 
+fn forget_user_response(store: &mut InnerStore, user: &str, response_id: &ResponseId) {
+    let Some(user_responses) = store.user_index.get_mut(user) else {
+        return;
+    };
+    user_responses.retain(|id| id != response_id);
+    if user_responses.is_empty() {
+        store.user_index.remove(user);
+    }
+}
+
 /// In-memory implementation of response storage
 pub struct MemoryResponseStorage {
     /// Single lock wrapping both maps to prevent deadlocks and ensure atomic updates
@@ -63,6 +73,14 @@ impl ResponseStorage for MemoryResponseStorage {
         // Single lock acquisition for atomic update
         let mut store = self.store.write();
 
+        if let Some(old_user) = store
+            .responses
+            .get(&response_id)
+            .and_then(|existing| existing.user.clone())
+        {
+            forget_user_response(&mut store, &old_user, &response_id);
+        }
+
         // Update user index if user is specified
         if let Some(ref user) = response.user {
             store
@@ -89,9 +107,7 @@ impl ResponseStorage for MemoryResponseStorage {
         // Remove the response and update user index if needed
         if let Some(response) = store.responses.remove(response_id) {
             if let Some(ref user) = response.user {
-                if let Some(user_responses) = store.user_index.get_mut(user) {
-                    user_responses.retain(|id| id != response_id);
-                }
+                forget_user_response(&mut store, user, response_id);
             }
         }
 
@@ -196,8 +212,10 @@ pub struct MemoryStoreStats {
     pub user_count: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::responses::ResponseId;
     use super::*;
 
     #[tokio::test]
@@ -304,6 +322,118 @@ mod tests {
         // User2's responses should still be there
         let user2_responses_after = store.list_user_responses("user2", None).await.unwrap();
         assert_eq!(user2_responses_after.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_overwriting_response_id_removes_old_user_index_entry() {
+        let store = MemoryResponseStorage::new();
+        let response_id = ResponseId::from_string("response-0".to_string());
+
+        let mut old_response =
+            StoredResponse::new("Old input".to_string(), "Old output".to_string(), None);
+        old_response.id = response_id.clone();
+        old_response.user = Some("user-0".to_string());
+        store.store_response(old_response).await.unwrap();
+
+        let mut new_response =
+            StoredResponse::new("New input".to_string(), "New output".to_string(), None);
+        new_response.id = response_id.clone();
+        new_response.user = Some("user-1".to_string());
+        store.store_response(new_response).await.unwrap();
+
+        assert!(store
+            .list_user_responses("user-0", None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.stats().user_count, 1);
+
+        let user1_responses = store.list_user_responses("user-1", None).await.unwrap();
+        assert_eq!(user1_responses.len(), 1);
+        assert_eq!(user1_responses[0].output, "New output");
+    }
+
+    #[tokio::test]
+    async fn test_overwriting_response_id_does_not_duplicate_user_index_entry() {
+        let store = MemoryResponseStorage::new();
+        let response_id = ResponseId::from_string("response-0".to_string());
+
+        let mut old_response =
+            StoredResponse::new("Old input".to_string(), "Old output".to_string(), None);
+        old_response.id = response_id.clone();
+        old_response.user = Some("user-0".to_string());
+        store.store_response(old_response).await.unwrap();
+
+        let mut new_response =
+            StoredResponse::new("New input".to_string(), "New output".to_string(), None);
+        new_response.id = response_id;
+        new_response.user = Some("user-0".to_string());
+        store.store_response(new_response).await.unwrap();
+
+        let user_responses = store.list_user_responses("user-0", None).await.unwrap();
+        assert_eq!(user_responses.len(), 1);
+        assert_eq!(user_responses[0].output, "New output");
+        assert_eq!(store.stats().user_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_delete_response_updates_user_count() {
+        let store = MemoryResponseStorage::new();
+        let mut ids = Vec::new();
+        for user in [Some("user1"), Some("user1"), Some("user2"), None] {
+            let mut response = StoredResponse::new("Input".to_string(), "Output".to_string(), None);
+            response.user = user.map(str::to_string);
+            ids.push(store.store_response(response).await.unwrap());
+        }
+
+        // Removing one of two responses must keep the user indexed.
+        store.delete_response(&ids[0]).await.unwrap();
+        assert_eq!(store.stats().response_count, 3);
+        assert_eq!(store.stats().user_count, 2);
+        let remaining = store.list_user_responses("user1", None).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, ids[1]);
+
+        // Removing the last response must remove only that user's index.
+        store.delete_response(&ids[1]).await.unwrap();
+        assert_eq!(store.stats().response_count, 2);
+        assert_eq!(store.stats().user_count, 1);
+        assert!(store
+            .list_user_responses("user1", None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .list_user_responses("user2", None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Repeated deletion and anonymous responses must not change user counts.
+        store.delete_response(&ids[1]).await.unwrap();
+        store.delete_response(&ids[3]).await.unwrap();
+        assert_eq!(store.stats().response_count, 1);
+        assert_eq!(store.stats().user_count, 1);
+        store.delete_response(&ids[2]).await.unwrap();
+        assert_eq!(store.stats().response_count, 0);
+        assert_eq!(store.stats().user_count, 0);
+
+        // A user whose index was removed can store responses again.
+        let mut response = StoredResponse::new("Again".to_string(), "Output".to_string(), None);
+        response.user = Some("user1".to_string());
+        store.store_response(response).await.unwrap();
+        assert_eq!(store.stats().user_count, 1);
+        assert_eq!(
+            store
+                .list_user_responses("user1", None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
