@@ -49,11 +49,30 @@ pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
-pub use sticky_least_loaded::StickyLeastLoadedPolicy;
+pub use sticky_least_loaded::{PrefillLoad, StickyLeastLoadedPolicy};
 
 /// HTTP headers passed to policies for routing decisions
 /// Key is lowercase header name, value is header value
 pub type RequestHeaders = HashMap<String, String>;
+
+/// Prompt work a P/D prefill pick adds to its worker, as the policy sizes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillCharge {
+    /// Prompt tokens the worker has to compute.
+    pub new_tokens: u64,
+    /// Prompt tokens the worker is expected to hold already.
+    pub cached_tokens: u64,
+}
+
+impl PrefillCharge {
+    /// A prompt that nothing is cached for.
+    pub fn whole(prompt_tokens: u64) -> Self {
+        Self {
+            new_tokens: prompt_tokens,
+            cached_tokens: 0,
+        }
+    }
+}
 
 /// Coordinates selection and reservation for one worker pool.
 ///
@@ -155,6 +174,30 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         _loads: &[(usize, usize)],
     ) -> Option<usize> {
         None
+    }
+
+    /// Whether a P/D prefill stage passes this policy each candidate's
+    /// in-flight prompt tokens as its [`Worker::load`] instead of its in-flight
+    /// requests. The stage still passes request counts while any eligible
+    /// candidate holds a request of unknown size. Only a policy whose
+    /// [`Self::select_prefill`] sizes its picks may answer yes: those sizes are
+    /// the token counts.
+    fn ranks_prefill_by_tokens(&self) -> bool {
+        false
+    }
+
+    /// Select a P/D prefill worker, with the prompt work the pick adds to it
+    /// when this policy sizes requests. P/D admission charges that work to the
+    /// worker until the prefill leg ends. The default sizes nothing, so the
+    /// request is counted without tokens.
+    fn select_prefill(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<(usize, Option<PrefillCharge>)> {
+        self.select_worker_with_headers(workers, request_text, headers)
+            .map(|idx| (idx, None))
     }
 
     /// Update policy state after request completion
