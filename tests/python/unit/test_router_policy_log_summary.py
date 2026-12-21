@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.python.e2e.perf.baseline import (
+    BaselineAttempt,
     BaselineConfig,
     BaselineRegression,
     run_with_baseline,
@@ -30,7 +31,9 @@ def _assert_failed_result(run):
     files = list((run.out / "published").rglob("*.json"))
     assert len(files) == 1
     assert json.loads(files[0].read_text(encoding="utf-8"))["ok"] is False
-    assert files[0].read_bytes() == (run.out / "calibration.json").read_bytes()
+    assert json.loads(files[0].read_text(encoding="utf-8")) == json.loads(
+        (run.out / "calibration.json").read_text(encoding="utf-8")
+    )
 
 
 @pytest.mark.parametrize("comparison", [None, [], "legacy"])
@@ -1381,3 +1384,109 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     assert prefill["new_prompt_tokens_max_mean"] is None
     assert prefill["prefix_cache_hit_rate"] is None
     assert prefill["unavailable_metrics"] == []
+
+
+@pytest.mark.parametrize("passes", [False, True])
+def test_results_copy_error_preserves_threshold_retries(prefill_run, passes, capsys):
+    run = prefill_run
+    root = run.out / "published"
+    root.write_text("blocks results directory", encoding="utf-8")
+    config = BaselineConfig.from_case(
+        {
+            "retry": 2,
+            "baseline_metrics": {
+                "ttft_s.mean": {
+                    "baseline": 1 if passes else 0.01,
+                    "direction": "lower",
+                    "improvement_pct": 0,
+                }
+            },
+        },
+        where="case.json",
+    )
+    attempts = []
+
+    def measure(attempt):
+        attempts.append(attempt.number)
+        log_summary.write_calibration(
+            run,
+            replay_validator=accepted_replay,
+            result_dir=run.out / "result",
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+            baseline=attempt,
+        )
+
+    with pytest.raises(OSError if passes else BaselineRegression):
+        run_with_baseline(config, measure)
+    assert attempts == ([1] if passes else [1, 2, 3])
+    stats = json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
+    assert stats["ok"] is passes
+    if not passes:
+        assert "Could not save performance result" in capsys.readouterr().err
+
+
+def test_nonfinite_calibration_is_strict_json(prefill_run):
+    run = prefill_run
+    summary = run.out / "result/summary.json"
+    summary.write_text(
+        '{"tasks":{"duration_seconds":{"n":1,"mean":1e400,"p50":1,"p95":1,"p99":1}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit, match="1"):
+        _calibrate_prefill(run)
+
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    published = list((run.out / "published").rglob("*.json"))
+    assert len(published) == 1
+    for path in [run.out / "calibration.json", *published]:
+        stats = json.loads(
+            path.read_text(encoding="utf-8"), parse_constant=reject_constant
+        )
+        assert stats["ok"] is False
+        assert stats["jct_s"]["mean"] is None
+        assert stats["missing_latency_metrics"] == ["jct_s"]
+
+
+@pytest.mark.parametrize("baseline_enabled", [False, True])
+def test_execution_metadata_reaches_published_calibration(
+    prefill_run, baseline_enabled
+):
+    run = prefill_run
+    run.case.execution_id = "execution-example"
+    run.case.execution_started_at = "2026-01-01T00:00:00+00:00"
+    attempt = None
+    if baseline_enabled:
+        config = BaselineConfig.from_case(
+            {
+                "baseline_metrics": {
+                    "ttft_s.mean": {
+                        "baseline": 1,
+                        "direction": "lower",
+                        "improvement_pct": 0,
+                    }
+                }
+            },
+            where="case.json",
+        )
+        attempt = BaselineAttempt(1, 1, config.metrics)
+    log_summary.write_calibration(
+        run,
+        replay_validator=accepted_replay,
+        result_dir=run.out / "result",
+        replay_rc=0,
+        wall_seconds=1,
+        stalled=False,
+        baseline=attempt,
+    )
+    published = list((run.out / "published").rglob("*.json"))
+    assert len(published) == 1
+    assert published[0].parent.name == run.case.execution_id
+    stats = json.loads(published[0].read_text(encoding="utf-8"))
+    assert stats["execution_id"] == run.case.execution_id
+    assert stats["execution_started_at"] == run.case.execution_started_at
+    assert stats["ok"] is True
+    assert published[0].read_bytes() == (run.out / "calibration.json").read_bytes()

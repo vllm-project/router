@@ -7,6 +7,7 @@ import json
 import math
 import re
 import statistics
+import sys
 from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from tests.python.e2e.perf.router_policy.case_loader import (
     router_policy_result_path,
 )
 from tests.python.e2e.perf.result_metadata import add_missing_metadata
+from tests.python.e2e.perf.result_json import write_result_json
 
 if TYPE_CHECKING:
     from tests.python.e2e.perf.router_policy.stack_launcher import RouterPolicyStack
@@ -87,9 +89,9 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats["task_num"],
         cell_run_suffix(),
         retry=attempt - 1,
+        execution_id=stats.get("execution_id"),
     )
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
+    write_result_json(dest, stats)
     return [("results_json", dest)]
 
 
@@ -622,6 +624,11 @@ def write_calibration(
             "diagnostic_only": False,
         },
     )
+    if getattr(case, "execution_id", None) is not None:
+        stats.update(
+            execution_id=case.execution_id,
+            execution_started_at=case.execution_started_at,
+        )
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:
@@ -631,9 +638,19 @@ def write_calibration(
             regression = exc
             stats["ok"] = False
             stats["baseline_regressions"] = exc.failures
-    calibration.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    try:
+        stats = write_result_json(calibration, stats)
+        if regression is not None:
+            _write_results_summary_from_calibration(run.out)
+    except (OSError, TypeError, ValueError) as exc:
+        if regression is None:
+            raise
+        print(
+            f"[perf] Could not save performance result for {run.out}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
     if regression is not None:
-        _write_results_summary_from_calibration(run.out)
         print_failure_diagnostics(run, hint=str(regression))
         raise regression
     emit_run_summary(

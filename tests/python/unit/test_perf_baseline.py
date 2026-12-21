@@ -28,7 +28,7 @@ def test_archive_failure_preserves_primary_error(
         original = type(target).write_text
 
         def write(path, *args, **kwargs):
-            if path == target:
+            if path.parent == target.parent:
                 raise OSError("disk unavailable")
             return original(path, *args, **kwargs)
 
@@ -288,3 +288,59 @@ def test_higher_metric_at_minus_100_percent_still_rejects_zero():
     run_with_baseline(config, lambda attempt: attempt.check({"throughput": 1}))
     with pytest.raises(BaselineRegression, match="requires more than -100%"):
         run_with_baseline(config, lambda attempt: attempt.check({"throughput": 0}))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_interrupted_result_write_does_not_publish_partial_json(
+    tmp_path,
+    monkeypatch,
+    existing,
+):
+    output = tmp_path / "results"
+    monkeypatch.setattr(baseline, "get_perf_results_dir", lambda _: output)
+    target = output / "wave.json"
+    if existing:
+        output.mkdir()
+        target.write_text('{"previous": true}', encoding="utf-8")
+    write_text = type(target).write_text
+    interrupted = []
+
+    def write(path, text, *args, **kwargs):
+        if not interrupted:
+            interrupted.append(path)
+            write_text(path, text[:8], *args, **kwargs)
+            raise OSError("interrupted after partial write")
+        return write_text(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "write_text", write)
+    config = BaselineConfig.from_case(
+        {
+            "retry": 1,
+            "baseline_metrics": {
+                "metric": {
+                    "baseline": 100,
+                    "direction": "lower",
+                    "improvement_pct": 0,
+                }
+            },
+        },
+        where="case.json",
+    )
+
+    def measure(attempt):
+        result = {"metric": 101 if attempt.number == 1 else 99}
+        with attempt.archive_wave(
+            result, suite="grpc", results_dir=output, wave_id="wave"
+        ):
+            attempt.check(result)
+
+    run_with_baseline(config, measure)
+    reports = {
+        p.name: json.loads(p.read_text(encoding="utf-8")) for p in output.glob("*.json")
+    }
+    assert reports["wave-retry-1.json"]["ok"] is True
+    if existing:
+        assert reports["wave.json"] == {"previous": True}
+    else:
+        assert "wave.json" not in reports
+    assert not list(output.glob("*.tmp"))

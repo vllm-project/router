@@ -9,7 +9,8 @@ from urllib.error import HTTPError
 
 import pytest
 
-from tests.python.e2e.perf.router_policy import case_loader, stack_launcher
+from tests.python.e2e.perf.baseline import BaselineRegression
+from tests.python.e2e.perf.router_policy import case_loader, log_summary, stack_launcher
 from tests.python.e2e.perf.router_policy import (
     test_router_policy_scenarios as scenarios,
 )
@@ -61,9 +62,12 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     monkeypatch.delenv("AGENTX_CASE_FILE", raising=False)
     monkeypatch.setenv("AGENTX_RUN_SUFFIX", "test")
     monkeypatch.setattr(case_loader, "PERF_RUN_DIR", work_dir)
+    published = tmp_path / "published"
+    monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", published)
     monkeypatch.setattr(case_loader, "_vllm_rs_bin", lambda: "vllm-rs")
     downloads = []
     traces = []
+    outputs = []
 
     def download(source, *, timeout):
         downloads.append(source)
@@ -72,9 +76,27 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     def measure(run, *, replay_validator, baseline):
         traces.append(run.case.trace_path.read_bytes())
         run.out.mkdir(parents=True, exist_ok=True)
-        (run.out / "calibration.json").write_bytes(traces[-1])
-        passed = baseline.number == 3 or len(downloads) == 2
-        baseline.check({"jct_s": {"mean": 0.5 if passed else 2}})
+        outputs.append(run.out)
+        passed = len(downloads) == 2
+        stats = {
+            "ok": passed,
+            "scenario": run.case.scenario,
+            "router_policy": run.case.policy,
+            "concurrency": run.case.concurrency,
+            "task_num": run.case.task_num,
+            "attempt": baseline.number,
+            "jct_s": {"mean": 0.5 if passed else 2},
+        }
+        for key in ("execution_id", "execution_started_at"):
+            if getattr(run.case, key, None) is not None:
+                stats[key] = getattr(run.case, key)
+        try:
+            baseline.check(stats)
+        finally:
+            (run.out / "calibration.json").write_text(
+                json.dumps(stats), encoding="utf-8"
+            )
+            log_summary._write_results_summary_from_calibration(run.out)
 
     monkeypatch.setattr(case_loader, "urlopen", download)
     monkeypatch.setattr(stack_launcher, "prepare_model", lambda _: tmp_path / "model")
@@ -85,7 +107,11 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     )
     monkeypatch.setattr(stack_launcher, "_run_cell", measure)
 
-    result_dir = scenarios._run_cell(case_file, concurrency=8)
+    with pytest.raises(BaselineRegression, match="Attempt 3/3"):
+        scenarios._run_cell(case_file, concurrency=8)
+    result_dir = outputs[-1]
+    original = {p: p.read_bytes() for p in published.rglob("*.json")}
+    assert len(original) == 3
 
     assert downloads == [url]
     assert traces == [b"trace download 1\n"] * 3
@@ -97,10 +123,18 @@ def test_retries_share_a_trace_and_reruns_get_separate_artifacts(tmp_path, monke
     assert rerun_dir.name == "attempt-1"
     assert rerun_dir.parent != result_dir.parent
     assert list(rerun_dir.parent.glob("attempt-*")) == [rerun_dir]
-    assert (
-        result_dir.parent / "attempt-2" / "calibration.json"
-    ).read_bytes() == traces[0]
-    assert (rerun_dir / "calibration.json").read_bytes() == b"trace download 2\n"
+    assert all(p.read_bytes() == data for p, data in original.items())
+    reports = list(published.rglob("*.json"))
+    assert len(reports) == 4
+    first = [json.loads(p.read_text(encoding="utf-8")) for p in original]
+    second_path = next(p for p in reports if p not in original)
+    second = json.loads(second_path.read_text(encoding="utf-8"))
+    assert {p.parent.name for p in original} == {result_dir.parent.name}
+    assert second_path.parent.name == rerun_dir.parent.name
+    assert all(s["ok"] is False for s in first)
+    assert second["ok"] is True and second["attempt"] == 1
+    assert second["execution_id"] == rerun_dir.parent.name
+    assert second["execution_started_at"] >= first[0]["execution_started_at"]
 
 
 def test_pinned_agentx_rejects_serial_fork_replay(tmp_path, monkeypatch):

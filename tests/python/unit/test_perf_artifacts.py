@@ -1,6 +1,8 @@
 """CI retains performance JSON attempts without moving diagnostic run files."""
 
+import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -49,15 +51,20 @@ def test_nightly_uploads_json_and_keeps_component_logs_under_run(
         for step in group.get("steps", [])
         if not without_grpc_job or step.get("key") != "grpc-perf-e2e"
     ]
+    _assert_perf_artifacts(steps, tmp_path)
+
+
+def _assert_perf_artifacts(steps, tmp_path):
     suites = set()
     for step in steps:
-        patterns = step.get("artifact_paths", [])
-        result_patterns = [
-            p for p in patterns if p.startswith("tests/python/e2e/results/perf/")
-        ]
-        if not result_patterns:
+        command = step.get("command", "")
+        if isinstance(command, list):
+            command = "\n".join(command)
+        match = re.search(r"\btests/python/e2e/perf/([^/\s]+)(?:/|\s|$)", command)
+        if match is None:
             continue
-        suite = result_patterns[0].split("/")[5]
+        suite = match[1]
+        patterns = step.get("artifact_paths", [])
         suites.add(suite)
         summary = (
             tmp_path / f"tests/python/e2e/results/perf/{suite}/case/wave-retry-1.json"
@@ -80,3 +87,28 @@ def test_nightly_uploads_json_and_keeps_component_logs_under_run(
             log.write_text("worker diagnostics", encoding="utf-8")
             assert any(log in tmp_path.glob(pattern) for pattern in patterns)
     assert {"l1_encode", "router_policy"} <= suites
+
+
+@pytest.mark.parametrize("without_grpc_job", [False, True])
+def test_missing_artifact_rules_are_rejected(tmp_path, without_grpc_job):
+    root = Path(__file__).resolve().parents[3]
+    pipeline = yaml.safe_load(
+        (root / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
+    )
+    steps = [
+        step
+        for group in pipeline["steps"]
+        for step in group.get("steps", [])
+        if not without_grpc_job or step.get("key") != "grpc-perf-e2e"
+    ]
+    jobs = [
+        step
+        for step in steps
+        if "tests/python/e2e/perf/" in str(step.get("command", ""))
+    ]
+    assert jobs
+    for job in jobs:
+        broken = copy.deepcopy(steps)
+        next(s for s in broken if s.get("key") == job["key"]).pop("artifact_paths")
+        with pytest.raises(AssertionError):
+            _assert_perf_artifacts(broken, tmp_path / job["key"])

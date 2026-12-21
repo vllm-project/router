@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -351,6 +352,8 @@ class RouterPolicyCase:
     task_waves: bool
     per_worker: dict[str, Any]
     router: dict[str, Any]
+    execution_id: str | None = None
+    execution_started_at: str | None = None
 
 
 def concurrency_levels(case: dict[str, Any]) -> list[int]:
@@ -481,13 +484,24 @@ def cell_output_dir(case: dict[str, Any], *, run_suffix: str | None = None) -> P
 
 
 def router_policy_result_path(
-    scenario: str, concurrency: int, task_num: int, run_suffix: str, *, retry: int = 0
+    scenario: str,
+    concurrency: int,
+    task_num: int,
+    run_suffix: str,
+    *,
+    retry: int = 0,
+    execution_id: str | None = None,
 ) -> Path:
-    """``results/perf/router_policy/<scenario>_<stamp>/c<concurrency>_t<task_num>.json``."""
-
+    """Keep attempts from each execution in their own results directory."""
+    directory = PERF_RESULTS_DIR / f"{scenario}_{run_suffix}"
+    if execution_id is not None:
+        if not isinstance(execution_id, str) or not re.fullmatch(
+            r"execution-[a-zA-Z0-9_-]+",
+            execution_id,
+        ):
+            raise ValueError("invalid router-policy execution_id")
+        directory /= execution_id
     return retry_result_path(
-        PERF_RESULTS_DIR
-        / f"{scenario}_{run_suffix}"
-        / f"c{int(concurrency)}_t{int(task_num)}.json",
+        directory / f"c{int(concurrency)}_t{int(task_num)}.json",
         retry,
     )

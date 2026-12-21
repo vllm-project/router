@@ -74,13 +74,23 @@ The initial attempt keeps its original JSON filename. Subsequent attempts append
 `-retry-1`, `-retry-2`, and so on before `.json`, retaining earlier results.
 All three suites include `ok` and `diagnostic_only`; legacy reports without
 `diagnostic_only` can be treated as `false`. The dashboard can select the latest
-attempt for each scenario within a build and display its status. That consumer
-adaptation is separate from this producer change; earlier attempts remain CI
-artifacts. Performance-threshold failures may still contain valid measurements,
+execution and then the latest attempt for each scenario within a build, and
+display its status. Router-policy results use
+`<scenario>_<stamp>/execution-<id>/c<concurrency>_t<tasks>[-retry-N].json`:
+independent executions keep their own summary files even with a fixed
+`AGENTX_RUN_SUFFIX`. Reports carry `execution_id` and a UTC
+`execution_started_at` timestamp so consumers can order executions before
+attempts. That consumer adaptation is separate from this producer change;
+earlier attempts remain CI artifacts. Performance-threshold failures may still contain valid measurements,
 so `ok=false` alone does not mean the timings are unusable.
 Component logs, replay files, metrics snapshots, and router-policy calibration
 files remain under `tests/python/e2e/run/perf/`. Router-policy keeps its existing
-`execution-<id>/attempt-<number>/` diagnostic layout when baselines are active.
+`execution-<id>/attempt-<number>/` diagnostic layout when baselines are active;
+without baselines, diagnostics are saved directly in `execution-<id>/`.
+Reports replace non-finite measurements with JSON `null`, retaining validation
+failures, and publish a final `.json` only after a complete temporary write.
+A report write error cannot replace a performance-threshold failure or stop its
+configured retries; report write errors on passing measurements still fail.
 
 ## grpc
 

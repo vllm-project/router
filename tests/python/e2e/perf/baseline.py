@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 from collections.abc import Callable, Iterator
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from tests.python.e2e.perf.path import get_perf_results_dir, retry_result_path
+from tests.python.e2e.perf.result_json import write_result_json
 
 T = TypeVar("T")
 
@@ -192,9 +192,8 @@ class BaselineAttempt:
             passed = True
         finally:
             try:
-                directory.mkdir(parents=True, exist_ok=True)
                 report = {**result, "ok": passed, "diagnostic_only": diagnostic_only}
-                path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+                write_result_json(path, report)
                 print(f"[perf] wrote result: {path}", file=sys.stderr, flush=True)
             except (OSError, TypeError, ValueError) as exc:
                 if passed:
