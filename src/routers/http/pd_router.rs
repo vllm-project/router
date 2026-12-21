@@ -261,7 +261,11 @@ fn select_stage(
             } else {
                 load.occupancy(stage)
             };
-            Arc::new(PolicyWorker { inner, load }) as Arc<dyn Worker>
+            Arc::new(PolicyWorker {
+                inner,
+                load,
+                probe: context.probe,
+            }) as Arc<dyn Worker>
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill
@@ -316,6 +320,7 @@ fn select_stage(
                 crate::metrics::RouterMetrics::record_prefix_routing_decision(
                     "kv_aware", "prefill", outcome,
                 );
+                projected[picked].record_policy_decision(policy.name());
                 return Some(StageDecision {
                     worker_index: selected_indices[picked],
                     endpoint: endpoints[selected_indices[picked]].clone(),
@@ -448,6 +453,9 @@ fn select_stage(
         }
         return None;
     };
+    if kv_aware {
+        worker.record_policy_decision(policy.name());
+    }
     let selected_input = if stage == Stage::Prefill {
         context
             .prefill_inputs
@@ -506,7 +514,11 @@ fn select_stage(
 /// object-local counter. Program prefill uses this because discovery rebuilds
 /// the worker on every turn.
 pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
-    Arc::new(PolicyWorker { inner, load })
+    Arc::new(PolicyWorker {
+        inner,
+        load,
+        probe: false,
+    })
 }
 
 /// Selection-only view: load is an immutable sample from the load ledger.
@@ -515,6 +527,8 @@ pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn 
 struct PolicyWorker {
     inner: Arc<dyn Worker>,
     load: usize,
+    // Probes exercise the same selection path without counting user traffic.
+    probe: bool,
 }
 
 #[async_trait]
@@ -540,6 +554,9 @@ impl Worker for PolicyWorker {
     fn load(&self) -> usize {
         self.load
     }
+    fn load_state(&self) -> Option<&crate::core::worker::WorkerLoad> {
+        self.inner.load_state()
+    }
     fn increment_load(&self) {
         self.inner.increment_load();
     }
@@ -550,7 +567,19 @@ impl Worker for PolicyWorker {
         self.inner.processed_requests()
     }
     fn increment_processed(&self) {
-        self.inner.increment_processed();
+        if !self.probe {
+            self.inner.increment_processed();
+        }
+    }
+    fn record_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_policy_decision(policy);
+        }
+    }
+    fn record_processed_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_processed_policy_decision(policy);
+        }
     }
     fn metadata(&self) -> &WorkerMetadata {
         self.inner.metadata()
@@ -4291,6 +4320,71 @@ mod admission_tests {
             route: "/v1/completions",
             probe: false,
         }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn pd_decisions_count_selected_stages_and_skip_provisional_decode() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let p = pool("prefill", 1);
+        let d = pool("decode", 1);
+        let registry = WorkerRegistry::new();
+        registry.register(p[0].clone());
+        registry.register(d[0].clone());
+
+        let policy = KvAwarePolicy::default();
+        let loads = Loads::new();
+        let stage_samples = || {
+            let mut lines: Vec<String> = handle
+                .render()
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(str::to_owned)
+                .collect();
+            lines.sort_unstable();
+            lines
+        };
+        let mut probe = context();
+        probe.probe = true;
+        let rr = crate::policies::RoundRobinPolicy::new();
+        let power = crate::policies::PowerOfTwoPolicy::new();
+        for stage_policy in [&policy as &dyn LoadBalancingPolicy, &rr, &power] {
+            select_pd_pair(&loads, &p, &d, stage_policy, stage_policy, &probe, true).unwrap();
+        }
+        assert!(stage_samples().is_empty());
+        assert!(!handle
+            .render()
+            .contains("vllm_router_processed_requests_total"));
+        assert_eq!(p[0].processed_requests(), 0);
+        assert_eq!(d[0].processed_requests(), 0);
+        let prefill = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 1"#;
+        let decode = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="1"} 1"#;
+        select_pd_pair(&loads, &p, &d, &policy, &policy, &context(), false).unwrap();
+        assert_eq!(stage_samples(), [prefill]);
+        select_decode_stage(&loads, &d, &policy, &context()).unwrap();
+        assert_eq!(stage_samples(), [prefill, decode]);
+
+        // A priced prefill takes the early-return path. Mixing it with a
+        // non-KV policy also exercises slot forwarding on a projected worker.
+        let tokens = vec![42; 33];
+        let priced_policy = prefix_policy_with_blocks(&p, &tokens, 1);
+        let (inputs, prices) = token_inputs(&p, &tokens, &priced_policy);
+        let validated = prices.validate(&p);
+        let mut ctx = context();
+        ctx.prefill_inputs = Some(&inputs);
+        ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
+        let selected = select_pd_pair(&loads, &p, &d, &priced_policy, &rr, &ctx, true).unwrap();
+        assert!(selected.prefill.new_prefill_tokens.is_some());
+        assert_eq!(
+            stage_samples(),
+            [
+                r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 2"#,
+                decode,
+                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="1"} 1"#,
+            ]
+        );
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

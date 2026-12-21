@@ -5,6 +5,8 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_WORKER_METRIC_LABELS = ("slot", "url")
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -118,12 +120,13 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Idle worker generation probe interval; appended after the SSE setting to preserve positional slots.
+    # Idle worker generation probe interval.
     worker_canary_interval_secs: int = 0
     pd_bypass_d_max_tokens: Optional[int] = 2048
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
+    worker_metric_label: str = "slot"
     kv_aware_completion_history: bool = False
 
     @staticmethod
@@ -581,6 +584,12 @@ class RouterArgs:
             help="Host address to bind the Prometheus metrics server",
         )
         parser.add_argument(
+            f"--{prefix}worker-metric-label",
+            choices=_WORKER_METRIC_LABELS,
+            default=RouterArgs.worker_metric_label,
+            help="Label registered worker metrics by reusable slot or worker URL",
+        )
+        parser.add_argument(
             f"--{prefix}request-id-headers",
             type=str,
             nargs="*",
@@ -786,6 +795,8 @@ class RouterArgs:
                 raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
             if ratio is not None and not 0 <= ratio < float("inf"):
                 raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
+        if self.worker_metric_label not in _WORKER_METRIC_LABELS:
+            raise ValueError("worker_metric_label must be 'slot' or 'url'")
 
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
