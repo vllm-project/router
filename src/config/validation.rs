@@ -1128,6 +1128,14 @@ mod tests {
     #[test]
     fn program_timers_are_checked_after_cli_json_and_serde_roundtrip() {
         use serde_json::json;
+        // 1e20 overflows Duration everywhere. Some clocks can still represent 1e19.
+        let mut invalid_seconds = vec![1e20];
+        if Instant::now()
+            .checked_add(Duration::from_secs_f64(1e19))
+            .is_none()
+        {
+            invalid_seconds.push(1e19);
+        }
         let mut config = RouterConfig::new(
             RoutingMode::Regular {
                 worker_urls: vec!["http://worker:8000".into()],
@@ -1144,7 +1152,7 @@ mod tests {
             "shared_prefix_freshness_warmup_seconds",
             "pd.prefill_kv_window_seconds",
         ] {
-            for seconds in [1e19, 1e20] {
+            for &seconds in &invalid_seconds {
                 let raw = match field.split_once('.') {
                     Some((parent, key)) => json!({(parent): {(key): seconds}}),
                     None => json!({(field): seconds}),
