@@ -173,8 +173,20 @@ impl AdmissionTransaction<'_> {
         }
         if item.waiting_requests > 0 {
             if let Some(target) = replacement {
+                let previous_wait = state.runtime.scheduled(&program).wait.clone();
                 self.ledger
                     .enqueue_bound(state, &program, &target, Instant::now());
+                if !self.ledger.config.pd_mode {
+                    // Rebinding used to preserve the wait clock. In particular,
+                    // an already-admitted head had no force deadline and would
+                    // retry at the normal observation interval.
+                    let wait = &mut state.runtime.decision_mut(&program).unwrap().wait;
+                    let group = wait.group.take();
+                    let since = wait.since;
+                    *wait = previous_wait;
+                    wait.group = group;
+                    wait.since = since;
+                }
                 // Rebinding fences the old attempt. Its completion can no
                 // longer wake a serial successor, so rearm just the head.
                 state.runtime.notify_front(&program);

@@ -7,6 +7,12 @@ use super::ProgramRef;
 use std::time::Instant;
 
 impl AdmissionWaiters {
+    pub(super) fn groups(&self) -> Vec<String> {
+        self.bound.keys().cloned().collect()
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn bound(&self) -> impl Iterator<Item = &ProgramRef> {
         self.bound.values().flatten()
     }

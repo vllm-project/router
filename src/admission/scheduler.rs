@@ -223,6 +223,8 @@ impl Admission {
                     ObservationCheckpoint {
                         ledger_checkpoint: rank.map_or(0.0, |r| r.active_program_token_delta),
                         claimed_overlap_growth: rank.map_or(0.0, |r| r.claimed_overlap_growth),
+                        live_charge_decrease_revision: rank
+                            .map_or(0, |r| r.live_charge_decrease_revision),
                         ..ObservationCheckpoint::default()
                     },
                 )
@@ -293,6 +295,8 @@ impl Admission {
                 .zip(self.config.progress_ttl.token_capacity)
                 .map(|(usage, capacity)| usage * capacity as f64);
             let observation = state.observations.entry(target_id.clone()).or_default();
+            let seat_shrank = observation.live_charge_decrease_revision
+                != checkpoint.live_charge_decrease_revision;
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
@@ -300,7 +304,7 @@ impl Admission {
                     let scaled = native_used * programs as f64 / running as f64;
                     let claimed =
                         observation.claimed_overlap_growth - checkpoint.claimed_overlap_growth;
-                    if claimed > 0.0 {
+                    if claimed > 0.0 || (!self.config.pd_mode && seat_shrank) {
                         // A running sample may already include claims made during I/O.
                         // Growth reserved after the checkpoint is in the ledger delta,
                         // so reconcile those claims too. If the sample preceded the
@@ -316,6 +320,17 @@ impl Admission {
                     native_used
                 }
             });
+            // A net reduction can also come from cancelled pending growth.
+            // Preserve the checkpoint's logical floor for either kind of
+            // decrease before applying subsequent ledger changes.
+            let estimated_reasoning_tokens = if !self.config.pd_mode
+                && observation.active_program_token_delta < checkpoint.ledger_checkpoint
+            {
+                estimated_reasoning_tokens
+                    .map(|tokens| tokens.max(checkpoint.active_reasoning_private_tokens))
+            } else {
+                estimated_reasoning_tokens
+            };
             let estimated_active_program_tokens = if self.config.pd_mode {
                 native_used_tokens.map(|native| {
                     // Native metrics do not identify which KV belongs to
@@ -773,10 +788,12 @@ impl Admission {
             .expect("placed Program has decision state");
         let previous = std::mem::replace(&mut decision.charge, charge);
         let delta = charge.total() - previous.total();
-        if delta != 0.0 {
-            // A topology change can already have removed the last pool's rank.
-            if let Some(rank) = state.observations.get_mut(target) {
-                rank.active_program_token_delta += delta;
+        // A topology change can already have removed the last pool's rank.
+        if let Some(rank) = state.observations.get_mut(target) {
+            rank.active_program_token_delta += delta;
+            if charge.live < previous.live {
+                rank.live_charge_decrease_revision =
+                    rank.live_charge_decrease_revision.saturating_add(1);
             }
         }
     }
@@ -809,6 +826,7 @@ pub struct BackendObservationEpoch {
 struct ObservationCheckpoint {
     ledger_checkpoint: f64,
     claimed_overlap_growth: f64,
+    live_charge_decrease_revision: u64,
     pending_growth: f64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,

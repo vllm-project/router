@@ -7,6 +7,161 @@ fn delta(scheduler: &ProgramScheduler) -> f64 {
 }
 
 #[tokio::test]
+async fn paused_fifo_reserves_successor_before_competing_admission() {
+    for global_queue in [false, true] {
+        let mut config = ProgramSchedulerConfig {
+            global_queue,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(1_000);
+        config.progress_ttl.low_watermark_ratio = 1.0;
+        let scheduler = ProgramScheduler::new(config);
+        let blocker = scheduler
+            .acquire(identity("blocker"), 800, &[target()], None)
+            .await
+            .unwrap();
+        let front = scheduler.register(identity("p"), 100.into(), None).unwrap();
+        let successor = scheduler.register(identity("p"), 600.into(), None).unwrap();
+        let competitor = scheduler.register(identity("h"), 400.into(), None).unwrap();
+        scheduler.complete(&blocker, true, true, None, None);
+        assert_eq!(delta(&scheduler), 700.0);
+        assert!(scheduler
+            .test_ledger()
+            .state
+            .lock()
+            .runtime
+            .placement(competitor.handle().program())
+            .is_none());
+        let front = scheduler.wait_dispatch(front).await.unwrap();
+        let successor = scheduler.wait_dispatch(successor).await.unwrap();
+        assert_eq!(delta(&scheduler), 700.0);
+        scheduler.complete(&front, true, false, Some(100), None);
+        scheduler.complete(&successor, true, true, Some(600), None);
+        let competitor = scheduler.wait_dispatch(competitor).await.unwrap();
+        scheduler.complete(&competitor, true, true, None, None);
+        assert_eq!(delta(&scheduler), 0.0);
+    }
+}
+
+#[tokio::test]
+async fn completion_and_dispatch_during_scrape_preserve_capacity() {
+    for (first_prompt, next_prompt, sample_prompt) in
+        [(1_000, 100, 100), (100, 200, 200), (100, 200, 100)]
+    {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let rank = target();
+        let first = scheduler
+            .acquire(
+                identity("p"),
+                first_prompt,
+                std::slice::from_ref(&rank),
+                None,
+            )
+            .await
+            .unwrap();
+        let next = scheduler
+            .register(identity("p"), ContextTokens::estimated(next_prompt), None)
+            .unwrap();
+        let epoch = scheduler.begin_observation(std::slice::from_ref(&rank));
+        scheduler.complete(&first, true, false, Some(first_prompt), None);
+        let next = scheduler.wait_dispatch(next).await.unwrap();
+        scheduler.apply_observations(
+            epoch,
+            [crate::admission::BackendObservation {
+                target_id: rank.id,
+                base_url: rank.base_url,
+                dp_rank: rank.dp_rank,
+                kv_cache_usage: Some((sample_prompt + 100) as f64 / 10_000.0),
+                running_requests: Some(1),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        let ledger = scheduler.test_ledger();
+        assert_eq!(
+            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+            (next_prompt + 100) as f64
+        );
+        scheduler.complete(&next, true, true, Some(next_prompt), None);
+        assert_eq!(
+            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+            0.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn scrape_keeps_new_pending_growth_when_a_smaller_head_replaces_live_tokens() {
+    for tail_prompt in [1_000, 1_200] {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let rank = target();
+        let first = scheduler
+            .acquire(identity("p"), 1_000, std::slice::from_ref(&rank), None)
+            .await
+            .unwrap();
+        let next = scheduler.register(identity("p"), 100.into(), None).unwrap();
+        let tail = scheduler
+            .register(identity("p"), ContextTokens::estimated(tail_prompt), None)
+            .unwrap();
+        let epoch = scheduler.begin_observation(std::slice::from_ref(&rank));
+        scheduler.complete(&first, true, false, Some(1_000), None);
+        let next = scheduler.wait_dispatch(next).await.unwrap();
+        scheduler.apply_observations(
+            epoch,
+            [crate::admission::BackendObservation {
+                target_id: rank.id,
+                base_url: rank.base_url,
+                dp_rank: rank.dp_rank,
+                kv_cache_usage: Some(0.02),
+                running_requests: Some(1),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        let ledger = scheduler.test_ledger();
+        assert_eq!(
+            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+            (tail_prompt + 100) as f64
+        );
+        let tail = scheduler.wait_dispatch(tail).await.unwrap();
+        scheduler.complete(&next, true, false, Some(100), None);
+        scheduler.complete(&tail, true, true, Some(tail_prompt), None);
+        assert_eq!(
+            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+            0.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn retained_regular_return_keeps_legacy_history_until_confirmed_shrink() {
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+    let first = scheduler
+        .acquire(retained_identity("p"), 5_000, &[target()], None)
+        .await
+        .unwrap();
+    scheduler.complete(&first, true, false, Some(5_000), None);
+    assert_eq!(delta(&scheduler), 5_100.0);
+    let second = scheduler
+        .register(retained_identity("p"), 100.into(), None)
+        .unwrap();
+    assert_eq!(delta(&scheduler), 5_100.0);
+    let second = scheduler.wait_dispatch(second).await.unwrap();
+    scheduler.complete(&second, true, false, Some(100), None);
+    assert_eq!(delta(&scheduler), 5_100.0);
+    let third = scheduler
+        .acquire(retained_identity("p"), 100, &[target()], None)
+        .await
+        .unwrap();
+    scheduler.complete(&third, true, true, Some(100), None);
+    assert_eq!(delta(&scheduler), 0.0);
+}
+
+#[tokio::test]
 async fn regular_overlap_reserves_growth_before_competing_admission() {
     for observed in [false, true] {
         let mut config = ProgramSchedulerConfig::default();
@@ -209,7 +364,7 @@ async fn compacted_head_replacement_uses_the_successors_own_demand() {
                 None,
             )
             .unwrap();
-        assert_eq!(delta(&scheduler), 200.0);
+        assert_eq!(delta(&scheduler), 400.0);
         if cancel_before_claim {
             drop(head);
         } else {

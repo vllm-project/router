@@ -556,12 +556,23 @@ impl Admission {
         if completion_action != Some(CompletionAction::Terminate)
             && state.runtime.placement(dispatch.program()).is_some()
         {
-            let live = state
-                .runtime
-                .scheduled(dispatch.program())
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-            self.reserve_head(&mut state, dispatch.program(), &target_id, live);
+            if !self.config.pd_mode
+                && remaining_output.is_none()
+                && state
+                    .runtime
+                    .front_request_context(dispatch.program())
+                    .is_some()
+            {
+                let live = self.head_private_tokens(&state, dispatch.program());
+                self.promote_charge(&mut state, dispatch.program(), &target_id, live);
+            } else {
+                let live = state
+                    .runtime
+                    .scheduled(dispatch.program())
+                    .budget
+                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                self.reserve_head(&mut state, dispatch.program(), &target_id, live);
+            }
         }
         if let Some(sample) = request_sample {
             state

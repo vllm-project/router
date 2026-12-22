@@ -349,6 +349,9 @@ pub(crate) struct RankObservationState {
     /// Cumulative overlap growth converted to live tokens on this rank.
     /// Claims change what a scrape can see without changing the total charge.
     pub(super) claimed_overlap_growth: f64,
+    /// Detect a seat shrinking during a scrape even when another reservation
+    /// offsets that decrease in the rank's net delta.
+    pub(super) live_charge_decrease_revision: u64,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
 }
 

@@ -90,6 +90,10 @@ impl RequestPool {
         self.requests.get(program).and_then(VecDeque::front)
     }
 
+    pub(super) fn successor(&self, program: &ProgramRef) -> Option<&PendingProgramRequest> {
+        self.requests.get(program)?.get(1)
+    }
+
     /// Remove and return the front request named by `handle`.
     pub(crate) fn take_front(
         &mut self,

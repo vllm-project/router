@@ -292,6 +292,15 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
         let mut state = ledger.state.lock();
         ledger.schedule_waiting(&mut state, Instant::now() + ledger.config.metrics_interval);
 
+        if migrate {
+            // A waiting local Program protects the destination from a migrant,
+            // even if that local Program cannot yet clear its growth reserve.
+            for turn in [&first, &second, &third] {
+                assert_eq!(state.runtime.placement(turn.handle().program()), None);
+            }
+            continue;
+        }
+
         // First needs 320 and cannot initially fit the reserve. Second
         // needs only 40. With a running batch, First now qualifies for
         // the last seat through batch gain, ahead of Third.

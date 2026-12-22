@@ -7,89 +7,70 @@ use super::scheduler::Admission;
 use super::scheduler_capacity::RankAdmissionPlan;
 use super::scheduler_state::ProgramSchedulerState;
 use super::{ProgramRef, ProgramState};
-use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 impl Admission {
-    /// Sort heads once across all pools sharing each physical rank. A new
-    /// running request can make an earlier, reserve-limited head affordable
-    /// through batch gain. Recheck that rank before advancing or migrating.
+    /// Preserve the legacy group boundaries and re-evaluate the first
+    /// feasible candidate after each admission changes the rank's batch.
     pub(super) fn schedule_bound(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
         let mut changed = false;
-        let mut skipped: HashMap<String, Vec<ProgramRef>> = HashMap::new();
-        for program in self.local_resume_order(state, now) {
-            let Some(target) = state.runtime.scheduled(&program).last_target.as_deref() else {
-                continue;
-            };
-            let Some(plan) = self.rank_admission_plan(state, &program, target, now) else {
-                if self.batch_gain_possible(state, target) {
-                    skipped.entry(target.to_owned()).or_default().push(program);
+        for group in state.waiters.groups() {
+            while let Some((program, target, plan)) = self
+                .local_resume_order(state, &group, now)
+                .into_iter()
+                .find_map(|program| {
+                    let target = state.runtime.scheduled(&program).last_target.as_deref()?;
+                    let plan = self.rank_admission_plan(state, &program, target, now)?;
+                    Some((program, target.to_owned(), plan))
+                })
+            {
+                if !self.commit_admission(state, &program, &target, plan, now) {
+                    break;
                 }
-                continue;
-            };
-            let target = target.to_owned();
-            if self.commit_admission(state, &program, &target, plan, now) {
                 changed = true;
-                self.retry_local_heads(state, &target, &mut skipped, now);
             }
-        }
-        if !self.config.global_queue {
-            return changed;
-        }
-
-        // Each move can change the headroom comparison for an earlier
-        // waiter. Keep the original priority order and remove only the
-        // chosen head. No new sort or notification is needed on a miss.
-        let mut queued = VecDeque::from(self.cross_rank_order(state, now));
-        while let Some((index, (target, plan))) =
-            queued.iter().enumerate().find_map(|(i, program)| {
-                self.select_cross_rank_admission(state, program, now)
-                    .map(|plan| (i, plan))
-            })
-        {
-            if self.commit_admission(state, &queued[index], &target, plan, now) {
-                changed = true;
-                // A migrant changes the destination batch just like a local
-                // resume. Restore local precedence before the next move.
-                self.retry_local_heads(state, &target, &mut skipped, now);
+            if self.config.global_queue {
+                while let Some((program, target, plan)) = self
+                    .cross_rank_order(state, &group, now)
+                    .into_iter()
+                    .find_map(|program| {
+                        let (target, plan) =
+                            self.select_cross_rank_admission(state, &program, now)?;
+                        Some((program, target, plan))
+                    })
+                {
+                    if !self.commit_admission(state, &program, &target, plan, now) {
+                        break;
+                    }
+                    changed = true;
+                }
             }
-            queued.remove(index);
         }
         changed
     }
 
-    fn retry_local_heads(
+    fn local_resume_order(
         &self,
-        state: &mut ProgramSchedulerState,
-        target: &str,
-        skipped: &mut HashMap<String, Vec<ProgramRef>>,
+        state: &ProgramSchedulerState,
+        group: &str,
         now: Instant,
-    ) {
-        let Some(earlier) = skipped.get_mut(target) else {
-            return;
-        };
-        // The plan checks the live queue head and Paused state, so a head
-        // already migrated or admitted in this cycle cannot run twice.
-        while let Some((index, plan)) = earlier.iter().enumerate().find_map(|(index, head)| {
-            self.rank_admission_plan(state, head, target, now)
-                .map(|plan| (index, plan))
-        }) {
-            self.commit_admission(state, &earlier.remove(index), target, plan, now);
-        }
-    }
-
-    fn local_resume_order(&self, state: &ProgramSchedulerState, now: Instant) -> Vec<ProgramRef> {
-        let mut queued: Vec<_> = state.waiters.bound().cloned().collect();
+    ) -> Vec<ProgramRef> {
+        let mut queued: Vec<_> = state.waiters.group(group).cloned().collect();
         self.order_resume_candidates(state, &mut queued, now);
         queued
     }
 
     /// Cross-rank escape preserves force, priority and one-shot yield tiers,
     /// then uses FCFS independently of the configured local resume order.
-    fn cross_rank_order(&self, state: &ProgramSchedulerState, now: Instant) -> Vec<ProgramRef> {
+    fn cross_rank_order(
+        &self,
+        state: &ProgramSchedulerState,
+        group: &str,
+        now: Instant,
+    ) -> Vec<ProgramRef> {
         let mut queued: Vec<_> = state
             .waiters
-            .bound()
+            .group(group)
             .filter(|p| state.runtime.scheduled(p).last_pause_reason.is_some())
             .cloned()
             .collect();
@@ -115,6 +96,14 @@ impl Admission {
         targets
             .iter()
             .filter(|target| target.as_str() != source_target)
+            .filter(|target| {
+                !state.waiters.group(program.model_pool()).any(|other| {
+                    other != program
+                        && self.head_within_timeout(state, other, now)
+                        && state.runtime.scheduled(other).last_target.as_deref()
+                            == Some(target.as_str())
+                })
+            })
             .filter(|target| self.cross_rank_candidate_is_mature(state, program, target, now))
             .filter(|target| self.destination_has_context_headroom(state, program, target, now))
             .filter_map(|target| {
@@ -349,13 +338,17 @@ mod tests {
             local_tokens,
             if expired { start } else { arrived },
         );
-        assert!(ledger.schedule_waiting(&mut state, now));
+        let changed = ledger.schedule_waiting(&mut state, now);
         let winners: Vec<_> = [other, local]
             .into_iter()
             .filter(|p| state.runtime.placement(p) == Some("dst"))
             .collect();
-        assert_eq!(winners.len(), 1);
-        winners[0].program_id().to_string()
+        assert!(winners.len() <= 1);
+        assert_eq!(changed, !winners.is_empty());
+        winners
+            .first()
+            .map_or("none", |p| p.program_id())
+            .to_string()
     }
 
     #[test]
@@ -369,8 +362,8 @@ mod tests {
     }
 
     #[test]
-    fn oversized_local_head_does_not_block_a_migration() {
-        assert_eq!(local_or_migrated(1000, false), "other");
+    fn oversized_local_head_retains_legacy_migration_protection() {
+        assert_eq!(local_or_migrated(1000, false), "none");
     }
 
     #[test]
@@ -403,7 +396,7 @@ mod tests {
         let now = Instant::now();
         let p = queue(ledger, &mut state, "first", "src", 100, now);
         state.runtime.decision_mut(&p).unwrap().last_pause_reason = None;
-        assert!(ledger.cross_rank_order(&state, now).is_empty());
+        assert!(ledger.cross_rank_order(&state, "model", now).is_empty());
         assert!(ledger
             .select_cross_rank_admission(&state, &p, now)
             .is_none());
@@ -446,8 +439,8 @@ mod tests {
             .decision_mut(&recent)
             .unwrap()
             .last_request_finished_at = Some(start + Duration::from_secs(5));
-        let local = ledger.local_resume_order(&state, now);
-        let cross = ledger.cross_rank_order(&state, now);
+        let local = ledger.local_resume_order(&state, "model", now);
+        let cross = ledger.cross_rank_order(&state, "model", now);
         assert_eq!(cross, [old, recent]);
         match order {
             ProgramResumeOrder::Mru => {

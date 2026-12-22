@@ -107,11 +107,11 @@ impl Admission {
         candidate: &ProgramRef,
         now: Instant,
     ) {
-        let Some(arrived_at) = state.runtime.front_arrived_at(candidate) else {
+        if state.runtime.front_arrived_at(candidate).is_none() {
             return;
-        };
-        // A replacement head owns its original arrival time and hint. A preceding
-        // head's expired protection must not bias the work-ahead estimate.
+        }
+        // Retain the original queue-entry anchor and the new head's own hint.
+        // A predecessor's expired priority must not bias the work-ahead estimate.
         if let Some(decision) = state.runtime.decision_mut(candidate) {
             decision.wait.force_at = None;
         }
@@ -127,7 +127,7 @@ impl Admission {
             .unwrap_or(estimate.timeout)
             .min(self.config.queue_timeout);
         if let Some(decision) = state.runtime.decision_mut(candidate) {
-            decision.wait.force_at = arrived_at.checked_add(timeout);
+            decision.wait.force_at = now.checked_add(timeout);
             decision.wait.force_after = Some(timeout);
             decision.wait.active_remaining_rounds = estimate.active_remaining_rounds;
             decision.wait.pool_remaining_rounds = estimate.pool_remaining_rounds;

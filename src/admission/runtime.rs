@@ -464,6 +464,23 @@ impl ProgramRuntime {
         self.request_pool.head(program).map(|head| head.context)
     }
 
+    /// The next overlapping turn when the first head already has a seat,
+    /// or the current head when an attempt is in flight.
+    pub(super) fn overlapping_request(
+        &self,
+        program: &ProgramRef,
+    ) -> Option<(usize, Option<usize>)> {
+        let request = if self.has_in_flight(program) {
+            self.request_pool.head(program)?
+        } else {
+            self.request_pool.successor(program)?
+        };
+        Some((
+            request.context.tokens(),
+            request.hints.expected_output_tokens,
+        ))
+    }
+
     /// Prompt estimate belonging to the Program's front retained turn.
     pub(crate) fn front_request_context(&self, program_ref: &ProgramRef) -> Option<usize> {
         self.request_pool.front_context_tokens(program_ref)

@@ -181,6 +181,21 @@ impl Admission {
             }
             state.runtime.notify_front(&program);
         }
+        if !self.config.pd_mode {
+            // An activated regular head may already reserve its next FIFO
+            // entry even before the first dispatch. A tail-only revocation
+            // must update that growth before admitting other Programs.
+            let unclaimed = state
+                .runtime
+                .views_in(super::ProgramState::Active)
+                .filter(|v| v.in_flight_requests == 0 && v.waiting_requests > 1)
+                .filter_map(|v| Some((v.reference.clone(), v.placement?.to_owned())))
+                .collect::<Vec<_>>();
+            for (program, target) in unclaimed {
+                let live = state.runtime.scheduled(&program).charge.live;
+                self.reserve_head(state, &program, &target, live);
+            }
+        }
     }
 
     /// Resolve the applied context demand for one arrival.
@@ -1285,6 +1300,69 @@ mod revocation_tests {
         drop(state);
         assert!(!scheduler.prepared_token_pool_enabled("another-pool"));
         assert!(scheduler.diagnostics().usage_tracking_saturated);
+    }
+
+    #[tokio::test]
+    async fn revoking_only_an_unclaimed_successor_reprices_its_growth() {
+        let mut config = ProgramSchedulerConfig {
+            token_count_mode: TokenCountMode::Exact,
+            token_count_verification_settlements: 0,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(1_000);
+        config.progress_ttl.decode_buffer_tokens = 100;
+        let scheduler = ProgramScheduler::new(config);
+        let target = ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: None,
+        };
+        scheduler.sync_targets("model", &[target]);
+        let fingerprint = TokenizerFingerprint::from_parts(&["unclaimed-successor"]);
+        let context = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(800, Some(TokenFacts::prepared_token_ids(10, fingerprint))),
+        );
+        let front = scheduler
+            .register(identity("p"), ContextTokens::estimated(100), None)
+            .unwrap();
+        let tail = scheduler.register(identity("p"), context, None).unwrap();
+        let ledger = scheduler.test_ledger();
+        {
+            let mut state = ledger.state.lock();
+            assert_eq!(ledger.target_usage(&state, "rank-0", Instant::now()), 200.0);
+            ledger.reconcile_observed_prompt_tokens(
+                &mut state,
+                "model",
+                TokenFactSource::PreparedTokenIds,
+                Some(fingerprint),
+                Some(10),
+                Some(800),
+            );
+            assert_eq!(ledger.target_usage(&state, "rank-0", Instant::now()), 900.0);
+        }
+        let competitor = scheduler
+            .register(identity("other"), ContextTokens::estimated(100), None)
+            .unwrap();
+        assert!(ledger
+            .state
+            .lock()
+            .runtime
+            .placement(competitor.handle().program())
+            .is_none());
+        drop(tail);
+        assert_eq!(
+            ledger
+                .state
+                .lock()
+                .runtime
+                .placement(competitor.handle().program()),
+            Some("rank-0")
+        );
+        let first = scheduler.wait_dispatch(front).await.unwrap();
+        scheduler.complete(&first, true, true, Some(100), None);
+        let competitor = scheduler.wait_dispatch(competitor).await.unwrap();
+        scheduler.complete(&competitor, true, true, Some(100), None);
     }
 
     #[tokio::test]

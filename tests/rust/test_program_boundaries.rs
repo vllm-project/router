@@ -2,9 +2,10 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
 
 use serde_json::json;
+use std::time::{Duration, Instant};
 use vllm_router_rs::program_scheduling::{
-    ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy, ProgramBindings,
-    ProgramIdentity, ProgramScheduler, ProgramSchedulerConfig, ProgramTarget,
+    BackendObservation, ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy,
+    ProgramBindings, ProgramIdentity, ProgramScheduler, ProgramSchedulerConfig, ProgramTarget,
 };
 
 fn identity(pool: &str, name: &str) -> ProgramIdentity {
@@ -76,4 +77,213 @@ async fn overlapping_turns_advance_round_robin_once_per_program() {
     for turn in [first, second, next] {
         scheduler.complete(&turn, true, true, None, None);
     }
+}
+
+// Public-interface traces shared with the pre-policy-change R2 reference
+// (fc683f0). Each assertion describes a caller-observable scheduling result.
+fn legacy_identity(name: &str, retain: bool) -> ProgramIdentity {
+    ProgramIdentity::from_request(
+        None,
+        Some(&json!({"vllm_xargs":{"agentic_context":{
+            "program_id": name, "expected_resume": true,
+            "kv_retention_ttl_seconds": if retain { 10 } else { 0 },
+            "expected_output_length": 100
+        }}})),
+        Some("pool"),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn usage(scheduler: &ProgramScheduler) -> usize {
+    scheduler.diagnostics().ranks[0].router_estimated_used_tokens
+}
+
+#[tokio::test]
+async fn legacy_trace_paused_fifo_and_competing_program() {
+    for global_queue in [false, true] {
+        let mut config = ProgramSchedulerConfig {
+            global_queue,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(1_000);
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker", false),
+                ContextTokens::estimated(800),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut front = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut successor = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(600),
+            &ranks,
+            None,
+        ));
+        let mut competitor = Box::pin(scheduler.acquire(
+            legacy_identity("h", false),
+            ContextTokens::estimated(400),
+            &ranks,
+            None,
+        ));
+        for future in [&mut front, &mut successor, &mut competitor] {
+            assert!(futures::poll!(future).is_pending());
+        }
+        scheduler.complete(&blocker, true, true, None, None);
+        assert_eq!(usage(&scheduler), 700);
+        assert!(futures::poll!(&mut competitor).is_pending());
+        let front = front.await.unwrap();
+        let successor = successor.await.unwrap();
+        assert_eq!(usage(&scheduler), 700);
+        scheduler.complete(&front, true, false, Some(100), None);
+        scheduler.complete(&successor, true, true, Some(600), None);
+        let competitor = competitor.await.unwrap();
+        scheduler.complete(&competitor, true, true, None, None);
+        assert_eq!(usage(&scheduler), 0);
+    }
+}
+
+#[tokio::test]
+async fn legacy_trace_retained_return_and_scrape_promotion() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let first = scheduler
+        .acquire(
+            legacy_identity("retained", true),
+            ContextTokens::estimated(5_000),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    scheduler.complete(&first, true, false, Some(5_000), None);
+    assert_eq!(usage(&scheduler), 5_100);
+    let second = scheduler
+        .acquire(
+            legacy_identity("retained", true),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage(&scheduler), 5_100);
+    scheduler.complete(&second, true, false, Some(100), None);
+    assert_eq!(usage(&scheduler), 5_100);
+    let last = scheduler
+        .acquire(
+            legacy_identity("retained", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    scheduler.complete(&last, true, true, Some(100), None);
+    assert_eq!(usage(&scheduler), 0);
+
+    for (first_prompt, next_prompt) in [(100, 200), (1_000, 100)] {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+            progress_ttl: vllm_router_rs::program_scheduling::ProgressTtlConfig {
+                token_capacity: Some(10_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut first = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(first_prompt),
+            &ranks,
+            None,
+        ));
+        let mut next = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(next_prompt),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        let first = first.await.unwrap();
+        let epoch = scheduler.begin_observation(&ranks);
+        // Complete the predecessor and dispatch the already-retained
+        // successor during the same observation I/O.
+        scheduler.complete(&first, true, false, Some(first_prompt), None);
+        let next = next.await.unwrap();
+        scheduler.apply_observations(
+            epoch,
+            [BackendObservation {
+                target_id: ranks[0].id.clone(),
+                base_url: ranks[0].base_url.clone(),
+                dp_rank: ranks[0].dp_rank,
+                kv_cache_usage: Some((next_prompt + 100) as f64 / 10_000.0),
+                running_requests: Some(1),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        assert_eq!(usage(&scheduler), next_prompt + 100);
+        scheduler.complete(&next, true, true, Some(next_prompt), None);
+    }
+}
+
+#[tokio::test]
+async fn legacy_trace_rebound_head_retries_without_external_tick() {
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+        max_active_programs_per_target: 1,
+        metrics_interval: Duration::from_millis(20),
+        queue_timeout: Duration::from_secs(5),
+        force_resume_timeout: Duration::from_secs(3),
+        ..Default::default()
+    });
+    let [original, replacement] = targets();
+    let originals = [original];
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(100),
+            &originals,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut next = Box::pin(scheduler.acquire(
+        legacy_identity("next", false),
+        ContextTokens::estimated(100),
+        &originals,
+        None,
+    ));
+    assert!(futures::poll!(&mut next).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    scheduler.sync_targets("pool", std::slice::from_ref(&replacement));
+    let next = tokio::time::timeout(Duration::from_millis(250), next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.target_id, replacement.id);
+    scheduler.complete(&next, true, true, None, None);
 }
