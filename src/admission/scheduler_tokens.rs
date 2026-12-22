@@ -166,22 +166,18 @@ impl Admission {
                 }
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
-            if let Some(decision) = state.runtime.decision_mut(&program) {
-                let before = decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-                // Preserve larger historical/in-flight demand. On a tie the
+            // A revoked pending prompt must not overwrite a live attempt.
+            let in_flight = state.runtime.has_in_flight(&program);
+            if let Some(decision) = state.runtime.decision_mut(&program).filter(|_| !in_flight) {
+                // Preserve larger historical demand. On a tie the
                 // fallback must replace the old provenance after revocation.
                 if context.tokens() >= decision.budget.context.tokens() {
                     decision.budget.context = context;
                     decision.budget.context_shrink_observations = 0;
                 }
-                let after = decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-                if let Some(target) = placement {
-                    Self::adjust_usage(state, &target, after - before);
-                }
+            }
+            if let Some(target) = placement {
+                self.reprice_head(state, &program, &target);
             }
             state.runtime.notify_front(&program);
         }
