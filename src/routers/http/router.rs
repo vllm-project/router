@@ -1850,7 +1850,7 @@ impl Router {
             self.api_key.as_deref(),
         );
 
-        let response = match request_builder.send().await {
+        let response = match otel_http::send_request(request_builder).await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -3390,11 +3390,9 @@ impl Router {
                 .await
             } else {
                 let health_url = format!("{base}/health");
-                match worker_get(&client, &health_url, self.api_key.as_deref())
-                    .timeout(budget.probe(health_timeout))
-                    .send()
-                    .await
-                {
+                let request = worker_get(&client, &health_url, self.api_key.as_deref())
+                    .timeout(budget.probe(health_timeout));
+                match otel_http::send_request(request).await {
                     Ok(res) if res.status().is_success() => Ok(()),
                     Ok(res) => Err(format!("HTTP health status {}", res.status())),
                     Err(error) => Err(error.to_string()),

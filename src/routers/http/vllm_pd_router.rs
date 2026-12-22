@@ -3414,25 +3414,24 @@ impl VllmPDRouter {
 
     /// Static Mooncake can fail either leg first. Transfer the unfinished
     /// leg and its profile to the drain so the error path releases only its own load.
-    async fn overlap_mooncake(
+    async fn overlap_mooncake<F>(
         &self,
-        (prefill, prefill_base, prefill_permit): (
-            otel_http::PreparedClientRequest,
-            &str,
-            Option<OwnedSemaphorePermit>,
-        ),
-        (decode, decode_base): (otel_http::PreparedClientRequest, &str),
+        (prefill, prefill_base, prefill_permit): (F, &str, Option<OwnedSemaphorePermit>),
+        (decode, decode_base): (F, &str),
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
-    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError> {
+    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
+    where
+        F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+    {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
         let mut p = Box::pin(async move {
             let _permit = prefill_permit;
-            Self::consume_prefill_response(prefill.send().await, &base, &pending).await
+            Self::consume_prefill_response(prefill.await, &base, &pending).await
         });
-        let mut d = Box::pin(decode.send());
+        let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
             result = &mut d => {
@@ -3527,7 +3526,8 @@ impl VllmPDRouter {
                         .header("X-Request-Id", request_id.as_str()),
                     rank,
                 );
-                attempt.dispatch_span(stage).in_scope(|| {
+                let dispatch = attempt.dispatch_span(stage);
+                let prepared = dispatch.in_scope(|| {
                     otel_http::prepare_client_request(
                         builder.json(request),
                         headers,
@@ -3539,7 +3539,8 @@ impl VllmPDRouter {
                         },
                     )
                     .with_error_description(pd_error_description)
-                })
+                });
+                prepared.send().instrument(dispatch)
             };
 
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
@@ -3572,7 +3573,7 @@ impl VllmPDRouter {
             let prefill_fut = async {
                 let _permit = prefill_permit;
                 self.finish_prefill_response(
-                    prefill.send().await,
+                    prefill.await,
                     &prefill_base_url,
                     &attempt,
                     &mut profiling.prefill,
@@ -3580,7 +3581,7 @@ impl VllmPDRouter {
                 .await
             };
             // Only expand the optional JSON once both legs have completed.
-            prefill_first(prefill_fut, decode.send())
+            prefill_first(prefill_fut, decode)
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };

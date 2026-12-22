@@ -525,14 +525,12 @@ async fn authorize_request(
 
     let mut validated = false;
     for url in validation_urls {
-        match state
+        let request = state
             .context
             .client
             .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        match crate::otel_http::send_request(request).await {
             Ok(response) if response.status() == StatusCode::OK => {
                 validated = true;
                 break;

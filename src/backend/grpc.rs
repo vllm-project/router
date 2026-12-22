@@ -43,7 +43,7 @@ const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
-struct ChannelTaskExecutor {
+pub(super) struct ChannelTaskExecutor {
     otel_enabled: fn() -> bool,
 }
 

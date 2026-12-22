@@ -1130,7 +1130,7 @@ impl PdRouterBase {
             }
         }
 
-        match request_builder.send().await {
+        match crate::otel_http::send_request(request_builder).await {
             Ok(res) if res.status().is_success() => {
                 let response_headers = header_utils::preserve_response_headers(res.headers());
 
@@ -1825,11 +1825,10 @@ impl PdRouterBase {
         let (decode_base_url, _) = super::dp_utils::parse_worker_url(decode.url());
 
         let prefill_url = format!("{}/health_generate", prefill_base_url);
+        let decode_url = format!("{}/health_generate", decode_base_url);
         let (prefill_result, decode_result) = tokio::join!(
-            self.client.get(&prefill_url).send(),
-            self.client
-                .get(format!("{}/health_generate", decode_base_url))
-                .send()
+            crate::otel_http::send_request(self.client.get(&prefill_url)),
+            crate::otel_http::send_request(self.client.get(&decode_url))
         );
 
         // Check results

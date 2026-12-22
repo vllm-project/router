@@ -735,6 +735,10 @@ fn assert_http_dispatch(spans: &[SpanData], worker: &HttpWorker, stage: &str) {
         .iter()
         .find(|span| span.span_context.span_id() == transport.parent_span_id)
         .expect("transport dispatch parent");
+    assert!(
+        dispatch.start_time <= transport.start_time && dispatch.end_time >= transport.end_time,
+        "{stage} dispatch must cover the HTTP send"
+    );
     assert_eq!(
         dispatch.name,
         if stage == "decode" {
@@ -1050,6 +1054,45 @@ async fn regular_and_transparent_http_dispatch() {
         .unwrap();
     let spans = assert_decisions(&exporter, 2, &["regular"]);
     assert_http_dispatch(&spans, &regular, "regular");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auth_and_pd_proxy_release_request_span() {
+    use axum::routing::get;
+
+    let (_session, exporter) = trace_session().await;
+    let routes = Router::new()
+        .route(
+            "/validate",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer test-key");
+                assert!(!headers.contains_key("traceparent"));
+                StatusCode::OK
+            }),
+        )
+        .route("/v1/models", get(|| async { Json(json!({"data": []})) }));
+    let prefill =
+        HttpWorker::spawn_with_routes(true, false, false, HttpPreparation::Direct, routes).await;
+    let decode = HttpWorker::spawn(false, false, false).await;
+    let mut cfg = config(pd_mode(&prefill.url, &decode.url));
+    // Skip KV discovery so the proxy and the validator both open cold connections.
+    cfg.policy = PolicyConfig::RoundRobin;
+    cfg.api_key_validation_urls = vec![format!("{}/validate", prefill.url)];
+    let app = common::test_app::create_test_app_from_config(&cfg).await;
+    let request = Request::builder()
+        .uri("/v1/models")
+        .header(header::AUTHORIZATION, "Bearer test-key")
+        .header("traceparent", traceparent(303))
+        .body(Body::empty())
+        .unwrap();
+    // Keep the app and its two client pools alive until after export.
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), br#"{"data":[]}"#);
+    assert_decisions(&exporter, 303, &[]);
 }
 
 #[tokio::test(flavor = "current_thread")]
