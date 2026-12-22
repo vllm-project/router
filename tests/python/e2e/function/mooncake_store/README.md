@@ -69,6 +69,17 @@ Decode Store credit. The cold control verifies rotating equal-load choices;
 two consecutive Store-backed choices then distinguish Store selection from
 that rotation. The case checks routing and logical GPU reservation only.
 
+## Planned real-worker coverage
+
+[REAL_SCENARIOS.md](REAL_SCENARIOS.md) records five requested follow-up groups:
+full/full with the same or different models, hybrid/full in both directions,
+and hybrid/hybrid with the same or different models. The resource target is
+one job with two L4 GPUs, one GPU per worker.
+
+This is an unimplemented real-worker design, separate from the 42 passing
+mock cases and their recorded timings. Model compatibility, actual transfers,
+L4 memory usage and scenario durations still require real execution.
+
 ## Synchronization and limits
 
 Every Store update is followed by a separate batch containing a new control
