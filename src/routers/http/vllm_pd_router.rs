@@ -2660,17 +2660,14 @@ impl VllmPDRouter {
                     details = ?error,
                     "P/D dispatch failed"
                 );
-                // Only a draining Mooncake peer can still own a load or profile.
-                // Bound best-effort cleanup independently of error-body capture.
-                let cleanup = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    tokio::join!(
-                        self.profiler
-                            .stop(prefill_worker.base_url(), profiling.prefill),
-                        self.profiler.stop(&decode_base, profiling.decode),
-                    );
-                });
-                // The upstream body deadline keeps running during profiling cleanup.
-                let (resolved, _) = tokio::join!(error.resolve(), cleanup);
+                // Capture the body while both stops run under their own deadlines.
+                // A draining Mooncake peer owns its profile separately.
+                let (resolved, _, _) = tokio::join!(
+                    error.resolve(),
+                    self.profiler
+                        .stop(prefill_worker.base_url(), profiling.prefill),
+                    self.profiler.stop(&decode_base, profiling.decode),
+                );
                 Err(resolved)
             }
         }
@@ -5352,6 +5349,24 @@ mod tests {
     }
 
     #[test]
+    fn mooncake_projection_preserves_last_duplicate_key() {
+        let bytes = br#"{
+            "response":{"status":"failed"},
+            "response":{"usage":{"input_tokens":1,"input_tokens":7}},
+            "choices":[{"logprobs":{"tokens":["old"]},"logprobs":{"tokens":["new"]}}]
+        }"#;
+        let full: Value = serde_json::from_slice(bytes).unwrap();
+        for logprobs in [false, true] {
+            let fields = mooncake_prefill_fields(bytes, logprobs).unwrap();
+            let mut expected = full.clone();
+            if !logprobs {
+                expected["choices"][0] = json!({});
+            }
+            assert_eq!(fields, expected);
+        }
+    }
+
+    #[test]
     fn prefill_validation_matches_value_without_building_the_tree() {
         let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
         for input in [
@@ -7137,6 +7152,15 @@ mod tests {
                 )
                 .route("/p/health", get(|| async { "ok" }))
                 .route("/d/health", get(|| async { "ok" }))
+                .route("/{stage}/start_profile", post(|| async {}))
+                .route(
+                    "/p/stop_profile",
+                    post(|State(g): State<Gates>| async move { g.entered.send("stop P").unwrap() }),
+                )
+                .route(
+                    "/d/stop_profile",
+                    post(|State(g): State<Gates>| async move { g.entered.send("stop D").unwrap() }),
+                )
                 .route("/p/v1/completions", post(prefill))
                 .route("/d/v1/completions", post(decode))
                 .with_state(gates.clone());
@@ -7204,7 +7228,7 @@ mod tests {
                     })
                     .unwrap();
             }
-            let router = Arc::new(router);
+            let mut router = Arc::new(router);
             if concurrent && connector == KvConnector::Nixl {
                 router.store_nixl_info(
                     &p,
@@ -7378,6 +7402,11 @@ mod tests {
                 if !mooncake_overlap && prompt != "prefill-client-error" {
                     continue;
                 }
+                if mooncake_overlap {
+                    // Isolate each case from the previous peer's in-flight stop.
+                    Arc::get_mut(&mut router).unwrap().profiler =
+                        PdProfiler::new(true, 60, reqwest::Client::new());
+                }
                 let request = router.route_transparent(
                     None,
                     "/v1/completions",
@@ -7409,8 +7438,16 @@ mod tests {
                     let snapshot = router.pd_router.pd_load.snapshot();
                     assert_eq!(snapshot.len(), 1, "{prompt}: {snapshot:?}");
                     assert_eq!(snapshot.keys().next().unwrap().0, remaining);
-                    peer.add_permits(1);
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        let (first, last) = match failed {
+                            Stage::Prefill => ("stop P", "stop D"),
+                            Stage::Decode => ("stop D", "stop P"),
+                        };
+                        assert_eq!(events.recv().await, Some(first));
+                        assert!(events.try_recv().is_err());
+                        peer.add_permits(1);
+                        assert_eq!(events.recv().await, Some(last));
+                        assert!(events.try_recv().is_err());
                         while !router.pd_router.pd_load.snapshot().is_empty() {
                             tokio::task::yield_now().await;
                         }

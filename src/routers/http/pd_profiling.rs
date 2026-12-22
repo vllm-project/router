@@ -14,7 +14,7 @@ use uuid::Uuid;
 // not confirm the stop. An accepted replacement aborts the previous fallback;
 // a rejected or unconfirmed one leaves it armed. The fallback makes one final
 // best-effort stop for its own generation.
-const PROFILING_HTTP_TIMEOUT: Duration = Duration::from_secs(1);
+const PROFILING_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct ProfilingSession {
@@ -60,7 +60,7 @@ impl PdProfiler {
         }
         // Profiling is optional. Never queue inference behind a worker's
         // in-flight start or stop, and bound the remaining HTTP budget.
-        let deadline = tokio::time::Instant::now() + PROFILING_HTTP_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + PROFILING_TIMEOUT;
         let worker = worker(&self.workers, worker_url).await;
         let mut session = worker.try_lock().ok()?;
         let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
@@ -147,7 +147,10 @@ impl PdProfiler {
         let Some(generation) = generation else {
             return;
         };
-        stop_generation(&self.workers, &self.client, worker_url, generation).await;
+        // Charge lock contention and the stop POST to the same budget on
+        // every awaited path, including bypass. Timeout leaves the fallback armed.
+        let stop = stop_generation(&self.workers, &self.client, worker_url, generation);
+        let _ = tokio::time::timeout(PROFILING_TIMEOUT, stop).await;
     }
 
     /// Like `stop`, without making the caller wait for the worker lock or the
@@ -251,12 +254,7 @@ async fn start_profile(
 async fn stop_profile(client: &reqwest::Client, worker_url: &str) -> bool {
     let (base_url, _) = dp_utils::parse_worker_url(worker_url);
     let url = format!("{}/stop_profile", base_url);
-    match client
-        .post(&url)
-        .timeout(PROFILING_HTTP_TIMEOUT)
-        .send()
-        .await
-    {
+    match client.post(&url).timeout(PROFILING_TIMEOUT).send().await {
         Ok(res) if res.status().is_success() => {
             info!("Stopped profiling on {}", base_url);
             true
@@ -533,10 +531,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_stop_bounds_lock_wait_and_keeps_fallback() {
+        let (profiler, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
+        let owner = profiler.start(&url).await.unwrap();
+        let worker = worker(&profiler.workers, &url).await;
+        let busy = worker.lock().await;
+
+        // Hold the worker lock past the stop budget, as a competing start can.
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(2), profiler.stop(&url, Some(owner)))
+            .await
+            .expect("the stop budget must include the lock wait");
+        tokio::time::resume();
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        drop(busy);
+        backend.release_stop.add_permits(1);
+        wait_for_stops(&backend, 1).await;
+    }
+
+    #[tokio::test]
     async fn timed_out_explicit_stop_keeps_fallback() {
         let (profiler, url, backend) = fixture_with_timeout(OUTCOME_FALLBACK_SECS).await;
         let generation = profiler.start(&url).await;
-        // The first stop blocks past PROFILING_HTTP_TIMEOUT.
+        // The first stop blocks past PROFILING_TIMEOUT.
         profiler.stop(&url, generation).await;
         assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
         wait_for_stops(&backend, 2).await;
