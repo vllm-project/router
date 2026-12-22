@@ -343,6 +343,7 @@ impl EngineFrontend {
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
     /// engine's `kv_transfer_params` for the decode leg, if it sent any.
+    /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
     pub async fn prefill(
         &self,
         worker_url: &str,
@@ -351,7 +352,33 @@ impl EngineFrontend {
         kv_transfer_params: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, Response> {
         self.grpc
-            .prefill_prepared(worker_url, prepared, engine_request_id, kv_transfer_params)
+            .prefill_prepared(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                None::<fn(u64)>,
+            )
+            .await
+    }
+
+    /// P/D prefill leg as a stream, reporting each prefill progress update.
+    pub async fn prefill_streaming(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Option<serde_json::Value>, Response> {
+        self.grpc
+            .prefill_prepared(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                Some(on_progress),
+            )
             .await
     }
 
