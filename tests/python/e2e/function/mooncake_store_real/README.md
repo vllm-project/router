@@ -75,6 +75,29 @@ data pool, so its Store cleanup cannot erase another group's data. A named
 tenant alone is insufficient isolation when Master multi-tenancy is disabled.
 Only test-owned subprocesses are terminated.
 
+## Exact-output comparison and numerical behavior
+
+The full-attention Qwen3/Qwen2.5 workers explicitly use
+`VLLM_BATCH_INVARIANT=1`. Cold prefills and prefix-restored prefills use different
+compute shapes; `temperature=0` and a fixed seed alone do not make their
+floating-point kernels reproducible. See the pinned vLLM 0.34.0
+[reproducibility documentation](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/usage/reproducibility.md)
+and [batch-invariance support](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/batch_invariance.md).
+
+Qwen3.5 uses `VLLM_BATCH_INVARIANT=0` because the pinned `GDN_ATTN` backend
+explicitly rejects invariant mode. Its exact-output assertions remain enabled;
+passing these fixed inputs is empirical evidence for this stack, not a general
+hybrid determinism guarantee. Each worker's selected mode is retained in
+`evidence.json`. These modes also affect the measured runtime.
+
+The previous 2016-token mismatch reproduced with Mooncake completely disabled:
+GPU-only incremental prefix reuse produced the same changed output and first-token
+log probabilities. A separate real Store audit compared 142 PUT and 138 GET
+payloads byte for byte with zero mismatches. Enabling invariant kernels for the
+full model made cold/GPU/three Store restores agree. See [RESULTS.md](RESULTS.md)
+for the controls and scope. No output assertion, request, or cache-boundary
+expectation was weakened.
+
 ## Pinned stack and models
 
 Use the separate [Dockerfile](Dockerfile): vLLM **0.34.0** and
@@ -138,8 +161,10 @@ CPU hosts can use `--collect-only` with the same isolated confcutdir.
 
 ## Evidence
 
-The recorded L20 run is **9 passed / 1 failed**. See the open output-consistency
-failure in RESULTS before considering CI integration. L4 remains unverified.
+The latest L20 run is **10 passed / 0 failed in 741.93 seconds**. The original
+output mismatch was isolated to a missing numerical precondition in the test.
+See RESULTS for the controls, corrected configuration and refreshed timings.
+L4 execution and CI placement remain unverified.
 
 
 Pytest artifacts retain Router, worker and Master logs, reported layouts,
