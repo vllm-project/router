@@ -730,8 +730,26 @@ class RealStorePair:
             before = self.counters(receiver)
             log_start = len(self.router_text())
             result = self.completion(self.url, receiver, tokens)
+            observation = {
+                "receiver": receiver,
+                "request_id": result["id"],
+                "prompt_token_ids": tokens,
+                "prompt_tokens": len(tokens),
+                "expected_restore": expected,
+                "expected_credit": expected * 3 // 5,
+                "cached_tokens": result["usage"]["prompt_tokens_details"][
+                    "cached_tokens"
+                ],
+                "before": before,
+                "output": result["choices"][0]["text"],
+                "baseline_output": baseline,
+            }
+            self.observations.append(observation)
+            self.write_evidence()
             self.wait_accounted(receiver, before, len(tokens))
             after = self.counters(receiver)
+            observation["after"] = after
+            self.write_evidence()
 
             def credit():
                 for line in self.router_text()[log_start:].splitlines():
@@ -747,6 +765,8 @@ class RealStorePair:
             # Offset by one makes zero-credit observations truthy for wait().
             actual_credit = wait(credit, "exact Router KV credit") - 1
             expected_credit = expected * 3 // 5
+            observation["router_credit"] = actual_credit
+            self.write_evidence()
             assert actual_credit == expected_credit, (actual_credit, expected_credit)
             cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
             assert cached == expected, (cached, expected)
@@ -763,18 +783,6 @@ class RealStorePair:
                 after,
             )
             assert result["choices"][0]["text"] == baseline, (result, baseline)
-            self.observations.append(
-                {
-                    "receiver": receiver,
-                    "prompt_tokens": len(tokens),
-                    "expected_restore": expected,
-                    "router_credit": actual_credit,
-                    "cached_tokens": cached,
-                    "before": before,
-                    "after": after,
-                }
-            )
-            self.write_evidence()
         finally:
             self.post(f"{self.url}/add_worker", params={"url": self.urls[sender]})
 
