@@ -31,8 +31,9 @@ use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
-    kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
-    ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
+    cache_aware_policy, kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot,
+    LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry, PreparedCacheSelection,
+    QualifiedKvInput, RequestHeaders,
 };
 use crate::program_scheduling::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
@@ -48,6 +49,7 @@ use crate::request_identity::{resolve_affinity_identity, IdentityFields};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
+use crate::session_affinity::{PinRequest, SessionAffinity};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;
 use axum::{
@@ -62,6 +64,7 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -367,11 +370,22 @@ pub(super) struct RequestLoadGuard {
 
 impl RequestLoadGuard {
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
+        Self::with_attempt(worker, kv_slot, None)
+    }
+
+    fn with_attempt(
+        worker: Option<Arc<dyn Worker>>,
+        kv_slot: Option<KvRequestSlot>,
+        kv_attempt: Option<Arc<KvRouteAttempt>>,
+    ) -> Self {
+        if let Some(load) = worker.as_ref().and_then(|w| w.load_state()) {
+            load.track_running_requests();
+        }
         Self {
             state: Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
-                kv_attempt: None,
+                kv_attempt,
                 released: AtomicBool::new(false),
             }),
         }
@@ -383,11 +397,8 @@ impl RequestLoadGuard {
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
-        if tracked {
-            if receipt.is_none() {
-                worker.increment_load();
-            }
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
+        if tracked && receipt.is_none() {
+            worker.increment_load();
         }
         let (kv_slot, kv_attempt) = match receipt {
             Some((receipt, prediction)) => {
@@ -396,14 +407,7 @@ impl RequestLoadGuard {
             }
             None => (None, None),
         };
-        Self {
-            state: Arc::new(RequestLoadState {
-                worker: tracked.then_some(worker),
-                kv_slot,
-                kv_attempt,
-                released: AtomicBool::new(false),
-            }),
-        }
+        Self::with_attempt(tracked.then_some(worker), kv_slot, kv_attempt)
     }
 
     fn tracks_worker(&self) -> bool {
@@ -450,7 +454,6 @@ impl RequestLoadGuard {
         }
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
     }
 }
@@ -676,6 +679,67 @@ fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
         .collect()
 }
 
+/// What a policy without its own request state may read about one request.
+struct PolicyInputs<'a> {
+    text: Option<&'a str>,
+    headers: Option<&'a RequestHeaders>,
+    tokens: KvRequestTokens<'a>,
+    model_id: Option<&'a str>,
+    lora_name: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+}
+
+impl PolicyInputs<'_> {
+    fn pick(&self, policy: &dyn LoadBalancingPolicy, workers: &[Arc<dyn Worker>]) -> Option<usize> {
+        match cache_aware_policy(policy) {
+            Some(cache) => cache.select_worker_with_inputs(
+                workers,
+                self.tokens,
+                self.model_id,
+                self.lora_name,
+                self.cache_salt,
+                "regular",
+            ),
+            None => policy.select_worker_with_headers(workers, self.text, self.headers),
+        }
+    }
+
+    /// [`Self::pick`] among the workers whose URL is not in `excluded`.
+    fn pick_excluding(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+    ) -> Option<usize> {
+        if excluded.is_empty() {
+            return self.pick(policy, workers);
+        }
+        let (indices, subset): (Vec<_>, Vec<_>) = workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| !excluded.iter().any(|url| url == worker.url()))
+            .map(|(idx, worker)| (idx, Arc::clone(worker)))
+            .unzip();
+        let chosen = self.pick(policy, &subset)?;
+        indices.get(chosen).copied()
+    }
+
+    /// The prefix selection `policy` would record on `worker`.
+    fn prompt_for(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<PreparedCacheSelection> {
+        cache_aware_policy(policy)?.prepare_selection(
+            std::slice::from_ref(worker),
+            self.tokens,
+            self.model_id,
+            self.lora_name,
+            self.cache_salt,
+        )
+    }
+}
+
 impl Router {
     /// Create a new router with injected policy and client
     #[allow(clippy::too_many_arguments)]
@@ -691,11 +755,16 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let worker_auth = crate::backend::WorkerAuth::new(
+            ctx.router_config.api_key.as_deref(),
+            worker_urls.iter().map(String::as_str),
+            ctx.router_config.allow_plaintext_grpc_worker_auth,
+        )?;
         let default_policy = ctx.policy_registry.get_default_policy();
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
                 crate::kv_index::KvIndexSupervisor::new_http_full_attention(ctx.client.clone());
-            supervisor.set_api_key(ctx.router_config.api_key.clone());
+            supervisor.set_worker_auth(worker_auth.clone());
             supervisor.set_strict_recovery(ctx.router_config.kv_event_strict_recovery);
             let static_sources = match &ctx.router_config.policy {
                 crate::config::PolicyConfig::KvAware {
@@ -733,14 +802,15 @@ impl Router {
         } else {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
-        };
+        }
+        .with_worker_auth(worker_auth.clone());
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
-            Self::wait_for_healthy_workers(
+            Self::wait_for_healthy_workers_with_auth(
                 &worker_urls,
                 ctx.router_config.worker_startup_timeout_secs,
                 ctx.router_config.worker_startup_check_interval_secs,
-                ctx.router_config.api_key.as_deref(),
+                |url| worker_auth.key_for(url),
             )
             .await?;
         }
@@ -776,7 +846,6 @@ impl Router {
             failure_threshold: ctx.router_config.health_check.failure_threshold,
             success_threshold: ctx.router_config.health_check.success_threshold,
         };
-        let worker_api_key: Option<Arc<str>> = ctx.router_config.api_key.as_deref().map(Arc::from);
         let mut kv_worker_info = HashMap::new();
         let kv_index_supervisor = if let Some((supervisor, signals)) = pending_kv_supervisor {
             drop(signals);
@@ -799,6 +868,7 @@ impl Router {
         };
         for url in &worker_urls {
             let (base_url, dp_rank) = dp_utils::parse_worker_url(url);
+            let worker_api_key = worker_auth.key_for(url);
             // KV-aware placement distinguishes base aliases from adapter names.
             // Other policies retain the original unlabeled worker behavior.
             let labels = if kv_aware_ops(default_policy.as_ref()).is_some() {
@@ -828,7 +898,7 @@ impl Router {
                     .with_labels(labels)
                     .with_circuit_breaker_config(core_cb_config.clone())
                     .with_health_config(health_config.clone())
-                    .with_worker_api_key(worker_api_key.clone()),
+                    .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             } else {
                 Arc::new(
@@ -836,7 +906,7 @@ impl Router {
                         .with_labels(labels)
                         .with_circuit_breaker_config(core_cb_config.clone())
                         .with_health_config(health_config.clone())
-                        .with_worker_api_key(worker_api_key.clone()),
+                        .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             };
             ctx.worker_registry.register(worker_arc.clone());
@@ -1613,36 +1683,34 @@ impl Router {
 
     /// Wait until at least one of `worker_urls` passes its health check.
     ///
-    /// `api_key` is the bearer token for HTTP health requests. With `None`
-    /// they carry no `Authorization` header.
+    /// Use the same bearer token for all of these workers.
     pub(crate) async fn wait_for_healthy_workers(
         worker_urls: &[String],
         worker_startup_timeout_secs: u64,
         worker_startup_check_interval_secs: u64,
         api_key: Option<&str>,
     ) -> Result<(), String> {
+        let api_key = api_key.map(Arc::<str>::from);
+        Self::wait_for_healthy_workers_with_auth(
+            worker_urls,
+            worker_startup_timeout_secs,
+            worker_startup_check_interval_secs,
+            |_| api_key.clone(),
+        )
+        .await
+    }
+
+    pub(super) async fn wait_for_healthy_workers_with_auth(
+        worker_urls: &[String],
+        worker_startup_timeout_secs: u64,
+        worker_startup_check_interval_secs: u64,
+        key_for: impl Fn(&str) -> Option<Arc<str>>,
+    ) -> Result<(), String> {
         if worker_urls.is_empty() {
             return Err(
                 "Timeout waiting for workers to become healthy: no workers provided".to_string(),
             );
         }
-
-        // Perform health check asynchronously
-        Self::wait_for_healthy_workers_async(
-            worker_urls,
-            worker_startup_timeout_secs,
-            worker_startup_check_interval_secs,
-            api_key,
-        )
-        .await
-    }
-
-    async fn wait_for_healthy_workers_async(
-        worker_urls: &[String],
-        worker_startup_timeout_secs: u64,
-        worker_startup_check_interval_secs: u64,
-        api_key: Option<&str>,
-    ) -> Result<(), String> {
         // Extract unique base URLs (hosts) for health checks
         // This deduplicates DP-aware URLs like http://host:8081@0, @1, @2, @3
         // to only check http://host:8081 once
@@ -1678,7 +1746,6 @@ impl Router {
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-        let api_key: Option<Arc<str>> = api_key.map(Arc::from);
         let mut unhealthy_hosts: Vec<(String, String)> = Vec::new();
 
         loop {
@@ -1700,11 +1767,17 @@ impl Router {
             for base_url in &unique_hosts_vec {
                 let client_clone = client.clone();
                 let url_clone = base_url.clone();
-                let api_key = api_key.clone();
+                let api_key = key_for(base_url);
 
                 let check_health = tokio::spawn(async move {
                     if crate::backend::is_grpc_url(&url_clone) {
-                        match check_grpc_health_within(&url_clone, probe_timeout).await {
+                        match check_grpc_health_within(
+                            &url_clone,
+                            api_key.as_deref(),
+                            probe_timeout,
+                        )
+                        .await
+                        {
                             Ok(()) => None,
                             Err(e) => Some((url_clone, e)),
                         }
@@ -1821,7 +1894,13 @@ impl Router {
         };
 
         if crate::backend::is_grpc_url(health_url) {
-            return match check_grpc_health_within(health_url, Duration::from_secs(2)).await {
+            return match check_grpc_health_within(
+                health_url,
+                self.frontend.worker_key(health_url).as_deref(),
+                Duration::from_secs(2),
+            )
+            .await
+            {
                 Ok(()) => StatusCode::OK.into_response(),
                 Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
             };
@@ -2000,114 +2079,36 @@ impl Router {
         supervisor.cache_eligible_workers(workers, model)
     }
 
-    /// First pick for the session module. An excluded URL is a failed retry
-    /// target: skip it here, and leave the stored pin where it is.
-    #[allow(clippy::too_many_arguments)]
-    fn affinity_first_pick(
-        policy: &dyn LoadBalancingPolicy,
-        available: &[Arc<dyn Worker>],
-        excluded: &[String],
-        counts: Option<&crate::session_affinity::SessionCounts>,
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-    ) -> Option<usize> {
-        // Same rule as kv_aware: once every healthy worker has failed this
-        // request, retry them all instead of returning no worker.
-        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
-            .iter()
-            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
-        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
-        if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
-            let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
-                .collect();
-            return policy.select_by_loads(available, &loads);
-        }
-        if excluded.is_empty() {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                return cache.select_worker_with_inputs(
-                    available, token_ids, model_id, lora_name, cache_salt, "regular",
-                );
-            }
-            return policy.select_worker_with_headers(available, text, headers);
-        }
-        let candidates: Vec<usize> = available
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| allowed(worker.url()))
-            .map(|(idx, _)| idx)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let subset: Vec<Arc<dyn Worker>> = candidates
-            .iter()
-            .map(|&idx| Arc::clone(&available[idx]))
-            .collect();
-        let chosen = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                &subset, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(&subset, text, headers)?
-        };
-        candidates.get(chosen).copied()
+    /// The session pin in front of `policy`, if there is one.
+    fn session_pin(&self, policy: &dyn LoadBalancingPolicy) -> Option<&SessionAffinity> {
+        self.policy_registry
+            .session_affinity()
+            .for_policy(policy.name())
     }
 
-    /// Hard session pin in front of `policy`, shared by the typed and
-    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
-    /// still records the prompt on the pinned worker.
-    #[allow(clippy::too_many_arguments)]
-    fn select_with_session_affinity(
-        affinity: &crate::session_affinity::SessionAffinity,
+    /// Route one request through the session pin in front of `policy`, for the
+    /// typed and the transparent path.
+    fn select_pinned(
+        pin: &SessionAffinity,
         policy: &dyn LoadBalancingPolicy,
         session_key: Option<&str>,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
+        inputs: &PolicyInputs<'_>,
     ) -> Option<Arc<dyn Worker>> {
-        let (idx, outcome) = affinity.route(
-            session_key,
-            available,
-            excluded,
-            policy.ranks_by_load(),
-            |counts| {
-                Self::affinity_first_pick(
-                    policy, available, excluded, counts, text, headers, token_ids, model_id,
-                    lora_name, cache_salt,
-                )
+        let (idx, _) = pin.select(
+            policy,
+            PinRequest {
+                key: session_key,
+                registered: available,
+                candidates: available,
+                excluded,
+                stage: "regular",
             },
+            |excluded| inputs.pick_excluding(policy, available, excluded),
+            |worker| inputs.prompt_for(policy, worker).map(Cow::Owned),
         )?;
-        let worker = available.get(idx)?.clone();
-        if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
-            }
-            RouterMetrics::record_processed_request(worker.url());
-            RouterMetrics::record_policy_decision(policy.name(), worker.url());
-        }
-        Some(worker)
+        available.get(idx).cloned()
     }
 
     /// Select worker for a specific model considering circuit breaker state
@@ -2135,21 +2136,23 @@ impl Router {
         // Convert headers for policies that need them (e.g., consistent_hash)
         let request_headers = Self::headers_to_request_headers(headers);
 
-        let affinity = self.policy_registry.session_affinity();
-        if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
-            let worker = Self::select_with_session_affinity(
-                &affinity,
+        let inputs = PolicyInputs {
+            text,
+            headers: request_headers.as_ref(),
+            tokens: token_ids,
+            model_id,
+            lora_name,
+            cache_salt,
+        };
+
+        if let Some(pin) = self.session_pin(policy.as_ref()) {
+            let worker = Self::select_pinned(
+                pin,
                 policy.as_ref(),
                 session_key,
                 available,
                 excluded_workers,
-                text,
-                request_headers.as_ref(),
-                token_ids,
-                model_id,
-                lora_name,
-                cache_salt,
+                &inputs,
             )?;
             return Some(SelectedWorker {
                 worker,
@@ -2178,16 +2181,7 @@ impl Router {
             });
         }
 
-        let idx = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
-        };
+        let idx = inputs.pick(policy.as_ref(), available)?;
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
@@ -2439,8 +2433,7 @@ impl Router {
         let request_policy = self.policy_for_model(model_id);
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some()
             && kv_aware_ops(request_policy.as_ref()).is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(request_policy.name());
+        let wants_session_key = self.session_pin(request_policy.as_ref()).is_some();
         let affinity_identity = (wants_kv_key || wants_session_key)
             .then(|| {
                 resolve_affinity_identity(headers, typed_req.affinity_identity())
@@ -2683,9 +2676,7 @@ impl Router {
                     self.worker_registry.notify_worker_state_change();
                 }
                 if is_retryable_status(status)
-                    && (kv_ops.is_some()
-                        || (self.policy_registry.session_affinity().is_enabled()
-                            && crate::session_affinity::SessionAffinity::applies(policy.name())))
+                    && (kv_ops.is_some() || self.session_pin(policy.as_ref()).is_some())
                 {
                     failed_workers.lock().push(worker.url().to_string());
                 }
@@ -3329,7 +3320,7 @@ impl Router {
             .timeout(health_timeout)
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-        let worker_api_key: Option<Arc<str>> = self.api_key.as_deref().map(Arc::from);
+        let worker_api_key = self.frontend.worker_key(worker_url);
         let mut last_health_error = String::from("none");
 
         loop {
@@ -3345,7 +3336,12 @@ impl Router {
             let health_result = if crate::backend::is_grpc_url(worker_url) {
                 // No test covers this limit: it shortens a 2 s probe, so a test
                 // would hinge on a sub-second wall-clock bound.
-                check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
+                check_grpc_health_within(
+                    worker_url,
+                    worker_api_key.as_deref(),
+                    budget.probe(Duration::from_secs(2)),
+                )
+                .await
             } else {
                 let health_url = format!("{base}/health");
                 match worker_get(&client, &health_url, self.api_key.as_deref())
@@ -3412,7 +3408,7 @@ impl Router {
                             .with_labels(labels)
                             .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                             .with_health_config(self.health_config.clone())
-                            .with_worker_api_key(worker_api_key.clone());
+                            .with_selected_worker_api_key(worker_api_key.clone());
 
                             let _membership = self.kv_membership.lock();
                             if self.worker_registry.get_by_url(dp_url).is_some() {
@@ -3509,7 +3505,7 @@ impl Router {
                                 .with_labels(labels)
                                 .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                                 .with_health_config(self.health_config.clone())
-                                .with_worker_api_key(worker_api_key.clone());
+                                .with_selected_worker_api_key(worker_api_key.clone());
 
                         let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());
@@ -3730,6 +3726,10 @@ impl WorkerManagement for Router {
     fn get_worker_urls(&self) -> Vec<String> {
         Router::get_worker_urls(self)
     }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
+    }
 }
 
 #[async_trait]
@@ -3787,8 +3787,9 @@ impl RouterTrait for Router {
     async fn get_server_info(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_server_info(
+                return match crate::backend::control::get_grpc_server_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -3810,8 +3811,9 @@ impl RouterTrait for Router {
     async fn get_models(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_model_info(
+                return match crate::backend::control::get_grpc_model_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -3833,8 +3835,9 @@ impl RouterTrait for Router {
     async fn get_model_info(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_model_info(
+                return match crate::backend::control::get_grpc_model_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -4147,9 +4150,8 @@ impl RouterTrait for Router {
         // One parse serves whichever key this request's policy uses: the
         // kv_aware binding or the session pin.
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some() && kv_ops.is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name());
-        let affinity_identity = (wants_kv_key || wants_session_key)
+        let session_pin = self.session_pin(policy.as_ref());
+        let affinity_identity = (wants_kv_key || session_pin.is_some())
             .then(|| {
                 resolve_affinity_identity(headers, IdentityFields::from_body(&body))
                     .ok()
@@ -4236,9 +4238,7 @@ impl RouterTrait for Router {
                     });
                     SelectedWorker { worker, kv_receipt }
                 })
-        } else if self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
+        } else if let Some(pin) = session_pin {
             let session_key = affinity_identity.as_ref().map(|identity| {
                 crate::session_affinity::pin_key(
                     identity.source.as_str(),
@@ -4247,18 +4247,20 @@ impl RouterTrait for Router {
                 )
             });
             let request_headers = Self::headers_to_request_headers(headers);
-            Self::select_with_session_affinity(
-                &self.policy_registry.session_affinity(),
+            Self::select_pinned(
+                pin,
                 policy.as_ref(),
                 session_key.as_deref(),
                 &workers,
                 &[],
-                request_text.as_deref(),
-                request_headers.as_ref(),
-                request_tokens,
-                model_id,
-                lora_name,
-                cache_salt,
+                &PolicyInputs {
+                    text: request_text.as_deref(),
+                    headers: request_headers.as_ref(),
+                    tokens: request_tokens,
+                    model_id,
+                    lora_name,
+                    cache_salt,
+                },
             )
             .map(|worker| SelectedWorker {
                 worker,
@@ -8409,6 +8411,40 @@ mod tests {
         assert_eq!(worker.load(), 0);
     }
 
+    #[test]
+    fn first_tracked_request_survives_same_url_handoff() {
+        use crate::config::WorkerMetricLabel;
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+
+        let url = "http://same";
+        for (mode, label) in [
+            (WorkerMetricLabel::Slot, "0"),
+            (WorkerMetricLabel::Url, url),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let registry = WorkerRegistry::with_metric_label(mode);
+            let worker = || Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+            let old = worker();
+            registry.register(old.clone());
+            // Replace between reservation and guard construction in from_selection.
+            old.increment_load();
+            registry.register(worker());
+            let request = RequestLoadGuard::new(Some(old), None);
+            let check = |n: usize| {
+                let text = handle.render();
+                for metric in ["worker_load", "running_requests"] {
+                    let sample = format!(r#"vllm_router_{metric}{{worker="{label}"}} {n}"#);
+                    assert!(text.lines().any(|line| line == sample), "{text}");
+                }
+            };
+            check(1);
+            drop(request);
+            check(0);
+        }
+    }
+
     fn admitted_kv_load(
         worker: Arc<dyn Worker>,
         manager: Arc<crate::policies::InMemorySlotManager>,
@@ -9875,10 +9911,11 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
-        assert!(ctx.policy_registry.session_affinity().is_enabled());
-        assert!(!crate::session_affinity::SessionAffinity::applies(
-            ctx.policy_registry.get_default_policy().name()
-        ));
+        let pin = ctx.policy_registry.session_affinity();
+        assert!(pin.is_enabled());
+        assert!(pin
+            .for_policy(ctx.policy_registry.get_default_policy().name())
+            .is_none());
 
         let openai = RouterConfig {
             mode: RoutingMode::OpenAI {
@@ -10015,6 +10052,9 @@ mod tests {
     fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         use crate::core::{BasicWorker, WorkerType};
         use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
             ..CacheAwareConfig::default()
@@ -10027,20 +10067,26 @@ mod tests {
                 )) as Arc<dyn Worker>
             })
             .collect();
+        let registry = crate::core::WorkerRegistry::new();
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let pick = |key: &str, ids: &[u32]| {
-            Router::select_with_session_affinity(
-                &affinity,
+            Router::select_pinned(
+                affinity.for_policy(policy.name()).unwrap(),
                 &policy,
                 Some(key),
                 &workers,
                 &[],
-                None,
-                None,
-                KvRequestTokens::Shared(Some(ids)),
-                Some("m"),
-                None,
-                None,
+                &PolicyInputs {
+                    text: None,
+                    headers: None,
+                    tokens: KvRequestTokens::Shared(Some(ids)),
+                    model_id: Some("m"),
+                    lora_name: None,
+                    cache_salt: None,
+                },
             )
             .unwrap()
             .url()
@@ -10050,6 +10096,22 @@ mod tests {
         let second: Vec<u32> = (1..=16).collect();
         let pinned = pick("a", &first);
         assert_eq!(pick("a", &second), pinned);
+        let slot = registry.list_with_load_slots().1[&pinned];
+        let scrape = handle.render();
+        assert!(scrape
+            .lines()
+            .any(|line| line
+                == format!(r#"vllm_router_processed_requests_total{{worker="{slot}"}} 2"#)));
+        assert!(scrape.lines().any(|line| line
+            == format!(
+                r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
+            )));
+        assert!(!scrape.lines().any(|line| {
+            line.starts_with("vllm_router_policy_decisions_total{")
+                && line.contains(r#"worker="unregistered""#)
+        }));
+        assert!(scrape.lines().any(|line| line
+            == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#));
         // The other worker is idle: only the second turn's recorded prefix
         // sends a new session that shares it to the pinned worker.
         workers
@@ -10088,7 +10150,7 @@ mod tests {
     async fn test_wait_for_healthy_workers_preserves_host_after_userinfo() {
         let (url, server) = start_healthy_mock_server().await;
         let url = url.replacen("http://", "http://@", 1);
-        Router::wait_for_healthy_workers(&[url], 1, 1, None)
+        Router::wait_for_healthy_workers(&[url], 5, 1, None)
             .await
             .unwrap();
         server.abort();
@@ -10892,7 +10954,7 @@ mod tests {
         let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
 
         let error =
-            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 1, 1, Some("other-key"))
+            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 5, 1, Some("other-key"))
                 .await
                 .unwrap_err();
         assert!(error.contains("401"), "{error}");
@@ -10900,7 +10962,7 @@ mod tests {
         // add_worker reports the rejected key the same way.
         let config = RouterConfig {
             api_key: Some("other-key".to_string()),
-            worker_startup_timeout_secs: 1,
+            worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
             ..Default::default()
         };

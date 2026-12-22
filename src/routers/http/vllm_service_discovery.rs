@@ -84,19 +84,10 @@ pub struct ServiceInstance {
     pub generation: u64,
 }
 
-/// One discovered registration, copied out of the registry for candidate
-/// construction. `generation` is part of the discovered-worker cache key.
-#[derive(Clone, Debug)]
-pub struct DiscoveredInstance {
-    pub http_address: String,
-    pub zmq_address: String,
-    pub dp_size: Option<usize>,
-    pub generation: u64,
-}
-
 // Each registration owns its sender handle until replacement, including across heartbeats.
 type Instances = Mutex<HashMap<String, (ServiceInstance, Arc<[u8]>)>>;
-type Snapshot<T> = (String, T, Option<usize>);
+/// `(http_address, value, registered DP size)` of one registration.
+pub(super) type Snapshot<T> = (String, T, Option<usize>);
 
 /// Service registry maintaining prefill and decode instances
 #[derive(Debug)]
@@ -186,27 +177,38 @@ impl ServiceRegistry {
         }
     }
 
-    fn issue_generation(next_generation: &AtomicU64) -> u64 {
-        next_generation.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Insert or refresh one registration. A heartbeat keeps the generation.
-    /// An address that is absent gets a new one.
+    /// Insert or refresh one registration.
     fn upsert_instance(
         instances: &Instances,
+        next_generation: &AtomicU64,
+        http_address: String,
+        instance: ServiceInstance,
+        sender: Arc<[u8]>,
+    ) -> bool {
+        Self::store_instance(
+            &mut instances.lock().unwrap(),
+            next_generation,
+            http_address,
+            instance,
+            sender,
+        )
+    }
+
+    /// Store one registration and return whether its address is new. This is
+    /// the only place that assigns a generation: an address that is already
+    /// present keeps its own, an absent one gets the next.
+    fn store_instance(
+        instances: &mut HashMap<String, (ServiceInstance, Arc<[u8]>)>,
         next_generation: &AtomicU64,
         http_address: String,
         mut instance: ServiceInstance,
         sender: Arc<[u8]>,
     ) -> bool {
-        let mut guard = instances.lock().unwrap();
-        let is_new = !guard.contains_key(&http_address);
-        instance.generation = match guard.get(&http_address) {
+        instance.generation = match instances.get(&http_address) {
             Some((existing, _)) => existing.generation,
-            None => Self::issue_generation(next_generation),
+            None => next_generation.fetch_add(1, Ordering::Relaxed),
         };
-        guard.insert(http_address, (instance, sender));
-        is_new
+        instances.insert(http_address, (instance, sender)).is_none()
     }
 
     /// Start the ZMQ service discovery listener
@@ -348,17 +350,13 @@ impl ServiceRegistry {
                     return false;
                 }
             }
-            let mut instance = instance.clone();
-            instance.generation = match instances.get(&data.http_address) {
-                Some((existing, _)) => existing.generation,
-                None => Self::issue_generation(next_generation),
-            };
-            instances
-                .insert(
-                    data.http_address.clone(),
-                    (instance, Arc::from(remote_address)),
-                )
-                .is_none()
+            Self::store_instance(
+                &mut instances,
+                next_generation,
+                data.http_address.clone(),
+                instance.clone(),
+                Arc::from(remote_address),
+            )
         };
         match data.service_type.as_str() {
             "P" => {
@@ -509,21 +507,16 @@ impl ServiceRegistry {
 
     /// Snapshot all registered endpoints and their optional DP sizes under a
     /// single registry lock for request-path candidate construction.
-    pub fn get_instance_snapshots(&self, service_type: ServiceType) -> Vec<DiscoveredInstance> {
-        let instances = match service_type {
-            ServiceType::Prefill => &self.prefill_instances,
-            ServiceType::Decode => &self.decode_instances,
-        };
-        let guard = instances.lock().unwrap();
-        guard
-            .iter()
-            .map(|(http, (instance, _))| DiscoveredInstance {
-                http_address: http.clone(),
-                zmq_address: instance.zmq_address.clone(),
-                dp_size: instance.dp_size,
-                generation: instance.generation,
-            })
-            .collect()
+    pub fn get_instance_snapshots(
+        &self,
+        service_type: ServiceType,
+    ) -> Vec<(String, String, Option<usize>)> {
+        self.snapshots(service_type, |i, _| i.zmq_address.clone())
+    }
+
+    /// The same endpoints with their registration generation.
+    pub(super) fn generations(&self, service_type: ServiceType) -> Vec<Snapshot<u64>> {
+        self.snapshots(service_type, |i, _| i.generation)
     }
 
     pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
@@ -542,9 +535,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .iter()
-            .map(|(http, (instance, sender))| {
-                (http.clone(), value(instance, sender), instance.dp_size)
-            })
+            .map(|(http, (i, sender))| (http.clone(), value(i, sender), i.dp_size))
             .collect()
     }
 
@@ -560,10 +551,10 @@ impl ServiceRegistry {
         Self::instance_pairs(self.get_instance_snapshots(ServiceType::Decode))
     }
 
-    fn instance_pairs(snapshots: Vec<DiscoveredInstance>) -> Vec<(String, String)> {
+    fn instance_pairs(snapshots: Vec<(String, String, Option<usize>)>) -> Vec<(String, String)> {
         snapshots
             .into_iter()
-            .map(|instance| (instance.http_address, instance.zmq_address))
+            .map(|(http, zmq, _)| (http, zmq))
             .collect()
     }
 
@@ -750,13 +741,13 @@ mod tests {
             String::new(),
             ServiceType::Prefill,
         );
-        let first = registry.get_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let first = registry.generations(ServiceType::Prefill)[0].1;
         registry.register_service(
             "10.0.0.1:8001".to_string(),
             String::new(),
             ServiceType::Prefill,
         );
-        let heartbeat = registry.get_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let heartbeat = registry.generations(ServiceType::Prefill)[0].1;
         assert_eq!(heartbeat, first);
 
         registry.drop_registration_for_test("10.0.0.1:8001", ServiceType::Prefill);
@@ -765,7 +756,7 @@ mod tests {
             String::new(),
             ServiceType::Prefill,
         );
-        let replaced = registry.get_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let replaced = registry.generations(ServiceType::Prefill)[0].1;
         assert_ne!(replaced, first);
     }
 }

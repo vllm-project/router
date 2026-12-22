@@ -1,5 +1,6 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
+use super::super::discovered_workers;
 use super::super::pd_types::{Loads, Stage};
 use super::{
     dp_utils, error_chain, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode,
@@ -9,7 +10,7 @@ use super::{
     UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
-use crate::backend::{control::get_grpc_server_info, is_grpc_url, PreparedRequest};
+use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::worker::worker_get;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
@@ -134,7 +135,9 @@ fn eligible_request(path: &str, request: &Value) -> bool {
 // Both HTTP control endpoints share one deadline and the normal P/D body limit reader.
 async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>) -> Option<u64> {
     if is_grpc_url(base) {
-        let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
+        let info = get_grpc_server_info_with_auth(base, key, CONTROL_TIMEOUT)
+            .await
+            .ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
     let fetch = |path: &'static str| async move {
@@ -182,7 +185,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                discovered_workers::expand(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -206,7 +209,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = VllmPDRouter::discovered_base_url(&url);
+                            let base = discovered_workers::base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -399,12 +402,12 @@ impl VllmPDRouter {
         } else {
             let mut body = request.clone();
             body["kv_transfer_params"] = params;
-            self.start_profiling(base).await;
+            let decode_profile = self.start_profiling(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
             let sent = self.send_http_decode(target, &id, (&body, path, headers));
             let response = sent.await;
-            self.stop_profiling(base).await;
+            self.stop_profiling(base, decode_profile).await;
             duration = start.elapsed();
             match local_http_response(response, request["stream"] == true, attempt, base).await {
                 Ok(response) => response,

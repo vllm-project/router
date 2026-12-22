@@ -187,7 +187,9 @@ class RouterManager:
                 "max_payload_size": "--max-payload-size",
                 "intra_node_data_parallel_size": "--intra-node-data-parallel-size",
                 "api_key": "--api-key",
+                "allow_plaintext_grpc_worker_auth": "--allow-plaintext-grpc-worker-auth",
                 # Health/monitoring
+                "worker_metric_label": "--worker-metric-label",
                 "worker_startup_check_interval": "--worker-startup-check-interval",
                 "worker_startup_timeout_secs": "--worker-startup-timeout-secs",
                 # Cache-aware tuning
@@ -203,6 +205,10 @@ class RouterManager:
                 "kv_aware_session_affinity_ttl_secs": "--kv-aware-session-affinity-ttl-secs",
                 "session_affinity": "--session-affinity",
                 "session_affinity_ttl_secs": "--session-affinity-ttl-secs",
+                "prefill_session_affinity": "--prefill-session-affinity",
+                "decode_session_affinity": "--decode-session-affinity",
+                "prefill_session_affinity_ttl_secs": "--prefill-session-affinity-ttl-secs",
+                "decode_session_affinity_ttl_secs": "--decode-session-affinity-ttl-secs",
                 # Program scheduling
                 "enable_program_scheduling": "--enable-program-scheduling",
                 "program_scheduling_config_json": "--program-scheduling-config-json",

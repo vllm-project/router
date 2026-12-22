@@ -1,5 +1,8 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, SessionAffinityMode, TraceConfig},
+    config::{
+        HistoryBackend, PinSetting, RouterConfig, SessionAffinityMode, StageSessionAffinity,
+        TraceConfig,
+    },
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -18,6 +21,7 @@ use crate::{
         RouterFactory, RouterTrait,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    session_affinity::{SessionAffinity, StagePins},
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
@@ -78,38 +82,24 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
         );
-        let pd_mode = router_config.mode.is_pd_mode();
-        let policy_registry = match router_config.session_affinity {
-            SessionAffinityMode::Hard
-                if matches!(
-                    router_config.mode,
-                    crate::config::RoutingMode::OpenAI { .. }
-                ) =>
-            {
-                warn!("session affinity is not used by the OpenAI router");
-                policy_registry
-            }
-            // P/D pins each stage on its own and never reads the regular store.
-            SessionAffinityMode::Hard if pd_mode => policy_registry,
-            SessionAffinityMode::Hard => policy_registry.with_session_affinity(session_module(
-                router_config.session_affinity,
-                router_config.session_affinity_ttl_secs,
-            )),
-            SessionAffinityMode::Off => policy_registry,
-        };
-        let policy_registry = Arc::new(if pd_mode {
-            with_stage_session_affinity(policy_registry, &router_config)
-        } else {
-            warn_ignored_stage_session_flags(&router_config);
+        let policy_registry = Arc::new(
             policy_registry
-        });
+                .with_session_affinity(regular_session_pin(&router_config))
+                .with_stage_pins(stage_session_pins(&router_config)),
+        );
 
         let router_manager = None;
 
@@ -133,115 +123,79 @@ impl AppContext {
     }
 }
 
-fn session_module(
-    mode: SessionAffinityMode,
-    ttl_secs: u64,
-) -> Arc<crate::session_affinity::SessionAffinity> {
-    match mode {
-        SessionAffinityMode::Off => Arc::new(crate::session_affinity::SessionAffinity::off()),
-        SessionAffinityMode::Hard => {
-            Arc::new(crate::session_affinity::SessionAffinity::hard(ttl_secs))
-        }
-    }
+fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
+    Arc::new(match setting.mode {
+        SessionAffinityMode::Off => SessionAffinity::off(),
+        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+    })
 }
 
-/// Both P/D stages inherit `--session-affinity` and its TTL. SMG's
-/// `--sticky-sessions` pins every worker role the same way, and Dynamo's
-/// prefill hop takes the decode router's session settings unless the prefill
-/// workers set their own. A stage flag overrides its own stage only, so a
-/// deployment can still pin one stage and leave the other on its policy.
-fn with_stage_session_affinity(registry: PolicyRegistry, config: &RouterConfig) -> PolicyRegistry {
-    let resolve = |stage: &'static str,
-                   mode: Option<SessionAffinityMode>,
-                   ttl_secs: Option<u64>,
-                   ttl_flag: &'static str| {
-        let resolved = mode.unwrap_or(config.session_affinity);
-        if resolved == SessionAffinityMode::Off && ttl_secs.is_some() {
-            warn!(
-                stage,
-                flag = ttl_flag,
-                "ignoring a stage pin TTL while that pin is off"
-            );
-        }
-        (
-            resolved,
-            ttl_secs.unwrap_or(config.session_affinity_ttl_secs),
-        )
+/// The pin of the regular router. P/D pins each stage on its own instead.
+fn regular_session_pin(config: &RouterConfig) -> Arc<SessionAffinity> {
+    let requested = config.session_affinity != SessionAffinityMode::Off;
+    let openai = matches!(config.mode, crate::config::RoutingMode::OpenAI { .. });
+    if requested && openai {
+        warn!("session affinity is not used by the OpenAI router");
+    }
+    if openai || config.mode.is_pd_mode() {
+        return Arc::new(SessionAffinity::off());
+    }
+    let pin = session_pin(PinSetting {
+        mode: config.session_affinity,
+        ttl_secs: config.session_affinity_ttl_secs,
+    });
+    // Each request asks for its own model's policy, so other models can still
+    // be pinned under a default policy that is not.
+    if requested && pin.for_policy(config.policy.name()).is_none() {
+        warn!(
+            policy = config.policy.name(),
+            "session affinity skips models on this policy; it keeps its own placement"
+        );
+    }
+    pin
+}
+
+fn stage_session_pins(config: &RouterConfig) -> StagePins {
+    let stages = StageSessionAffinity::resolve(config);
+    for warning in &stages.warnings {
+        warn!("{warning}");
+    }
+    let pins = StagePins {
+        prefill: session_pin(stages.prefill),
+        decode: session_pin(stages.decode),
     };
-    let (prefill_mode, prefill_ttl_secs) = resolve(
-        "prefill",
-        config.prefill_session_affinity,
-        config.prefill_session_affinity_ttl_secs,
-        "--prefill-session-affinity-ttl-secs",
-    );
-    let (decode_mode, decode_ttl_secs) = resolve(
-        "decode",
-        config.decode_session_affinity,
-        config.decode_session_affinity_ttl_secs,
-        "--decode-session-affinity-ttl-secs",
-    );
-    // A stage whose policy keeps its own placement turns its pin off and warns.
-    let registry = registry
-        .with_prefill_session_affinity(
-            session_module(prefill_mode, prefill_ttl_secs),
+    for (stage, setting, pin, policy) in [
+        (
+            "prefill",
+            stages.prefill,
+            &pins.prefill,
             config.mode.get_prefill_policy(&config.policy).name(),
-        )
-        .with_decode_session_affinity(
-            session_module(decode_mode, decode_ttl_secs),
+        ),
+        (
+            "decode",
+            stages.decode,
+            &pins.decode,
             config.mode.get_decode_policy(&config.policy).name(),
-        );
-
-    let mode_name = |enabled: bool| if enabled { "hard" } else { "off" };
-    let prefill = mode_name(registry.prefill_session_affinity().is_enabled());
-    let decode = mode_name(registry.decode_session_affinity().is_enabled());
-    if config.session_affinity == SessionAffinityMode::Hard
-        && config.prefill_session_affinity.is_none()
-        && config.decode_session_affinity.is_none()
-    {
-        info!(
-            prefill,
-            prefill_ttl_secs,
-            decode,
-            decode_ttl_secs,
-            "--session-affinity hard applies to both P/D stages; \
-             --prefill-session-affinity or --decode-session-affinity overrides one stage"
-        );
-    } else if prefill == "hard" || decode == "hard" {
-        info!(
-            prefill,
-            prefill_ttl_secs, decode, decode_ttl_secs, "P/D session affinity"
-        );
-    }
-    registry
-}
-
-/// Stage pins exist only in P/D. Elsewhere `--session-affinity` alone decides.
-fn warn_ignored_stage_session_flags(config: &RouterConfig) {
-    for (flag, set) in [
-        (
-            "--prefill-session-affinity",
-            config.prefill_session_affinity.is_some(),
-        ),
-        (
-            "--decode-session-affinity",
-            config.decode_session_affinity.is_some(),
-        ),
-        (
-            "--prefill-session-affinity-ttl-secs",
-            config.prefill_session_affinity_ttl_secs.is_some(),
-        ),
-        (
-            "--decode-session-affinity-ttl-secs",
-            config.decode_session_affinity_ttl_secs.is_some(),
         ),
     ] {
-        if set {
+        if setting.mode == SessionAffinityMode::Off {
+            continue;
+        }
+        if pin.for_policy(policy).is_some() {
+            info!(
+                stage,
+                policy,
+                ttl_secs = setting.ttl_secs,
+                "hard session affinity is on for this P/D stage"
+            );
+        } else {
             warn!(
-                flag,
-                "ignoring a stage session flag without --vllm-pd-disaggregation"
+                stage,
+                policy, "session affinity is off for this stage policy; it keeps its own placement"
             );
         }
     }
+    pins
 }
 
 #[derive(Clone)]
@@ -689,8 +643,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -1283,17 +1238,7 @@ pub async fn startup_with_prefill_bypass(
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager

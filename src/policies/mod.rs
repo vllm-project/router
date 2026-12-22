@@ -157,6 +157,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         None
     }
 
+    /// Count a request that a session pin placed on `worker` without running
+    /// this policy. `prompt` is the prefix selection prepared for that worker;
+    /// a policy that keeps a prefix tree records it there.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        _prompt: Option<&PreparedCacheSelection>,
+        _stage: &'static str,
+    ) {
+        worker.record_processed_policy_decision(self.name());
+    }
+
     /// Update policy state after request completion
     ///
     /// This is called when a request completes (successfully or not) to allow

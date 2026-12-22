@@ -15,6 +15,7 @@ use crate::core::{
 use crate::policies::WorkerTokenInputs;
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::header_utils;
+use crate::session_affinity::{AffinityOutcome, PinRequest};
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -25,6 +26,7 @@ use axum::{
 };
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -225,129 +227,30 @@ pub(super) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> boo
     model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
 }
 
-enum StagePin {
-    Skip,
-    None,
-    Picked(StageDecision),
-}
-
-/// Hard pin in front of a stage policy that does not already own its placement.
-///
-/// `kv_aware` keeps the branches below. A miss returns [`StagePin::None`] so
-/// the policy is not run a second time.
-fn stage_session_pin(
+/// The pick of a policy that keeps no placement of its own on this stage.
+fn stateless_stage_pick(
     stage: Stage,
-    workers: &[Arc<dyn Worker>],
     projected: &[Arc<dyn Worker>],
-    selected_indices: &[usize],
-    endpoints: &[PdEndpoint],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> StagePin {
-    let affinity = match stage {
-        Stage::Prefill => context.prefill_session_affinity,
-        Stage::Decode => context.decode_session_affinity,
-    };
-    let Some(affinity) = affinity else {
-        return StagePin::Skip;
-    };
-    if !affinity.is_enabled() || !crate::session_affinity::SessionAffinity::applies(policy.name()) {
-        return StagePin::Skip;
-    }
-    // Clone the registered workers only after the pin applies. A pin-off
-    // request and a policy that owns its placement never pay for this list.
-    // `projected` is a fresh PolicyWorker per selection. The pin module matches
-    // by allocation address, so the pin has to hold the registered worker.
-    let persistent: Vec<Arc<dyn Worker>> = selected_indices
-        .iter()
-        .map(|&index| workers[index].clone())
-        .collect();
-    let Some((picked, outcome)) = affinity.route(
-        context.session_key,
-        &persistent,
-        &[],
-        policy.ranks_by_load(),
-        |counts| stage_first_pick(policy, &persistent, projected, counts, context, stage),
-    ) else {
-        return StagePin::None;
-    };
-    let Some(&worker_index) = selected_indices.get(picked) else {
-        return StagePin::None;
-    };
-    if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-        let worker = &persistent[picked];
-        crate::metrics::RouterMetrics::record_processed_request(worker.url());
-        crate::metrics::RouterMetrics::record_policy_decision(policy.name(), worker.url());
-        // A pinned turn still has to leave its prompt in the tree. Later
-        // unpinned sessions then see that prefix. The pin already chose the
-        // worker, so this does not rerank.
-        //
-        // Each stage has its own prepared tokens, keyed by the rank URL. They
-        // are the keys an unpinned pick would insert. Without them the
-        // unpinned pick inserts nothing, and neither does this.
-        if policy.as_any().is::<crate::policies::CacheAwarePolicy>() {
-            let prepared = match stage {
-                Stage::Prefill => context.prefill_cache,
-                Stage::Decode => context.decode_cache,
-            };
-            if let Some(prepared) = prepared {
-                prepared.record_selected(worker.url());
-            }
-        }
-    }
-    // A stateless pin does not know a prefix hit. The prompt length is the
-    // new prefill work, and the prefix credit stays zero, including a request
-    // that has no session key. Decode has no prefill prompt.
-    let selected_tokens = if stage == Stage::Prefill {
-        context
-            .prefill_inputs
-            .and_then(|inputs| inputs.get(persistent[picked].base_url()))
-            .and_then(|input| input.prompts.as_ref())
-            .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum())
-    } else {
-        None
-    };
-    StagePin::Picked(StageDecision {
-        fallback_reason: None,
-        credited_prefix_tokens: selected_tokens.map(|_| 0),
-        worker_index,
-        endpoint: endpoints[worker_index].clone(),
-        score: None,
-        new_prefill_tokens: selected_tokens,
-        affinity_outcome: matches!(outcome, crate::session_affinity::AffinityOutcome::StickyHit)
-            .then_some("sticky_hit"),
-        affinity: None,
-    })
-}
-
-/// First pick for a stage pin. `least_load` ranks by this stage's session
-/// counts. Every other policy keeps the signal `select_stage` already uses.
-fn stage_first_pick(
-    policy: &dyn LoadBalancingPolicy,
-    persistent: &[Arc<dyn Worker>],
-    projected: &[Arc<dyn Worker>],
-    counts: Option<&crate::session_affinity::SessionCounts>,
-    context: &PdRequestContext<'_>,
-    stage: Stage,
 ) -> Option<usize> {
-    if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
-        let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(projected)
-            .into_iter()
-            .map(|idx| (idx, counts.get(persistent[idx].as_ref())))
-            .collect();
-        return policy.select_by_loads(projected, &loads);
+    match cache_aware_policy(policy) {
+        Some(cache) => {
+            cache.select_prepared(projected, context.stage_cache(stage), stage_label(stage))
+        }
+        None => policy.select_worker_with_headers(
+            projected,
+            context.legacy_policy_input,
+            context.headers,
+        ),
     }
-    if let Some(cache) = policy
-        .as_any()
-        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-    {
-        let (prepared, phase) = match stage {
-            Stage::Prefill => (context.prefill_cache, "prefill"),
-            Stage::Decode => (context.decode_cache, "decode"),
-        };
-        return cache.select_prepared(projected, prepared, phase);
+}
+
+fn stage_label(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Prefill => "prefill",
+        Stage::Decode => "decode",
     }
-    policy.select_worker_with_headers(projected, context.legacy_policy_input, context.headers)
 }
 
 fn select_stage(
@@ -359,7 +262,6 @@ fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<StageDecision> {
-    let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     // Keep the caller slice order. Static pools pass registry registration
     // order, which is the --prefill / --decode order. Sorting by endpoint URL
@@ -386,7 +288,11 @@ fn select_stage(
             } else {
                 load.occupancy(stage)
             };
-            Arc::new(PolicyWorker { inner, load }) as Arc<dyn Worker>
+            Arc::new(PolicyWorker {
+                inner,
+                load,
+                probe: context.probe,
+            }) as Arc<dyn Worker>
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill
@@ -395,19 +301,6 @@ fn select_stage(
                 .get(&(stage, endpoints[index].clone()))
                 .is_some_and(|load| load.unknown_prefill_requests > 0)
         });
-    match stage_session_pin(
-        stage,
-        workers,
-        &projected,
-        &selected_indices,
-        endpoints,
-        policy,
-        context,
-    ) {
-        StagePin::Skip => {}
-        StagePin::None => return None,
-        StagePin::Picked(decision) => return Some(decision),
-    }
     if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
             .iter()
@@ -454,6 +347,7 @@ fn select_stage(
                 crate::metrics::RouterMetrics::record_prefix_routing_decision(
                     "kv_aware", "prefill", outcome,
                 );
+                projected[picked].record_policy_decision(policy.name());
                 return Some(StageDecision {
                     worker_index: selected_indices[picked],
                     endpoint: endpoints[selected_indices[picked]].clone(),
@@ -482,7 +376,31 @@ fn select_stage(
         }
     }
     let mut decode_prices_used = false;
-    let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
+    let pinned = context
+        .session
+        .and_then(|session| Some((session.key, session.pin(stage, policy.name())?)));
+    let (picked, affinity_outcome, affinity_binding) = if let Some((key, pin)) = pinned {
+        // `projected` is rebuilt per selection. The pin matches by allocation,
+        // so it holds the registered worker behind each projected one.
+        let registered: Vec<_> = selected_indices
+            .iter()
+            .map(|&index| workers[index].clone())
+            .collect();
+        let (picked, outcome) = pin.select(
+            policy,
+            PinRequest {
+                key: Some(key),
+                registered: &registered,
+                candidates: &projected,
+                excluded: &[],
+                stage: stage_label(stage),
+            },
+            |_| stateless_stage_pick(stage, &projected, policy, context),
+            |_| context.stage_cache(stage).map(Cow::Borrowed),
+        )?;
+        let sticky = outcome == AffinityOutcome::StickyHit;
+        (picked, sticky.then_some("sticky_hit"), None)
+    } else if stage == Stage::Decode && kv_aware {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
@@ -529,36 +447,11 @@ fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
-    } else if let Some(cache) = policy
-        .as_any()
-        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-    {
-        let prepared = if stage == Stage::Prefill {
-            context.prefill_cache
-        } else {
-            context.decode_cache
-        };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-        )?;
-        (picked, None, None)
     } else {
-        let picked =
-            policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
+        let picked = stateless_stage_pick(stage, &projected, policy, context)?;
         (picked, None, None)
     };
     if kv_aware {
-        let phase = if stage == Stage::Prefill {
-            "prefill"
-        } else {
-            "decode"
-        };
         // Recorded once, here, for every KV-aware decision: what a Decode
         // decision ranked by is part of the answer, not a debugging detail.
         let outcome = if affinity_outcome == Some("sticky_hit") {
@@ -575,7 +468,11 @@ fn select_stage(
                 (false, _) => "occupancy_unknown_tokens",
             }
         };
-        crate::metrics::RouterMetrics::record_prefix_routing_decision("kv_aware", phase, outcome);
+        crate::metrics::RouterMetrics::record_prefix_routing_decision(
+            "kv_aware",
+            stage_label(stage),
+            outcome,
+        );
     }
     // A held binding reference must never leak on a late selection failure:
     // release it before any bail-out below.
@@ -586,6 +483,9 @@ fn select_stage(
         }
         return None;
     };
+    if kv_aware {
+        worker.record_policy_decision(policy.name());
+    }
     let selected_input = if stage == Stage::Prefill {
         context
             .prefill_inputs
@@ -644,7 +544,11 @@ fn select_stage(
 /// object-local counter. Program prefill uses this because discovery rebuilds
 /// the worker on every turn.
 pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
-    Arc::new(PolicyWorker { inner, load })
+    Arc::new(PolicyWorker {
+        inner,
+        load,
+        probe: false,
+    })
 }
 
 /// Selection-only view: load is an immutable sample from the load ledger.
@@ -653,6 +557,8 @@ pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn 
 struct PolicyWorker {
     inner: Arc<dyn Worker>,
     load: usize,
+    // Probes exercise the same selection path without counting user traffic.
+    probe: bool,
 }
 
 #[async_trait]
@@ -678,6 +584,9 @@ impl Worker for PolicyWorker {
     fn load(&self) -> usize {
         self.load
     }
+    fn load_state(&self) -> Option<&crate::core::worker::WorkerLoad> {
+        self.inner.load_state()
+    }
     fn increment_load(&self) {
         self.inner.increment_load();
     }
@@ -688,7 +597,19 @@ impl Worker for PolicyWorker {
         self.inner.processed_requests()
     }
     fn increment_processed(&self) {
-        self.inner.increment_processed();
+        if !self.probe {
+            self.inner.increment_processed();
+        }
+    }
+    fn record_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_policy_decision(policy);
+        }
+    }
+    fn record_processed_policy_decision(&self, policy: &'static str) {
+        if !self.probe {
+            self.inner.record_processed_policy_decision(policy);
+        }
     }
     fn metadata(&self) -> &WorkerMetadata {
         self.inner.metadata()
@@ -749,6 +670,7 @@ impl PdAdminAuth {
 
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
+    pub(super) worker_auth: crate::backend::WorkerAuth,
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
@@ -771,18 +693,17 @@ fn build_dp_workers(
     url: &str,
     dp_size: usize,
     worker_type: WorkerType,
+    api_key: Option<Arc<str>>,
     circuit_breaker_config: &CircuitBreakerConfig,
     health_config: Option<&HealthConfig>,
-    api_key: Option<&str>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
     let (base_url, _) = dp_utils::parse_worker_url(url);
-    let api_key = api_key.map(Arc::<str>::from);
 
     // DPAwareWorker strips the @rank suffix in endpoint_url(), preventing
     // IPv6+DP URL corruption where HTTP clients read @N as userinfo (RFC 3986).
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
-            .with_worker_api_key(api_key.clone())
+            .with_selected_worker_api_key(api_key.clone())
             .with_circuit_breaker_config(circuit_breaker_config.clone());
         let worker = match health_config {
             Some(config) => worker.with_health_config(config.clone()),
@@ -797,7 +718,7 @@ fn build_dp_workers(
             Some(rank) => dp_worker(rank),
             None => {
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
-                    .with_worker_api_key(api_key.clone())
+                    .with_selected_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
                     .with_circuit_breaker_config(circuit_breaker_config.clone());
                 let worker = match health_config {
@@ -812,7 +733,11 @@ fn build_dp_workers(
 
 impl PdRouterBase {
     pub(super) fn probe_key(&self, url: &str) -> Option<&str> {
-        self.admin_auth.key_for(url)
+        if crate::backend::is_grpc_url(url) {
+            self.worker_auth.grpc_key_for(url)
+        } else {
+            self.admin_auth.key_for(url)
+        }
     }
 
     /// Prepare Prefill inputs for the cache_aware/no-KV path. KV-aware pools use
@@ -957,10 +882,6 @@ impl PdRouterBase {
             .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
         let mut context = context.clone();
         context.worker_pairs = pairs.as_ref();
-        let prefill_affinity = self.policy_registry.prefill_session_affinity();
-        let decode_affinity = self.policy_registry.decode_session_affinity();
-        context.prefill_session_affinity = Some(prefill_affinity.as_ref());
-        context.decode_session_affinity = Some(decode_affinity.as_ref());
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
@@ -1051,12 +972,16 @@ impl PdRouterBase {
     }
 
     // Private helper method to perform health check on a new server
-    async fn wait_for_server_health(&self, url: &str) -> Result<(), PDRouterError> {
+    async fn wait_for_server_health(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+    ) -> Result<(), PDRouterError> {
         crate::routers::http::router::Router::wait_for_healthy_workers(
             &[url.to_string()],
             self.worker_startup_timeout_secs,
             self.worker_startup_check_interval_secs,
-            self.api_key.as_deref(),
+            api_key,
         )
         .await
         .map_err(|_| PDRouterError::HealthCheckFailed {
@@ -1083,7 +1008,7 @@ impl PdRouterBase {
     }
 
     /// Start profiling on a backend server
-    pub async fn start_profiling(&self, worker_url: &str) {
+    pub async fn start_profiling(&self, worker_url: &str) -> bool {
         // Extract base URL if worker_url is in DP-aware format (e.g., http://127.0.0.1:8081@2)
         let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
 
@@ -1091,6 +1016,7 @@ impl PdRouterBase {
         match self.client.post(&url).send().await {
             Ok(res) if res.status().is_success() => {
                 info!("Started profiling on {}", base_url);
+                return true;
             }
             Ok(res) => {
                 warn!(
@@ -1103,6 +1029,7 @@ impl PdRouterBase {
                 warn!("Error starting profiling on {}: {}", base_url, e);
             }
         }
+        false
     }
 
     /// Stop profiling on a backend server
@@ -1224,16 +1151,18 @@ impl PdRouterBase {
         worker_type: WorkerType,
     ) -> Result<String, PDRouterError> {
         // Wait for the new server to be healthy
-        self.wait_for_server_health(&url).await?;
+        let api_key = self.worker_auth.key_for(&url);
+        self.wait_for_server_health(&url, api_key.as_deref())
+            .await?;
 
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
         let workers = build_dp_workers(
             &url,
             dp_size,
             worker_type,
+            api_key,
             &self.circuit_breaker_config,
             None,
-            self.api_key.as_deref(),
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
@@ -1471,6 +1400,15 @@ impl PdRouterBase {
         decode_urls: Vec<String>,
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
+        Self::new_with_kv_probe_auth(prefill_urls, decode_urls, ctx, true).await
+    }
+
+    pub(super) async fn new_with_kv_probe_auth(
+        prefill_urls: Vec<(String, Option<u16>)>,
+        decode_urls: Vec<String>,
+        ctx: &Arc<crate::server::AppContext>,
+        authenticate_kv_probes: bool,
+    ) -> Result<Self, String> {
         let admin_auth = PdAdminAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_urls
@@ -1490,13 +1428,21 @@ impl PdRouterBase {
         // Workers must be up before they can report their engine count.
         let prefill_base_urls: Vec<String> =
             prefill_urls.iter().map(|(url, _)| url.clone()).collect();
+        let worker_auth = crate::backend::WorkerAuth::new(
+            ctx.router_config.api_key.as_deref(),
+            prefill_base_urls
+                .iter()
+                .chain(decode_urls.iter())
+                .map(String::as_str),
+            ctx.router_config.allow_plaintext_grpc_worker_auth,
+        )?;
         for urls in [&prefill_base_urls, &decode_urls] {
             if !urls.is_empty() {
-                crate::routers::http::router::Router::wait_for_healthy_workers(
+                crate::routers::http::router::Router::wait_for_healthy_workers_with_auth(
                     urls,
                     ctx.router_config.worker_startup_timeout_secs,
                     ctx.router_config.worker_startup_check_interval_secs,
-                    ctx.router_config.api_key.as_deref(),
+                    |url| worker_auth.key_for(url),
                 )
                 .await?;
             }
@@ -1526,9 +1472,9 @@ impl PdRouterBase {
                 url,
                 dp_size,
                 worker_type,
+                worker_auth.key_for(url),
                 &core_cb_config,
                 Some(&health_config),
-                ctx.router_config.api_key.as_deref(),
             )? {
                 ctx.worker_registry.register(worker);
             }
@@ -1605,7 +1551,11 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
-                    PdKvState::uses_zmq(&ctx.router_config.mode),
+                    if authenticate_kv_probes {
+                        worker_auth.clone()
+                    } else {
+                        Default::default()
+                    },
                     ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
                     ctx.router_config.mooncake_store_events.clone(),
@@ -1628,6 +1578,7 @@ impl PdRouterBase {
             None
         };
         Ok(PdRouterBase {
+            worker_auth,
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
@@ -1807,9 +1758,7 @@ impl PdRouterBase {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
+            session: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -1907,8 +1856,12 @@ impl PdRouterBase {
 
     pub async fn get_server_info(&self, _req: Request<Body>) -> Response {
         if let Some(worker_url) = self.first_grpc_prefill_url() {
-            return match crate::backend::get_grpc_server_info(&worker_url, Duration::from_secs(2))
-                .await
+            return match crate::backend::control::get_grpc_server_info_with_auth(
+                &worker_url,
+                self.worker_auth.key_for(&worker_url).as_deref(),
+                Duration::from_secs(2),
+            )
+            .await
             {
                 Ok(info) => (
                     StatusCode::OK,
@@ -1931,7 +1884,13 @@ impl PdRouterBase {
     ) -> Option<Response> {
         let worker_url = self.first_grpc_prefill_url()?;
         Some(
-            match crate::backend::get_grpc_model_info(&worker_url, Duration::from_secs(2)).await {
+            match crate::backend::control::get_grpc_model_info_with_auth(
+                &worker_url,
+                self.worker_auth.key_for(&worker_url).as_deref(),
+                Duration::from_secs(2),
+            )
+            .await
+            {
                 Ok(info) => (StatusCode::OK, Json(render(&info))).into_response(),
                 Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
             },
@@ -2173,6 +2132,7 @@ mod tests {
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
 
         PdRouterBase {
+            worker_auth: Default::default(),
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -2196,6 +2156,7 @@ mod tests {
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
 
         PdRouterBase {
+            worker_auth: Default::default(),
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -2217,6 +2178,31 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn static_kv_probe_keeps_key_with_discovery_in_shared_config() {
+        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = crate::config::RouterConfig {
+            mode: crate::config::RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:0".into()),
+            },
+            api_key: Some("worker-key".into()),
+            policy: serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let _router = PdRouterBase::new(vec![], vec![url], &ctx).await.unwrap();
+        let log = requests.borrow();
+        let probe = log.iter().find(|(path, _)| path == "/kv_event_sources");
+        assert_eq!(probe.map(|(_, status)| *status), Some(StatusCode::OK));
+        server.abort();
     }
 
     #[tokio::test]
@@ -2715,9 +2701,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
+            session: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -2751,9 +2735,7 @@ mod tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
-            session_key: None,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
+            session: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -4038,6 +4020,8 @@ mod admission_tests {
     use crate::policies::{
         AffinityKey, KvAwarePolicy, LeastLoadPolicy, RequestHeaders, RoundRobinPolicy,
     };
+    use crate::routers::http::pd_types::StageSession;
+    use crate::session_affinity::{SessionAffinity, StagePins};
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
     fn prefix_policy_with_blocks(
@@ -4395,9 +4379,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
-            session_key: None,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
+            session: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -4409,6 +4391,71 @@ mod admission_tests {
             route: "/v1/completions",
             probe: false,
         }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn pd_decisions_count_selected_stages_and_skip_provisional_decode() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let p = pool("prefill", 1);
+        let d = pool("decode", 1);
+        let registry = WorkerRegistry::new();
+        registry.register(p[0].clone());
+        registry.register(d[0].clone());
+
+        let policy = KvAwarePolicy::default();
+        let loads = Loads::new();
+        let stage_samples = || {
+            let mut lines: Vec<String> = handle
+                .render()
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(str::to_owned)
+                .collect();
+            lines.sort_unstable();
+            lines
+        };
+        let mut probe = context();
+        probe.probe = true;
+        let rr = crate::policies::RoundRobinPolicy::new();
+        let power = crate::policies::PowerOfTwoPolicy::new();
+        for stage_policy in [&policy as &dyn LoadBalancingPolicy, &rr, &power] {
+            select_pd_pair(&loads, &p, &d, stage_policy, stage_policy, &probe, true).unwrap();
+        }
+        assert!(stage_samples().is_empty());
+        assert!(!handle
+            .render()
+            .contains("vllm_router_processed_requests_total"));
+        assert_eq!(p[0].processed_requests(), 0);
+        assert_eq!(d[0].processed_requests(), 0);
+        let prefill = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 1"#;
+        let decode = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="1"} 1"#;
+        select_pd_pair(&loads, &p, &d, &policy, &policy, &context(), false).unwrap();
+        assert_eq!(stage_samples(), [prefill]);
+        select_decode_stage(&loads, &d, &policy, &context()).unwrap();
+        assert_eq!(stage_samples(), [prefill, decode]);
+
+        // A priced prefill takes the early-return path. Mixing it with a
+        // non-KV policy also exercises slot forwarding on a projected worker.
+        let tokens = vec![42; 33];
+        let priced_policy = prefix_policy_with_blocks(&p, &tokens, 1);
+        let (inputs, prices) = token_inputs(&p, &tokens, &priced_policy);
+        let validated = prices.validate(&p);
+        let mut ctx = context();
+        ctx.prefill_inputs = Some(&inputs);
+        ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
+        let selected = select_pd_pair(&loads, &p, &d, &priced_policy, &rr, &ctx, true).unwrap();
+        assert!(selected.prefill.new_prefill_tokens.is_some());
+        assert_eq!(
+            stage_samples(),
+            [
+                r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 2"#,
+                decode,
+                r#"vllm_router_policy_decisions_total{policy="round_robin",worker="1"} 1"#,
+            ]
+        );
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -4517,9 +4564,7 @@ mod admission_tests {
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
-            session_key: None,
-            prefill_session_affinity: None,
-            decode_session_affinity: None,
+            session: None,
             prefill_cache: None,
             decode_cache: None,
             headers: None,
@@ -4967,6 +5012,37 @@ mod admission_tests {
         assert!(manager.snapshot().is_empty());
     }
 
+    #[tokio::test]
+    async fn releasing_response_does_not_release_either_pending_abort() {
+        let manager = Arc::new(PdLoadManager::default());
+        let (selection, attempt) = admit(&manager, &pool("p", 1), &pool("d", 1));
+        attempt.begin_decode();
+        let (p, prefill_done) = tokio::sync::oneshot::channel::<()>();
+        let (d, decode_done) = tokio::sync::oneshot::channel::<()>();
+        attempt.drain_leg(Stage::Prefill, prefill_done);
+        attempt.drain_leg(Stage::Decode, decode_done);
+        attempt.release();
+        let prefill =
+            || sample(&manager, Stage::Prefill, &selection.prefill.endpoint).prefill_requests;
+        let decode =
+            || sample(&manager, Stage::Decode, &selection.decode.endpoint).active_decode_requests;
+        assert_eq!((prefill(), decode()), (1, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            drop(p);
+            while prefill() != 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(decode(), 1);
+            drop(d);
+            while decode() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.snapshot().is_empty());
+    }
+
     #[test]
     fn stages_finish_independently_and_transitions_are_idempotent() {
         let manager = Arc::new(PdLoadManager::default());
@@ -5349,9 +5425,7 @@ mod admission_tests {
                 prefill_inputs: None,
                 model_id: Some(model),
                 legacy_policy_input: Some("original request"),
-                session_key: None,
-                prefill_session_affinity: None,
-                decode_session_affinity: None,
+                session: None,
                 prefill_cache: None,
                 decode_cache: None,
                 headers: None,
@@ -5462,16 +5536,76 @@ mod admission_tests {
         drop(response);
     }
 
-    fn pinned_context<'a>(
-        key: &'a str,
-        prefill: Option<&'a crate::session_affinity::SessionAffinity>,
-        decode: Option<&'a crate::session_affinity::SessionAffinity>,
-    ) -> PdRequestContext<'a> {
+    fn stage_pins(prefill: bool, decode: bool) -> StagePins {
+        let pin = |on: bool| {
+            Arc::new(if on {
+                SessionAffinity::hard(7200)
+            } else {
+                SessionAffinity::off()
+            })
+        };
+        StagePins {
+            prefill: pin(prefill),
+            decode: pin(decode),
+        }
+    }
+
+    fn pinned_context<'a>(key: &'a str, pins: &'a StagePins) -> PdRequestContext<'a> {
         let mut context = context();
-        context.session_key = Some(key);
-        context.prefill_session_affinity = prefill;
-        context.decode_session_affinity = decode;
+        context.session = Some(StageSession { key, pins });
         context
+    }
+
+    /// Sticky turns skip the policy, so the pin has to count them, under the
+    /// same worker label the policy would use.
+    #[test]
+    fn sticky_stage_turns_count_like_policy_picks() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        let (p, d) = (pool("p", 2), pool("d", 2));
+        for worker in p.iter().chain(&d) {
+            registry.register(worker.clone());
+        }
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let pins = stage_pins(true, true);
+        let context = pinned_context("body|s|", &pins);
+        let turn = || {
+            select_pd_pair(
+                &Loads::new(),
+                &p,
+                &d,
+                &prefill_policy,
+                &decode_policy,
+                &context,
+                true,
+            )
+            .unwrap()
+        };
+        let first = turn();
+        turn();
+        let slots = registry.list_with_load_slots().1;
+        let prefill = slots[p[first.prefill.worker_index].url()];
+        let decode = slots[d[first.decode.worker_index].url()];
+        let scrape = handle.render();
+        for line in [
+            format!(
+                r#"vllm_router_policy_decisions_total{{policy="round_robin",worker="{prefill}"}} 2"#
+            ),
+            format!(
+                r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{decode}"}} 2"#
+            ),
+            r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="decode",outcome="sticky_hit"} 1"#
+                .to_string(),
+        ] {
+            assert!(scrape.lines().any(|sample| sample == line), "{line}\n{scrape}");
+        }
     }
 
     #[test]
@@ -5480,9 +5614,8 @@ mod admission_tests {
         let d = pool("d", 2);
         let prefill_policy = RoundRobinPolicy::new();
         let decode_policy = RoundRobinPolicy::new();
-        let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let pins = stage_pins(true, true);
+        let context = pinned_context("body|s|", &pins);
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5508,7 +5641,7 @@ mod admission_tests {
         assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
         assert_eq!(second.decode.affinity_outcome, Some("sticky_hit"));
 
-        assert_eq!(prefill_affinity.finish_session("s"), 1);
+        assert_eq!(pins.prefill.finish_session("s"), 1);
         let third = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5542,9 +5675,9 @@ mod admission_tests {
                 )
             })
             .collect();
-        let affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let pins = stage_pins(true, false);
         let policy = RoundRobinPolicy::new();
-        let mut keyed = pinned_context("body|s|", Some(&affinity), None);
+        let mut keyed = pinned_context("body|s|", &pins);
         keyed.prefill_inputs = Some(&inputs);
         let first = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &keyed, true).unwrap();
         assert_eq!(first.prefill.new_prefill_tokens, Some(4));
@@ -5555,7 +5688,6 @@ mod admission_tests {
         assert_eq!(second.prefill.credited_prefix_tokens, Some(0));
 
         let mut unkeyed = context();
-        unkeyed.prefill_session_affinity = Some(&affinity);
         unkeyed.prefill_inputs = Some(&inputs);
         let open = select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &unkeyed, true).unwrap();
         assert_eq!(open.prefill.new_prefill_tokens, Some(4));
@@ -5597,8 +5729,7 @@ mod admission_tests {
             })
             .collect::<Vec<_>>();
         let round_robin = RoundRobinPolicy::new();
-        let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let pins = stage_pins(true, true);
         let long: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3, 4, 5, 6, 7, 8]]);
         let mut prefill_inputs = HashMap::new();
         prefill_inputs.insert(
@@ -5615,7 +5746,7 @@ mod admission_tests {
                 .into_iter()
                 .collect();
 
-        let mut bind = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let mut bind = pinned_context("body|s|", &pins);
         bind.model_id = Some("m");
         bind.prefill_inputs = Some(&prefill_inputs);
         let first = select_pd_pair(
@@ -5665,7 +5796,6 @@ mod admission_tests {
             .expect("prefill prefix");
         let mut open = context();
         open.model_id = Some("m");
-        open.prefill_session_affinity = Some(&prefill_affinity);
         open.prefill_inputs = Some(&prefill_inputs);
         open.prefill_cache = Some(&seen);
         let mut loads = Loads::new();
@@ -5690,7 +5820,8 @@ mod admission_tests {
             [(decode[0].base_url().to_string(), Arc::clone(&decode_prompt))]
                 .into_iter()
                 .collect();
-        let mut decode_bind = pinned_context("body|d|", None, Some(&decode_affinity));
+        let decode_only = stage_pins(false, true);
+        let mut decode_bind = pinned_context("body|d|", &decode_only);
         decode_bind.model_id = Some("m");
         decode_bind.prefill_inputs = Some(&prefill_inputs);
         let decode_first = select_pd_pair(
@@ -5741,7 +5872,6 @@ mod admission_tests {
         );
         let mut decode_open = context();
         decode_open.model_id = Some("m");
-        decode_open.decode_session_affinity = Some(&decode_affinity);
         decode_open.prefill_inputs = Some(&prefill_inputs);
         let seen = cache
             .prepare_selection(
@@ -5772,9 +5902,8 @@ mod admission_tests {
         let d = pool("d", 2);
         let prefill_policy = RoundRobinPolicy::new();
         let decode_policy = RoundRobinPolicy::new();
-        let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let decode_affinity = crate::session_affinity::SessionAffinity::off();
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let pins = stage_pins(true, false);
+        let context = pinned_context("body|s|", &pins);
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5797,7 +5926,7 @@ mod admission_tests {
         .unwrap();
         assert_eq!(first.prefill.worker_index, second.prefill.worker_index);
         assert_ne!(first.decode.worker_index, second.decode.worker_index);
-        assert_eq!(decode_affinity.active_sessions(d[0].as_ref()), 0);
+        assert_eq!(pins.decode.active_sessions(d[0].as_ref()), 0);
     }
 
     #[test]
@@ -5806,9 +5935,8 @@ mod admission_tests {
         let d = pool("d", 2);
         let prefill_policy = RoundRobinPolicy::new();
         let decode_policy = RoundRobinPolicy::new();
-        let prefill_affinity = crate::session_affinity::SessionAffinity::off();
-        let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let context = pinned_context("body|s|", Some(&prefill_affinity), Some(&decode_affinity));
+        let pins = stage_pins(false, true);
+        let context = pinned_context("body|s|", &pins);
         let first = select_pd_pair(
             &Loads::new(),
             &p,
@@ -5831,7 +5959,7 @@ mod admission_tests {
         .unwrap();
         assert_ne!(first.prefill.worker_index, second.prefill.worker_index);
         assert_eq!(first.decode.worker_index, second.decode.worker_index);
-        assert_eq!(prefill_affinity.active_sessions(p[0].as_ref()), 0);
+        assert_eq!(pins.prefill.active_sessions(p[0].as_ref()), 0);
     }
 
     #[test]
@@ -5840,8 +5968,7 @@ mod admission_tests {
         let d = pool("d", 2);
         let prefill_policy = LeastLoadPolicy::new();
         let decode_policy = LeastLoadPolicy::new();
-        let prefill_affinity = crate::session_affinity::SessionAffinity::hard(7200);
-        let decode_affinity = crate::session_affinity::SessionAffinity::hard(7200);
+        let pins = stage_pins(true, true);
         let mut loads = Loads::new();
         loads.insert(
             (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref())),
@@ -5857,7 +5984,7 @@ mod admission_tests {
                 ..Default::default()
             },
         );
-        let first_key = pinned_context("body|a|", Some(&prefill_affinity), Some(&decode_affinity));
+        let first_key = pinned_context("body|a|", &pins);
         let first = select_pd_pair(
             &loads,
             &p,
@@ -5868,7 +5995,7 @@ mod admission_tests {
             true,
         )
         .unwrap();
-        let second_key = pinned_context("body|b|", Some(&prefill_affinity), Some(&decode_affinity));
+        let second_key = pinned_context("body|b|", &pins);
         let second = select_pd_pair(
             &loads,
             &p,

@@ -94,6 +94,7 @@ pub struct CacheAwarePlacement {
 }
 
 /// Prefix matching prepared before PD admission; selection samples fresh load.
+#[derive(Clone)]
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
@@ -103,7 +104,7 @@ impl PreparedCacheSelection {
     /// Insert the keys already prepared for one rank. The candidate map is
     /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
     /// used `Worker::base_url()` when those keys were built.
-    pub(crate) fn record_selected(&self, worker_url: &str) {
+    fn record_selected(&self, worker_url: &str) {
         if let Some((keys, _)) = self.candidates.get(worker_url) {
             for key in keys {
                 self.tree.insert(key, worker_url);
@@ -293,29 +294,6 @@ impl CacheAwarePolicy {
         self.select_prepared(workers, prepared.as_ref(), stage)
     }
 
-    /// Record a prompt on a worker that was chosen without a cache decision,
-    /// such as a session pin. Inserts the keys `select_prepared` would insert.
-    pub fn record_prompt(
-        &self,
-        worker: &Arc<dyn Worker>,
-        tokens: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-    ) {
-        let workers = std::slice::from_ref(worker);
-        let Some(prepared) =
-            self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt)
-        else {
-            return;
-        };
-        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
-            for key in keys {
-                prepared.tree.insert(key, worker.url());
-            }
-        }
-    }
-
     pub(crate) fn prepare_selection(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -422,9 +400,7 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
-        for key in &matches[position].0 {
-            prepared.tree.insert(key, workers[index].url());
-        }
+        prepared.record_selected(workers[index].url());
         RouterMetrics::record_prefix_routing_decision(
             "cache_aware",
             stage,
@@ -558,8 +534,7 @@ impl CacheAwarePolicy {
 
     fn record_selection(workers: &[Arc<dyn Worker>], idx: usize) {
         workers[idx].increment_processed();
-        RouterMetrics::record_processed_request(workers[idx].url());
-        RouterMetrics::record_policy_decision("cache_aware", workers[idx].url());
+        workers[idx].record_processed_policy_decision("cache_aware");
     }
 
     /// Prepare cache affinity outside the admission lock, then recheck load and
@@ -719,6 +694,21 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             lora_name,
             cache_salt,
         )
+    }
+
+    /// A pinned turn does not rerank. It still leaves its prompt in the tree,
+    /// so a later unpinned session finds that prefix.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        prompt: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+    ) {
+        if let Some(prompt) = prompt {
+            prompt.record_selected(worker.url());
+        }
+        RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "sticky_hit");
+        worker.record_processed_policy_decision(self.name());
     }
 
     fn needs_cache_routing_key(&self) -> bool {

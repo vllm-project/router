@@ -216,9 +216,19 @@ mod test_pd_routing {
         let caps = Arc::new(Mutex::new(layout));
         let report = caps.clone();
         let expected = (!matches!(case, Case::Replacement(_))).then_some("Bearer probe-key");
-        let info = move |headers: HeaderMap| async move {
+        let check_auth = move |headers: &HeaderMap| {
             let auth = headers.get("authorization").map(|v| v.to_str().unwrap());
             assert_eq!(auth, expected);
+        };
+        let describe = move |headers: HeaderMap| {
+            let sources = sources.clone();
+            async move {
+                check_auth(&headers);
+                Json(sources)
+            }
+        };
+        let info = move |headers: HeaderMap| async move {
+            check_auth(&headers);
             Json(json!({"vllm_config":{
                 "model_config":{"model":"mock-model"}, "cache_config":{"block_size":16},
                 "scheduler_config":{"max_num_batched_tokens":32}
@@ -229,7 +239,7 @@ mod test_pd_routing {
         let app = pd_app(post(bypass_decode), false)
             .route("/bound/v1/completions", post(bypass_decode))
             .route("/bound/health", get("ok"))
-            .route("/d/kv_event_sources", get(Json(sources)))
+            .route("/d/kv_event_sources", get(describe))
             .route("/d/v1/models", get(models))
             .route("/d/kv_routing_capabilities", get(capabilities))
             .route("/p/server_info", get(info))
@@ -1073,6 +1083,8 @@ mod test_pd_routing {
                 kv_event_strict_recovery: false,
                 mooncake_store_events: None,
                 policy,
+                prefill_policy: None,
+                decode_policy: None,
                 host: "127.0.0.1".to_string(),
                 port: 3001,
                 max_payload_size: 1024 * 1024,
@@ -1083,6 +1095,7 @@ mod test_pd_routing {
                 worker_startup_check_interval_secs: 1,
                 intra_node_data_parallel_size: 1,
                 api_key: None,
+                allow_plaintext_grpc_worker_auth: false,
                 api_key_validation_urls: vec![],
                 discovery: None,
                 metrics: None,

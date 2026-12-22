@@ -5,6 +5,7 @@ use crate::policies::{
     AffinityKey, AffinityRecord, PdWorkPrices, PrefillWorkEstimate, RequestHeaders,
     ValidatedWorkPrices,
 };
+use crate::session_affinity::{SessionAffinity, StagePins};
 use axum::body::Body;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -191,12 +192,9 @@ pub struct PdRequestContext<'a> {
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
-    /// Pin key for the session-affinity module. Separate from kv_aware's affinity key.
-    pub session_key: Option<&'a str>,
-    /// Prefill pin. `None` leaves this stage on its policy.
-    pub prefill_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
-    /// Decode pin. `None` leaves this stage on its policy.
-    pub decode_session_affinity: Option<&'a crate::session_affinity::SessionAffinity>,
+    /// Session pin key and the stage pins it may use. Separate from kv_aware's
+    /// affinity key. `None` places the request by policy on both stages.
+    pub session: Option<StageSession<'a>>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
@@ -218,6 +216,24 @@ pub struct PdRequestContext<'a> {
     pub probe: bool,
 }
 
+/// One keyed request in front of the P/D stage pins.
+#[derive(Clone, Copy)]
+pub struct StageSession<'a> {
+    pub key: &'a str,
+    pub pins: &'a StagePins,
+}
+
+impl<'a> StageSession<'a> {
+    /// The pin in front of `policy_name` on this stage, if there is one.
+    pub(super) fn pin(&self, stage: Stage, policy_name: &str) -> Option<&'a SessionAffinity> {
+        match stage {
+            Stage::Prefill => &self.pins.prefill,
+            Stage::Decode => &self.pins.decode,
+        }
+        .for_policy(policy_name)
+    }
+}
+
 impl<'a> StagePricing<'a> {
     /// The caller keeps the guard slot outside the selection callback so it
     /// outlives both the callback and the ledger write.
@@ -233,6 +249,18 @@ impl<'a> StagePricing<'a> {
             StagePricing::Validated(validated.insert(prices.validate(workers)))
         } else {
             self
+        }
+    }
+}
+
+impl<'a> PdRequestContext<'a> {
+    pub(super) fn stage_cache(
+        &self,
+        stage: Stage,
+    ) -> Option<&'a crate::policies::PreparedCacheSelection> {
+        match stage {
+            Stage::Prefill => self.prefill_cache,
+            Stage::Decode => self.decode_cache,
         }
     }
 }
@@ -393,6 +421,8 @@ impl PdLoadManager {
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -492,6 +522,8 @@ impl PdLoadManager {
             // attempt.
             decode_prompt_tokens: None,
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -515,6 +547,8 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
+    draining_prefill: bool,
+    draining_decode: bool,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -764,13 +798,45 @@ impl PdAttempt {
     pub fn finish_decode(&self) {
         self.0.finish_decode();
     }
+    /// Keep each leg charged until its own cleanup finishes.
+    pub(super) fn drain_leg(
+        &self,
+        stage: Stage,
+        pending: impl std::future::Future + Send + 'static,
+    ) {
+        match stage {
+            Stage::Prefill => self.0.state.lock().draining_prefill = true,
+            Stage::Decode => self.0.state.lock().draining_decode = true,
+        }
+        let attempt = self.clone();
+        tokio::spawn(async move {
+            drop(pending.await);
+            match stage {
+                Stage::Prefill => attempt.finish_prefill(),
+                Stage::Decode => attempt.finish_decode(),
+            }
+        });
+    }
+
     pub fn release(&self) {
-        self.finish_prefill();
-        self.finish_decode();
+        let (prefill, decode) = {
+            let state = self.0.state.lock();
+            (state.draining_prefill, state.draining_decode)
+        };
+        if !prefill {
+            self.finish_prefill();
+        }
+        if !decode {
+            self.finish_decode();
+        }
     }
 
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
-        if self.0.state.lock().decode != DecodeState::Active {
+        let track_decode = {
+            let state = self.0.state.lock();
+            state.decode == DecodeState::Active && !state.draining_decode
+        };
+        if !track_decode {
             self.release();
             return response;
         }
