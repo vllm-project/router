@@ -311,15 +311,20 @@ mod tests {
 
     #[test]
     fn routing_hash_keeps_existing_ring_positions() {
-        assert_eq!(ConsistentHashPolicy::fbi_hash(""), 0xc0663e029346e424);
-        assert_eq!(
-            ConsistentHashPolicy::fbi_hash("session:12345"),
-            0x21811f150605844f
-        );
-        assert_eq!(
-            ConsistentHashPolicy::fbi_hash(&"x".repeat(101)),
-            0x1a5a6effcaa42585
-        );
+        // Pre-refactor ring positions for every key length modulo 8.
+        for (key, expected) in [
+            ("", 0xc0663e029346e424),
+            ("a", 0x29d1ab12ec5fea11),
+            ("ab", 0xa9478af8a98672d4),
+            ("abc", 0xca00380dc6cd9f55),
+            ("abcd", 0xdabaa22c1859697e),
+            ("session:12345", 0x21811f150605844f),
+            ("abcdef", 0xc98054ddd67f897c),
+            ("abcdefg", 0x961b0e4653421dc4),
+            (&"x".repeat(101), 0x1a5a6effcaa42585),
+        ] {
+            assert_eq!(ConsistentHashPolicy::fbi_hash(key), expected, "key {key:?}");
+        }
     }
 
     #[test]
