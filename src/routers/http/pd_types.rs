@@ -90,6 +90,39 @@ pub struct PdLoadSample {
 }
 
 impl PdLoadSample {
+    /// Each request contributes either tokens or one unknown request. If a
+    /// prior report filled the counter, admit new work as unknown.
+    fn charge_prefill(&mut self, tokens: Option<u64>) -> Option<u64> {
+        self.prefill_requests += 1;
+        if let Some(total) = tokens.and_then(|n| self.active_prefill_tokens.checked_add(n)) {
+            self.active_prefill_tokens = total;
+            tokens
+        } else {
+            self.unknown_prefill_requests += 1;
+            None
+        }
+    }
+
+    fn release_prefill(&mut self, tokens: Option<u64>) {
+        self.prefill_requests -= 1;
+        if let Some(tokens) = tokens {
+            self.active_prefill_tokens -= tokens;
+        } else {
+            self.unknown_prefill_requests -= 1;
+        }
+    }
+
+    fn restate_prefill(&mut self, from: Option<u64>, to: u64) -> bool {
+        // Ignore an overflowing report without losing the previous charge.
+        let mut next = *self;
+        next.release_prefill(from);
+        if next.charge_prefill(Some(to)).is_none() {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
     fn publish(self, stage: Stage, endpoint: &PdEndpoint) {
         let rank = endpoint
             .dp_rank
@@ -363,12 +396,7 @@ impl PdLoadManager {
         let p = loads
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
-        p.prefill_requests += 1;
-        if let Some(tokens) = prefill.new_prefill_tokens {
-            p.active_prefill_tokens += tokens;
-        } else {
-            p.unknown_prefill_requests += 1;
-        }
+        let prefill_tokens = p.charge_prefill(prefill.new_prefill_tokens);
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
         let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
@@ -403,7 +431,7 @@ impl PdLoadManager {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill: true,
-                prefill_tokens: prefill.new_prefill_tokens,
+                prefill_tokens,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -495,8 +523,7 @@ impl PdLoadManager {
         {
             let mut loads = self.loads.lock();
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
-            p.prefill_requests += 1;
-            p.unknown_prefill_requests += 1;
+            p.charge_prefill(None);
             p.publish(Stage::Prefill, &prefill);
             let d = loads.entry((Stage::Decode, decode.clone())).or_default();
             d.pending_decode_requests += 1;
@@ -602,12 +629,7 @@ impl AttemptInner {
         let mut loads = self.loads.lock();
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
-            load.prefill_requests -= 1;
-            if let Some(tokens) = state.prefill_tokens {
-                load.active_prefill_tokens -= tokens;
-            } else {
-                load.unknown_prefill_requests -= 1;
-            }
+            load.release_prefill(state.prefill_tokens);
             load.publish(Stage::Prefill, &self.prefill);
             if load.idle() {
                 loads.remove(&key);
@@ -762,13 +784,10 @@ impl PdAttempt {
         let load = loads
             .get_mut(&(Stage::Prefill, self.0.prefill.clone()))
             .expect("admitted prefill");
-        if let Some(previous) = state.prefill_tokens.replace(remaining) {
-            load.active_prefill_tokens -= previous;
-        } else {
-            load.unknown_prefill_requests -= 1;
+        if load.restate_prefill(state.prefill_tokens, remaining) {
+            state.prefill_tokens = Some(remaining);
+            load.publish(Stage::Prefill, &self.0.prefill);
         }
-        load.active_prefill_tokens += remaining;
-        load.publish(Stage::Prefill, &self.0.prefill);
     }
 
     pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {

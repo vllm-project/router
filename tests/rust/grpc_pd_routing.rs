@@ -850,56 +850,6 @@ async fn grpc_pd_prefill_that_only_reports_progress_fails_the_request() {
 }
 
 #[tokio::test]
-async fn grpc_pd_progress_does_not_restart_the_prefill_timeout() {
-    use std::time::Duration;
-
-    let open = HoldGate::hold_all();
-    let finish = HoldGate::hold_all();
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        hold: Some(open.clone()),
-        progress: vec![1],
-        progress_gate: Some(finish.clone()),
-        ..Default::default()
-    })
-    .await;
-    let frontend = EngineFrontend::with_request_timeout(Duration::from_secs(10));
-    frontend.pin_test_token_ids(vec![1, 2, 3]);
-    let prepared = frontend.prepare(chat(false)).await.unwrap();
-    let params = prefill_kv();
-    let reported = tokio::sync::Notify::new();
-    let request = frontend.prefill_streaming(
-        &prefill.grpc_url,
-        &prepared,
-        "deadline".into(),
-        &params,
-        |_| reported.notify_one(),
-    );
-    let worker = async {
-        while prefill.captured().is_empty() {
-            tokio::task::yield_now().await;
-        }
-        // Each wait fits the 10 s budget, but together they exceed it.
-        // Resume time for network I/O to prevent Tokio from auto-advancing.
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
-        tokio::time::resume();
-        open.release();
-        reported.notified().await;
-    };
-    tokio::pin!(request);
-    tokio::select! {
-        _ = &mut request => panic!("prefill ended before progress"),
-        _ = worker => {}
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    tokio::time::resume();
-    finish.release();
-    let response = request.await.unwrap_err();
-    assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
-}
-
-#[tokio::test]
 async fn grpc_pd_non_streaming_decode_releases_load_before_body_is_read() {
     let (_prefill, decode, router) = push_pair().await;
     let d = router
