@@ -42,6 +42,7 @@ const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 pub(crate) type FirstOutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub(crate) type PrefillProgressCallback = Box<dyn Fn(u64) + Send + Sync>;
 
 /// P/D fields layered on a prepared chat. Default is a colocated request.
 #[derive(Clone, Debug, Default)]
@@ -388,6 +389,7 @@ impl GrpcEngineBackend {
         worker_url: &str,
         prepared: PreparedRequest,
         on_first_output: Option<FirstOutputCallback>,
+        on_progress: Option<PrefillProgressCallback>,
         handoff: KvHandoff,
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
@@ -522,6 +524,7 @@ impl GrpcEngineBackend {
             stages,
             t_req,
             on_first_output,
+            on_progress,
             fail_on_abort: abort_request_id.is_some(),
             abort,
             observer,
@@ -553,6 +556,7 @@ struct ChatReply {
     stages: serde_json::Value,
     t_req: Instant,
     on_first_output: Option<FirstOutputCallback>,
+    on_progress: Option<PrefillProgressCallback>,
     /// A P/D decode leg reports an `abort` finish as an error, so the push
     /// path can cancel P instead of returning an aborted reply as success.
     fail_on_abort: bool,
@@ -612,6 +616,21 @@ async fn read_generation(
     }
 }
 
+/// Progress can precede prompt info. It must not emit a chat role chunk or
+/// hide an output if a worker includes both fields in the same message.
+fn progress_only(
+    msg: &super::pb::GenerateResponse,
+    callback: Option<&PrefillProgressCallback>,
+) -> bool {
+    let Some(progress) = &msg.prefill_progress else {
+        return false;
+    };
+    if let Some(report) = callback {
+        report(progress.remaining_prefill_tokens);
+    }
+    msg.prompt_info.is_none() && msg.outputs.is_none()
+}
+
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
@@ -633,6 +652,7 @@ async fn stream_openai(
         mut stages,
         t_req,
         on_first_output: _,
+        on_progress,
         fail_on_abort: _,
         abort,
         observer,
@@ -656,6 +676,9 @@ async fn stream_openai(
                 match read_generation(&mut stream, request_timeout, deadline).await {
                     Ok(None) => break,
                     Ok(Some(msg)) => {
+                        if progress_only(&msg, on_progress.as_ref()) {
+                            continue;
+                        }
                         if stages.get("first_grpc_msg_ms").is_none() {
                             stages["first_grpc_msg_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -842,6 +865,7 @@ async fn collect_openai(
         mut stages,
         t_req,
         on_first_output,
+        on_progress,
         fail_on_abort,
         abort,
         observer,
@@ -856,13 +880,17 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
-    let mut first_message = true;
+    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                if first_message {
-                    first_message = false;
+                // Even a progress-only frame rules out retrying a refusal.
+                received_message = true;
+                if progress_only(&msg, on_progress.as_ref()) {
+                    continue;
+                }
+                if stages.get("first_grpc_msg_ms").is_none() {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -915,7 +943,7 @@ async fn collect_openai(
                 // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    first_message.then_some(axum::Extension(status)),
+                    (!received_message).then_some(axum::Extension(status)),
                     message,
                 )
                     .into_response();
@@ -1078,6 +1106,7 @@ mod tests {
     #[test]
     fn prompt_info_does_not_count_as_generated_output() {
         let prompt_info = GenerateResponse {
+            prefill_progress: None,
             prompt_info: Some(PromptInfo {
                 num_prompt_tokens: 32,
                 ..Default::default()
@@ -1096,6 +1125,7 @@ mod tests {
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
 
         let output = GenerateResponse {
+            prefill_progress: None,
             prompt_info: None,
             outputs: Some(SequenceOutput {
                 num_tokens: 1,
@@ -1122,6 +1152,7 @@ mod tests {
                 ..Default::default()
             }),
             prompt_info: None,
+            prefill_progress: None,
         };
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
