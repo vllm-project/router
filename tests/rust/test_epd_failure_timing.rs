@@ -441,9 +441,8 @@ mod early_encoder_failure_with_blocked_sibling {
     /// The first error in time ends the request, not the first in batch
     /// order: E1 fails while E0 (batch 0) still holds, and the router does
     /// not wait for E0.
-    #[tokio::test]
-    async fn first_error_in_time_wins() {
-        let mut rig = Rig::new(Path::CombinedPd).await;
+    async fn first_error_in_time_wins(path: Path) {
+        let mut rig = Rig::new(path).await;
         rig.e0.set_mode(Mode::HoldThenReply);
         rig.e1.set_mode(Mode::HoldThenFailWithStatus(ERROR_STATUS));
         let client = rig.send(two_images());
@@ -459,5 +458,21 @@ mod early_encoder_failure_with_blocked_sibling {
         rig.e0.expect_aborted().await;
         rig.expect_cancel().await;
         rig.consumer.expect_no_request();
+        rig.decode.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_regular_e_pd() {
+        first_error_in_time_wins(Path::CombinedPd).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_sequential_e_p_d() {
+        first_error_in_time_wins(Path::SplitPdSequential).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_concurrent_nixl() {
+        first_error_in_time_wins(Path::SplitPdConcurrent).await;
     }
 }
