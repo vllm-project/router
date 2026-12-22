@@ -423,6 +423,8 @@ impl PdLoadManager {
             prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: decode_state,
                 decode_endpoint,
@@ -529,6 +531,8 @@ impl PdLoadManager {
             // attempt.
             decode_prompt_tokens: None,
             state: Mutex::new(AttemptState {
+                draining_prefill: false,
+                draining_decode: false,
                 prefill: true,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -567,6 +571,8 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
+    draining_prefill: bool,
+    draining_decode: bool,
     prefill: bool,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
@@ -593,6 +599,8 @@ struct AttemptInner {
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
+    // Acquire state before loads when an operation needs both. Admission holds
+    // only loads and runs selection before constructing the attempt.
     state: Mutex<AttemptState>,
 }
 
@@ -756,6 +764,10 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
+        self.0.prefill_tokens
+    }
+
     pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {
         self.0.observation.as_ref()
     }
@@ -791,6 +803,20 @@ impl PdAttempt {
     pub(super) fn decode_endpoint(&self) -> Option<PdEndpoint> {
         self.0.state.lock().decode_endpoint.clone()
     }
+
+    /// Inspect both stage loads with the expected pending Decode, or before a deferred commit.
+    pub(super) fn check_decode_reservation(
+        &self,
+        reserved: Option<&PdEndpoint>,
+        check: impl FnOnce(&Loads) -> bool,
+    ) -> bool {
+        let state = self.0.state.lock();
+        state.prefill
+            && matches!(state.decode, DecodeState::Pending | DecodeState::Unbound)
+            && state.decode_endpoint.as_ref() == reserved
+            && check(&self.0.loads.lock())
+    }
+
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
     }
@@ -800,13 +826,45 @@ impl PdAttempt {
     pub fn finish_decode(&self) {
         self.0.finish_decode();
     }
+    /// Keep each leg charged until its own cleanup finishes.
+    pub(super) fn drain_leg(
+        &self,
+        stage: Stage,
+        pending: impl std::future::Future + Send + 'static,
+    ) {
+        match stage {
+            Stage::Prefill => self.0.state.lock().draining_prefill = true,
+            Stage::Decode => self.0.state.lock().draining_decode = true,
+        }
+        let attempt = self.clone();
+        tokio::spawn(async move {
+            drop(pending.await);
+            match stage {
+                Stage::Prefill => attempt.finish_prefill(),
+                Stage::Decode => attempt.finish_decode(),
+            }
+        });
+    }
+
     pub fn release(&self) {
-        self.finish_prefill();
-        self.finish_decode();
+        let (prefill, decode) = {
+            let state = self.0.state.lock();
+            (state.draining_prefill, state.draining_decode)
+        };
+        if !prefill {
+            self.finish_prefill();
+        }
+        if !decode {
+            self.finish_decode();
+        }
     }
 
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
-        if self.0.state.lock().decode != DecodeState::Active {
+        let track_decode = {
+            let state = self.0.state.lock();
+            state.decode == DecodeState::Active && !state.draining_decode
+        };
+        if !track_decode {
             self.release();
             return response;
         }

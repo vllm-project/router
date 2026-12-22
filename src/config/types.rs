@@ -58,6 +58,14 @@ pub struct RouterConfig {
     pub connection_mode: ConnectionMode,
     /// Policy configuration
     pub policy: PolicyConfig,
+    /// Optional separate policy for prefill workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_policy: Option<PolicyConfig>,
+    /// Optional separate policy for decode workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_policy: Option<PolicyConfig>,
     /// Server host address
     pub host: String,
     /// Server port
@@ -78,6 +86,9 @@ pub struct RouterConfig {
     pub intra_node_data_parallel_size: usize,
     /// The api key used for the authorization with the worker
     pub api_key: Option<String>,
+    /// Allow the configured worker key to be sent over plaintext gRPC.
+    #[serde(default)]
+    pub allow_plaintext_grpc_worker_auth: bool,
     /// API key validation URLs (if set, incoming requests must validate against them)
     #[serde(default)]
     pub api_key_validation_urls: Vec<String>,
@@ -1394,6 +1405,17 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How registry-backed workers identify themselves in Prometheus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMetricLabel {
+    #[default]
+    #[value(name = "slot")]
+    Slot,
+    #[value(name = "url")]
+    Url,
+}
+
 /// Metrics configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -1401,6 +1423,9 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
+    #[serde(default)]
+    pub worker_metric_label: WorkerMetricLabel,
 }
 
 impl Default for MetricsConfig {
@@ -1408,6 +1433,7 @@ impl Default for MetricsConfig {
         Self {
             port: 29000,
             host: "127.0.0.1".to_string(),
+            worker_metric_label: WorkerMetricLabel::default(),
         }
     }
 }
@@ -1466,6 +1492,8 @@ impl Default for RouterConfig {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
@@ -1475,6 +1503,7 @@ impl Default for RouterConfig {
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: None,
             metrics: None,
@@ -1701,6 +1730,27 @@ mod tests {
         assert!(config.metrics.is_none());
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_defaults_off_for_legacy_config() {
+        let mut config = RouterConfig::default();
+        assert!(!config.allow_plaintext_grpc_worker_auth);
+        config.allow_plaintext_grpc_worker_auth = true;
+        let mut json = serde_json::to_value(config).unwrap();
+        assert!(
+            serde_json::from_value::<RouterConfig>(json.clone())
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("allow_plaintext_grpc_worker_auth");
+        assert!(
+            !serde_json::from_value::<RouterConfig>(json)
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
     }
 
     #[test]
@@ -2243,6 +2293,9 @@ mod tests {
 
         assert_eq!(config.port, 29000);
         assert_eq!(config.host, "127.0.0.1");
+        let legacy: MetricsConfig =
+            serde_json::from_str(r#"{"host":"127.0.0.1","port":29000}"#).unwrap();
+        assert_eq!(legacy.worker_metric_label, WorkerMetricLabel::Slot);
     }
 
     #[test]
@@ -2250,6 +2303,7 @@ mod tests {
         let config = MetricsConfig {
             port: 9090,
             host: "0.0.0.0".to_string(),
+            ..Default::default()
         };
 
         assert_eq!(config.port, 9090);
@@ -2409,6 +2463,8 @@ mod tests {
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3000,
             max_payload_size: 1048576,
@@ -2418,6 +2474,7 @@ mod tests {
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2427,6 +2484,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9090,
                 host: "0.0.0.0".to_string(),
+                ..Default::default()
             }),
             log_dir: Some("/var/log/vllm".to_string()),
             log_level: Some("info".to_string()),
@@ -2487,6 +2545,8 @@ mod tests {
                 eviction_interval_secs: 600,
                 max_tree_size: 10000,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536870912,
@@ -2496,6 +2556,7 @@ mod tests {
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2556,6 +2617,8 @@ mod tests {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,
+            prefill_policy: None,
+            decode_policy: None,
             host: "::1".to_string(), // IPv6
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
@@ -2565,6 +2628,7 @@ mod tests {
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2579,6 +2643,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9999,
                 host: "::".to_string(), // IPv6 any
+                ..Default::default()
             }),
             log_dir: Some("/opt/logs/vllm".to_string()),
             log_level: Some("trace".to_string()),

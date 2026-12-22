@@ -787,8 +787,7 @@ impl CacheAwarePolicy {
 
     fn record_worker_selection(worker: &dyn Worker) {
         worker.increment_processed();
-        RouterMetrics::record_processed_request(worker.url());
-        RouterMetrics::record_policy_decision("cache_aware", worker.url());
+        worker.record_processed_policy_decision("cache_aware");
     }
 
     /// Prepare cache affinity outside the admission lock, then recheck load and
