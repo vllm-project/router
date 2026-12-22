@@ -89,6 +89,7 @@ struct Router {
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
+    power_of_two_use_scheduler_gauges: bool,
     cache_threshold: f32,
     balance_abs_threshold: usize,
     balance_rel_threshold: f32,
@@ -285,6 +286,7 @@ impl Router {
             sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
+            power_of_two_use_scheduler_gauges: self.power_of_two_use_scheduler_gauges,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
             allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
@@ -460,7 +462,8 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        power_of_two_use_scheduler_gauges = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,6 +559,7 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        power_of_two_use_scheduler_gauges: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -620,6 +624,7 @@ impl Router {
             pd_pair,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
+            power_of_two_use_scheduler_gauges,
             cache_threshold,
             balance_abs_threshold,
             balance_rel_threshold,
@@ -777,6 +782,22 @@ fn vllm_router_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use config::{KvConnector, PolicyConfig};
+
+    #[test]
+    fn scheduler_gauges_python_option_reaches_native_config() {
+        let router = Router {
+            policy: PolicyType::PowerOfTwo,
+            power_of_two_use_scheduler_gauges: true,
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        assert!(
+            router
+                .to_router_config()
+                .unwrap()
+                .power_of_two_use_scheduler_gauges
+        );
+    }
 
     #[test]
     fn python_igw_stage_policies_survive_config_conversion() {

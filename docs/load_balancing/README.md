@@ -31,6 +31,38 @@ identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
 | `cache_aware` | Prefix caching optimization | Yes (cache-based) | Yes |
 | `kv_aware` | KV reuse and stage-aware load scoring | Optional | Yes |
 
+### Optional scheduler-gauge load source
+
+For regular HTTP `power_of_two`, opt in to observing requests from other routers
+or clients that send requests directly to workers:
+
+```bash
+vllm-router --policy power_of_two --power-of-two-use-scheduler-gauges \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+Both CLIs and the Python constructor accept `power_of_two_use_scheduler_gauges`.
+The default is false: no scheduler-gauge scrapes are added and existing load
+monitoring is unchanged. P/D, gRPC, IGW and Program scheduling configurations
+reject this option.
+
+The sampler uses the existing HTTP client and registered worker credentials.
+It reads `/metrics` every 5 seconds with CLI defaults, with a 2-second deadline
+covering headers and body, a 4 MiB decoded-body limit and at most eight concurrent
+scrapes. Each response must contain exactly one nonnegative integer
+`vllm:num_requests_running` and one `vllm:num_requests_waiting` series with the
+same labels. Multiple engines or ambiguous series fall back to local accounting.
+All `@rank` workers retain local accounting; aggregate counts are never copied
+to individual ranks.
+
+The selection signal is `max(running + waiting, local_in_flight)`, not their sum.
+Worker gauges already include this router's traffic. The maximum avoids counting
+those requests twice and still observes local load above the sampled count.
+It is a conservative signal, not an exact queue size between polls. Missing,
+invalid or failed scrapes, samples at least 10 seconds old, and replaced workers
+use the local in-flight count. A valid zero remains distinct from an unavailable
+observation. Failed scrapes log a warning without logging the response body.
+
 ---
 
 ## Consistent Hash

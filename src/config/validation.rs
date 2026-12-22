@@ -753,6 +753,19 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if config.power_of_two_use_scheduler_gauges
+            && (!matches!(config.mode, RoutingMode::Regular { .. })
+                || config.connection_mode != ConnectionMode::Http
+                || !matches!(config.policy, PolicyConfig::PowerOfTwo { .. })
+                || config.enable_igw
+                || config.program_scheduling.is_some()
+                || matches!(&config.mode, RoutingMode::Regular { worker_urls }
+                    if worker_urls.iter().any(|url| crate::backend::is_grpc_url(url))))
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "power_of_two_use_scheduler_gauges requires regular HTTP power_of_two routing without IGW or Program scheduling".into(),
+            });
+        }
         if let Some(program) = &config.program_scheduling {
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
             if (!matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode)
@@ -1041,6 +1054,63 @@ fn strictly_increasing_usize(values: &[usize]) -> bool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_gauges_reject_unsupported_routing_modes() {
+        let valid = RouterConfig {
+            power_of_two_use_scheduler_gauges: true,
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 5,
+            },
+            mode: RoutingMode::Regular {
+                worker_urls: vec!["http://a".into(), "http://b".into()],
+            },
+            ..Default::default()
+        };
+        assert!(valid.validate().is_ok());
+        let mut incompatible = vec![
+            RouterConfig {
+                policy: PolicyConfig::RoundRobin,
+                ..valid.clone()
+            },
+            RouterConfig {
+                enable_igw: true,
+                ..valid.clone()
+            },
+            RouterConfig {
+                program_scheduling: Some(ProgramSchedulingConfig::default()),
+                ..valid.clone()
+            },
+            RouterConfig {
+                mode: RoutingMode::Regular {
+                    worker_urls: vec!["grpc://a".into(), "grpc://b".into()],
+                },
+                ..valid.clone()
+            },
+        ];
+        let mut pd = valid.clone();
+        pd.mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![("http://p".into(), None)],
+            decode_urls: vec!["http://d".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        incompatible.push(pd);
+        for config in incompatible {
+            assert!(config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("power_of_two_use_scheduler_gauges"));
+        }
+        let serialized = serde_json::to_value(&valid).unwrap();
+        let mut legacy = serialized.as_object().unwrap().clone();
+        legacy.remove("power_of_two_use_scheduler_gauges");
+        let legacy: RouterConfig =
+            serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert!(!legacy.power_of_two_use_scheduler_gauges);
+    }
 
     #[test]
     fn session_affinity_ttl_is_optional_and_bounded() {

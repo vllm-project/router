@@ -48,6 +48,7 @@ pub(crate) use kv_aware::{
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
+pub(crate) use power_of_two::SchedulerGaugeLoad;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;

@@ -185,6 +185,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 30)]
     worker_startup_check_interval: u64,
 
+    /// Use bounded worker scheduler-gauge scrapes for regular HTTP power_of_two.
+    #[arg(long, default_value_t = false)]
+    power_of_two_use_scheduler_gauges: bool,
+
     /// Cache threshold (0.0-1.0) for cache-aware routing
     #[arg(long, default_value_t = 0.3)]
     cache_threshold: f32,
@@ -732,6 +736,7 @@ impl CliArgs {
             sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
+            power_of_two_use_scheduler_gauges: self.power_of_two_use_scheduler_gauges,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
             allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
@@ -963,6 +968,24 @@ Provide --worker-urls or PD flags as usual.",
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduler_gauges_cli_reaches_validated_config() {
+        let config = CliArgs::try_parse_from([
+            "vllm-router",
+            "--policy",
+            "power_of_two",
+            "--power-of-two-use-scheduler-gauges",
+            "--worker-urls",
+            "http://a:8000",
+            "http://b:8000",
+        ])
+        .unwrap()
+        .to_router_config(vec![])
+        .unwrap();
+        assert!(config.power_of_two_use_scheduler_gauges);
+        config.validate().unwrap();
+    }
 
     #[test]
     fn worker_canary_cli_defaults_off() {

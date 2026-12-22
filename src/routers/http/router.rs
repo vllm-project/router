@@ -691,7 +691,27 @@ impl Router {
         let worker_loads = Arc::new(rx);
 
         // Check if default policy is power_of_two for load monitoring
-        let load_monitor_handle = if default_policy.name() == "power_of_two" {
+        let load_monitor_handle = if ctx.router_config.power_of_two_use_scheduler_gauges {
+            let policy = default_policy
+                .as_any()
+                .downcast_ref::<crate::policies::PowerOfTwoPolicy>()
+                .ok_or("scheduler gauges require the power_of_two policy")?;
+            policy.update_scheduler_gauges(HashMap::new());
+            let crate::config::PolicyConfig::PowerOfTwo {
+                load_check_interval_secs,
+            } = &ctx.router_config.policy
+            else {
+                return Err("scheduler gauges require the power_of_two policy".into());
+            };
+            info!("Scheduler-gauge load sampling enabled; ranked workers retain local accounting");
+            Some(Arc::new(tokio::spawn(super::scheduler_gauges::monitor(
+                ctx.worker_registry.clone(),
+                default_policy.clone(),
+                ctx.client.clone(),
+                Duration::from_secs((*load_check_interval_secs).max(1)),
+                tx,
+            ))))
+        } else if default_policy.name() == "power_of_two" {
             let monitor_urls = worker_urls.clone();
             let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
             let policy_clone = default_policy.clone();

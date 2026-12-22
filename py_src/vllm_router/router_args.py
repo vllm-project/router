@@ -130,6 +130,7 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    power_of_two_use_scheduler_gauges: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -425,6 +426,11 @@ class RouterArgs:
             type=int,
             default=RouterArgs.worker_startup_check_interval,
             help="Interval in seconds between checks for worker startup",
+        )
+        parser.add_argument(
+            f"--{prefix}power-of-two-use-scheduler-gauges",
+            action="store_true",
+            help="Use bounded worker scheduler-gauge scrapes for regular HTTP power_of_two",
         )
         parser.add_argument(
             f"--{prefix}cache-threshold",
