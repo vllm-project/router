@@ -1496,8 +1496,16 @@ async fn parsed_tool_bypass_retries_only_before_the_first_worker_message() {
             assert_ne!(calls[d].request_id, calls[d + 1].request_id);
         }
     }
+    // The composed tool grammar starts at token zero, so only schema is needed.
     for worker in [&prefill, &decode] {
-        worker.assert_control_authorization(&["GetServerInfo", "GetModelInfo"]);
+        worker.assert_control_authorization(&["GetServerInfo"]);
+        assert!(!worker
+            .state
+            .control_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, _)| *method == "GetModelInfo"));
     }
 }
 
@@ -2096,6 +2104,62 @@ fn cache_chat(model: &std::path::Path, messages: Value) -> ChatCompletionRequest
         "stream": false,
     }))
     .unwrap()
+}
+
+#[tokio::test]
+async fn constrained_chat_authenticates_both_probes_on_each_leg_only_when_enabled() {
+    let model = fixture::named_model("Qwen3-");
+    let request = serde_json::from_value(json!({
+        "model": model.path().to_str().unwrap(),
+        "messages": [{"role":"user","content":"Answer in JSON"}],
+        "reasoning_effort":"high", "response_format":{"type":"json_object"}
+    }))
+    .unwrap();
+    for allow_plaintext_grpc_worker_auth in [false, true] {
+        let authorization = if allow_plaintext_grpc_worker_auth {
+            AuthorizationCheck::Bearer("worker-secret".into())
+        } else {
+            AuthorizationCheck::Absent
+        };
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: authorization.clone(),
+            finish_kv_transfer_params: Some(prefill_kv()),
+            ..Default::default()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization,
+            ..Default::default()
+        })
+        .await;
+        let router = pd_router_with_kv_sources(
+            &[&prefill],
+            &decode,
+            1,
+            PolicyConfig::RoundRobin,
+            HashMap::new(),
+            RouterConfig {
+                api_key: Some("worker-secret".into()),
+                allow_plaintext_grpc_worker_auth,
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+        for worker in [&prefill, &decode] {
+            worker.state.control_calls.lock().unwrap().clear();
+        }
+        let response = router.route_chat(None, &request, None).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{body:?}");
+        for worker in [&prefill, &decode] {
+            worker.assert_control_authorization(&["GetServerInfo", "GetModelInfo"]);
+            assert_eq!(worker.captured().len(), 1);
+        }
+    }
 }
 
 #[tokio::test]
