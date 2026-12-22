@@ -5,6 +5,21 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+## Worker metric labels
+
+By default, registered workers use reusable numeric labels. Look up the current
+mapping in `GET /list_workers`. For example, `"worker_load_slots":{"http://a:8000":0}`
+identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
+
+- For dashboards keyed by URL, start Router with `--worker-metric-label url`.
+  Registries sharing a recorder need URL mode and distinct worker URLs.
+- After removal, slots can be reused and counters continue accumulating.
+  Exclude vacant slots from health aggregates with
+  `sum(vllm_router_worker_health == vllm_router_worker_health)` to filter out `NaN`.
+- URL mode retains the last health and breaker values. In either mode, late
+  decisions and outcomes from retired workers use `worker="unregistered"`.
+  Engine-discovered P/D workers keep URL labels.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |
@@ -250,6 +265,10 @@ HTTP workers that have not prepared token IDs within the shared deadline are rou
 
 For colocated and P/D prefill routing, `kv_aware` uses worker KV events to
 track reusable prefixes and scores remaining prefill work alongside worker load.
+
+For colocated gRPC pools, add `--enable-prefill-progress` to workers using
+the vLLM Rust frontend. Expected minimum versions are vLLM Router 0.2.0
+and vLLM 0.37.0. Without reports, Router keeps its initial estimate.
 
 See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes.
 

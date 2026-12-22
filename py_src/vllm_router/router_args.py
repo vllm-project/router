@@ -5,6 +5,8 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_WORKER_METRIC_LABELS = ("slot", "url")
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -24,8 +26,9 @@ class RouterArgs:
 
     # Routing policy
     policy: str = "cache_aware"
-    prefill_policy: Optional[str] = None  # Specific policy for prefill nodes in PD mode
-    decode_policy: Optional[str] = None  # Specific policy for decode nodes in PD mode
+    # PD stage overrides also apply to workers registered through IGW.
+    prefill_policy: Optional[str] = None
+    decode_policy: Optional[str] = None
     router_temperature: float = 0.0
     kv_penalty_host: float = 0.8
     kv_penalty_external: float = 0.6
@@ -117,8 +120,15 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Idle worker generation probe interval; preserve its upstream positional slot.
+    # Idle worker generation probe interval.
     worker_canary_interval_secs: int = 0
+    pd_bypass_d_max_tokens: Optional[int] = 2048
+    pd_bypass_d_max_ratio: float = 0.7
+    pd_bypass_policy: Optional[str] = None
+    pd_bypass_p_busy_ratio: Optional[float] = None
+    worker_metric_label: str = "slot"
+    # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
+    allow_plaintext_grpc_worker_auth: bool = False
     grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
@@ -214,7 +224,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for prefill nodes in PD mode. If not specified, uses the main policy",
+            help="Prefill policy for the PD router, including IGW mode. Defaults to --policy",
         )
         parser.add_argument(
             f"--{prefix}decode-policy",
@@ -230,7 +240,7 @@ class RouterArgs:
                 "sticky_least_loaded",
                 "least_load",
             ],
-            help="Specific policy for decode nodes in PD mode. Defaults to --policy",
+            help="Decode policy for the PD router, including IGW mode. Defaults to --policy",
         )
 
         parser.add_argument(
@@ -256,6 +266,28 @@ class RouterArgs:
             type=float,
             default=RouterArgs.kv_penalty_disk,
             help="Disk-tier KV transfer credit for kv_aware (0.0-1.0)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-tokens",
+            type=int,
+            default=RouterArgs.pd_bypass_d_max_tokens,
+            help="Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-d-max-ratio",
+            type=float,
+            default=RouterArgs.pd_bypass_d_max_ratio,
+            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-policy",
+            choices=("short_suffix", "busy_prefill", "short_suffix_or_busy_prefill"),
+            help="Router bypass policy. Unset leaves bypass off.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-bypass-p-busy-ratio",
+            type=float,
+            help="P batch-budget ratio required by busy_prefill and short_suffix_or_busy_prefill.",
         )
         parser.add_argument(
             f"--{prefix}kv-aware-session-affinity-ttl-secs",
@@ -473,6 +505,12 @@ class RouterArgs:
             help="The API key used for authorization with workers. Required when using intra-node data parallel routing (intra_node_data_parallel_size > 1).",
         )
         parser.add_argument(
+            f"--{prefix}allow-plaintext-grpc-worker-auth",
+            action="store_true",
+            default=RouterArgs.allow_plaintext_grpc_worker_auth,
+            help="Allow the worker API key on configured plaintext gRPC transports.",
+        )
+        parser.add_argument(
             f"--{prefix}log-dir",
             type=str,
             default=None,
@@ -552,6 +590,12 @@ class RouterArgs:
             type=str,
             default="127.0.0.1",
             help="Host address to bind the Prometheus metrics server",
+        )
+        parser.add_argument(
+            f"--{prefix}worker-metric-label",
+            choices=_WORKER_METRIC_LABELS,
+            default=RouterArgs.worker_metric_label,
+            help="Label registered worker metrics by reusable slot or worker URL",
         )
         parser.add_argument(
             f"--{prefix}request-id-headers",
@@ -748,6 +792,20 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.pd_bypass_policy is not None:
+            limit = self.pd_bypass_d_max_tokens
+            if limit is not None and limit < 2:
+                raise ValueError("--pd-bypass-d-max-tokens must be at least 2")
+            if not 0 < self.pd_bypass_d_max_ratio <= 1:
+                raise ValueError("--pd-bypass-d-max-ratio must be in (0, 1]")
+            ratio = self.pd_bypass_p_busy_ratio
+            if ratio is None and self.pd_bypass_policy != "short_suffix":
+                raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
+            if ratio is not None and not 0 <= ratio < float("inf"):
+                raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
+        if self.worker_metric_label not in _WORKER_METRIC_LABELS:
+            raise ValueError("worker_metric_label must be 'slot' or 'url'")
+
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
         if self.sse_forward_stall_timeout_secs <= 0:
@@ -774,8 +832,10 @@ class RouterArgs:
 
         # Validate configuration based on mode
         if self.vllm_pd_disaggregation:
-            # Validate PD configuration - skip URL requirements if using service discovery
-            if not self.service_discovery and not self.vllm_discovery_address:
+            # IGW can register workers through POST /workers after startup.
+            if not (
+                self.enable_igw or self.service_discovery or self.vllm_discovery_address
+            ):
                 if not self.prefill_urls:
                     raise ValueError("PD disaggregation mode requires --prefill")
                 if not self.decode_urls:
@@ -784,8 +844,8 @@ class RouterArgs:
             # Warn about policy usage in PD mode
             if self.prefill_policy and self.decode_policy and self.policy:
                 logger.warning(
-                    "Both --prefill-policy and --decode-policy are specified. "
-                    "The main --policy flag will be ignored for PD mode."
+                    "--prefill-policy and --decode-policy override --policy "
+                    "for both stages of the PD router."
                 )
             elif self.prefill_policy and not self.decode_policy and self.policy:
                 logger.info(

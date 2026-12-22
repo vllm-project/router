@@ -2,7 +2,6 @@
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -106,8 +105,7 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
 
         // Increment processed counter
         workers[selected_idx].increment_processed();
-        RouterMetrics::record_processed_request(workers[selected_idx].url());
-        RouterMetrics::record_policy_decision(self.name(), workers[selected_idx].url());
+        workers[selected_idx].record_processed_policy_decision(self.name());
 
         Some(selected_idx)
     }
@@ -142,7 +140,7 @@ impl Default for PowerOfTwoPolicy {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorker, WorkerType};
+    use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
 
     #[test]
     fn test_power_of_two_selection() {
@@ -364,6 +362,10 @@ mod tests {
 
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
+            let registry = WorkerRegistry::new();
+            for worker in &workers {
+                registry.register(worker.clone());
+            }
             assert_eq!(policy.select_worker(&workers, None), Some(1));
         });
         assert_eq!(workers[0].processed_requests(), 0);
@@ -371,8 +373,8 @@ mod tests {
 
         let metrics = recorder.handle().render();
         for expected in [
-            r#"vllm_router_processed_requests_total{worker="http://w2:8000"} 1"#,
-            r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="http://w2:8000"} 1"#,
+            r#"vllm_router_processed_requests_total{worker="1"} 1"#,
+            r#"vllm_router_policy_decisions_total{policy="power_of_two",worker="1"} 1"#,
         ] {
             assert!(
                 metrics.lines().any(|line| line == expected),

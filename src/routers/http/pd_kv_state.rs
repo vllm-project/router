@@ -5,9 +5,10 @@ use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
     router_token_inputs,
 };
+use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::CONTROL_TIMEOUT;
+use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
     kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
@@ -15,7 +16,7 @@ use crate::policies::{
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -23,11 +24,14 @@ use tokio::sync::Mutex;
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
+type DiscoveryHandles = HashMap<String, Weak<[u8]>>;
+type DiscoveredDecodes =
+    dyn Fn(&mut DiscoveryHandles) -> Result<Vec<Arc<dyn Worker>>, String> + Send + Sync;
 
-#[derive(PartialEq, Eq)]
 struct TargetRegistration {
     revision: u64,
     decode: bool,
+    discovery: Option<Weak<[u8]>>,
 }
 
 pub(super) struct PdKvState {
@@ -36,6 +40,7 @@ pub(super) struct PdKvState {
     prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
+    discovered_decodes: OnceLock<Box<DiscoveredDecodes>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     // Serializes updates to the target bindings in both policies.
@@ -61,6 +66,7 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        kv_probe_auth: WorkerAuth,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -85,7 +91,7 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(state.api_key.clone());
+        state.supervisor.set_worker_auth(kv_probe_auth);
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -138,6 +144,7 @@ impl PdKvState {
             ),
             supervisor,
             registry: None,
+            discovered_decodes: OnceLock::new(),
             prefill_policy: None,
             decode_policy: None,
             targets: Mutex::new(HashMap::new()),
@@ -188,6 +195,10 @@ impl PdKvState {
         });
     }
 
+    pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
+        self.discovered_decodes.get_or_init(|| source);
+    }
+
     async fn bind_refresh(&self) {
         let Some(registry) = &self.registry else {
             return;
@@ -210,7 +221,23 @@ impl PdKvState {
             .await;
     }
 
+    pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.registry.as_ref().is_none_or(|registry| {
+            let current = registry.get_by_url(worker.url());
+            current.is_some_and(|registered| Arc::ptr_eq(worker, &registered))
+        })
+    }
+
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
+        let mut discovered = HashMap::new();
+        // Discovery rebuilds workers on each refresh. The sender identifies a live registration.
+        let snapshot = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        let decode = match snapshot.transpose() {
+            Ok(workers) => workers,
+            Err(error) => return tracing::warn!(%error, "Skipping invalid Decode snapshot"),
+        };
+        let workers = decode.as_deref().unwrap_or(pools[1].0);
+        let pools = [pools[0], (workers, pools[1].1)];
         let bases: HashSet<String> = pools
             .iter()
             .filter(|(_, policy)| policy.is_some())
@@ -227,6 +254,17 @@ impl PdKvState {
         } else {
             bases.clone()
         };
+        let same_registration = |url: &str, old: &TargetRegistration| {
+            let pair = old.discovery.as_ref().zip(discovered.get(url));
+            pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
+        };
+        if decode.is_some() {
+            for (url, old) in self.targets.lock().await.iter() {
+                if old.decode && !same_registration(url, old) {
+                    self.supervisor.on_worker_removed(split_worker_rank(url).0);
+                }
+            }
+        }
         let registrations = self
             .supervisor
             .refresh_workers(&bases, &plain_only, &prefill_bases)
@@ -234,17 +272,19 @@ impl PdKvState {
 
         let mut targets = self.targets.lock().await;
         // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
+        let is_current = |worker: &Arc<dyn Worker>| match discovered.get(worker.url()) {
+            None => self.is_current_worker(worker),
+            Some(handle) if handle.strong_count() > 0 => true,
+            Some(_) => {
+                self.supervisor.on_worker_removed(worker.base_url());
+                false
+            }
         };
         targets.retain(|url, target| {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
                 let still_registered = match &self.registry {
+                    _ if target.decode && decode.is_some() => same_registration(url, target),
                     Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
@@ -271,8 +311,11 @@ impl PdKvState {
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
+                    discovery: discovered.get(worker.url()).cloned(),
                 };
-                if targets.get(worker.url()) == Some(&target) {
+                if targets.get(worker.url()).is_some_and(|old| {
+                    old.revision == target.revision && old.decode == target.decode
+                }) {
                     continue;
                 }
                 policy.unregister_worker(worker.url());
@@ -335,7 +378,7 @@ impl PdKvState {
         }
     }
 
-    async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
+    pub async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
         let _wait = self.credit_gate.lock().await;
         self.supervisor
@@ -392,11 +435,12 @@ impl PdKvState {
         let decode_priced_here = decode_expected
             && !decode_requires_render
             && self.all_priceable(decode_workers, request, &allow_credit);
+        let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
-            self.tokenize(prefill_bases, request, route, headers, router_prompts),
+            self.tokenize(prefill_bases, request, route, auth, router_prompts),
             async {
                 if decode_priced_here {
-                    self.tokenize(decode_bases, request, route, headers, router_prompts)
+                    self.tokenize(decode_bases, request, route, auth, router_prompts)
                         .await
                 } else {
                     HashMap::new()
@@ -430,12 +474,12 @@ impl PdKvState {
     }
 
     /// Render the request against each base, or reuse the router's own ids.
-    async fn tokenize(
+    pub(super) async fn tokenize(
         &self,
         bases: Vec<String>,
         request: &Value,
         route: &str,
-        headers: Option<&HeaderMap>,
+        (headers, api_key): (Option<&HeaderMap>, Option<&str>),
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
         match router_prompts {
@@ -447,7 +491,7 @@ impl PdKvState {
                     request,
                     route,
                     headers,
-                    self.api_key.as_deref(),
+                    api_key,
                     self.prefix_preparation_timeout,
                     self.render_images,
                 )
@@ -551,6 +595,19 @@ impl PdKvState {
         kv.prepare_decode_prices(&inputs, hashes, self.nixl_decode_replay)
     }
 
+    pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
+        let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
+        let base = worker.base_url();
+        let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if self.discovered_decodes.get().is_none() {
+            return Some(revision);
+        }
+        let targets = self.targets.try_lock().ok()?;
+        let target = targets.get(worker.url())?;
+        let live = target.discovery.as_ref()?.strong_count() > 0;
+        (live && target.revision == revision).then_some(revision)
+    }
+
     /// Marginal Decode context per candidate, priced against the KV index.
     /// `hashes` is the caller's cache: the admission path shares it with the
     /// Prefill estimate, while the deferred commit starts a fresh one because it
@@ -583,8 +640,9 @@ impl PdKvState {
             crate::metrics::RouterMetrics::record_kv_placement_lookup("decode_unbound");
             return None;
         }
+        let auth = (headers, self.api_key.as_deref());
         let results = self
-            .tokenize(bases, request, route, headers, router_prompts)
+            .tokenize(bases, request, route, auth, router_prompts)
             .await;
         self.decode_prices_from_results(
             kv,
@@ -1031,6 +1089,7 @@ mod kv_input_tests {
                 }});
                 let mut layout = publisher.layout("engine-model");
                 layout["ranks"][0]["rank"] = json!(rank);
+                layout["nixl_pull_local_prefill"] = json!(true);
                 if rank != 0 {
                     app = app.route("/metrics", get(move || async move {
                         format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
@@ -1084,7 +1143,9 @@ mod kv_input_tests {
             };
             let mut state = PdKvState::new_with_statics(reqwest::Client::new(), sources);
             state.api_key = Some("pd-test-key".to_owned());
-            state.supervisor.set_api_key(state.api_key.clone());
+            state.supervisor.set_worker_auth(
+                WorkerAuth::new(state.api_key.as_deref(), std::iter::empty(), false).unwrap(),
+            );
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();
             let workers: Vec<Arc<dyn Worker>> = if rank == 0 {
@@ -1147,6 +1208,9 @@ mod kv_input_tests {
             assert_eq!(work.new_prefill_tokens, 1);
             assert!(work.placement_verified);
             drop(validated);
+            let revision = state.local_prefill_revision(workers[0].as_ref());
+            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();
         }
@@ -1224,6 +1288,7 @@ mod kv_input_tests {
                 TargetRegistration {
                     revision: 1,
                     decode: true,
+                    discovery: None,
                 },
             );
         }
@@ -1268,6 +1333,7 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
+            WorkerAuth::default(),
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),

@@ -1449,9 +1449,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
-        closed_socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
-        let closed = format!("http://{}", closed_socket.local_addr().unwrap());
+        // A bound, non-listening socket may silently drop SYNs on macOS.
+        // Accept and immediately close instead, so this worker always fails
+        // at transport level independently of the deliberately slow worker.
+        let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = format!("http://{}", unavailable.local_addr().unwrap());
+        let disconnect = tokio::spawn(async move {
+            let (stream, _) = unavailable.accept().await.unwrap();
+            drop(stream);
+        });
         let (fast, slow) = (format!("{base}/fast"), format!("{base}/slow"));
         let body = json!({"model":"m","prompt":"hello"});
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -1479,6 +1485,7 @@ mod tests {
             results[&closed].as_ref().err(),
             Some(&"preparation_unavailable")
         );
+        disconnect.await.unwrap();
         server.abort();
     }
 
