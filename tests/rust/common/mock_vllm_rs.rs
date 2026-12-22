@@ -45,7 +45,39 @@ pub struct CapturedGrpcGenerate {
     pub unary: bool,
     /// `x-data-parallel-rank` request metadata.
     pub dp_rank: Option<String>,
+    /// `authorization` request metadata (`Bearer <key>` when the router
+    /// sends its API key, absent otherwise).
+    pub authorization: Option<String>,
     pub received_at: Option<Instant>,
+}
+
+/// What a mock worker checks on the `authorization` metadata of every RPC,
+/// mirroring how an engine started with `--api-key` answers.
+#[derive(Clone, Default, PartialEq)]
+pub enum AuthorizationCheck {
+    /// Accept any request, with or without credentials.
+    #[default]
+    Any,
+    /// The `authorization` metadata must be absent.
+    Absent,
+    /// The `authorization` metadata must be `Bearer <key>`.
+    Bearer(String),
+}
+
+impl AuthorizationCheck {
+    fn verify<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        let value = request.metadata().get("authorization");
+        let ok = match self {
+            Self::Any => true,
+            Self::Absent => value.is_none(),
+            Self::Bearer(key) => {
+                value.and_then(|value| value.to_str().ok())
+                    == Some(format!("Bearer {key}").as_str())
+            }
+        };
+        ok.then_some(())
+            .ok_or_else(|| Status::unauthenticated("missing or wrong authorization metadata"))
+    }
 }
 
 type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
@@ -76,7 +108,12 @@ pub struct MockVllmRs {
     pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
-    pub kv_block_size: u32,
+    /// Credential gate applied to Health, Inference and Control RPCs.
+    /// Default accepts everything.
+    pub authorization: AuthorizationCheck,
+    /// Discovery RPC name and whether its metadata matched the credential gate.
+    pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
+    pub server_info: pb::ServerInfo,
     pub served_model_name: String,
     pub server_info_calls: Arc<AtomicUsize>,
     pub fail_next_server_info: Arc<std::sync::atomic::AtomicBool>,
@@ -147,7 +184,12 @@ impl Default for MockVllmRs {
             aborts: Arc::new(Mutex::new(Vec::new())),
             abort_gate: None,
             hold: None,
-            kv_block_size: 0,
+            authorization: AuthorizationCheck::default(),
+            control_calls: Default::default(),
+            server_info: pb::ServerInfo {
+                engine_version: "mock".into(),
+                ..Default::default()
+            },
             served_model_name: String::new(),
             server_info_calls: Default::default(),
             fail_next_server_info: Default::default(),
@@ -159,6 +201,36 @@ impl Default for MockVllmRs {
     }
 }
 
+/// `grpc.health.v1` applies the mock's [`AuthorizationCheck`] and reports
+/// `SERVING` for the empty service name. The router uses only `check`.
+struct AuthHealth(MockVllmRs);
+
+#[tonic::async_trait]
+impl tonic_health::pb::health_server::Health for AuthHealth {
+    type WatchStream =
+        Pin<Box<dyn Stream<Item = Result<tonic_health::pb::HealthCheckResponse, Status>> + Send>>;
+
+    async fn check(
+        &self,
+        request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<Response<tonic_health::pb::HealthCheckResponse>, Status> {
+        self.0.authorization.verify(&request)?;
+        if !request.get_ref().service.is_empty() {
+            return Err(Status::not_found("unknown health service"));
+        }
+        Ok(Response::new(tonic_health::pb::HealthCheckResponse {
+            status: tonic_health::pb::health_check_response::ServingStatus::Serving as i32,
+        }))
+    }
+
+    async fn watch(
+        &self,
+        _request: Request<tonic_health::pb::HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        Err(Status::unimplemented("watch"))
+    }
+}
+
 pub struct MockVllmRsServer {
     pub addr: String,
     pub grpc_url: String,
@@ -167,6 +239,22 @@ pub struct MockVllmRsServer {
 }
 
 impl MockVllmRsServer {
+    pub fn assert_control_authorization(&self, expected: &[&str]) {
+        let calls = self.state.control_calls.lock().unwrap();
+        for (method, authorized) in calls.iter() {
+            assert!(
+                authorized,
+                "{method} received unexpected authorization metadata"
+            );
+        }
+        for method in expected {
+            assert!(
+                calls.iter().any(|(name, _)| name == method),
+                "{method} was never called"
+            );
+        }
+    }
+
     pub async fn spawn() -> Self {
         Self::spawn_with_state(MockVllmRs::default()).await
     }
@@ -180,29 +268,23 @@ impl MockVllmRsServer {
         served_model_name: &str,
         sources: KvEventSourcesResponse,
     ) -> Self {
-        Self::spawn_with_control(
-            MockVllmRs {
-                kv_block_size,
-                served_model_name: served_model_name.into(),
-                ..Default::default()
-            },
-            Some(sources),
-        )
-        .await
+        let mut state = MockVllmRs {
+            served_model_name: served_model_name.into(),
+            ..Default::default()
+        };
+        state.server_info.kv_block_size = kv_block_size;
+        Self::spawn_with_control(state, Some(sources)).await
     }
 
-    async fn spawn_with_control(
+    pub async fn spawn_with_control(
         state: MockVllmRs,
         kv_event_sources: Option<KvEventSourcesResponse>,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-        let (reporter, health_service) = tonic_health::server::health_reporter();
-        reporter.set_serving::<InferenceServer<MockVllmRs>>().await;
-        reporter
-            .set_service_status("", tonic_health::ServingStatus::Serving)
-            .await;
+        let health_service =
+            tonic_health::pb::health_server::HealthServer::new(AuthHealth(state.clone()));
         let svc = InferenceServer::new(state.clone());
         let control = ControlServer::new(state.clone());
         let routes = tonic::service::Routes::new(health_service)
@@ -211,20 +293,25 @@ impl MockVllmRsServer {
         let routes = if let Some(sources) = kv_event_sources {
             // Keep the stock Control services. Override only the additive RPC
             // response while the published protobuf still has the old fields.
+            let control_state = state.clone();
             routes
                 .into_axum_router()
                 .route(
                     "/vllm.Control/GetKvEventSources",
                     axum::routing::post(move |request: http::Request<axum::body::Body>| {
                         let sources = sources.clone();
+                        let control_state = control_state.clone();
                         async move {
                             let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::<
                                 KvEventSourcesResponse,
                                 pb::GetKvEventSourcesRequest,
                             >::default(
                             ));
-                            let describe = tower::service_fn(move |_| {
-                                std::future::ready(Ok::<_, Status>(Response::new(sources.clone())))
+                            let describe = tower::service_fn(move |request| {
+                                let result = control_state
+                                    .verify_control("GetKvEventSources", &request)
+                                    .map(|()| Response::new(sources.clone()));
+                                std::future::ready(result)
                             });
                             grpc.unary(describe, request).await
                         }
@@ -311,6 +398,12 @@ impl Inference for MockVllmRs {
             .get("x-data-parallel-rank")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        self.authorization.verify(&request)?;
         let req = request.into_inner();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
@@ -342,6 +435,7 @@ impl Inference for MockVllmRs {
                         .map(|params| proto_struct_to_json(&params)),
                     unary: false,
                     dp_rank,
+                    authorization,
                     received_at: Some(Instant::now()),
                 });
             }
@@ -439,16 +533,28 @@ impl Inference for MockVllmRs {
     }
 }
 
+impl MockVllmRs {
+    fn verify_control<T>(&self, method: &'static str, request: &Request<T>) -> Result<(), Status> {
+        let result = self.authorization.verify(request);
+        self.control_calls
+            .lock()
+            .unwrap()
+            .push((method, result.is_ok()));
+        result
+    }
+}
+
 macro_rules! mock_control {
     ($($method:ident($request:ident) -> $response:ident;)*) => {
-        /// Records `Abort` and serves model and server info; every other
-        /// Control RPC is unimplemented.
+        /// Records `Abort` and serves model/server info. Other Control RPCs
+        /// remain unimplemented unless the server installs a custom response.
         #[tonic::async_trait]
         impl Control for MockVllmRs {
             async fn abort(
                 &self,
                 request: Request<pb::AbortRequest>,
             ) -> Result<Response<pb::AbortResponse>, Status> {
+                self.authorization.verify(&request)?;
                 self.aborts
                     .lock()
                     .unwrap()
@@ -459,8 +565,9 @@ macro_rules! mock_control {
 
             async fn get_model_info(
                 &self,
-                _request: Request<pb::GetModelInfoRequest>,
+                request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
+                self.verify_control("GetModelInfo", &request)?;
                 self.model_info_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
@@ -473,18 +580,26 @@ macro_rules! mock_control {
 
             async fn get_server_info(
                 &self,
-                _request: Request<pb::GetServerInfoRequest>,
+                request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
+                self.verify_control("GetServerInfo", &request)?;
                 self.server_info_calls.fetch_add(1, Ordering::Relaxed);
                 if self.fail_next_server_info.swap(false, Ordering::Relaxed) {
                     return Err(Status::unavailable("control busy"));
                 }
                 Ok(Response::new(pb::ServerInfo {
-                    engine_version: "mock".into(),
                     proto_version: self.proto_version.clone(),
-                    kv_block_size: self.kv_block_size,
-                    ..Default::default()
+                    ..self.server_info.clone()
                 }))
+            }
+
+            async fn get_kv_event_sources(
+                &self,
+                request: Request<pb::GetKvEventSourcesRequest>,
+            ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+                self.verify_control("GetKvEventSources", &request)?;
+                // An empty successful report would contradict static KV sources.
+                Err(Status::unimplemented("get_kv_event_sources"))
             }
 
             $(
@@ -504,7 +619,6 @@ mock_control! {
     load_lora(LoadLoraRequest) -> LoadLoraResponse;
     unload_lora(UnloadLoraRequest) -> UnloadLoraResponse;
     list_loras(ListLorasRequest) -> ListLorasResponse;
-    get_kv_event_sources(GetKvEventSourcesRequest) -> GetKvEventSourcesResponse;
     pause_generation(PauseGenerationRequest) -> PauseGenerationResponse;
     resume_generation(ResumeGenerationRequest) -> ResumeGenerationResponse;
     is_paused(IsPausedRequest) -> IsPausedResponse;

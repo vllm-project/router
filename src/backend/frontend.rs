@@ -92,6 +92,15 @@ impl EngineFrontend {
         }
     }
 
+    pub(crate) fn with_worker_auth(mut self, auth: super::WorkerAuth) -> Self {
+        self.grpc.auth = auth;
+        self
+    }
+
+    pub(crate) fn worker_key(&self, url: &str) -> Option<Arc<str>> {
+        self.grpc.auth.key_for(url)
+    }
+
     pub(crate) fn with_sse_stall_timeout(mut self, timeout: Duration) -> Self {
         self.grpc.sse_stall_timeout = timeout;
         self

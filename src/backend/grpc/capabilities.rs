@@ -17,10 +17,12 @@ use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::OnceCell;
 use tokio::time::timeout;
-use tonic::transport::Channel;
+use tonic::{metadata::AsciiMetadataValue, transport::Channel};
 use tower::Service;
 
-use super::{grpc_status_code, ChatCapabilityMismatch, ControlClient, PreparedRequest};
+use super::{
+    grpc_status_code, set_bearer_metadata, ChatCapabilityMismatch, ControlClient, PreparedRequest,
+};
 use crate::backend::pb::{GetModelInfoRequest, GetServerInfoRequest};
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ impl GatedChannels {
         uri: String,
         request: &PreparedRequest,
         limit: Duration,
+        authorization: Option<&AsciiMetadataValue>,
     ) -> Result<Channel, Response> {
         // Publish the slot, never an async result. Removal during connect or
         // probe cannot repopulate the cache with an old worker's answers.
@@ -62,7 +65,7 @@ impl GatedChannels {
         .map_err(|e| {
             (StatusCode::BAD_GATEWAY, format!("grpc connect {uri}: {e}")).into_response()
         })?;
-        conn.check(request, limit).await?;
+        conn.check(request, limit, authorization).await?;
         Ok(conn.channel.clone())
     }
 }
@@ -122,13 +125,22 @@ impl Connection {
         })
     }
 
-    async fn check(&self, request: &PreparedRequest, limit: Duration) -> Result<(), Response> {
+    async fn check(
+        &self,
+        request: &PreparedRequest,
+        limit: Duration,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<(), Response> {
         let Some(gate) = &request.engine_reasoning_gate else {
             return Ok(());
         };
-        let schema = timeout(limit, self.schema.get_or_try_init(|| self.schema_support()))
-            .await
-            .map_err(|_| timed_out("GetServerInfo"))??;
+        let schema = timeout(
+            limit,
+            self.schema
+                .get_or_try_init(|| self.schema_support(authorization)),
+        )
+        .await
+        .map_err(|_| timed_out("GetServerInfo"))??;
         if let SchemaSupport::Incompatible(version) = schema {
             return Err(mismatch(format!(
                 "constrained gRPC chat requires worker schema >=0.6.0; GetServerInfo reports {version:?}"
@@ -143,9 +155,13 @@ impl Connection {
             ));
         };
         // Cache the worker's declaration. Compare it to each request's parser.
-        let parser = timeout(limit, self.parser.get_or_try_init(|| self.parser_name()))
-            .await
-            .map_err(|_| timed_out("GetModelInfo"))??;
+        let parser = timeout(
+            limit,
+            self.parser
+                .get_or_try_init(|| self.parser_name(authorization)),
+        )
+        .await
+        .map_err(|_| timed_out("GetModelInfo"))??;
         if parser != expected {
             return Err(mismatch(format!(
                 "constrained gRPC chat requires reasoning parser {expected:?}, worker reports {parser:?}"
@@ -154,9 +170,14 @@ impl Connection {
         Ok(())
     }
 
-    async fn schema_support(&self) -> Result<SchemaSupport, Response> {
+    async fn schema_support(
+        &self,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<SchemaSupport, Response> {
+        let mut request = tonic::Request::new(GetServerInfoRequest {});
+        set_bearer_metadata(&mut request, authorization.cloned());
         let info = ControlClient::new(self.channel.clone())
-            .get_server_info(GetServerInfoRequest {})
+            .get_server_info(request)
             .await
             .map_err(|e| {
                 (grpc_status_code(&e), format!("gRPC GetServerInfo: {e}")).into_response()
@@ -171,9 +192,14 @@ impl Connection {
         }
     }
 
-    async fn parser_name(&self) -> Result<String, Response> {
+    async fn parser_name(
+        &self,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<String, Response> {
+        let mut request = tonic::Request::new(GetModelInfoRequest {});
+        set_bearer_metadata(&mut request, authorization.cloned());
         ControlClient::new(self.channel.clone())
-            .get_model_info(GetModelInfoRequest {})
+            .get_model_info(request)
             .await
             .map(|reply| reply.into_inner().reasoning_parser)
             .map_err(|e| (grpc_status_code(&e), format!("gRPC GetModelInfo: {e}")).into_response())

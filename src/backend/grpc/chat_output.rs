@@ -475,8 +475,12 @@ mod tests {
     fn arm_abort(reply: &mut ChatReply) -> tokio::sync::oneshot::Receiver<()> {
         let (probe, rx) = tokio::sync::oneshot::channel();
         let channel = Channel::from_static("http://localhost").connect_lazy();
-        reply.abort =
-            EngineAbortGuard::new(&channel, Some(&reply.request_id), reply.request_timeout);
+        reply.abort = EngineAbortGuard::new(
+            &channel,
+            Some(&reply.request_id),
+            reply.request_timeout,
+            None,
+        );
         reply.abort.answered();
         reply.abort.abort_probe = Some(probe);
         rx
