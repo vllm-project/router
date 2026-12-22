@@ -2,6 +2,32 @@
 
 The `kv_aware` policy routes requests using estimated KV prefix reuse and worker load. It supports full and hybrid attention in colocated and prefill/decode disaggregated (P/D) deployments with HTTP or native gRPC vLLM workers.
 
+## HTTP external DP
+
+Use plain HTTP URLs at the default DP size. With
+`--intra-node-data-parallel-size 2`, pin an endpoint serving only local
+rank 0 to `@0` so the router does not also route requests to rank 1.
+The IGW management API adds basic workers without rank expansion. Use a
+plain HTTP URL there.
+
+For regular (non-P/D) HTTP workers with automatic discovery, a transient
+failure of the initial event-source probe leaves the worker on load-only
+scoring. The router retries on the next refresh, then at intervals of at
+least 30 seconds. HTTP 404 and 405 stop this initial discovery retry.
+
+With automatic layout and publisher discovery, a single nonzero publisher
+can supply KV credit to local slot 0 when the sole engine in `/metrics`
+agrees. Other slots then receive no KV credit. Forwarding, load and session
+affinity use local ranks. Multiple publishers, manual layouts
+(`--kv-hybrid-layout`) and static event sources are excluded from remapping.
+
+External rank and hash checks use `/metrics`. A hash change reported only
+by `/server_info` does not revoke the mapping. A missing scrape preserves
+an otherwise valid descriptor. If metrics are the only metadata source,
+three consecutive failed probes retire the registration. Rebuilding it
+requires fresh evidence. Unverified publishers get one early retry before
+regular refresh resumes while the descriptor remains available.
+
 ## Versions
 
 | vLLM | KV event discovery | Speculation support | vLLM-Ascend |
@@ -166,6 +192,69 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### Prefill bypass
+
+For NIXL pull, use `--decode-policy kv_aware` and choose **one** option below.
+Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off.
+
+| Add to your Router command | Skip Prefill (P) when |
+| --- | --- |
+| `--pd-bypass-policy short_suffix` | Decode (D) needs to compute less than 70% of the prompt. |
+| `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
+| `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
+
+- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+
+Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
+Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
+workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
+Use static URLs if probes require authentication.
+
+## Mooncake Store events
+
+Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
+Router command.
+
+- On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
+- On workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). Automatic setup covers base-model requests on vLLM 0.34 HTTP and native gRPC builds that report the Store layout.
+- For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
+
+Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
+`mooncake_pools`. Add this field alongside `ranks` in the worker's layout. This
+single-group example uses a 16-token chunk and one Store object per chunk.
+
+```json
+{
+  "mooncake_pools": [{
+    "namespace": null,
+    "access": {
+      "data_master": "mooncake-master:50051",
+      "backend_id": "mooncake-master:50051",
+      "tenant_id": "default",
+      "groups": [{
+        "group_idx": 0,
+        "chunk_tokens": 16,
+        "object_prefixes": ["model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0@"]
+      }]
+    }
+  }]
+}
+```
+
+Use the exact prefixes from the connector's Store keys, through the `@` before
+the hash. Include every shard prefix and an entry for each cacheable group on
+hybrid workers. Omit `namespace` for the base model, or set it to the LoRA name.
+Set `allow_mixed_media` in `access` only if the connector can restore a chunk
+from RAM and disk together.
+
+Router scores only objects it observes being stored. After a
+restart, disconnect, or event gap, it rebuilds coverage from new writes.
+Router keeps a pool's coverage for 60 seconds after detecting that its last
+worker has detached. A pool tracks up to 1,000,000 chunks, subject to the shared
+index capacity. When full, Router retains existing entries and skips new ones.
+
 ## Manual configuration
 
 Native gRPC workers with hybrid attention require a layout file. HTTP workers can also use an explicit layout. Create `layout.json` using the [layout template](#layout-template) and pass `--kv-hybrid-layout layout.json` to Router. For P/D, include each worker using `kv_aware`.
@@ -222,6 +311,31 @@ In P/D, use `--pd-kv-events` for the live address. List publishers, replay addre
 ## Check cache reuse
 
 Router placement metrics estimate reuse from KV events. Worker metrics report actual cache hits.
+
+The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.1:29000/metrics` by default. Configure its address with `--prometheus-host` and `--prometheus-port`. The following metrics help diagnose a publisher whose cache view stops advancing.
+
+| Metric | What it tells you |
+| --- | --- |
+| `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
+| `vllm_router_kv_source_state{source,state}` | Sampled every second for indexed subscriptions. The current state is 1 and the other three are 0. |
+| `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
+| `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. For a rejected store, `root_hash_mismatch` means the first block failed the inferred root check. Check the publisher and Router hash settings. Malformed blocks still report `invalid_block`. |
+| `vllm_router_kv_event_warnings_total{kind}` | Alert on duplicate non-device stores, unknown removals, capacity rejections, or stale sequences. A capacity rejection also appears in `kv_events_total` by event type. Do not add the two counts. |
+| `vllm_router_kv_placement_lookups_total{result}` | Inspect routing outcomes for candidate bindings, including skipped lookups. A shared miss can affect several candidates. |
+| `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
+| `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+The recovery gauge uses the same numeric source slot as the age gauge.
+A quiet source can remain `exact`. A fresh frame can arrive during repair.
+
+- `cold` - Initial history or required hash proof is pending.
+- `exact` - The visible history is continuous from sequence zero or an accepted worker clear.
+- `degraded` - Repair is in progress, or compatibility mode has only fresh observations.
+- `fallback` - Replay retries ran out or incompatible hashes block placement credit.
+
+Retiring a source clears all four values. Signal-only observers have no recovery state.
+
+The event and batch counters are totals per Router instance. Mooncake Store events have their own counter, `vllm_router_mooncake_events_total{result}`. A lookup combining worker and Store hits counts once. For an age series such as `source="3"`, find the latest `assigned KV source age metric` message with `metric_slot=3` in that instance's info log. It contains the worker instance ID, DP rank, and publisher endpoint. Slots can be reused, and an inactive slot reports `NaN`.
 
 Use an idle pool with one scored worker and a fresh token-ID prompt. Set `SERVED_MODEL` to the ID returned by `/v1/models`. Set `WORKER_HTTP_URL` to the worker's HTTP metrics address, using Prefill for P/D. The example uses a 129-token prompt for a full-attention worker with 16-token blocks. Choose `PROMPT_TOKENS` above the cache-hit alignment for your layout and leave room for one output token.
 

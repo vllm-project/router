@@ -2306,43 +2306,22 @@ async fn grpc_completion_text_prompt_bos_default_end_to_end() {
 async fn grpc_discovers_native_full_attention_without_layout_json() {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::MockVllmRsServer;
-    use kv_fixture::{KvPublisher, TOPIC};
-    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
+    use kv_fixture::KvPublisher;
     use vllm_router_rs::config::{PolicyConfig, RouterConfig};
     use vllm_router_rs::routers::http::router::Router;
 
     let publisher = KvPublisher::bind_with_seed(42);
     let legacy_publisher = KvPublisher::bind();
-    let sources = |publisher: &KvPublisher| {
-        vec![KvEventSource {
-            transport: "zmq".into(),
-            endpoint: publisher.endpoint.clone(),
-            replay_endpoint: publisher.replay_endpoint.clone(),
-            topic: TOPIC.into(),
-            data_parallel_rank: Some(0),
-            encoding: "msgpack".into(),
-            schema_version: 1,
-            ..Default::default()
-        }]
-    };
-    let mut capability = serde_json::to_value(publisher.layout("mock-model", 2)).unwrap();
-    capability["adapters"] = json!([]);
-    let rank = capability["ranks"][0].as_object_mut().unwrap();
-    rank.insert("transfer".into(), serde_json::Value::Null);
     let warm = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
-        KvEventSourcesResponse {
-            sources: sources(&publisher),
-            kv_routing_capabilities: Some(serde_json::to_vec(&capability).unwrap()),
-        },
+        "served-alias",
+        mock_kv_event_sources(&publisher, 2, Some(("served-alias", "sha256_cbor"))),
     )
     .await;
     let cold = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
-        KvEventSourcesResponse {
-            sources: sources(&legacy_publisher),
-            kv_routing_capabilities: None,
-        },
+        "",
+        mock_kv_event_sources(&legacy_publisher, 2, None),
     )
     .await;
     let context = common::create_test_context(RouterConfig {
@@ -2483,4 +2462,85 @@ async fn grpc_completion_stream_preserves_prefix_before_out_of_range_index() {
     assert_eq!(choices[0]["text"], "A");
     assert!(choices[0]["finish_reason"].is_null());
     assert_eq!(frames[1], json!({"error": INVALID_INDEX_ERROR}));
+}
+
+fn mock_kv_event_sources(
+    publisher: &kv_fixture::KvPublisher,
+    block_size: u32,
+    layout: Option<(&str, &str)>,
+) -> vllm_router_rs::backend::control::KvEventSourcesResponse {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
+
+    let kv_routing_capabilities = layout.map(|(model, hash)| {
+        let mut capability = serde_json::to_value(publisher.layout(model, block_size)).unwrap();
+        capability["adapters"] = json!([]);
+        let rank = &mut capability["ranks"][0];
+        rank["transfer"] = serde_json::Value::Null;
+        rank["hash_algorithm"] = json!(hash);
+        serde_json::to_vec(&capability).unwrap()
+    });
+    KvEventSourcesResponse {
+        sources: vec![KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
+            encoding: "msgpack".into(),
+            schema_version: 1,
+            ..Default::default()
+        }],
+        kv_routing_capabilities,
+    }
+}
+
+#[tokio::test]
+async fn grpc_hash_confirmation_uses_configured_api_key() {
+    use common::mock_vllm_rs::{AuthorizationCheck, MockVllmRs, MockVllmRsServer};
+    use vllm_router_rs::backend::pb::ParallelismInfo;
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    let publisher = kv_fixture::KvPublisher::bind();
+    let mut state = MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
+        ..Default::default()
+    };
+    state.server_info.instance_id = "mock-boot".into();
+    state.server_info.kv_block_size = 2;
+    state.server_info.parallelism = Some(ParallelismInfo {
+        data_parallel_size: 1,
+        ..Default::default()
+    });
+    let worker = MockVllmRsServer::spawn_with_control(
+        state,
+        Some(mock_kv_event_sources(
+            &publisher,
+            2,
+            Some(("mock-model", "sha256")),
+        )),
+    )
+    .await;
+    let context = common::create_test_context(RouterConfig {
+        api_key: Some("worker-secret".into()),
+        allow_plaintext_grpc_worker_auth: true,
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        ..Default::default()
+    });
+    let _router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    // A conflicting native hash triggers a second layout and instance read.
+    worker.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    let calls = worker.state.control_calls.lock().unwrap();
+    for method in ["GetServerInfo", "GetKvEventSources"] {
+        assert_eq!(calls.iter().filter(|(name, _)| *name == method).count(), 2);
+    }
 }

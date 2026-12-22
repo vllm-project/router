@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 
 /// All ranks of a worker share its active flag. The gate serializes an individual
@@ -39,6 +39,7 @@ impl SourceLease {
     }
 }
 
+use super::events::mooncake_store::PoolSource;
 use crate::config::KvConnector;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::kv_index::layout::valid_groups;
@@ -85,17 +86,26 @@ pub struct SourceBinding {
     /// state live here; cache residency lives only in this shared index.
     pub(in crate::kv_index) index: Arc<KvBlockIndexer>,
     pub(in crate::kv_index) owner: ResidencyOwner,
+    pub(in crate::kv_index) pool_access: Option<RwLock<Vec<Arc<PoolSource>>>>,
     pub(in crate::kv_index) control: Arc<StreamControl>,
     pub(in crate::kv_index) binding: Option<crate::kv_index::source::binding::SourceLease>,
 }
 
 /// The index version and stream generation captured by one page lookup.
+#[derive(Clone)]
 pub(in crate::kv_index) struct PlacementSnapshot {
     pub(in crate::kv_index) version: SourceVersion,
     generation: u64,
 }
 
 impl PlacementSnapshot {
+    pub(in crate::kv_index) fn new(version: SourceVersion, generation: u64) -> Self {
+        Self {
+            version,
+            generation,
+        }
+    }
+
     pub(in crate::kv_index) fn is_current(
         &self,
         control: &StreamControl,
@@ -162,6 +172,7 @@ impl SourceBinding {
             requires_root_proof: false,
             index: Arc::new(KvBlockIndexer::new()),
             owner,
+            pool_access: None,
             control: Arc::new(StreamControl::default()),
             binding: None,
         }
@@ -422,6 +433,9 @@ impl SourceBinding {
         }
         // Track subsequent sequences even if no root store has been seen yet.
         state.phase = StreamPhase::Live;
+        // The replay was accepted. A later gap has its own cause, even on
+        // declared layouts where no root proof is required.
+        state.hash_rejected = false;
         Ok(())
     }
 
@@ -476,7 +490,10 @@ impl CacheCapabilities {
         model: Option<&str>,
         max_entries: usize,
     ) -> Result<SourceBinding, &'static str> {
-        if target.dp_rank != source.dp_rank || target.instance_id != source.source {
+        if target.instance_id.is_empty()
+            || target.dp_rank != source.dp_rank
+            || target.instance_id != source.source
+        {
             return Err("invalid capability or source binding");
         }
         if max_entries == 0 {
@@ -681,12 +698,42 @@ impl SourceBinding {
                 .snapshot_is_current(&snapshot)
                 .then_some((0, None, snapshot));
         }
-        let (credited, tier) = crate::kv_index::layout::credit_from_pages(
+        let cap = self
+            .reusable_prompt_cap(tokens.len())
+            .min(max_reusable_tokens);
+        let (credited, tier) = self.credit_for_pages(&claims, cap, replay_tokens);
+        if u32::try_from(credited / self.keys.block_size() as u64).is_err()
+            || !self.snapshot_is_current(&snapshot)
+        {
+            return None;
+        }
+        Some((if tier.is_some() { credited } else { 0 }, tier, snapshot))
+    }
+
+    /// The request cache already separates prompts, hash generators and pools.
+    /// Compare only the remaining inputs to reusable_prompt_cap and credit_for_pages.
+    pub(in crate::kv_index) fn same_restore_layout(&self, other: &Self) -> bool {
+        self.groups == other.groups
+            && self.prefill_backoff == other.prefill_backoff
+            && self.replay_tokens == other.replay_tokens
+            && self.tail_drop_group == other.tail_drop_group
+            && self.partial_hash_hits == other.partial_hash_hits
+            && self.aligned_tail_drop == other.aligned_tail_drop
+            && self.tail_proof_within_cap == other.tail_proof_within_cap
+            && self.dense_lookups == other.dense_lookups
+    }
+
+    pub(in crate::kv_index) fn credit_for_pages(
+        &self,
+        pages: &[PageTiers<'_>],
+        cap: usize,
+        replay_tokens: u32,
+    ) -> (u64, Option<StorageTier>) {
+        crate::kv_index::layout::credit_from_pages(
             &self.groups,
-            &claims,
+            pages,
             self.keys.block_size(),
-            self.reusable_prompt_cap(tokens.len())
-                .min(max_reusable_tokens) as u64,
+            cap as u64,
             replay_tokens,
             TailDrop {
                 group: self.tail_drop_group,
@@ -695,14 +742,9 @@ impl SourceBinding {
                 proof_within_cap: self.tail_proof_within_cap,
                 dense_lookups: &self.dense_lookups,
             },
-        );
-        if u32::try_from(credited / self.keys.block_size() as u64).is_err()
-            || !self.snapshot_is_current(&snapshot)
-        {
-            return None;
-        }
-        Some((if tier.is_some() { credited } else { 0 }, tier, snapshot))
+        )
     }
+
     pub(in crate::kv_index) fn snapshot_is_current(&self, snapshot: &PlacementSnapshot) -> bool {
         snapshot.is_current(&self.control, self.binding.as_ref())
     }
