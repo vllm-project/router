@@ -164,6 +164,7 @@ class L1Stack:
             port=case.router_port,
             worker_urls=f"grpc://{case.host}:{case.worker_grpc_port}",
             worker_startup_timeout_secs=int(self._timeout()),
+            worker_startup_check_interval=1,
             prometheus_host=case.host,
             prometheus_port=case.prometheus_port,
         )
