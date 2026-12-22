@@ -155,8 +155,12 @@ impl RequestLoadGuard {
         }
     }
 
+    pub(super) fn kv_slot(&self) -> Option<&KvRequestSlot> {
+        self.state.as_ref()?.kv_slot.as_ref()
+    }
+
     pub(super) fn begin_decode(&self) {
-        if let Some(slot) = self.state.as_ref().and_then(|state| state.kv_slot.as_ref()) {
+        if let Some(slot) = self.kv_slot() {
             slot.begin_decode();
         }
     }
