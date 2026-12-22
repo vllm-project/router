@@ -26,8 +26,9 @@ positive value enables comparison for that metric.
 | `l1_encode` | `wave.summary.encode_ms.avg`, `wave.summary.frontend_ms.avg` | ms |
 | `router_policy` | `jct_s.mean`, `latency_s.mean` | s |
 
-The fixed Rust gRPC baselines come from the dashboard's historical **Python HTTP**
-reference means for Qwen3.8-27B. The L1 On baselines come from the **L1 Off**
+The Qwen3-4B transport timing targets are null pending calibration. The former
+Rust gRPC baselines used historical **Python HTTP** reference means for
+Qwen3.8-27B and no longer apply. The L1 On baselines come from the **L1 Off**
 reference means for Qwen3-0.6B. The dashboard analysis used matching loads from
 the October 30 through November 28, 2026 window. The configured percentages
 compare each candidate with its reference backend or mode for that load.
@@ -55,6 +56,15 @@ its baseline. `retry: 2` allows up to three measurements in total.
 `retry: 0` checks the first attempt only. Existing functional checks still fail
 immediately. After the last attempt misses its targets, pytest fails the case and
 prints the metrics that missed.
+
+The four NVIDIA Buildkite nightly performance jobs override these local retry
+counts: they measure each scenario once, then request at most one job retry for
+pure performance-threshold failures. The new allocation resumes only failed or
+unfinished pytest scenarios and restores earlier passed results. Functional
+failures, invalid metrics and mixed failures do not automatically retry. See
+[performance job retries](../../../../.buildkite/README.md#shared-hardware-retry)
+for the manifest, artifact and fallback behavior. New job allocations can still
+land on the same physical machine.
 
 For gRPC and L1 Encode, list each load separately in `bench.waves` when its
 metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
