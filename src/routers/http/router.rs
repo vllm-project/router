@@ -25,7 +25,7 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::policies::kv_aware_policy;
-use crate::policies::regular::RegularRequest;
+use crate::policies::regular::{LegacyText, RegularRequest};
 use crate::policies::KvRequestTokens;
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
 use crate::program_core::{
@@ -732,13 +732,7 @@ impl Router {
                 ctx.client.clone(),
                 ctx.router_config.api_key.clone(),
             )
-            .with_metrics_base_urls(
-                ctx.router_config
-                    .program_scheduling
-                    .as_ref()
-                    .map(|config| config.metrics_base_urls.clone())
-                    .unwrap_or_default(),
-            );
+            .with_metrics_base_urls(scheduler.metrics_base_urls());
             Arc::new(tokio::spawn(async move {
                 let mut interval = tokio::time::interval(scheduler.metrics_interval());
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1980,9 +1974,16 @@ impl Router {
                     .as_ref()
                     .map(|completion| completion.dispatch().target_id.as_str());
                 let policy = self.policy_for_model(model_id);
+                let pin = self.session_pin(policy.as_ref());
                 let excluded = failed_workers.lock().clone();
                 let selected_worker = placement
-                    .select(policy.as_ref(), forced_worker_url, &excluded, attempt)
+                    .select(
+                        policy.as_ref(),
+                        pin.as_deref(),
+                        forced_worker_url,
+                        &excluded,
+                        attempt,
+                    )
                     .await;
                 let selection = match selected_worker {
                     Some(selection) => selection,
@@ -2024,8 +2025,7 @@ impl Router {
                 let status = response.status();
                 self.record_worker_outcome(worker.as_ref(), status);
                 if is_retryable_status(status)
-                    && (kv_aware_ops(policy.as_ref()).is_some()
-                        || self.session_pin_enabled(policy.as_ref()))
+                    && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {
                     failed_workers.lock().push(worker.url().to_string());
                 }
@@ -3014,8 +3014,10 @@ impl RouterTrait for Router {
             .get("cache_salt")
             .and_then(serde_json::Value::as_str)
             .filter(|salt| !salt.is_empty());
+        let pin = self.session_pin(policy.as_ref());
         let keys = self.placement_keys(
             policy.as_ref(),
+            pin.is_some(),
             headers,
             || IdentityFields::from_body(&body),
             routing_model,
@@ -3087,6 +3089,7 @@ impl RouterTrait for Router {
             None => Destination::Native {
                 workers: &workers,
                 excluded: &[],
+                pin: pin.as_deref(),
                 session: keys.session.as_deref(),
             },
         };
@@ -3096,14 +3099,11 @@ impl RouterTrait for Router {
             model_id,
             cache_read_fallback.is_some(),
             headers,
-            || {
-                if !self.session_pin_enabled(policy.as_ref()) && policy.needs_cache_routing_key() {
-                    Some(Cow::Owned(
-                        crate::protocols::spec::cache_routing::for_route(&body, path),
-                    ))
-                } else {
-                    request_text.as_deref().map(Cow::Borrowed)
-                }
+            |text| match text {
+                LegacyText::CacheKey => Some(Cow::Owned(
+                    crate::protocols::spec::cache_routing::for_route(&body, path),
+                )),
+                LegacyText::Request => request_text.as_deref().map(Cow::Borrowed),
             },
         );
         let Some(selection) = selection else {
