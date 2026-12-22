@@ -347,6 +347,8 @@ impl Admission {
             .views_in(ProgramState::Active)
             .filter(|runtime| {
                 runtime.status == ProgramStatus::Reasoning
+                    && runtime.in_flight_requests > 0
+                    && runtime.waiting_requests == 0
                     && runtime.placement == Some(target_id.as_str())
             })
             .filter_map(|runtime| {

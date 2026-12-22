@@ -346,6 +346,9 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
+    /// Cumulative overlap growth converted to live tokens on this rank.
+    /// Claims change what a scrape can see without changing the total charge.
+    pub(super) claimed_overlap_growth: f64,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
 }
 
