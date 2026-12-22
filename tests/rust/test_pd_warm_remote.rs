@@ -95,9 +95,9 @@ async fn program_prefill_dispatch_parents() {
         }
     }
     let _shutdown = Shutdown;
-    for (fail_warm, local) in [(false, false), (true, false), (false, true)] {
+    for (local, retry) in [(false, false), (false, true), (true, false), (true, true)] {
         exporter.reset();
-        let p = engine_with_cold_metadata(true, fail_warm, false, true).await;
+        let p = engine_with_cold_metadata(true, !local && retry, false, true).await;
         let d = engine_with_cold_metadata(false, false, false, true).await;
         let policy = Arc::new(ObservedKvPrefill {
             inner: Default::default(),
@@ -105,7 +105,7 @@ async fn program_prefill_dispatch_parents() {
         });
         let router =
             router_with_custom_prefill_policy(&[&p], &d, policy.clone(), local, json!({})).await;
-        d.state.fail_local.store(local, Ordering::SeqCst);
+        d.state.fail_local.store(local && retry, Ordering::SeqCst);
         for (program, warm_shape, prompt) in [
             ("cold-only-trace", false, vec![11, 12, 13]),
             ("warm-trace", true, vec![11, 12, 13]),
@@ -123,21 +123,22 @@ async fn program_prefill_dispatch_parents() {
             3,
             "each Program turn must enter the configured selector exactly once"
         );
+        let local_sent = d.state.calls.lock().unwrap().iter().any(|call| {
+            call.pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                .is_some()
+        });
+        assert_eq!(local_sent, local);
         let spans = exporter.get_finished_spans().unwrap();
-        assert_program_parents(
-            &spans,
-            p.state.calls.lock().unwrap().len(),
-            fail_warm,
-            local,
-        );
+        let calls = p.state.calls.lock().unwrap().len();
+        assert_program_parents(&spans, calls, local, retry);
     }
 }
 
 fn assert_program_parents(
     spans: &[opentelemetry_sdk::export::trace::SpanData],
     calls: usize,
-    fail_warm: bool,
     local: bool,
+    retry: bool,
 ) {
     let roots: Vec<_> = spans
         .iter()
@@ -209,12 +210,11 @@ fn assert_program_parents(
             linked += children;
         }
         actual.sort_unstable();
-        let expected: &[(bool, usize)] = if continuation && local {
-            &[(false, 0), (true, 1)]
-        } else if continuation && fail_warm {
-            &[(false, 1), (true, 1)]
-        } else {
-            &[(false, 1)]
+        let expected: &[(bool, usize)] = match (continuation, local, retry) {
+            (true, true, false) => &[(false, 0)],
+            (true, true, true) => &[(false, 0), (true, 1)],
+            (true, false, true) => &[(false, 1), (true, 1)],
+            _ => &[(false, 1)],
         };
         assert_eq!(actual, expected);
     }

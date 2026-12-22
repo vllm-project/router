@@ -47,7 +47,6 @@ pub trait TieredMatchProvider: Send + Sync {
     /// Empty results need an explicit observation to certify a miss.
     /// Overrides that report availability must uphold the complete-domain
     /// evidence contract on [ObservedMatches].
-    #[doc(hidden)]
     fn observed_matches_with_cache<'a>(
         &self,
         tokens: &'a [u32],
@@ -144,6 +143,8 @@ pub trait TieredMatchProvider: Send + Sync {
     }
 }
 
+/// Matches for one lookup. Use `MatchLookup::from(hits)` for a vector of
+/// local [TierMatch] values. Placement evidence stays in the request cache.
 #[derive(Clone, Default)]
 pub struct MatchLookup {
     pub(crate) hits: Vec<TierMatch>,
@@ -153,6 +154,11 @@ pub struct MatchLookup {
 }
 
 impl MatchLookup {
+    /// All matches in provider order, with local hits before Store hits.
+    pub fn hits(&self) -> &[TierMatch] {
+        &self.hits
+    }
+
     pub(crate) fn local_hits(&self) -> Option<&[TierMatch]> {
         self.local_hit_count.map(|count| &self.hits[..count])
     }

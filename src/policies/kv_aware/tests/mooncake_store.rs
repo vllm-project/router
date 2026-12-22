@@ -229,7 +229,7 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
     ] {
         let mut prompt = vec![first; 33];
         prompt[32] = last;
-        let (_, regular, trace) = observe_selection(
+        let (receipt, regular, trace) = observe_selection(
             &policy,
             workers,
             KvRequestTokens::Shared(Some(&prompt)),
@@ -237,7 +237,7 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
             true,
         )
         .unwrap();
-        worker.decrement_load();
+        release_receipt(workers, &receipt);
         let prompts = [prompt];
         let inputs = [(worker.as_ref(), prompts.as_slice(), true)];
         let prices = policy
@@ -274,7 +274,43 @@ fn revoked_local_miss_cannot_change_a_store_reservation() {
     }
     let (mut policy, workers, source) = store_fixture();
     source.local.begin_empty(1);
+    let worker = workers[0].as_ref();
+    let single = [vec![7; 33]];
+    let prices = policy
+        .prepare_prefill_prices(&[(worker, &single, true)], &mut PromptHashes::new())
+        .unwrap();
+    let prediction = || {
+        let checked = prices.validate(&workers[..1]);
+        assert_eq!(
+            checked
+                .prefill_work(worker.url())
+                .unwrap()
+                .new_prefill_tokens,
+            19
+        );
+        checked
+            .prefill_prediction(worker.url())
+            .and_then(|p| p.cached_tokens())
+    };
+    assert_eq!(prediction(), Some(32));
+
+    // The load sample resets the local stream after lookup. Store pricing
+    // survives, but its hit alone no longer proves the predicted total.
     policy.load = Arc::new(ResetLocal(source));
+    let (receipt, regular, trace) = observe_selection(
+        &policy,
+        &workers[..1],
+        KvRequestTokens::Shared(Some(&single[0])),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(receipt.new_prefill_tokens, 19);
+    assert_eq!(trace.receipt.credited_tokens, None);
+    assert!(regular.is_none());
+    release_receipt(&workers, &receipt);
+    assert_eq!(prediction(), None);
+
     let prompts = WorkerTokenInputs::from([(
         workers[0].base_url().into(),
         Arc::from([vec![7; 33], vec![7; 33]]),

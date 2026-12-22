@@ -388,6 +388,10 @@ The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_t
 The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
 Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
 
+If a miss observed during lookup expires before admission, Router can still
+use independently verified hits to price the request. It withholds the
+prediction, even for a positive hit, because the total reuse may have changed.
+
 Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
 SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
 

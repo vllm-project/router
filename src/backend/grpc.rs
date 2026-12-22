@@ -286,6 +286,7 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
+    channel_executor: ChannelTaskExecutor,
     connect_timeout: Duration,
     request_timeout: Duration,
     pub(super) auth: super::WorkerAuth,
@@ -317,6 +318,7 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            channel_executor: ChannelTaskExecutor::default(),
             connect_timeout,
             request_timeout,
             auth: Default::default(),
@@ -331,7 +333,7 @@ impl GrpcEngineBackend {
         let channel = Channel::from_shared(uri.clone())
             .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
             .connect_timeout(self.connect_timeout)
-            .executor(ChannelTaskExecutor::default())
+            .executor(self.channel_executor)
             .connect()
             .await
             .map_err(|e| format!("grpc connect {uri}: {e}"))?;
@@ -1194,73 +1196,46 @@ mod tests {
         }
 
         for enabled in [true, false] {
-            // Local gates exercise the real Executor implementation without
-            // changing the process-global OTel flag used by other library tests.
-            let executor = ChannelTaskExecutor {
-                otel_enabled: if enabled { || true } else { || false },
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("grpc://{}", listener.local_addr().unwrap());
+            let (_, health) = tonic_health::server::health_reporter();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(health)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            // Avoid changing process-global OTel state in parallel library tests.
+            let backend = GrpcEngineBackend {
+                channel_executor: ChannelTaskExecutor {
+                    otel_enabled: if enabled { || true } else { || false },
+                },
+                ..Default::default()
             };
-            // A cached Endpoint reuses its executor for later connection work.
-            for phase in ["initial", "later"] {
-                let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
-                let close = CloseRequest(Arc::new(std::sync::Mutex::new(Some(closed_tx))));
-                let subscriber = tracing_subscriber::registry().with(close.with_filter(
-                    tracing_subscriber::filter::filter_fn(|metadata| {
-                        matches!(
-                            metadata.name(),
-                            "grpc_channel_request" | "grpc_channel_nested"
-                        )
-                    }),
+            let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
+            let close = CloseRequest(Arc::new(std::sync::Mutex::new(Some(closed_tx))));
+            let _subscriber =
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(close));
+            let request = tracing::info_span!(target: "otel_trace", "grpc_channel_request");
+            let channel = backend.channel_for(&url).instrument(request).await.unwrap();
+            let mut client = tonic_health::pb::health_client::HealthClient::new(channel);
+            client
+                .check(tonic_health::pb::HealthCheckRequest::default())
+                .await
+                .unwrap();
+            drop(client);
+            assert_eq!(backend.clients.len(), 1);
+            if !enabled {
+                assert!(matches!(
+                    closed_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
                 ));
-                let _subscriber = tracing::subscriber::set_default(subscriber);
-                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
-                let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-                let request = tracing::info_span!(target: "otel_trace", "grpc_channel_request");
-                let nested = tracing::debug_span!(
-                    target: "h2::client",
-                    parent: &request,
-                    "grpc_channel_nested"
-                );
-                {
-                    let _entered = nested.enter();
-                    hyper::rt::Executor::execute(&executor, async move {
-                        let inherited = tracing::Span::current().metadata().map(|meta| meta.name());
-                        let _ = started_tx.send(inherited);
-                        let _ = resume_rx.await;
-                        let _ = finished_tx.send(());
-                    });
-                }
-                drop(nested);
-                drop(request);
-                let inherited = tokio::time::timeout(Duration::from_secs(5), started_rx)
-                    .await
-                    .expect("the channel task must start")
-                    .unwrap();
-                if enabled {
-                    assert_eq!(inherited, None);
-                    assert!(
-                        closed_rx.try_recv().is_ok(),
-                        "a live {phase} connection task must not retain the request"
-                    );
-                } else {
-                    assert_eq!(inherited, Some("grpc_channel_nested"));
-                    assert!(matches!(
-                        closed_rx.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ));
-                }
-                resume_tx.send(()).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), finished_rx)
-                    .await
-                    .expect("the channel task must finish")
-                    .unwrap();
-                if !enabled {
-                    tokio::time::timeout(Duration::from_secs(5), closed_rx)
-                        .await
-                        .expect("the inherited request must close with the task")
-                        .unwrap();
-                }
+                backend.remove_client(&url);
             }
+            tokio::time::timeout(Duration::from_secs(5), closed_rx)
+                .await
+                .expect("only disabled tracing may retain the request until eviction")
+                .unwrap();
+            server.abort();
         }
     }
 

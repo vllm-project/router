@@ -149,6 +149,27 @@ fn public_selection_and_estimate_keep_their_original_fields() {
     assert_eq!(new_prefill_tokens, 4);
 }
 
+#[test]
+fn external_provider_can_build_and_read_nonempty_matches() {
+    use vllm_router_rs::kv_index::{
+        MatchLookup, ObservedMatches, RoutableTarget, StorageTier, TierMatch,
+    };
+
+    let hit = TierMatch {
+        target: RoutableTarget {
+            instance_id: "external".into(),
+            dp_rank: 0,
+        },
+        tier: StorageTier::Device,
+        segments: vec![(0, 2)],
+    };
+    let observed = ObservedMatches {
+        matches: MatchLookup::from(vec![hit]),
+        available: false,
+    };
+    assert_eq!(observed.matches.hits()[0].segments, [(0, 2)]);
+}
+
 struct VerifiedEmpty(AtomicUsize);
 impl vllm_router_rs::kv_index::TieredMatchProvider for VerifiedEmpty {
     fn observed_matches_with_cache<'a>(
@@ -597,6 +618,15 @@ fn assert_numeric_export_boundaries(exporter: &InMemorySpanExporter) {
 }
 
 fn assert_decisions(exporter: &InMemorySpanExporter, id: u64, stages: &[&str]) -> Vec<SpanData> {
+    assert_decisions_and_dispatches(exporter, id, stages, stages)
+}
+
+fn assert_decisions_and_dispatches(
+    exporter: &InMemorySpanExporter,
+    id: u64,
+    stages: &[&str],
+    dispatched: &[&str],
+) -> Vec<SpanData> {
     let trace_id = TraceId::from_hex(&format!("{id:032x}")).unwrap();
     let finished = exporter.get_finished_spans().unwrap();
     // These are completed SpanData values, not live span handles. Keep one
@@ -715,8 +745,8 @@ fn assert_decisions(exporter: &InMemorySpanExporter, id: u64, stages: &[&str]) -
             .collect();
         assert_eq!(
             dispatches.len(),
-            1,
-            "dispatch belongs to its selected stage"
+            usize::from(dispatched.contains(stage)),
+            "unexpected dispatch count under the {stage} decision"
         );
     }
     spans
@@ -1282,12 +1312,13 @@ async fn route_bypass(
     decode: &str,
     exporter: &InMemorySpanExporter,
     id: u64,
+    kv_prefill: bool,
 ) -> Vec<SpanData> {
     use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 
     let mut mode = pd_mode(prefill, decode);
     if let RoutingMode::VllmPrefillDecode { prefill_policy, .. } = &mut mode {
-        *prefill_policy = Some(PolicyConfig::RoundRobin);
+        *prefill_policy = (!kv_prefill).then_some(PolicyConfig::RoundRobin);
     }
     let cfg = config(mode);
     let context = common::create_test_context(cfg.clone());
@@ -1316,7 +1347,12 @@ async fn route_bypass(
     let mut body = payload("trace-model");
     body["prompt"] = json!(prompt);
     assert_eq!(route(app, body, id).await.status(), StatusCode::OK);
-    let spans = assert_decisions(exporter, id, &["decode"]);
+    let stages: &[&str] = if kv_prefill {
+        &["prefill", "decode"]
+    } else {
+        &["decode"]
+    };
+    let spans = assert_decisions_and_dispatches(exporter, id, stages, &["decode"]);
     assert!(!spans.iter().any(|s| s.name == "prefill_dispatch"));
     assert_eq!(
         spans.iter().filter(|s| s.name == "decode_dispatch").count(),
@@ -1333,9 +1369,19 @@ fn bypass_layout(publisher: &kv_fixture::KvPublisher) -> Value {
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_bypass_dispatch_belongs_to_decode() {
+    let (_session, exporter) = trace_session().await;
+    assert_http_bypass(&exporter, 61, false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http_bypass_keeps_kv_prefill_decision_without_dispatch() {
+    let (_session, exporter) = trace_session().await;
+    assert_http_bypass(&exporter, 64, true).await;
+}
+
+async fn assert_http_bypass(exporter: &InMemorySpanExporter, id: u64, kv_prefill: bool) {
     use axum::routing::get;
 
-    let (_session, exporter) = trace_session().await;
     let publisher = kv_fixture::KvPublisher::bind();
     let sources = json!({"0": {
         "publisher":"zmq", "endpoint":publisher.endpoint, "replay_endpoint":publisher.replay_endpoint,
@@ -1354,7 +1400,7 @@ async fn http_bypass_dispatch_belongs_to_decode() {
     let p = HttpWorker::spawn(true, false, false).await;
     let d =
         HttpWorker::spawn_with_routes(false, false, false, HttpPreparation::Direct, routes).await;
-    let spans = route_bypass(&publisher, &p.url, &d.url, &exporter, 61).await;
+    let spans = route_bypass(&publisher, &p.url, &d.url, exporter, id, kv_prefill).await;
     assert!(p.calls.lock().unwrap().is_empty());
     assert_http_dispatch(&spans, &d, "decode");
     let calls = d.calls.lock().unwrap();
@@ -1381,7 +1427,7 @@ async fn grpc_bypass_dispatch_belongs_to_decode() {
     };
     let p = MockVllmRsServer::spawn().await;
     let d = MockVllmRsServer::spawn_with_kv_event_sources(16, "trace-model", sources).await;
-    route_bypass(&publisher, &p.grpc_url, &d.grpc_url, &exporter, 62).await;
+    route_bypass(&publisher, &p.grpc_url, &d.grpc_url, &exporter, 62, false).await;
     assert!(p.captured().is_empty());
     let calls = d.captured();
     assert_eq!(calls.len(), 1);
