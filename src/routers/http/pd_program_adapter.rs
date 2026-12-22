@@ -5,11 +5,11 @@ use super::program_adapter::ProgramCompletion;
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
-use crate::program_scheduling::{
+use crate::program_core::{
     max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramIdentity,
-    ProgramScheduler, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
-    VllmMetricsObservationProvider,
+    ProgramSchedulerConfig, ProgramTarget, ScheduleError, VllmMetricsObservationProvider,
 };
+use crate::routers::program::ProgramScheduler;
 use crate::server::AppContext;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::{
@@ -289,7 +289,7 @@ impl PdProgramRuntime {
             .scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(tokens),
+                crate::program_core::ContextTokens::estimated(tokens),
                 targets,
                 None,
             )
@@ -843,7 +843,7 @@ impl Stream for PdTrackedBody {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramSchedulerConfig;
+    use crate::program_core::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

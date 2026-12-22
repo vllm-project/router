@@ -1,6 +1,6 @@
 //! Identity-conditioned return-time shadow prediction.
 
-use super::prediction_profile::{ReturnPrediction, ReturnTimeKey};
+use super::prediction_profile::ReturnTimeKey;
 use super::scheduler_state::TurnMetadata;
 use crate::config::types::PredictionProfileConfig;
 
@@ -82,10 +82,4 @@ fn push_unique(keys: &mut Vec<ReturnTimeKey>, key: ReturnTimeKey) {
     if !keys.contains(&key) {
         keys.push(key);
     }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingReturnPrediction {
-    pub keys: Vec<ReturnTimeKey>,
-    pub prediction: Option<ReturnPrediction>,
 }

@@ -5,16 +5,42 @@
 
 use super::lineage::ProgramLineage;
 use super::output_length::PendingOutputPrediction;
-use super::prediction_profile::PredictionProfileStore;
-use super::return_time::PendingReturnPrediction;
-use super::waiters::{AdmissionWaiters, WaitState};
+use super::prediction_profile::{PredictionProfileStore, ReturnPrediction, ReturnTimeKey};
 use super::{
-    ContextTokens, ProgramIdentity, ProgramRuntime, ProgramSchedulerConfig, ProgramTarget,
-    ProgressTtlFactors, TokenizerFingerprint,
+    ContextTokens, ProgramIdentity, ProgramRef, ProgramRuntime, ProgramSchedulerConfig,
+    ProgramTarget, ProgressTtlFactors, TokenizerFingerprint,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingReturnPrediction {
+    pub keys: Vec<ReturnTimeKey>,
+    pub prediction: Option<ReturnPrediction>,
+}
+
+/// One continuous wait at Program level, with the current head's promotion
+/// deadline and the frozen estimate used in diagnostics.
+#[derive(Debug, Default, Clone)]
+pub(super) struct WaitState {
+    // The index key can outlive a target change during a continuous wait.
+    pub(super) group: Option<String>,
+    pub(super) since: Option<Instant>,
+    pub(super) force_at: Option<Instant>,
+    pub(super) force_after: Option<Duration>,
+    pub(super) active_remaining_rounds: f64,
+    pub(super) pool_remaining_rounds: f64,
+    pub(super) request_throughput_per_second: f64,
+}
+
+/// The scheduling mode is fixed at construction. Each bound Program belongs
+/// to one group, keyed by rank for local scheduling or by pool for migration.
+/// Fairness, not insertion order, determines the order inside a group.
+#[derive(Debug, Default)]
+pub(super) struct AdmissionWaiters {
+    pub(super) bound: HashMap<String, HashSet<ProgramRef>>,
+}
 
 /// Cause of the most recently committed pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

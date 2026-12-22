@@ -208,7 +208,7 @@ impl ProgramSchedulerConfig {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::{DecodeThroughputModel, PrefillCostModel};
+    use crate::program_core::{DecodeThroughputModel, PrefillCostModel};
 
     #[test]
     fn defaults_match_the_current_router_scheduler() {

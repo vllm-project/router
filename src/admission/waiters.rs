@@ -2,32 +2,9 @@
 //! notification objects stay in RequestPool. All updates use the ledger lock.
 
 use super::scheduler::Admission;
-use super::scheduler_state::ProgramSchedulerState;
+use super::scheduler_state::{AdmissionWaiters, ProgramSchedulerState, WaitState};
 use super::ProgramRef;
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
-
-/// One continuous wait at Program level, with the current head's promotion
-/// deadline and the frozen estimate used in diagnostics.
-#[derive(Debug, Default, Clone)]
-pub(super) struct WaitState {
-    // The index key can outlive a target change during a continuous wait.
-    pub(super) group: Option<String>,
-    pub(super) since: Option<Instant>,
-    pub(super) force_at: Option<Instant>,
-    pub(super) force_after: Option<Duration>,
-    pub(super) active_remaining_rounds: f64,
-    pub(super) pool_remaining_rounds: f64,
-    pub(super) request_throughput_per_second: f64,
-}
-
-/// The scheduling mode is fixed at construction. Each bound Program belongs
-/// to one group, keyed by rank for local scheduling or by pool for migration.
-/// Fairness, not insertion order, determines the order inside a group.
-#[derive(Debug, Default)]
-pub(super) struct AdmissionWaiters {
-    bound: HashMap<String, HashSet<ProgramRef>>,
-}
+use std::time::Instant;
 
 impl AdmissionWaiters {
     pub(super) fn bound(&self) -> impl Iterator<Item = &ProgramRef> {
