@@ -127,6 +127,8 @@ class RouterArgs:
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
     worker_metric_label: str = "slot"
+    # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
+    allow_plaintext_grpc_worker_auth: bool = False
     # P/D stage pins. Unset inherits session_affinity and its TTL.
     # Appended for the same positional-binding reason as above.
     prefill_session_affinity: Optional[str] = None
@@ -517,6 +519,12 @@ class RouterArgs:
             type=str,
             default=None,
             help="The API key used for authorization with workers. Required when using intra-node data parallel routing (intra_node_data_parallel_size > 1).",
+        )
+        parser.add_argument(
+            f"--{prefix}allow-plaintext-grpc-worker-auth",
+            action="store_true",
+            default=RouterArgs.allow_plaintext_grpc_worker_auth,
+            help="Allow the worker API key on configured plaintext gRPC transports.",
         )
         parser.add_argument(
             f"--{prefix}log-dir",

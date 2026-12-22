@@ -1,6 +1,7 @@
 //! Source-scoped cache updates and consistent snapshots.
 
 use super::*;
+use crate::kv_index::types::SourceRecoveryReason;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -237,6 +238,12 @@ pub(crate) struct StreamState {
     pub(crate) phase: StreamPhase,
     pub(crate) root_verified: bool,
     pub(crate) rejection_reported: bool,
+    // Diagnostic provenance. A contiguous suffix can be visible without a
+    // complete worker history. Incremental catch-up must preserve that fact.
+    pub(crate) observed_only: bool,
+    // Separate from the once-per-lease log suppression flag.
+    pub(crate) hash_rejected: bool,
+    pub(crate) recovery_reason: SourceRecoveryReason,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,6 +271,9 @@ impl StreamState {
             phase: StreamPhase::Retired,
             root_verified: false,
             rejection_reported: false,
+            observed_only: false,
+            hash_rejected: false,
+            recovery_reason: SourceRecoveryReason::Registered,
         }
     }
 
@@ -273,6 +283,29 @@ impl StreamState {
 
     pub(crate) fn visible(&self) -> bool {
         self.reset_generation != 0 && self.control.generation() == self.reset_generation
+    }
+
+    pub(crate) fn recovery_label(&self) -> &'static str {
+        if self.phase == StreamPhase::Live {
+            // A successful catch-up can still be waiting for the first
+            // root-proving Store. The previous recovery reason is stale.
+            if !self.visible() {
+                return "cold";
+            }
+            return if self.observed_only {
+                "degraded"
+            } else {
+                "exact"
+            };
+        }
+        if self.hash_rejected || self.recovery_reason == SourceRecoveryReason::RetryExhausted {
+            return "fallback";
+        }
+        if self.recovery_reason == SourceRecoveryReason::Registered {
+            "cold"
+        } else {
+            "degraded"
+        }
     }
 
     pub(crate) fn publish(&self) {
@@ -314,6 +347,7 @@ impl StreamState {
     pub(crate) fn begin_lease(&mut self) -> u64 {
         self.lease_id = next_generation();
         self.rejection_reported = false;
+        self.hash_rejected = false;
         self.lease_id
     }
 }

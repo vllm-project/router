@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("worker_metric_label")
+            names.index("allow_plaintext_grpc_worker_auth")
+            > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
             > names.index("pd_bypass_d_max_ratio")
@@ -187,6 +188,24 @@ def test_worker_canary_launcher_args(use_prefix):
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_plaintext_grpc_worker_auth_launcher_args(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    defaults = RouterArgs.from_cli_args(
+        parser.parse_args([]), use_router_prefix=use_prefix
+    )
+    assert not defaults.allow_plaintext_grpc_worker_auth
+    prefix = "router-" if use_prefix else ""
+    args = RouterArgs.from_cli_args(
+        parser.parse_args([f"--{prefix}allow-plaintext-grpc-worker-auth"]),
+        use_router_prefix=use_prefix,
+    )
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["allow_plaintext_grpc_worker_auth"] is True
+
+
 class TestSessionAffinityArgs:
     def test_defaults_leave_it_off(self):
         args = parse_router_args([])
@@ -261,7 +280,7 @@ class TestSessionAffinityArgs:
         import dataclasses
 
         names = [field.name for field in dataclasses.fields(RouterArgs)]
-        last_existing = names.index("worker_metric_label")
+        last_existing = names.index("allow_plaintext_grpc_worker_auth")
         for name in (
             "prefill_session_affinity",
             "decode_session_affinity",
@@ -340,7 +359,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("worker_metric_label")
+            names.index("allow_plaintext_grpc_worker_auth")
+            > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
             > names.index("pd_bypass_d_max_ratio")
@@ -357,11 +377,13 @@ class TestSessionAffinityArgs:
             "pd_bypass_policy",
             "pd_bypass_p_busy_ratio",
             "worker_metric_label",
+            "allow_plaintext_grpc_worker_auth",
             "prefill_session_affinity",
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
         ]
+        assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
 
         from vllm_router_rs import PolicyType
 

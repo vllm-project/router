@@ -322,6 +322,10 @@ struct CliArgs {
     #[arg(long)]
     api_key: Option<String>,
 
+    /// Allow the worker API key on configured plaintext gRPC transports
+    #[arg(long)]
+    allow_plaintext_grpc_worker_auth: bool,
+
     /// API key validation URLs (defaults to env file)
     #[arg(long, num_args = 0..)]
     api_key_validation_urls: Vec<String>,
@@ -747,6 +751,7 @@ impl CliArgs {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             discovery,
             metrics,
@@ -995,6 +1000,26 @@ mod tests {
             CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
             0
         );
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_requires_cli_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "vllm-router",
+                "--worker-urls",
+                "grpc://worker:50051",
+                "--api-key",
+                "test-key",
+            ];
+            args.extend_from_slice(extra);
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap()
+        };
+        assert!(!parse(&[]).allow_plaintext_grpc_worker_auth);
+        assert!(parse(&["--allow-plaintext-grpc-worker-auth"]).allow_plaintext_grpc_worker_auth);
     }
 
     #[test]

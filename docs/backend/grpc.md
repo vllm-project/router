@@ -61,6 +61,21 @@ vLLM HTTP where that happens only under `echo`.
 `return_hidden_states`, `documents`, negative prompt ids, and unknown
 passthrough keys return 400 instead of being dropped.
 
+## Worker authentication
+
+The router's `grpc://` transport uses plaintext h2c. To send a bearer token to
+a configured gRPC worker or authentication proxy, set both `--api-key` and
+`--allow-plaintext-grpc-worker-auth`. By default, gRPC worker calls carry no
+shared credential. Use the opt-in on a trusted link or behind transport protection.
+
+With the opt-in, health, inference and control RPCs use the configured key for
+startup-configured gRPC transports and their DP ranks. P/D also uses the
+selected credential for its separate `Control.Abort` cancellation RPC.
+Regular request cancellation drops the inference stream.
+Other registered addresses, including IGW registrations, receive no shared
+credential. An opted-in gRPC pool rejects empty keys, trailing spaces and
+bytes outside printable ASCII before probing workers.
+
 ## Pool Behavior
 
 A worker pool is all HTTP or all gRPC. Mixed schemes fail during startup or

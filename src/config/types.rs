@@ -83,6 +83,9 @@ pub struct RouterConfig {
     pub intra_node_data_parallel_size: usize,
     /// The api key used for the authorization with the worker
     pub api_key: Option<String>,
+    /// Allow the configured worker key to be sent over plaintext gRPC.
+    #[serde(default)]
+    pub allow_plaintext_grpc_worker_auth: bool,
     /// API key validation URLs (if set, incoming requests must validate against them)
     #[serde(default)]
     pub api_key_validation_urls: Vec<String>,
@@ -1497,6 +1500,7 @@ impl Default for RouterConfig {
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: None,
             metrics: None,
@@ -1692,6 +1696,27 @@ mod tests {
         assert!(config.metrics.is_none());
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_defaults_off_for_legacy_config() {
+        let mut config = RouterConfig::default();
+        assert!(!config.allow_plaintext_grpc_worker_auth);
+        config.allow_plaintext_grpc_worker_auth = true;
+        let mut json = serde_json::to_value(config).unwrap();
+        assert!(
+            serde_json::from_value::<RouterConfig>(json.clone())
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("allow_plaintext_grpc_worker_auth");
+        assert!(
+            !serde_json::from_value::<RouterConfig>(json)
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
     }
 
     #[test]
@@ -2415,6 +2440,7 @@ mod tests {
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2499,6 +2525,7 @@ mod tests {
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2573,6 +2600,7 @@ mod tests {
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
