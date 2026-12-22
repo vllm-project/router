@@ -286,8 +286,13 @@ rejects HTTP `/v1/responses`, which generates its own ID. Static workers
 must use the same DP size on both stages. The TP field does not set DP
 size and a rank suffix only selects a rank within that size. Specify the
 full URL including its scheme and omit the rank suffix in the mapping.
-Use a distinct handshake and notify port on each IP. Static peers cannot
-be combined with IGW, service discovery or MiniLB.
+Static peers cannot be combined with IGW, service discovery or MiniLB.
+
+The handshake and notify ports are **base ports**. MoRI-IO adds a rank
+offset for each TP/DP rank. On each IP, reserve non-overlapping ranges
+for every worker's handshake and notify ports, including all rank offsets.
+For example, if a worker uses notify base 9500 with offsets 0 and 1,
+another worker on that IP cannot use 9501 as its notify base.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
