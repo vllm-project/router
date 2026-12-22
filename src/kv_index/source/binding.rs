@@ -433,6 +433,9 @@ impl SourceBinding {
         }
         // Track subsequent sequences even if no root store has been seen yet.
         state.phase = StreamPhase::Live;
+        // The replay was accepted. A later gap has its own cause, even on
+        // declared layouts where no root proof is required.
+        state.hash_rejected = false;
         Ok(())
     }
 

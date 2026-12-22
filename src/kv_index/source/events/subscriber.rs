@@ -431,6 +431,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
     let dp_rank = source.dp_rank;
     let hwm = source.hwm;
     let can_replay = subscriber.binding.is_some();
+    let metric_binding = subscriber.binding.clone();
 
     let age = Arc::new(super::liveness::SourceAge::new(
         &source_id,
@@ -940,7 +941,7 @@ fn spawn_subscriber(subscriber: Subscriber, ctx: Arc<zmq::Context>) -> Subscribe
     tokio::spawn(async move {
         tokio::select! {
             _ = run => {},
-            _ = age.report() => {},
+            _ = age.report(metric_binding) => {},
         }
     });
 

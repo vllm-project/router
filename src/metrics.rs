@@ -164,6 +164,7 @@ pub fn init_metrics() {
         "KV event ingestion warnings by bounded kind"
     );
     describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since Router read the last matching live KV frame, or since the subscriber started; NaN for inactive slots");
+    describe_gauge!("vllm_router_kv_source_state", "Sampled recovery state of an indexed worker/rank subscription; 1 for its current state, 0 for inactive states and retired slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -410,6 +411,10 @@ pub fn init_metrics() {
         "Uncached prompt tokens estimated at Prefill admission"
     );
 
+    describe_counter!(
+        "vllm_router_pd_phase_errors_total",
+        "Returned P/D failures by phase and fixed error category"
+    );
     // Service discovery metrics
     describe_counter!(
         "vllm_router_discovery_updates_total",
