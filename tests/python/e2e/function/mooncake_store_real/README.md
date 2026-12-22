@@ -138,13 +138,18 @@ CPU hosts can use `--collect-only` with the same isolated confcutdir.
 
 ## Evidence
 
+The recorded L20 run is **9 passed / 1 failed**. See the open output-consistency
+failure in RESULTS before considering CI integration. L4 remains unverified.
+
+
 Pytest artifacts retain Router, worker and Master logs, reported layouts,
 checkpoint revisions, stack versions, binary/source hashes and per-probe
 metric deltas in `evidence.json`.
 `gpu-memory.json` contains one-second nvidia-smi samples, including the GPU
 names; its maximum is a sampled peak, not an allocator peak. JUnit and
 `--durations=0` retain setup, call and teardown costs. Fixture startup is
-charged to the first variant; pair teardown is charged to the last variant.
+charged to the first variant. Cleanup of a parametrized pair may be charged to
+the next pair's setup; final cleanup appears in the last case's teardown.
 
 See [RESULTS.md](RESULTS.md) for actual execution results and remaining gaps.
 Collection or successful model startup does not establish real KV restoration.
