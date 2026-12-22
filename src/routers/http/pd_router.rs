@@ -5427,6 +5427,54 @@ mod admission_tests {
     }
 
     #[test]
+    fn prefill_progress_replaces_only_the_reporting_attempts_charge() {
+        let manager = PdLoadManager::default();
+        let p = pool("p", 1);
+        let d = pool("d", 1);
+        let policy = KvAwarePolicy::default();
+        let admit = |tokens| {
+            manager
+                .admit_deferred(|loads| {
+                    let mut pair =
+                        select_pd_pair(loads, &p, &d, &policy, &policy, &context(), false)?;
+                    pair.prefill.new_prefill_tokens = tokens;
+                    Some(pair)
+                })
+                .unwrap()
+        };
+        let (pair, peer) = admit(Some(7));
+        let load = || {
+            let s = sample(&manager, Stage::Prefill, &pair.prefill.endpoint);
+            (
+                s.prefill_requests,
+                s.unknown_prefill_requests,
+                s.active_prefill_tokens,
+            )
+        };
+        for initial in [None, Some(10)] {
+            let (_, attempt) = admit(initial);
+            attempt.apply_prefill_progress(3);
+            assert_eq!(load(), (2, 0, 10));
+            attempt.apply_prefill_progress(u64::MAX);
+            assert_eq!(load(), (2, 0, 10));
+            attempt.apply_prefill_progress(9);
+            assert_eq!(load(), (2, 0, 16));
+            attempt.finish_prefill();
+            attempt.apply_prefill_progress(5);
+            assert_eq!(load(), (1, 0, 7));
+        }
+
+        // An earlier report must not overflow the next admission either.
+        peer.apply_prefill_progress(u64::MAX);
+        let (_, next) = admit(Some(1));
+        assert_eq!(load(), (2, 1, u64::MAX));
+        drop(peer);
+        assert_eq!(load(), (1, 1, 0));
+        drop(next);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
     fn cleanup_uses_each_attempts_immutable_admitted_token_amount() {
         let manager = Arc::new(PdLoadManager::default());
         let p = pool("p", 1);

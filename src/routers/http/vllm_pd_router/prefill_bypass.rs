@@ -339,6 +339,8 @@ impl VllmPDRouter {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
+        // No prefill has been sent yet. Read the charge before the reservation locks.
+        let own = attempt.prefill_token_charge();
         let mut limit = None;
         let mut allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
@@ -346,7 +348,6 @@ impl VllmPDRouter {
             }
             let ratio = capacity().and_then(|budget| {
                 let load = loads.get(&p_key)?;
-                let own = attempt.prefill_token_charge();
                 if load.unknown_prefill_requests != usize::from(own.is_none()) {
                     return None;
                 }

@@ -3130,11 +3130,12 @@ impl VllmPDRouter {
 
         let prefill_result = self
             .grpc_frontend
-            .prefill(
+            .prefill_streaming(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
                 &prefill_params,
+                |remaining| attempt.apply_prefill_progress(remaining),
             )
             .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
             .await;
@@ -3253,7 +3254,13 @@ impl VllmPDRouter {
         let prefill = async {
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
             self.grpc_frontend
-                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .prefill_streaming(
+                    prefill_worker.url(),
+                    &prepared,
+                    prefill_id,
+                    &prefill_params,
+                    |remaining| attempt.apply_prefill_progress(remaining),
+                )
                 .instrument(prefill_span)
                 .await
         };
