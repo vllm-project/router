@@ -224,6 +224,9 @@ impl HttpWorker {
                     .unwrap()
                     .push((uri.path().to_owned(), peer));
                 let path = uri.path();
+                if matches!(path, "/start_profile" | "/stop_profile") {
+                    return StatusCode::NO_CONTENT.into_response();
+                }
                 let mut response = worker_response(
                     path,
                     headers,
@@ -1401,6 +1404,45 @@ async fn grpc_pd_dispatch() {
             assert_decisions(&exporter, id, &["prefill", "decode"]);
         }
         assert_eq!((p.captured().len(), d.captured().len()), (2, 2));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn profiling_connections_release_the_request_span() {
+    let (_session, exporter) = trace_session().await;
+    // A failed Prefill awaits the stop. Keep the start connection pooled
+    // in one case and force the stop to open a fresh one in the other.
+    for (id, connection) in [(61, "keep-alive"), (62, "close")] {
+        let routes = Router::new().route(
+            "/v1/completions",
+            axum::routing::post(move || async move {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONNECTION, connection)],
+                )
+            }),
+        );
+        let p =
+            HttpWorker::spawn_with_routes(true, false, true, HttpPreparation::Direct, routes).await;
+        let d = HttpWorker::spawn(false, false, false).await;
+        let mut cfg = config(pd_mode(&p.url, &d.url));
+        cfg.enable_profiling = true;
+        let context = common::create_test_context(cfg.clone());
+        let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
+        let app = common::test_app::create_test_app(router, reqwest::Client::new(), &cfg);
+        assert_eq!(
+            route(app.clone(), payload("trace-model"), id)
+                .await
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let connections = p.connections.lock().unwrap();
+        let peer = |path: &str| connections.iter().find(|(p, _)| p == path).unwrap().1;
+        assert_eq!(
+            peer("/start_profile") == peer("/stop_profile"),
+            connection == "keep-alive"
+        );
+        assert_decisions(&exporter, id, &["prefill"]);
     }
 }
 
