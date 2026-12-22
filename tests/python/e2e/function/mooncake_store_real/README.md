@@ -91,7 +91,11 @@ interface; loopback-only `--network none` is insufficient.
 Override `MOONCAKE_REAL_LOCAL_IP` only when hostname resolution does not select
 the intended private interface.
 
-Workers use eager execution, context 4096, one sequence, 1 GiB explicit GPU
+Workers use eager execution, context 4096 and one sequence. Hybrid workers use
+batch budget 4096 to accommodate their runtime-selected attention blocks
+(the inspected Qwen3.5-0.8B stack selects 576 tokens); full workers use512.
+The context bound is checked against the actual4U seed and output length.
+Each worker has 1 GiB explicit GPU
 KV cache and 1 GiB embedded CPU Store segment each. These bounds target L4
 capacity; actual L4 memory use still needs an L4 run.
 

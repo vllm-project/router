@@ -302,7 +302,7 @@ class RealStorePair:
                 "--max-num-seqs",
                 "1",
                 "--max-num-batched-tokens",
-                "512",
+                "4096" if "Qwen3.5" in model else "512",
                 "--enforce-eager",
                 "--kv-cache-memory-bytes",
                 str(1 << 30),
@@ -390,8 +390,8 @@ class RealStorePair:
                 ]
             ]
         )
-        assert 0 < self.unit <= 512, (
-            f"Unexpected restore unit {self.unit}: {self.layouts}"
+        assert self.unit > 0 and 4 * self.unit + 4 <= 4096, (
+            f"Restore probes exceed the configured context: unit={self.unit}: {self.layouts}"
         )
         self.start_router()
         self.write_evidence()
