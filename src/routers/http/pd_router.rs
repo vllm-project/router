@@ -1759,7 +1759,12 @@ impl PdRouterBase {
         };
         Ok(PdRouterBase {
             kv_state,
-            pd_load: Arc::new(PdLoadManager::default()),
+            pd_load: Arc::new(PdLoadManager::new(
+                ctx.router_config
+                    .pd_pressure
+                    .as_ref()
+                    .is_some_and(|config| config.decode.enabled() && config.decode.queue_routing),
+            )),
             worker_registry: Arc::clone(&ctx.worker_registry),
             policy_registry: Arc::clone(&ctx.policy_registry),
             worker_startup_timeout_secs: ctx.router_config.worker_startup_timeout_secs,
@@ -4689,7 +4694,7 @@ mod admission_tests {
 
     #[test]
     fn replacement_decode_dispatch_updates_timestamp_after_count_returns_to_one() {
-        let manager = Arc::new(PdLoadManager::default());
+        let manager = Arc::new(PdLoadManager::new(true));
         let p = pool("replace-p", 1);
         let d = pool("replace-d", 1);
         let policy = KvAwarePolicy::default();

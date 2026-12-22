@@ -297,9 +297,17 @@ pub struct PdSelection {
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
     loads: Arc<Mutex<Loads>>,
+    track_decode_dispatch: bool,
 }
 
 impl PdLoadManager {
+    pub(super) fn new(track_decode_dispatch: bool) -> Self {
+        Self {
+            track_decode_dispatch,
+            ..Self::default()
+        }
+    }
+
     /// Prefill request counts for these workers, copied under the admission lock.
     ///
     /// Program prefill calls this before policy selection. Discovery rebuilds
@@ -366,7 +374,9 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(PdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        prune_idle_decode_dispatches(&mut loads);
+        if self.track_decode_dispatch {
+            prune_idle_decode_dispatches(&mut loads);
+        }
         let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
@@ -405,6 +415,7 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: now,
             loads: self.loads.clone(),
+            track_decode_dispatch: self.track_decode_dispatch,
             prefill: selection.prefill.endpoint.clone(),
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
@@ -452,7 +463,9 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        prune_idle_decode_dispatches(&mut loads);
+        if self.track_decode_dispatch {
+            prune_idle_decode_dispatches(&mut loads);
+        }
         let decision = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
@@ -490,7 +503,9 @@ impl PdLoadManager {
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
         {
             let mut loads = self.loads.lock();
-            prune_idle_decode_dispatches(&mut loads);
+            if self.track_decode_dispatch {
+                prune_idle_decode_dispatches(&mut loads);
+            }
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
             p.prefill_requests += 1;
             p.unknown_prefill_requests += 1;
@@ -503,6 +518,7 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
+            track_decode_dispatch: self.track_decode_dispatch,
             prefill,
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
@@ -562,6 +578,7 @@ struct AttemptState {
 }
 
 struct AttemptInner {
+    track_decode_dispatch: bool,
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
@@ -637,7 +654,9 @@ impl AttemptInner {
         let tokens = self.decode_charge();
         load.pending_decode_tokens = load.pending_decode_tokens.saturating_sub(tokens);
         load.active_decode_tokens += tokens;
-        load.last_decode_dispatch_at = Some(Instant::now());
+        if self.track_decode_dispatch {
+            load.last_decode_dispatch_at = Some(Instant::now());
+        }
         load.publish(Stage::Decode, &endpoint);
         if let Some(since) = state.pending_since {
             metrics::histogram!("vllm_router_pd_decode_pending_seconds")
