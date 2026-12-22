@@ -4,7 +4,7 @@
 use super::output_length;
 use super::scheduler::{Admission, CandidateScope};
 use super::scheduler_capacity::RankAdmissionPlan;
-use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
+use super::scheduler_state::{PlacementCharge, ProgramPauseReason, ProgramSchedulerState};
 use super::transaction::AdmissionTransaction;
 use super::ContextTokens;
 use super::{
@@ -122,11 +122,6 @@ impl<'a> Arrival<'a> {
             {
                 ledger.observe_return(state, &reference, arrived_at);
             }
-            let previous_tokens = state.runtime.decision(&reference).map_or(0.0, |decision| {
-                decision
-                    .budget
-                    .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens)
-            });
             ledger.ensure_decision_state(
                 state,
                 &identity,
@@ -154,22 +149,9 @@ impl<'a> Arrival<'a> {
                     );
                 }
             }
-            let current_tokens = state
-                .runtime
-                .scheduled(&reference)
-                .budget
-                .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens);
-            if let Some(placement) = state
-                .runtime
-                .view(&reference)
-                .and_then(|program| program.placement)
-            {
-                let account_growth = state
-                    .runtime
-                    .decision(&reference)
-                    .is_some_and(|decision| !decision.pause_when_idle);
-                if account_growth && current_tokens != previous_tokens {
-                    Admission::adjust_usage(state, &placement, current_tokens - previous_tokens);
+            if let Some(placement) = state.runtime.placement(&reference).map(str::to_owned) {
+                if is_head {
+                    ledger.reprice_head(state, &reference, &placement);
                 }
             } else if is_head {
                 let target_id = state
@@ -352,6 +334,58 @@ impl Admission {
         }
     }
 
+    /// Replacing an unclaimed head must leave the live charge intact, even
+    /// when a compacted placement costs less than the Program's history.
+    pub(super) fn reprice_head(
+        &self,
+        state: &mut ProgramSchedulerState,
+        program: &ProgramRef,
+        target: &str,
+    ) {
+        let live = if state.runtime.has_in_flight(program) {
+            state.runtime.scheduled(program).charge.live
+        } else {
+            state
+                .runtime
+                .scheduled(program)
+                .budget
+                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+        };
+        self.reserve_head(state, program, target, live);
+    }
+
+    /// Only a regular FIFO head can join live attempts. Charge the larger
+    /// prompt and the larger output allowance independently. A tail becomes
+    /// eligible here on promotion, never while queued behind another head.
+    pub(super) fn reserve_head(
+        &self,
+        state: &mut ProgramSchedulerState,
+        program: &ProgramRef,
+        target: &str,
+        live: f64,
+    ) {
+        let mut charge = PlacementCharge {
+            live,
+            ..Default::default()
+        };
+        if !self.config.pd_mode && state.runtime.has_in_flight(program) {
+            if let Some(prompt) = state.runtime.front_request_context(program) {
+                let buffer = self.config.progress_ttl.decode_buffer_tokens;
+                let budget = &state.runtime.scheduled(program).budget;
+                let live_output = budget.output_token_reservation.unwrap_or(buffer) as f64;
+                let output = state
+                    .runtime
+                    .front_request_hints(program)
+                    .and_then(|h| h.expected_output_tokens)
+                    .unwrap_or(buffer) as f64;
+                let private_prompt = prompt.saturating_sub(budget.shared_prefix_tokens) as f64;
+                charge.pending_growth = (private_prompt - (live - live_output)).max(0.0)
+                    + (output - live_output).max(0.0);
+            }
+        }
+        Self::set_charge(state, program, target, charge);
+    }
+
     fn waits_for_completion(&self, state: &ProgramSchedulerState, program: &ProgramRef) -> bool {
         self.config.pd_mode && state.runtime.has_in_flight(program)
     }
@@ -364,12 +398,7 @@ impl Admission {
 
     pub(crate) fn cancel_retained_request(&self, handle: &ProgramRequestHandle) {
         let mut state = self.state.lock();
-        let before = state.runtime.view(handle.program());
-        let before_tokens = state.runtime.decision(handle.program()).map(|decision| {
-            decision
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        });
+        let placement = state.runtime.placement(handle.program()).map(str::to_owned);
         if state.runtime.withdraw_request(handle) != Some(true) {
             return;
         }
@@ -378,23 +407,12 @@ impl Admission {
         if after.as_ref().is_some_and(|v| v.in_flight_requests == 0) {
             self.promote_head(&mut state, handle.program());
         }
-        let after_tokens = state.runtime.decision(handle.program()).map(|decision| {
-            decision
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        });
-        if let (Some(before), Some(after), Some(tokens), Some(next_tokens), Some(target_id)) = (
-            before,
-            after,
-            before_tokens,
-            after_tokens,
-            state
-                .runtime
-                .decision(handle.program())
-                .and_then(|decision| decision.last_target.clone()),
-        ) {
-            if before.state == ProgramState::Active && after.state == ProgramState::Paused {
-                Self::adjust_usage(&mut state, &target_id, -tokens);
+        if let Some(target_id) = placement {
+            if after
+                .as_ref()
+                .is_some_and(|v| v.state == ProgramState::Paused)
+            {
+                Self::set_charge(&mut state, handle.program(), &target_id, Default::default());
                 if let Some(decision) = state.runtime.decision_mut(handle.program()) {
                     let now = Instant::now();
                     decision.paused_at = Some(now);
@@ -403,8 +421,8 @@ impl Admission {
                     decision.pause_when_idle = false;
                     Self::restart_shared_prefix_freshness(decision, now);
                 }
-            } else if before.state == ProgramState::Active && after.state == ProgramState::Active {
-                Self::adjust_usage(&mut state, &target_id, next_tokens - tokens);
+            } else {
+                self.reprice_head(&mut state, handle.program(), &target_id);
             }
         }
         let program = handle.program();
@@ -467,23 +485,17 @@ impl Admission {
             .runtime
             .decision(program)
             .and_then(|decision| decision.last_target.clone());
-        let current_tokens = state.runtime.decision(program).map(|decision| {
+        let Some(decision) = state.runtime.decision(program) else {
+            return false;
+        };
+        // A compacted head may cost less than the conservative history.
+        // Only binding-only placements have no admission plan to charge.
+        let tokens = if self.config.binding_only {
             decision
                 .budget
                 .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        });
-        let Some(current_tokens) = current_tokens else {
-            return false;
-        };
-        // Account for the budget that `rank_admission_plan` actually checked.
-        // A later queued turn can change the decision's reservation between
-        // planning and committing; re-reading it here would admit against one
-        // budget and charge another. Binding-only plans carry no capacity
-        // check, so keep the current decision value for them.
-        let tokens = if plan.required_tokens > 0.0 {
-            plan.required_tokens
         } else {
-            current_tokens
+            plan.required_tokens
         };
         if !state.runtime.activate(program, target_id.to_string()) {
             return false;
@@ -500,7 +512,15 @@ impl Admission {
             decision.last_pause_reason = None;
             decision.pause_when_idle = false;
         }
-        Self::adjust_usage(state, target_id, tokens);
+        Self::set_charge(
+            state,
+            program,
+            target_id,
+            PlacementCharge {
+                live: tokens,
+                ..Default::default()
+            },
+        );
         state.runtime.notify_front(program);
         info!(
             event = "program_admit",
@@ -559,13 +579,10 @@ impl Admission {
         let Some(target_id) = state.runtime.placement(program).map(str::to_string) else {
             return false;
         };
-        let Some(tokens) = state.runtime.decision(program).map(|decision| {
-            decision
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        }) else {
+        let Some(decision) = state.runtime.decision(program) else {
             return false;
         };
+        let tokens = decision.charge.total();
         if !state.runtime.pause_idle(program) {
             return false;
         }
@@ -578,7 +595,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::adjust_usage(state, &target_id, -tokens);
+        Self::set_charge(state, program, &target_id, Default::default());
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -674,10 +691,9 @@ impl AdmissionTransaction<'_> {
         } else {
             dispatch.request_hints().expected_output_tokens
         };
-        // A second regular turn can overlap the first. Increase the reservation
-        // only at dispatch, and never discard another live attempt's allowance.
+        // The current head is already charged. Commit its live budget without
+        // discarding another attempt's output allowance.
         if let Some(decision) = state.runtime.decision_mut(dispatch.program()) {
-            let before = decision.budget.private_tokens(buffer);
             if dispatch.context_tokens() > decision.budget.context.tokens() {
                 decision.budget.arrive(
                     dispatch.context_facts(),
@@ -687,12 +703,13 @@ impl AdmissionTransaction<'_> {
             } else {
                 decision.budget.output_token_reservation = output;
             }
-            let delta = decision.budget.private_tokens(buffer) - before;
-            // Capacity repair already marked this reservation for release.
-            // Match the arrival path and do not add its growth a second time.
-            if delta != 0.0 && !decision.pause_when_idle {
-                Admission::adjust_usage(state, &dispatch.target_id, delta);
-            }
+        }
+        // Convert pending growth to live tokens and reserve the successor
+        // in this transaction. No other Program can consume the gap.
+        if !self.ledger.config.pd_mode {
+            let live = state.runtime.scheduled(dispatch.program()).charge.total();
+            self.ledger
+                .reserve_head(state, dispatch.program(), &dispatch.target_id, live);
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,
@@ -753,6 +770,7 @@ impl Drop for AdmissionGuard<'_> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     mod competition;
+    mod ledger;
     use super::*;
     use crate::admission::scheduler_state::RankObservationState;
     use crate::admission::{ProgramResumeOrder, ProgramStatus};
@@ -1318,10 +1336,14 @@ mod tests {
         scheduler.complete(&owner, true, true, None, None);
         let first = scheduler.wait_dispatch(first).await.unwrap();
         assert_eq!(budget(), (100, Some(900)));
-        assert_eq!(delta(), 1_000.0);
+        assert_eq!(delta(), 2_900.0, "reserve the newly runnable successor");
         let second = scheduler.wait_dispatch(second).await.unwrap();
         assert_eq!(budget(), (2000, Some(900)));
-        assert_eq!(delta(), 2_900.0, "charge the larger prompt at dispatch");
+        assert_eq!(
+            delta(),
+            2_900.0,
+            "claim consumes the reservation exactly once"
+        );
         scheduler.complete(&second, true, false, Some(2000), None);
         assert_eq!(
             budget(),
@@ -2300,46 +2322,29 @@ mod tests {
     #[tokio::test]
     async fn marked_program_continuation_does_not_double_count_growth() {
         let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        let target = target();
         let first = scheduler
-            .acquire(
-                identity("marked"),
-                crate::program_core::ContextTokens::estimated(100),
-                std::slice::from_ref(&target),
-                None,
-            )
+            .acquire(identity("marked"), 100, &[target()], None)
             .await
             .unwrap();
-        {
-            let mut state = scheduler.test_ledger().state.lock();
-            state
-                .runtime
-                .decision_mut(first.program())
-                .unwrap()
-                .pause_when_idle = true;
-            state
-                .observations
-                .get_mut("rank-0")
-                .unwrap()
-                .active_program_token_delta = 100.0;
-        }
+        let ledger = scheduler.test_ledger();
+        ledger
+            .state
+            .lock()
+            .runtime
+            .decision_mut(first.program())
+            .unwrap()
+            .pause_when_idle = true;
+        let delta = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+        assert_eq!(delta(), 200.0);
         let second = scheduler
-            .acquire(
-                identity("marked"),
-                crate::program_core::ContextTokens::estimated(200),
-                &[target],
-                None,
-            )
-            .await
+            .register(identity("marked"), 200.into(), None)
             .unwrap();
-        let state = scheduler.test_ledger().state.lock();
-        assert_eq!(
-            state.observations["rank-0"].active_program_token_delta,
-            100.0
-        );
-        drop(state);
+        assert_eq!(delta(), 300.0);
+        let second = scheduler.wait_dispatch(second).await.unwrap();
+        assert_eq!(delta(), 300.0);
         scheduler.complete(&first, true, false, Some(100), Some(0.1));
         scheduler.complete(&second, true, true, Some(200), Some(0.1));
+        assert_eq!(delta(), 0.0);
     }
 
     fn pd_scheduler(capacity: usize) -> ProgramScheduler {

@@ -325,10 +325,14 @@ impl Admission {
                         .context
                         .tokens()
                         .saturating_add(self.config.progress_ttl.decode_buffer_tokens),
-                    private_tokens: decision
-                        .budget
-                        .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-                        .round() as usize,
+                    private_tokens: if runtime.state == ProgramState::Active {
+                        decision.charge.total()
+                    } else {
+                        decision
+                            .budget
+                            .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+                    }
+                    .round() as usize,
                     in_flight_requests: runtime.in_flight_requests,
                     waiting_requests: runtime.waiting_requests,
                     segment_served_rounds: decision.segment_served_rounds,
