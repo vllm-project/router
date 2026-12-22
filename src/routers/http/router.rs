@@ -28,10 +28,9 @@ use crate::policies::kv_aware_policy;
 use crate::policies::regular::RegularRequest;
 use crate::policies::KvRequestTokens;
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
-use crate::program_scheduling::{
-    ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
-    ProgramSchedulerConfig, ProgramTarget, ScheduleError, TokenFacts,
-    VllmMetricsObservationProvider,
+use crate::program_core::{
+    ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
+    ProgramTarget, ScheduleError, TokenFacts, VllmMetricsObservationProvider,
 };
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest, GenerationRequest,
@@ -41,6 +40,7 @@ use crate::protocols::spec::{
 use crate::request_identity::IdentityFields;
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
+use crate::routers::program::ProgramScheduler;
 use crate::routers::{RouterTrait, WorkerManagement};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;

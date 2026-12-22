@@ -756,8 +756,9 @@ mod tests {
     use super::*;
     use crate::admission::scheduler_state::RankObservationState;
     use crate::admission::{ProgramResumeOrder, ProgramStatus};
-    use crate::program_scheduling::{ProgramScheduler, ProgramTarget};
-    use crate::program_scheduling::{ProgramSchedulerConfig, ProgramUsageObservation};
+    use crate::program_core::ProgramTarget;
+    use crate::program_core::{ProgramSchedulerConfig, ProgramUsageObservation};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -1007,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_selector_binds_before_wait_and_attempt_settles_once() {
-        use crate::program_scheduling::{ProgramBindingCandidate, ProgramBindingPolicy};
+        use crate::program_core::{ProgramBindingCandidate, ProgramBindingPolicy};
         #[derive(Debug)]
         struct Fixed;
         impl ProgramBindingPolicy for Fixed {
@@ -1073,7 +1074,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("p"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target()],
                 None,
             )
@@ -1094,7 +1095,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("first"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1108,7 +1109,7 @@ mod tests {
             std::time::Duration::from_millis(10),
             scheduler.acquire(
                 identity("second"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             ),
@@ -1129,7 +1130,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("program"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1139,7 +1140,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("program"),
-                crate::program_scheduling::ContextTokens::estimated(110),
+                crate::program_core::ContextTokens::estimated(110),
                 &[target],
                 None,
             )
@@ -1152,8 +1153,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_tail_does_not_sample_the_same_idle_interval_twice() {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let first = scheduler
+            .acquire(identity("returning"), 100, &[target()], None)
+            .await
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        // Keep both requests registered, with neither dispatched yet.
+        let register = || {
+            scheduler
+                .register(identity("returning"), 110.into(), None)
+                .unwrap()
+        };
+        let head = register();
+        let tail = register();
+        let state = scheduler.test_ledger().state.lock();
+        assert_eq!(state.runtime.retained_request_count(), 2);
+        assert_eq!(state.rank_factors["rank-0"].continuity_sample_count(), 1);
+        drop(state);
+        drop((head, tail));
+    }
+
+    #[tokio::test]
+    async fn removing_one_pool_retires_its_charge_on_a_shared_rank_once() {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        scheduler.sync_targets("other", &[target()]);
+        let turn = scheduler
+            .acquire(identity("departing"), 100, &[target()], None)
+            .await
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        let delta = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+        assert_eq!(delta(), 200.0);
+        scheduler.sync_targets("model", &[]);
+        assert!(!scheduler.dispatch_is_current(&turn));
+        assert!(ledger.state.lock().rank_factors.contains_key("rank-0"));
+        assert_eq!(delta(), 0.0);
+        scheduler.complete(&turn, true, true, Some(100), None);
+        assert_eq!(
+            delta(),
+            0.0,
+            "late completion must not release the charge twice"
+        );
+    }
+
+    #[test]
+    fn detach_uses_the_enqueued_group_even_after_the_target_is_cleared() {
+        for global_queue in [false, true] {
+            let ledger = Admission::new(ProgramSchedulerConfig {
+                global_queue,
+                ..Default::default()
+            });
+            let mut state = ledger.state.lock();
+            let id = identity("waiting");
+            let now = Instant::now();
+            let waiting = state.runtime.retain_request(&id, 100, None, now);
+            let program = waiting.program();
+            ledger.ensure_decision_state(
+                &mut state,
+                &id,
+                program.clone(),
+                100,
+                now,
+                Some("rank-0".into()),
+            );
+            ledger.enqueue_bound(&mut state, program, "rank-0", now);
+            assert_eq!(state.waiters.bound().next(), Some(program));
+            state.runtime.decision_mut(program).unwrap().last_target = None;
+            ledger.detach_waiter(&mut state, program);
+            assert!(state.waiters.bound().next().is_none());
+            assert_eq!(state.runtime.scheduled(program).wait.since, Some(now));
+        }
+    }
+
+    #[tokio::test]
     async fn output_prediction_is_shadow_only() {
-        use crate::program_scheduling::prediction_profile::OutputLengthKey;
+        use crate::program_core::prediction_profile::OutputLengthKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.output_length_quantile = 0.5;
@@ -1234,12 +1311,17 @@ mod tests {
             let budget = &state.runtime.scheduled(&program).budget;
             (budget.context.tokens(), budget.output_token_reservation)
         };
+        let delta = || {
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
+        };
         assert_eq!(budget(), (100, Some(900)), "a queued tail owns no seat");
         scheduler.complete(&owner, true, true, None, None);
         let first = scheduler.wait_dispatch(first).await.unwrap();
         assert_eq!(budget(), (100, Some(900)));
+        assert_eq!(delta(), 1_000.0);
         let second = scheduler.wait_dispatch(second).await.unwrap();
         assert_eq!(budget(), (2000, Some(900)));
+        assert_eq!(delta(), 2_900.0, "charge the larger prompt at dispatch");
         scheduler.complete(&second, true, false, Some(2000), None);
         assert_eq!(
             budget(),
@@ -1338,20 +1420,22 @@ mod tests {
             let identity = identity(name);
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
-                None,
+                Some("rank-0".into()),
             );
-            state.waiters.insert("rank-0", &reference);
+            scheduler
+                .test_ledger()
+                .enqueue_bound(&mut state, &reference, "rank-0", now);
             refs.push(reference);
         }
         state
@@ -1393,18 +1477,18 @@ mod tests {
             let identity = identity(name);
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let decision = state.runtime.decision_mut(&reference).unwrap();
             decision.wait.since = Some(now + Duration::from_secs(index as u64));
@@ -1436,18 +1520,18 @@ mod tests {
             let identity = identity_with_priority(name, priority);
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let decision = state.runtime.decision_mut(&reference).unwrap();
             decision.last_request_finished_at = Some(now - Duration::from_secs(1));
@@ -1473,17 +1557,17 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
-            None,
+            Some("rank-0".into()),
         );
         state
             .runtime
@@ -1519,17 +1603,17 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
-            None,
+            Some("rank-0".into()),
         );
         let plan = scheduler
             .test_ledger()
@@ -1545,13 +1629,13 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("program", 800);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            None,
+            Some("rank-0".into()),
         );
         let plan = scheduler
             .test_ledger()
@@ -1564,13 +1648,13 @@ mod tests {
         let second = identity_with_expected_output("program", 1);
         let second_handle = state.runtime.retain_request(&second, 100, None, now);
         assert_eq!(second_handle.program(), first_handle.program());
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             100,
             now,
-            None,
+            Some("rank-0".into()),
         );
         assert_eq!(
             state
@@ -1601,23 +1685,23 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("ordered", 100);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            None,
+            Some("rank-0".into()),
         );
         let second = identity_with_expected_output("ordered", 500);
         let second_handle = state.runtime.retain_request(&second, 100, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             100,
             now,
-            None,
+            Some("rank-0".into()),
         );
         assert_eq!(
             state
@@ -1672,24 +1756,24 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("ctx-scope", 10);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            None,
+            Some("rank-0".into()),
         );
         // A tail with a much larger prompt arrives while the front is queued.
         let second = identity_with_expected_output("ctx-scope", 10);
         let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             1_000,
             now,
-            None,
+            Some("rank-0".into()),
         );
         assert_eq!(
             state
@@ -1738,22 +1822,22 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let plan = scheduler
                 .test_ledger()
@@ -1825,13 +1909,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let plan = scheduler
                 .test_ledger()
@@ -1846,13 +1930,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             (first_handle, second_handle)
         };
@@ -1875,13 +1959,13 @@ mod tests {
         let first_handle = {
             let mut state = scheduler.test_ledger().state.lock();
             let handle = state.runtime.retain_request(&first, 800, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 handle.program().clone(),
                 800,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let plan = scheduler
                 .test_ledger()
@@ -1908,13 +1992,13 @@ mod tests {
         let second_handle = {
             let mut state = scheduler.test_ledger().state.lock();
             let handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             // Exercise the commit boundary with a stale previous-turn estimate:
             // admission must still commit the front request's checked scope.
@@ -1970,13 +2054,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 800, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 800,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let plan = scheduler
                 .test_ledger()
@@ -1990,13 +2074,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             (first_handle, second_handle)
         };
@@ -2033,22 +2117,22 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let second_handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             (first_handle, second_handle)
         };
@@ -2079,13 +2163,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             let plan = scheduler
                 .test_ledger()
@@ -2100,13 +2184,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                None,
+                Some("rank-0".into()),
             );
             (first_handle, second_handle)
         };
@@ -2144,19 +2228,21 @@ mod tests {
             let mut state = scheduler.test_ledger().state.lock();
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
-            scheduler.ensure_decision_state(
+            scheduler.test_ledger().ensure_decision_state(
                 &mut state,
                 &identity,
                 handle.program().clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
-                None,
+                Some("rank-0".into()),
             );
-            state.waiters.insert("rank-0", handle.program());
+            scheduler
+                .test_ledger()
+                .enqueue_bound(&mut state, handle.program(), "rank-0", now);
             handle
         };
         scheduler.test_ledger().cancel_retained_request(&handle);
@@ -2179,17 +2265,17 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
-            None,
+            Some("rank-0".into()),
         );
         state
             .runtime
@@ -2218,7 +2304,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("marked"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -2240,7 +2326,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("marked"),
-                crate::program_scheduling::ContextTokens::estimated(200),
+                crate::program_core::ContextTokens::estimated(200),
                 &[target],
                 None,
             )

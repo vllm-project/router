@@ -803,9 +803,9 @@ struct ObservationCheckpoint {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::ProgressTtlConfig;
-    use crate::program_scheduling::{ProgramBindingStrategy, ProgramIdentity};
+    use crate::program_core::ProgressTtlConfig;
+    use crate::program_core::{ProgramBindingStrategy, ProgramIdentity};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
 
     #[test]
@@ -844,7 +844,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity.clone(),
-                crate::program_scheduling::ContextTokens::estimated(100_000),
+                crate::program_core::ContextTokens::estimated(100_000),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -862,7 +862,7 @@ mod tests {
         // erase the confirmations that are still being collected.
         let smaller = scheduler.resolve_arrival_tokens(
             "model",
-            crate::program_scheduling::ArrivalTokenFacts::estimated_only(20_000),
+            crate::program_core::ArrivalTokenFacts::estimated_only(20_000),
         );
         scheduler
             .acquire(identity, smaller, std::slice::from_ref(&target), None)
@@ -1008,54 +1008,28 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        let now = Instant::now();
-        let mut state = scheduler.test_ledger().state.lock();
-        let first = identity("first");
-        let first_handle = state.runtime.retain_request(
-            &first,
-            crate::program_scheduling::ContextTokens::estimated(100),
-            Some("cold-a"),
-            now,
-        );
-        scheduler.ensure_decision_state(
-            &mut state,
-            &first,
-            first_handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
-            now,
-            Some("cold-a"),
-        );
-        let second = identity("second");
-        let second_handle = state.runtime.retain_request(
-            &second,
-            crate::program_scheduling::ContextTokens::estimated(100),
-            Some("cold-b"),
-            now,
-        );
-        scheduler.ensure_decision_state(
-            &mut state,
-            &second,
-            second_handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
-            now,
-            Some("cold-b"),
-        );
-        assert_eq!(
-            state
-                .runtime
-                .scheduled(first_handle.program())
-                .last_target
-                .as_deref(),
-            Some("rank-0")
-        );
-        assert_eq!(
-            state
-                .runtime
-                .scheduled(second_handle.program())
-                .last_target
-                .as_deref(),
-            Some("rank-1")
-        );
+        // Neither prompt fits with its output reserve. The second selection
+        // still sees the first Program's pending demand on its home rank.
+        let register = |name, text: &str| {
+            scheduler
+                .register(
+                    identity(name),
+                    ContextTokens::estimated(1_000),
+                    Some(text.to_owned()),
+                )
+                .unwrap()
+        };
+        let first = register("first", "cold-a");
+        let second = register("second", "cold-b");
+        let state = scheduler.test_ledger().state.lock();
+        for (turn, rank) in [(&first, "rank-0"), (&second, "rank-1")] {
+            let program = turn.handle().program();
+            assert!(state.runtime.placement(program).is_none());
+            assert_eq!(
+                state.runtime.scheduled(program).last_target.as_deref(),
+                Some(rank)
+            );
+        }
     }
 
     #[test]
@@ -1086,32 +1060,32 @@ mod tests {
         let explicit = identity(Some(7));
         let handle = state.runtime.retain_request(
             &explicit,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &explicit,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
-            None,
+            Some("rank-0".into()),
         );
         let inferred = identity(None);
         state.runtime.retain_request(
             &inferred,
-            crate::program_scheduling::ContextTokens::estimated(110),
+            crate::program_core::ContextTokens::estimated(110),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &inferred,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(110),
+            crate::program_core::ContextTokens::estimated(110),
             now,
-            None,
+            Some("rank-0".into()),
         );
         assert_eq!(state.runtime.scheduled(handle.program()).latest.step_id, 8);
     }
@@ -1141,7 +1115,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&old_target),
                 None,
             )

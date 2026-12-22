@@ -5,7 +5,7 @@ mod selector;
 pub(crate) use policy::initial_policy;
 pub(crate) use selector::BindingSelector;
 
-use crate::program_scheduling::ProgramIdentity;
+use crate::program_core::ProgramIdentity;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 

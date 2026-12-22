@@ -186,7 +186,7 @@ impl RequestPool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ContextTokens as CT;
+    use crate::program_core::ContextTokens as CT;
 
     fn program(generation: u64) -> ProgramRef {
         ProgramRef::new("model".into(), "program".into(), generation)
