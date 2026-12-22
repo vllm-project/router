@@ -388,6 +388,10 @@ The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_t
 The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
 Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
 
+If a miss observed during lookup expires before admission, Router can still
+use independently verified hits to price the request. It withholds the
+prediction, even for a positive hit, because the total reuse may have changed.
+
 Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
 SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
 
@@ -407,6 +411,42 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
 | `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
 | `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
+
+### Per-request decision receipts
+
+With [OpenTelemetry enabled](../cli_reference.md), each supported inference
+`kv_aware` selection emits a `kv_route` span with these nine application fields:
+
+| Field | Meaning |
+| --- | --- |
+| `policy` | `kv_aware`. |
+| `stage` | `regular`, `prefill`, or `decode`. |
+| `outcome` | A bounded selection or fallback reason. |
+| `credited_tokens` | Estimated Prefill work avoided, after commit validation; not worker-reported cache reuse. |
+| `new_prefill_tokens` | Remaining Prefill work when known; unavailable for Decode. |
+| `limiting_group` | Unavailable until the provider exposes the limiting cache group. |
+| `target_index` | Zero-based index in the worker slice entering selection. Native P/D indexes that slice before projecting eligible workers. Deferred Decode can use a filtered slice, including a single worker for bypass. Program and regular routing index their candidate slices. |
+| `source_state` | `unavailable` until the provider exposes authoritative recovery state. |
+| `overhead_micros` | Local selection-call time; excludes earlier preparation and network rendering. |
+
+A numeric field with insufficient evidence is JSON `null` in
+`KvDecisionReceipt` and `unavailable` in the span. A verified miss has
+numeric zero credit. A zero-weight tier can also yield zero credit for a
+real hit. Only a verified prefix miss produces `no_reusable_prefix`, and
+a session pin keeps its `sticky_hit` reason even at zero credit.
+For a batch, every prompt must have usable evidence.
+If Store access expires, a local hit for one prompt cannot establish credit
+for the whole batch. Integers above `i64::MAX` appear as decimal strings in OTel.
+
+In native P/D, a rejected pair emits no decision spans. Each admitted
+KV-aware stage has its own `kv_route` span. Look for
+`prefill_dispatch` under the Prefill decision and `decode_dispatch` under
+the Decode decision. Both dispatch spans cover their HTTP sends, including
+when the stages run concurrently. A failed Prefill can end the request before Decode.
+An accepted Prefill bypass sends only a Decode request, so no
+`prefill_dispatch` is expected for that attempt.
+A transport span alone does not imply a routing decision. For example,
+some health checks use the same HTTP client without selecting a KV target.
 
 ## Troubleshooting
 

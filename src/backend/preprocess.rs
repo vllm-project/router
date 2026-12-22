@@ -578,13 +578,15 @@ async fn http_input_json(
         return Err("preparation_timeout");
     }
     let request = request.timeout(remaining);
-    let response = request.send().await.map_err(|error| {
-        if error.is_timeout() {
-            "preparation_timeout"
-        } else {
-            "preparation_unavailable"
-        }
-    })?;
+    let response = crate::otel_http::send_request(request)
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "preparation_timeout"
+            } else {
+                "preparation_unavailable"
+            }
+        })?;
     match response.status() {
         reqwest::StatusCode::NOT_FOUND
         | reqwest::StatusCode::METHOD_NOT_ALLOWED

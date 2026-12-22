@@ -17,11 +17,12 @@ use super::reconcile::{
 use super::{
     CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
 };
-use crate::kv_index::routing_provider::{PlacementMatch, WorkerLayoutGrant};
+use crate::kv_index::routing_provider::WorkerLayoutGrant;
 use crate::kv_index::subscriber::EventSource;
+use crate::kv_index::{routing_provider::LocalObservation, ObservedMatches, RequestHashCache};
 use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
-    RequestHashCache, SourceBinding, TierMatch,
+    SourceBinding,
 };
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -244,18 +245,26 @@ impl WorkerLifecycle {
         None
     }
 
+    fn first_trust_check(&self, cache: &mut RequestHashCache<'_>) -> Option<Instant> {
+        self.layout
+            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now))
+    }
+
     pub(super) fn match_rank<'a>(
         &self,
         index: &SourceBinding,
         cache: &mut RequestHashCache<'a>,
-        mut query: impl FnMut(&mut RequestHashCache<'a>) -> Option<PlacementMatch>,
-    ) -> Vec<TierMatch> {
-        let first_trust_check = self
-            .layout
-            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
-        // Only the accepted attempt can publish evidence for the reservation.
-        self.read_rank(index, first_trust_check, Instant::now, || query(cache))
-            .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+        mut query: impl FnMut(&mut RequestHashCache<'a>) -> LocalObservation,
+    ) -> ObservedMatches {
+        let first = self.first_trust_check(cache);
+        // Publish evidence only after the lifecycle accepts the read.
+        let Some(local) = self.read_rank(index, first, Instant::now, || {
+            let local = query(cache);
+            (local.hit.is_some() || local.available).then_some(local)
+        }) else {
+            return Default::default();
+        };
+        local.publish_local(index, cache)
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
@@ -473,6 +482,23 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         self.lifecycle.index_rank(local)
     }
 
+    fn confirms_batch_miss<'a>(
+        &self,
+        tokens: &'a [u32],
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        let Some(index) = self.indexes.get(&rank) else {
+            return false;
+        };
+        let first = self.lifecycle.first_trust_check(cache);
+        self.lifecycle
+            .read_rank(index, first, Instant::now, || {
+                index.confirms_batch_miss(tokens, rank, cache).then_some(())
+            })
+            .is_some()
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }
@@ -523,36 +549,52 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         dp_rank: u32,
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> crate::kv_index::MatchLookup {
+        self.observed_matches_with_cache(tokens, block_size, lora, dp_rank, cache)
+            .matches
+    }
+
+    fn observed_matches_with_cache<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        dp_rank: u32,
+        cache: &mut crate::kv_index::RequestHashCache<'a>,
+    ) -> crate::kv_index::ObservedMatches {
         let Some(index) = self.indexes.get(&dp_rank) else {
-            return crate::kv_index::MatchLookup::default();
+            return crate::kv_index::ObservedMatches::default();
         };
         if cache.allow_pool && index.pool_access.is_some() {
-            let first_trust_check = self
-                .lifecycle
-                .layout
-                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let first_trust_check = self.lifecycle.first_trust_check(cache);
             let result = self.lifecycle.read_rank_inner(
                 index,
                 first_trust_check,
                 Instant::now,
                 true,
                 || {
-                    let local = index.lookup_placement(tokens, block_size, lora, dp_rank, cache);
-                    let pool = index.pool_matches(tokens, block_size, lora, cache);
+                    let local =
+                        index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache);
+                    let pool = index.query_pool(tokens, block_size, lora, cache);
                     Some((local, pool))
                 },
             );
             let Some(((local, pool), Some(grant))) = result else {
-                return crate::kv_index::MatchLookup::default();
+                return crate::kv_index::ObservedMatches::default();
             };
-            let hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
-            return index.append_pool_matches(hits, pool, grant, cache);
+            let hits = local
+                .hit
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            // A trusted Store hit remains usable with a cold local stream.
+            // A zero requires complete evidence from both domains.
+            let available = pool.complete && (local.available || !pool.matches.hits.is_empty());
+            return crate::kv_index::ObservedMatches {
+                matches: index.append_pool_matches(hits, (pool.matches, pool.proofs), grant, cache),
+                available,
+            };
         }
-        self.lifecycle
-            .match_rank(index, cache, |cache| {
-                index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
-            })
-            .into()
+        self.lifecycle.match_rank(index, cache, |cache| {
+            index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache)
+        })
     }
 }
 

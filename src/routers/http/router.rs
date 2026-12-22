@@ -23,12 +23,11 @@ use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::policies::kv_aware_policy;
 use crate::policies::KvRequestTokens;
 use crate::policies::{
     kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
@@ -70,7 +69,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument, Span};
 
 /// Number of upstream body chunks the Router is willing to hold on behalf of a
 /// client that is not reading.
@@ -390,7 +389,10 @@ impl RequestLoadGuard {
 
     fn from_selection(
         worker: Arc<dyn Worker>,
-        receipt: Option<ObservedKvSelection>,
+        receipt: Option<(
+            crate::policies::KvSelectionReceipt,
+            Option<crate::kv_index::KvRoutePrediction>,
+        )>,
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
@@ -1848,7 +1850,7 @@ impl Router {
             self.api_key.as_deref(),
         );
 
-        let response = match request_builder.send().await {
+        let response = match otel_http::send_request(request_builder).await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -2134,6 +2136,7 @@ impl Router {
         headers: Option<&HeaderMap>,
         token_ids: KvRequestTokens<'_>,
         eligibility: Option<&[bool]>,
+        cache_read_fallback: Option<&'static str>,
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
@@ -2180,6 +2183,7 @@ impl Router {
                 QualifiedKvInput {
                     tokens: token_ids,
                     eligibility,
+                    cache_read_fallback,
                 },
                 lora_name,
                 cache_salt,
@@ -2612,7 +2616,11 @@ impl Router {
                         select_with_kv_observation(
                             policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
+                            QualifiedKvInput {
+                                tokens: request_tokens,
+                                eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
+                            },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
@@ -2638,6 +2646,7 @@ impl Router {
                         headers,
                         request_tokens,
                         eligibility.as_deref(),
+                        cache_read_fallback,
                         lora_name,
                         cache_salt,
                         affinity_key.as_ref(),
@@ -2657,13 +2666,18 @@ impl Router {
                     }
                 };
 
-                if let Some((receipt, _)) = &kv_receipt {
+                if let Some((receipt, _, _)) = &kv_receipt {
                     let input_tokens = match request_tokens {
                         KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
                         KvRequestTokens::PerWorker(_) => None,
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());
+                let kv_receipt = kv_receipt.map(|(receipt, prediction, _)| (receipt, prediction));
+                let dispatch_span = decision_trace.as_ref().map_or_else(Span::none, |trace| {
+                    trace.dispatch_span(KvDecisionStage::Regular)
+                });
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -2686,6 +2700,7 @@ impl Router {
                         },
                         program_completion.clone(),
                     )
+                    .instrument(dispatch_span)
                     .await;
 
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
@@ -3375,11 +3390,9 @@ impl Router {
                 .await
             } else {
                 let health_url = format!("{base}/health");
-                match worker_get(&client, &health_url, self.api_key.as_deref())
-                    .timeout(budget.probe(health_timeout))
-                    .send()
-                    .await
-                {
+                let request = worker_get(&client, &health_url, self.api_key.as_deref())
+                    .timeout(budget.probe(health_timeout));
+                match otel_http::send_request(request).await {
                     Ok(res) if res.status().is_success() => Ok(()),
                     Ok(res) => Err(format!("HTTP health status {}", res.status())),
                     Err(error) => Err(error.to_string()),
@@ -4261,6 +4274,7 @@ impl RouterTrait for Router {
                             QualifiedKvInput {
                                 tokens: request_tokens,
                                 eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
                             },
                             lora_name,
                             cache_salt,
@@ -4311,6 +4325,7 @@ impl RouterTrait for Router {
                 QualifiedKvInput {
                     tokens: request_tokens,
                     eligibility: eligibility.as_deref(),
+                    cache_read_fallback,
                 },
                 lora_name,
                 cache_salt,
@@ -4367,6 +4382,8 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
+        let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());
+        let kv_receipt = kv_receipt.map(|(receipt, prediction, _)| (receipt, prediction));
         let load_tracked =
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
@@ -4469,6 +4486,9 @@ impl RouterTrait for Router {
                 request_phase: Some("inference"),
             },
         )
+        .instrument(decision_trace.as_ref().map_or_else(Span::none, |trace| {
+            trace.dispatch_span(KvDecisionStage::Regular)
+        }))
         .await
         {
             Ok(response) => {
@@ -4700,6 +4720,7 @@ mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
+    use crate::policies::kv_aware_policy;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
@@ -9676,6 +9697,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -9718,6 +9740,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -9751,6 +9774,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
         );
@@ -9771,6 +9795,7 @@ mod tests {
                     Some(r#"{"prompt": "test"}"#),
                     None,
                     KvRequestTokens::Shared(None),
+                    None,
                     None,
                     None,
                     None,
@@ -9804,6 +9829,7 @@ mod tests {
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
                 KvRequestTokens::Shared(None),
+                None,
                 None,
                 None,
                 None,
