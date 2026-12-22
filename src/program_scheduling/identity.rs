@@ -8,7 +8,7 @@ use super::ScheduleError;
 use crate::routing_key::consistent_hash_request_key;
 use http::HeaderMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::request_identity::{
     canonical_context, context_string, framework_identity_headers, has_framework_session_header,
@@ -425,17 +425,6 @@ fn apply_canonical_scheduling(
             &["kv_retention_ttl", "kv_retention_ttl_seconds"],
         )?,
     };
-    // A regular turn can use its hint directly when arming the idle timer.
-    // Some durations fit in u64 seconds but exceed the monotonic clock range.
-    if identity
-        .request_hints
-        .kv_retention_ttl
-        .is_some_and(|ttl| Instant::now().checked_add(ttl).is_none())
-    {
-        return Err(ScheduleError::InvalidIdentity(
-            "kv_retention_ttl exceeds the clock range".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -828,7 +817,7 @@ mod tests {
         use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest, GenerationRequest};
         use serde_json::json;
 
-        // 1e19 fits Duration but cannot be added to the platform's Instant.
+        // Parsing only requires a Duration. The effective deadline is set at completion.
         for key in ["kv_retention_ttl", "kv_retention_ttl_seconds"] {
             for seconds in [0.0, 0.25, 86_400.0, 1e19, 1e20] {
                 let context = json!({"program_id": "task", (key): seconds});
@@ -854,7 +843,7 @@ mod tests {
                             Some("m"),
                             ProgramSchedulingEnableKey::AgenticContext,
                         );
-                        if seconds >= 1e19 {
+                        if seconds == 1e20 {
                             assert!(matches!(parsed, Err(ScheduleError::InvalidIdentity(_))));
                         } else {
                             assert_eq!(
