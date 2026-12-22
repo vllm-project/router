@@ -376,14 +376,10 @@ impl<'a> PageTiers<'a> {
 }
 
 impl KvBlockIndexer {
-    /// A plain prefix with no first-page holders can finish from one observation.
-    pub(crate) fn collect_prefix(
-        &self,
-        group: PageQuery,
-        keys: &[SequenceHash],
-    ) -> Option<PageEvidence> {
+    // None certifies a miss. An absent row during a removal still needs
+    // validation against the source snapshot.
+    fn prefix_head(&self, group: PageQuery, first: SequenceHash) -> Option<(u64, Option<PageRef>)> {
         debug_assert!(group.stop_at_gap);
-        let (&first, rest) = keys.split_first()?;
         let committed = self.committed.load(Ordering::Acquire);
         let row = self
             .hash_pages
@@ -392,6 +388,21 @@ impl KvBlockIndexer {
         if row.is_none() && self.confirms_miss_at(committed) {
             return None;
         }
+        Some((committed, row))
+    }
+
+    pub(crate) fn prefix_missing(&self, group: PageQuery, first: SequenceHash) -> bool {
+        self.prefix_head(group, first).is_none()
+    }
+
+    /// A plain prefix with no first-page holders can finish from one observation.
+    pub(crate) fn collect_prefix(
+        &self,
+        group: PageQuery,
+        keys: &[SequenceHash],
+    ) -> Option<PageEvidence> {
+        let (&first, rest) = keys.split_first()?;
+        let (committed, row) = self.prefix_head(group, first)?;
 
         // The row handle stays valid through retirement. Each source validates
         // its evidence against the cutoff taken before looking up the head.

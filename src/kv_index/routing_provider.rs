@@ -210,6 +210,13 @@ impl SharedPrefixLookup {
             group: 0,
             stop_at_gap: true,
         };
+        // A missing first page rules out the entire plain prefix. Leave the
+        // full chain to rank lookup on a hit, including its trust checks.
+        if tokens.len() / self.keys.block_size() > 1 {
+            if let Some(first) = self.keys.plain_root_block(tokens) {
+                return self.index.prefix_missing(group, first);
+            }
+        }
         let (keys, domain) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
         let evidence = &mut domain.pages;
         if let Some(page) = evidence.get(&group) {
@@ -811,7 +818,16 @@ impl<'a> RequestHashCache<'a> {
             let (image, chains) = self.images.get_mut(&prompt).unwrap();
             (tokens, Some(*image), chains)
         } else {
-            let slot = self.prompt_slot(tokens);
+            // Text prompts can differ in an unhashed tail. Reuse the first
+            // chain without merging their provider lookups or placement proofs.
+            let mut slot = self.prompt_slot(tokens);
+            if slot != 0 && generator.lookahead_tokens() == 0 {
+                let first = self.prepared[0].0;
+                let end = tokens.len() - tokens.len() % generator.block_size();
+                if first.len() == tokens.len() && first[..end] == tokens[..end] {
+                    slot = 0;
+                }
+            }
             let (tokens, chains) = &mut self.prepared[slot];
             (*tokens, None, chains)
         };
@@ -948,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn request_chains_share_only_identical_tokens_and_contracts() {
+    fn request_chains_share_only_identical_hash_inputs_and_contracts() {
         let tokens: Vec<_> = (0..65).collect();
         assert!(PromptKey(&tokens[..64]) != PromptKey(&tokens));
         let copy = tokens.clone();
@@ -980,21 +996,24 @@ mod tests {
             first
         );
         let lookahead = generator.clone().with_lookahead(1);
-        assert_ne!(
+        let mut tail = tokens.clone();
+        tail[64] += 1;
+        // The last token is outside the complete blocks, but contributes
+        // to the final key when the engine uses lookahead.
+        assert!(std::ptr::eq(cache.canonical_prompt(&tail), tail.as_slice()));
+        let mut chain = |ids, generator| {
             cache
-                .pages(
-                    &tokens,
-                    &lookahead,
-                    None,
-                    &hybrid_domain,
-                    [0u32].into_iter()
-                )
+                .prepared_pages(ids, generator, None, &hybrid_domain)
                 .0
-                .as_ptr(),
-            first
-        );
+                .as_ptr()
+        };
+        assert_eq!(chain(&tail, &generator), first);
+        let future = chain(&tokens, &lookahead);
+        assert_ne!(future, first);
+        assert_ne!(chain(&tail, &lookahead), future);
         let mut changed = tokens.clone();
         changed[32] += 1;
+        assert_ne!(chain(&changed, &generator), first);
         let changed_copy = changed.clone();
         assert!(std::ptr::eq(
             cache.canonical_prompt(&changed),

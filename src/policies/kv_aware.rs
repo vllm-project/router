@@ -924,6 +924,12 @@ pub(crate) type ObservedKvSelection = (
     KvDecisionTrace,
 );
 
+enum SelectionObservation {
+    None,
+    TraceOnly,
+    WithPrediction,
+}
+
 pub(crate) fn select_with_kv_observation(
     policy: &dyn LoadBalancingPolicy,
     workers: &[Arc<dyn Worker>],
@@ -940,7 +946,7 @@ pub(crate) fn select_with_kv_observation(
         cache_salt,
         affinity_key,
         excluded_workers,
-        true,
+        SelectionObservation::WithPrediction,
     )
 }
 
@@ -2302,7 +2308,11 @@ impl KvAwarePolicy {
             cache_salt,
             affinity_key,
             excluded_workers,
-            false,
+            if crate::otel_trace::is_otel_enabled() {
+                SelectionObservation::TraceOnly
+            } else {
+                SelectionObservation::None
+            },
         )
         .map(|(receipt, _, _)| receipt)
     }
@@ -2316,11 +2326,14 @@ impl KvAwarePolicy {
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
         excluded_workers: &[String],
-        observe: bool,
+        observation: SelectionObservation,
     ) -> Option<ObservedKvSelection> {
+        let predict = matches!(observation, SelectionObservation::WithPrediction);
         let decision_started = Instant::now();
         let digest = affinity_key.map(|key| key.scoped_digest(lora_name, cache_salt));
         let reserve_prefill = self.slot_manager.is_some();
+        // Custom policies without a slot still need evidence to revoke stale hits.
+        let observe = !reserve_prefill || !matches!(observation, SelectionObservation::None);
         let mut pin_failed = false;
         // After three stale placement snapshots, score live load and full input
         // work without querying the index or granting KV credit.
@@ -2360,10 +2373,9 @@ impl KvAwarePolicy {
                     input,
                     lora_name,
                     cache_salt,
-                    // Receipt-only callers keep pure scoring; observation still
-                    // needs its own source evidence without reserving a slot.
-                    reserve_prefill || observe,
-                    true,
+                    // Tracing alone must not change which hits count for scoring.
+                    reserve_prefill || predict,
+                    observe,
                 )?
             };
             let guard = fallback_guard.unwrap_or_else(|| self.selection_lock.lock());
@@ -2460,8 +2472,8 @@ impl KvAwarePolicy {
             let complete = placement_pins
                 .as_ref()
                 .is_none_or(|(_, complete)| *complete);
-            let mut lookup_available = plan.lookup_available[position] && complete;
-            let mut prediction = (observe && complete)
+            let mut lookup_available = observe && plan.lookup_available[position] && complete;
+            let mut prediction = (predict && complete)
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
             // A known miss is an observation too, including batch and public
@@ -2706,8 +2718,6 @@ impl KvAwarePolicy {
             verify_hits,
             ..Default::default()
         };
-        query_cache.hashes.placement =
-            (verify_hits || observe).then(|| Vec::with_capacity(bindings.len()));
         // Store restores require a reservation-capable selection.
         query_cache.hashes.allow_pool = verify_hits && self.slot_manager.is_some();
         query_cache.hashes.stop_at_gap = self.prefix_scoring;
@@ -2792,6 +2802,8 @@ impl KvAwarePolicy {
                 has_tokens,
             });
         }
+        query_cache.hashes.placement =
+            (verify_hits || observe).then(|| Vec::with_capacity(bindings.len()));
         let mut unique = query_cache.hashes.single_target.then_some(true);
         let mut grouped = Vec::with_capacity(bindings.len());
         let mut lookup_available = Vec::with_capacity(bindings.len());
@@ -2810,16 +2822,15 @@ impl KvAwarePolicy {
             let mut single_matches = Vec::new();
             let mut available = has_tokens && !prompts.is_empty();
             let mut local_available = available;
-            let receipt_eligible = observe
-                && has_tokens
+            let credit_eligible = has_tokens
                 && input.allows_credit(worker_index, workers.len())
                 && credit_fallback.is_none()
                 && binding.cache_key.is_some();
-            let prediction_eligible = receipt_eligible && prompts.len() == 1;
-            query_cache.hashes.track_misses = receipt_eligible;
+            let prediction_eligible = observe && credit_eligible && prompts.len() == 1;
+            query_cache.hashes.track_misses = observe && credit_eligible;
             if has_tokens {
                 let (count, copies) =
-                    prompts.pricing_inputs(receipt_eligible && !query_cache.hashes.has_images());
+                    prompts.pricing_inputs(credit_eligible && !query_cache.hashes.has_images());
                 for ids in prompts.iter().take(count) {
                     if !input.allows_credit(worker_index, workers.len()) {
                         available = false;
@@ -3626,7 +3637,11 @@ mod tests {
             salt,
             None,
             &[],
-            predict,
+            if predict {
+                SelectionObservation::WithPrediction
+            } else {
+                SelectionObservation::TraceOnly
+            },
         )
     }
 
@@ -4103,8 +4118,18 @@ mod tests {
                 )
                 .unwrap()
         };
-        let cold = plan(&inputs, false);
-        assert!(cold.grouped.iter().all(Vec::is_empty));
+        let receipt = policy
+            .select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipt.new_prefill_tokens, tokens.len() as u64);
+        release_receipt(&workers, &receipt);
         assert_eq!(first.1.load(Ordering::Relaxed), 0);
         assert_eq!(second.1.load(Ordering::Relaxed), 0);
         assert_samples(1, 0);
@@ -4953,7 +4978,7 @@ mod tests {
                         None,
                         None,
                         excluded,
-                        true,
+                        SelectionObservation::WithPrediction,
                     )
                     .unwrap_or_else(|| panic!("{case}: no worker selected for {mask:?}"))
             };
@@ -5588,7 +5613,7 @@ mod tests {
                 None,
                 None,
                 &[],
-                true,
+                SelectionObservation::WithPrediction,
             )
             .unwrap();
         assert_eq!(receipt.worker_index, 0);
@@ -5612,7 +5637,7 @@ mod tests {
                 Some("salt"),
                 None,
                 &[],
-                true,
+                SelectionObservation::WithPrediction,
             )
             .unwrap();
         assert_eq!(receipt.new_prefill_tokens, 12);
@@ -6597,7 +6622,7 @@ mod tests {
                     None,
                     None,
                     &[workers[0].url().to_owned()],
-                    true,
+                    SelectionObservation::WithPrediction,
                 )
                 .unwrap();
             let inputs = [
@@ -6991,7 +7016,7 @@ mod tests {
                     None,
                     None,
                     &excluded,
-                    true,
+                    SelectionObservation::WithPrediction,
                 )
                 .unwrap();
             assert_eq!(receipt.worker_index, expected_worker);
@@ -7183,7 +7208,7 @@ mod tests {
                     None,
                     None,
                     &excluded,
-                    true,
+                    SelectionObservation::WithPrediction,
                 )
             })
             .unwrap();
