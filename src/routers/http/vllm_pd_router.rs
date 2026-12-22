@@ -701,7 +701,7 @@ impl VllmPDRouter {
     /// with `url::Url` for bootstrap targets and discovered-endpoint matching.
     fn worker_host_port(url: &str) -> Option<(String, Option<u16>)> {
         let parsed = url::Url::parse(url).ok()?;
-        Some((parsed.host()?.to_string(), parsed.port()))
+        Some((parsed.host()?.to_string(), parsed.port_or_known_default()))
     }
 
     /// Match the worker's base URL, stripping only the routing @rank suffix.
@@ -4541,6 +4541,53 @@ mod tests {
                 "address '{address}' must resolve the registered port"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mooncake_discovered_candidate_keeps_explicit_port_80_in_registry_key() {
+        // Review follow-up: `Url::port()` drops an explicit `:80` for http,
+        // so a Kubernetes worker registered as `http://{ip}:80` lost its
+        // effective port and the discovered lookup fell back to 8998.
+        assert_eq!(
+            VllmPDRouter::worker_host_port("http://10.0.0.1:80"),
+            Some(("10.0.0.1".to_string(), Some(80)))
+        );
+        assert_eq!(
+            VllmPDRouter::worker_host_port("https://10.0.0.1:443"),
+            Some(("10.0.0.1".to_string(), Some(443)))
+        );
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router.runtime.intra_node_data_parallel_size = 1;
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(Arc::new(BasicWorker::new(
+                "http://10.0.0.1:80".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: Some(9876),
+                },
+            )));
+
+        let candidates = router
+            .runtime
+            .discovery_candidates(
+                vec![("10.0.0.1:80".to_string(), String::new(), None)],
+                ServiceType::Prefill,
+            )
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(
+            matches!(
+                candidates[0].worker_type(),
+                WorkerType::Prefill {
+                    bootstrap_port: Some(9876)
+                }
+            ),
+            "port 80 must stay in the effective registry key"
+        );
     }
 
     #[tokio::test]
