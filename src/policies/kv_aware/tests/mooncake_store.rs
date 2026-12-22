@@ -309,7 +309,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     // Losing A's Store proof must not shift B's tracked miss to another lookup.
     assert!(single_plan.history_credit[0].is_none());
     assert_eq!(single_plan.history_credit[1], Some(false));
-    assert!(PlacementEvidence::try_pin_history(single_plan.history_placement(1)).is_ok());
+    assert!(PlacementEvidence::try_pin_history(single_plan.placement_for(1)).is_ok());
     assert_eq!(plan.prefill_tokens[0], Some(34));
     let view = policy.candidate_views(all_workers, &single_plan);
     assert_eq!(view[0].prefill_tokens, None);
@@ -322,7 +322,7 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
             .cached_tokens(),
         Some(16)
     );
-    assert!(pin_credit(plan.placement_for(0, 0..plan.placement.len())).is_some());
+    assert!(pin_credit(plan.placement_for(0)).is_some());
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
     {
         let priced = observed.validate(workers);
@@ -358,7 +358,5 @@ fn store_revocation_preserves_local_prefill_and_decode_occupancy() {
     plan.discard_revoked_credit();
     assert!(plan.grouped[0].is_empty());
     assert_eq!(plan.prefill_tokens[0], None);
-    assert!(!plan
-        .placement_for(0, 0..plan.placement.len())
-        .any(PlacementEvidence::is_pool));
+    assert!(!plan.placement_for(0).any(PlacementEvidence::is_pool));
 }

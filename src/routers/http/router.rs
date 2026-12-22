@@ -301,16 +301,6 @@ pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     }
 }
 
-fn verified_kv_registration(
-    supervisor: Option<&KvIndexSupervisor>,
-    worker_url: &str,
-    discovery_info: Option<&WorkerKvInfo>,
-) -> Option<WorkerRegistration> {
-    // Failed or degraded discovery may leave a previous source installed.
-    discovery_info?.cache_key.as_ref()?;
-    supervisor?.worker_registration_for_worker(worker_url)
-}
-
 fn insert_router_stages(headers: &mut HeaderMap, stages: &serde_json::Value) {
     if let Ok(value) = HeaderValue::from_str(&stages.to_string()) {
         headers.insert("x-router-stages", value);
@@ -586,7 +576,7 @@ pub struct Router {
     frontend: crate::backend::EngineFrontend,
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
-    kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
+    kv_index_supervisor: Option<Arc<KvIndexSupervisor>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
     // Serialize rank publication with last-sibling retirement, never network probes.
     kv_membership: Arc<Mutex<()>>,
@@ -872,11 +862,9 @@ impl Router {
             let info = kv_worker_info
                 .get(worker_arc.base_url())
                 .map(|(info, _)| info);
-            let registration = verified_kv_registration(
-                kv_index_supervisor.as_deref(),
-                worker_arc.base_url(),
-                info,
-            );
+            let registration = kv_index_supervisor
+                .as_ref()
+                .and_then(|s| s.worker_registration_for_worker(worker_arc.base_url()));
             Self::attach_kv_provider(
                 &ctx.policy_registry,
                 &worker_arc,
@@ -1136,27 +1124,51 @@ impl Router {
         self.frontend.pin_test_token_ids(token_ids);
     }
 
-    pub(crate) async fn discover_kv_worker(
-        &self,
-        worker_url: &str,
-    ) -> Option<(
-        crate::kv_index::WorkerKvInfo,
-        Option<std::collections::HashSet<String>>,
-    )> {
-        let supervisor = self.kv_index_supervisor.as_ref()?;
-        let policy = self.policy_registry.get_default_policy();
-        kv_aware_ops(policy.as_ref())?;
-        match supervisor.on_worker_added_with_models(worker_url).await {
-            Ok(info) => Some(info),
-            Err(error) => {
-                warn!(
-                    worker_url,
-                    %error,
-                    "kv_aware discovery failed; worker will use load-only scoring"
-                );
-                None
+    fn discover_kv_worker<'a>(
+        &'a self,
+        worker_url: &'a str,
+    ) -> impl Future<Output = Option<(WorkerKvInfo, Option<std::collections::HashSet<String>>)>> + 'a
+    {
+        let probe = self
+            .kv_index_supervisor
+            .as_ref()
+            .map(|supervisor| supervisor.on_worker_added_with_models(worker_url));
+        async move {
+            match probe?.await {
+                Ok(info) => Some(info),
+                Err(error) => {
+                    warn!(worker_url, %error, "kv_aware discovery failed; worker will use load-only scoring");
+                    None
+                }
             }
         }
+    }
+
+    pub(crate) async fn register_managed_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        policy_hint: Option<&str>,
+    ) -> (crate::core::WorkerId, Arc<dyn LoadBalancingPolicy>) {
+        let (id, policy, probe) = {
+            let _membership = self.kv_membership.lock();
+            // Retire the old publisher before the registry exposes its successor.
+            self.retire_unshared_source(worker.base_url(), Some(worker.url()));
+            let id = self.worker_registry.register(worker.clone());
+            let policy = self
+                .policy_registry
+                .on_worker_added(worker.model_id(), policy_hint);
+            (id, policy, self.discover_kv_worker(worker.base_url()))
+        };
+        let info = probe.await;
+        let _membership = self.kv_membership.lock();
+        if self
+            .worker_registry
+            .get_by_url(worker.url())
+            .is_some_and(|current| Arc::ptr_eq(&current, worker))
+        {
+            self.register_kv_target(worker, info.as_ref().map(|(info, _)| info));
+        }
+        (id, policy)
     }
 
     // A completed probe only tells us which bases changed. Membership and the
@@ -1185,17 +1197,13 @@ impl Router {
         }
     }
 
-    pub(crate) fn register_kv_target(&self, worker: &Arc<dyn Worker>, info: Option<&WorkerKvInfo>) {
-        let _membership = self.kv_membership.lock();
-        if !self
-            .worker_registry
-            .get_by_url(worker.url())
-            .is_some_and(|current| Arc::ptr_eq(&current, worker))
-        {
-            return;
-        }
-        let registration =
-            verified_kv_registration(self.kv_index_supervisor.as_deref(), worker.base_url(), info);
+    // Under kv_membership, after the last await. A retry may already have
+    // recovered this admission, even if its first probe was load-only.
+    fn register_kv_target(&self, worker: &Arc<dyn Worker>, info: Option<&WorkerKvInfo>) {
+        let registration = self
+            .kv_index_supervisor
+            .as_ref()
+            .and_then(|s| s.worker_registration_for_worker(worker.base_url()));
         Self::attach_kv_provider(
             &self.policy_registry,
             worker,
@@ -1233,22 +1241,26 @@ impl Router {
         }
     }
 
-    pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
-        let Some(first) = removed.first() else { return };
-        let _membership = self.kv_membership.lock();
-        let base = first.base_url();
-        // A manager may remove one target while another rank still uses the
-        // same publisher. Retire the source only after its last regular target.
+    // Under kv_membership. An empty slot can still have a retiring source or
+    // an in-flight probe. Other ranks sharing the base retain their publisher.
+    fn retire_unshared_source(&self, base: &str, outgoing: Option<&str>) {
+        let Some(supervisor) = &self.kv_index_supervisor else {
+            return;
+        };
         if !self
             .worker_registry
             .get_by_type(&WorkerType::Regular)
             .iter()
-            .any(|worker| worker.base_url() == base)
+            .any(|worker| worker.base_url() == base && Some(worker.url()) != outgoing)
         {
-            if let Some(supervisor) = &self.kv_index_supervisor {
-                supervisor.on_worker_removed(base);
-            }
+            supervisor.on_worker_removed(base);
         }
+    }
+
+    pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
+        let Some(first) = removed.first() else { return };
+        let _membership = self.kv_membership.lock();
+        self.retire_unshared_source(first.base_url(), None);
         for worker in removed {
             if self.worker_registry.get_by_url(worker.url()).is_none() {
                 Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
@@ -3288,11 +3300,11 @@ impl Router {
                             // History and Program stripping are mutually exclusive,
                             // so history sees exactly the bytes we send.
                             let (has_output, history_ready) = match history.as_mut() {
-                                Some(attempt) => attempt.observe(&bytes),
+                                Some(attempt) => attempt.observe(Some(&bytes)),
                                 None => (
                                     completion_output
                                         .as_mut()
-                                        .is_some_and(|observer| observer.observe(&bytes)),
+                                        .is_some_and(|observer| observer.observe(Some(&bytes))),
                                     false,
                                 ),
                             };
@@ -3346,6 +3358,23 @@ impl Router {
                     .and_then(SseUsageStripper::finish)
                 {
                     stream_succeeded = forward.send(tail).await == HandOff::Sent;
+                }
+                // No extra frame: the pending delimiter was already forwarded.
+                if stream_succeeded && !forward.tx.is_closed() {
+                    let output = if let Some(attempt) = &mut history {
+                        let (output, ready) = attempt.observe(None);
+                        if ready {
+                            attempt.commit();
+                        }
+                        output
+                    } else {
+                        completion_output
+                            .as_mut()
+                            .is_some_and(|observer| observer.observe(None))
+                    };
+                    if output {
+                        producer_load.begin_decode();
+                    }
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
@@ -3594,11 +3623,21 @@ impl Router {
                             return Err(format!("No worker added for {}", worker_url));
                         }
                     } else {
-                        if self.worker_registry.get_by_url(worker_url).is_some() {
-                            return Err(format!("Worker {} already exists", worker_url));
-                        }
-                        let kv_info = self.discover_kv_worker(worker_url).await;
-                        info!("Added worker: {}", worker_url);
+                        let current_admission = || {
+                            self.kv_index_supervisor
+                                .as_ref()
+                                .and_then(|s| s.worker_admission(&base))
+                        };
+                        let (probe, admission) = {
+                            let _membership = self.kv_membership.lock();
+                            if self.worker_registry.get_by_url(worker_url).is_some() {
+                                return Err(format!("Worker {} already exists", worker_url));
+                            }
+                            self.retire_unshared_source(&base, None);
+                            let probe = self.discover_kv_worker(worker_url);
+                            (probe, current_admission())
+                        };
+                        let kv_info = probe.await;
 
                         // The registered name is what the engine serves, so an
                         // adapter selected through `model` stays distinguishable
@@ -3629,6 +3668,16 @@ impl Router {
                                 .with_worker_api_key(worker_api_key.clone());
 
                         let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
+                        let _membership = self.kv_membership.lock();
+                        if self.worker_registry.get_by_url(worker_url).is_some() {
+                            return Err(format!("Worker {} already exists", worker_url));
+                        }
+                        // Two direct adds can both be awaiting metadata while the URL is free.
+                        if admission != current_admission() {
+                            return Err(format!(
+                                "Worker {worker_url} was replaced during discovery"
+                            ));
+                        }
                         self.worker_registry.register(worker_arc.clone());
                         let model_id = worker_arc.model_id();
                         let policy = self.policy_registry.on_worker_added(model_id, None);
@@ -3636,6 +3685,8 @@ impl Router {
                             &worker_arc,
                             kv_info.as_ref().map(|(info, _)| info),
                         );
+                        drop(_membership);
+                        info!("Added worker: {}", worker_url);
 
                         // If this is a cache-aware policy, add this worker to it
                         if policy.needs_cache_routing_key() {
@@ -5492,6 +5543,155 @@ mod tests {
         exercise_future_http_worker(false, false).await;
     }
 
+    #[tokio::test]
+    async fn dynamic_add_binds_only_the_current_workers_recovered_source() {
+        use crate::kv_index::source::test_support::{event_payload, full_store};
+        use crate::kv_index::KVEvent;
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        use serde_json::json;
+
+        let topic = "kv/add";
+        let sources = Arc::new(Mutex::new(None::<serde_json::Value>));
+        // Hold just the requested metadata response, not the retry's own probes.
+        let pause = Arc::new(Mutex::new(Some("/v1/models")));
+        let (paused, mut gates) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback({
+            let sources = sources.clone();
+            let pause = pause.clone();
+            move |uri: axum::http::Uri| async move {
+                let path = uri.path();
+                let response = match path {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/get_server_info" => Json(json!({
+                        "model_id": "model", "instance_id": "source", "kv_block_size": 8
+                    }))
+                    .into_response(),
+                    "/v1/models" => Json(json!({"data": []})).into_response(),
+                    "/kv_routing_capabilities" => {
+                        Json(plain_native_layout("model", 0, 8, topic)).into_response()
+                    }
+                    "/kv_event_sources" => sources.lock().clone().map_or_else(
+                        || StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        |value| Json(value).into_response(),
+                    ),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                };
+                let hold = pause.lock().take_if(|expected| *expected == path).is_some();
+                if hold {
+                    let (release, wait) = tokio::sync::oneshot::channel();
+                    paused.send(release).unwrap();
+                    wait.await.unwrap();
+                }
+                response
+            }
+        });
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let config = crate::config::RouterConfig {
+            policy: test_kv_policy_config(),
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
+        router.kv_reconcile_handle.as_ref().unwrap().abort();
+        let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+        let policy = ctx.policy_registry.get_default_policy();
+        let kv = kv_aware_ops(policy.as_ref()).unwrap();
+        let cost = |token| {
+            let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+            kv.estimate_prefill_work(
+                &[(worker.as_ref(), &[vec![token; 9]], true)],
+                &mut crate::policies::PromptHashes::new(),
+            )[0]
+            .new_prefill_tokens
+        };
+        let publish = |changed: &HashMap<String, WorkerRegistration>| {
+            let _guard = router.kv_membership.lock();
+            Router::publish_kv_changes(
+                supervisor,
+                &ctx.worker_registry,
+                &ctx.policy_registry,
+                false,
+                |base| changed.contains_key(base),
+            );
+        };
+        let recover = async |publisher: &NativePublisher, token| {
+            *sources.lock() = Some(publisher.sources(0, topic));
+            let changed = supervisor.refresh_discovered_workers().await;
+            assert!(changed.contains_key(&url));
+            publish(&changed);
+            publisher.bootstrap(topic).await;
+            let store = KVEvent::BlockStored(full_store(&[token; 8], 8, None));
+            publisher.send(topic, 0, &event_payload(1.0, &[store], Some(0)));
+            let provider = supervisor.match_provider_for_worker(&url).unwrap();
+            wait_for_kv(|| !provider.matches(&[token; 9], 8, None, 0).is_empty()).await;
+            changed
+        };
+        let (a, b) = (NativePublisher::new(), NativePublisher::new());
+        let timeout = Duration::from_secs(5);
+        let mut paused_response = async || {
+            tokio::time::timeout(timeout, gates.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // A superseded add must not claim the empty slot while A is probing.
+        let mut old = std::pin::pin!(router.add_worker(&url));
+        let old_labels = tokio::select! {
+            result = &mut old => panic!("expected a pending add, got {result:?}"),
+            release = paused_response() => release,
+        };
+        *pause.lock() = Some("/v1/models");
+        let (added, changed) = tokio::join!(router.add_worker(&url), async {
+            let release = paused_response().await;
+            old_labels.send(()).unwrap();
+            assert!(old.await.unwrap_err().contains("replaced during discovery"));
+            // A's retry publishes before the direct add can bind a target.
+            assert!(ctx.worker_registry.get_by_url(&url).is_none());
+            let changed = recover(&a, 1).await;
+            release.send(()).unwrap();
+            changed
+        });
+        added.unwrap();
+        let recovered = cost(1);
+        assert!(supervisor.refresh_discovered_workers().await.is_empty());
+        let stable = cost(1);
+
+        // Publish A once it is visible, then delay a second publication until
+        // the manager has replaced it with B at the same URL.
+        publish(&changed);
+        assert_eq!(cost(1), 1);
+        let manager = RouterManager::new(
+            ctx.router_config.clone(),
+            ctx.client.clone(),
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+        );
+        manager.register_router(RouterId::new("http-regular".into()), router.clone());
+        let config = serde_json::from_value(json!({"url": url, "model_id": "model"})).unwrap();
+        *sources.lock() = None;
+        *pause.lock() = Some("/kv_event_sources");
+        let (added, during) = tokio::join!(manager.add_worker(config), async {
+            let release = paused_response().await;
+            let during = cost(1);
+            release.send(()).unwrap();
+            during
+        });
+        added.unwrap();
+        let failed = cost(1);
+        publish(&changed);
+        assert_eq!(
+            (recovered, stable, during, failed, cost(1)),
+            (1, 1, 9, 9, 9)
+        );
+        recover(&b, 2).await;
+        assert_eq!((cost(1), cost(2)), (9, 1));
+        supervisor.shutdown();
+        server.abort();
+    }
+
     async fn exercise_future_http_worker(managed: bool, history: bool) {
         use crate::config::{PolicyConfig, RouterConfig};
         use crate::kv_index::source::test_support::{event_payload, full_store, gpu_remove};
@@ -5631,7 +5831,7 @@ mod tests {
             let replacement: Arc<dyn Worker> =
                 Arc::new(BasicWorker::new(worker.clone(), WorkerType::Regular));
             router.worker_registry.register(replacement.clone());
-            router.register_kv_target(&replacement, None);
+            Router::attach_kv_provider(&ctx.policy_registry, &replacement, None, None, history);
             assert!(!lookup().is_empty());
             assert_eq!(remaining(&policy, replacement.as_ref()), 9);
             router.register_kv_target(&replacement, Some(&info));
@@ -5760,7 +5960,7 @@ mod tests {
                 (None, worker.as_str()),
                 (Some(&degraded), degraded.instance_id.as_str()),
             ] {
-                router.register_kv_target(&grpc, discovery);
+                Router::attach_kv_provider(&ctx.policy_registry, &grpc, None, discovery, history);
                 assert_eq!(Arc::weak_count(&grpc), 0, "{target}");
                 let candidates = std::slice::from_ref(&grpc);
                 let history = kv.capture_history_registrations(candidates, "future-model");
@@ -7877,6 +8077,30 @@ mod tests {
             crate::policies::LoadSample::default()
         );
         assert_eq!(f.worker.load(), 0);
+
+        // No next chunk: only a clean EOF rules out an over-limit final LF.
+        let mut event = HISTORY_TEST_OUTPUT[..HISTORY_TEST_OUTPUT.len() - 2].to_vec();
+        event.resize(1024 * 1024 - 2, b' ');
+        event.extend_from_slice(b"\r\r");
+        f.responses
+            .send(Response::new(Body::from(event.clone())))
+            .unwrap();
+        let response = tokio::time::timeout(timeout, dispatch(11))
+            .await
+            .unwrap()
+            .unwrap();
+        let forwarded = to_bytes(response.into_body(), event.len() + 1024)
+            .await
+            .unwrap();
+        assert!(without_router_stages(&forwarded) == event);
+        assert_eq!(
+            kv.observed_completion_prefix(f.worker.as_ref(), &[11; 16]),
+            16
+        );
+        assert_eq!(
+            manager.sample(&target),
+            crate::policies::LoadSample::default()
+        );
     }
 
     #[tokio::test]

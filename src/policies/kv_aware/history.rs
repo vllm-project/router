@@ -31,13 +31,14 @@ pub(super) fn refine<'a>(
         .map(|i| costs[i])
         .fold(f64::INFINITY, f64::min);
     let now = Instant::now();
-    let credit =
-        feasible.clone().map(|i| {
-            // A source can retire without replacing the policy snapshot.
-            plan.history_credit.get(i).copied().flatten().filter(|_| {
-                current(i) && !plan.history_placement(i).any(PlacementEvidence::is_revoked)
-            })
-        });
+    let credit = feasible.clone().map(|i| {
+        // A source can retire without replacing the policy snapshot.
+        plan.history_credit
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|_| current(i) && !plan.placement_for(i).any(PlacementEvidence::is_revoked))
+    });
     let tied = feasible.clone().filter(|&i| {
         costs[base] == minimum
             && costs[i] == costs[base]
@@ -59,7 +60,7 @@ pub(super) fn refine<'a>(
     if position == base {
         return (base, reason, None);
     }
-    match PlacementEvidence::try_pin_history(feasible.flat_map(|i| plan.history_placement(i))) {
+    match PlacementEvidence::try_pin_history(feasible.flat_map(|i| plan.placement_for(i))) {
         Ok(pins) => (position, reason, Some(pins)),
         Err(_) => (base, "missing_evidence", None),
     }

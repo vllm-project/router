@@ -162,16 +162,17 @@ impl KvIndexSupervisor {
                     if !workers.contains_key(worker_url)
                         && self.lifecycle_is_current(worker_url, &previous)
                     {
-                        let lifecycle = Arc::new(WorkerLifecycle::new(
+                        let mut lifecycle = WorkerLifecycle::new(
                             Arc::new(AtomicBool::new(false)),
                             false,
                             descriptor,
-                        ));
+                        );
+                        lifecycle.admission = previous.admission;
                         lifecycle.state.lock().hash_fence =
                             HashFence::from_mismatch(Some(report), NATIVE_HASH_ALGORITHM, None);
                         self.publish_registration(
                             worker_url,
-                            lifecycle,
+                            Arc::new(lifecycle),
                             &info,
                             discovery.base_models,
                         );
@@ -342,6 +343,9 @@ impl KvIndexSupervisor {
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
         let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
+        if let Some(previous) = &expected_lifecycle {
+            lifecycle.admission = previous.admission;
+        }
         // Keep the original single publisher even if hash admission rejected it.
         // A later metrics report can restore credit without a worker re-add.
         lifecycle.external_rank = publisher_rank.filter(|rank| {

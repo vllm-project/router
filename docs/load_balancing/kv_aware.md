@@ -396,11 +396,22 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 
 ## Optional prefix history
 
-`--kv-aware-completion-history` is off by default and experimental. With Regular `--policy kv_aware --router-temperature 0`, history can prefer a longer previously observed token prefix only at the same minimum cost and identical cost components as the ordinary pick, with no higher active prefill token load.
+**Experimental, off by default.** Try this for recurring prefixes such as shared system prompts. When workers tie and every eligible worker's KV events show no reusable prefix, the router may prefer the worker with the longest matching prefix seen in the last 60 seconds. History never discounts the input cost.
 
-Every feasible worker must have a usable, registered event source and zero KV credit in the scoring snapshot. A later Store can affect the next lookup; it does not reprice this attempt. Before overriding the ordinary pick, the Router rechecks source validity and layout freshness.
+**Before you start**
 
-HTTP workers support single-prompt Completion and qualified Chat through existing input preparation; gRPC workers support token-ID Completion. Other requests keep ordinary routing. Hints expire 60 seconds after the latest qualifying generated-output observation and do not guarantee KV residency. APC, TTFT and throughput benefits have not been measured.
+- Use [Regular mode (colocated prefill and decode)](#colocated-prefill-and-decode) with at least two workers serving the same model. Enable [prefix caching and KV events](#worker-requirements) on each.
+- Keep `--intra-node-data-parallel-size` at `1`. Leave Inference Gateway and Program scheduling off.
+
+```bash
+vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-history \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+**Supported requests** use the base model without LoRA or `cache_salt`.
+
+- **HTTP workers** — One prompt at `/v1/completions` or text chat at `/v1/chat/completions` with rendering enabled.
+- **gRPC workers** — One list of token IDs at `/v1/completions` only.
 
 ## Troubleshooting
 
@@ -415,17 +426,17 @@ HTTP workers support single-prompt Completion and qualified Chat through existin
 | Worker or Router restarted | If you set a worker topic manually, generate a fresh one on worker restart and update `--kv-event-topic` for static sources. Router uses the available replay history on restart. |
 | Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
 
-For history, inspect `vllm_router_history_decisions_total{phase="regular_history",reason}`. It counts policy selection decisions/attempts, not distinct user requests or worker APC hits.
+For history, query `vllm_router_history_decisions_total{phase="regular_history"}` and inspect the `reason` label. It counts policy selection attempts, including retries. A history override does not imply a worker APC hit.
 
-| History reason | Meaning |
+| History reason | What it means |
 | --- | --- |
-| `override` | A history hint changed the ordinary worker pick. |
-| `eligible_ordinary` | The ordinary worker already has an equal-longest eligible history match. |
-| `no_overlap` | None of the tied candidates has a matching history prefix. |
-| `no_tie` | Fewer than two candidates meet the cost, component and active prefill load conditions. |
-| `positive_credit` | A feasible candidate has positive event-backed credit, which takes precedence over history. |
-| `missing_evidence` | No usable history input/registration, or a required zero-credit read is unknown, invalidated or cannot be pinned. |
-| `session_binding` | An existing usable session binding takes precedence over history. |
+| `override` | History changed the worker choice. |
+| `eligible_ordinary` | Normal routing already chose a worker with the best prefix match. |
+| `no_overlap` | No tied worker recently handled a matching prefix. |
+| `no_tie` | Normal routing found no tie to break. |
+| `positive_credit` | KV events indicated reusable cache on a worker. |
+| `missing_evidence` | Check the [request type](#optional-prefix-history) and [KV events on every worker](#worker-requirements). |
+| `session_binding` | Session affinity took precedence. |
 
 ## Router options
 
@@ -472,7 +483,7 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-external` | Float in `[0, 1]` | `0.6` | Set credit for confirmed external KV. Stock worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. |
-| `--kv-aware-completion-history` | Flag | Off | Prefer a recent token prefix in [eligible exact-score/component ties](#optional-prefix-history). |
+| `--kv-aware-completion-history` | Flag | Off | Use [recent prompt prefixes](#optional-prefix-history) to break ties between workers. |
 | `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 

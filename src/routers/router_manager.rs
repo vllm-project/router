@@ -278,27 +278,27 @@ impl RouterManager {
             ),
         };
 
-        // Register worker
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
-
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-        if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
+        let policy_hint = labels.get("policy").map(String::as_str);
+        let regular = if worker_arc.worker_type() == WorkerType::Regular {
+            self.routers
                 .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                let info = router.discover_kv_worker(worker_arc.base_url()).await;
-                router.register_kv_target(&worker_arc, info.as_ref().map(|(info, _)| info));
-            } else {
+                .map(|router| router.clone())
+        } else {
+            None
+        };
+        let (worker_id, policy) = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router
+                .register_managed_worker(&worker_arc, policy_hint)
+                .await
+        } else {
+            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+            if worker_arc.worker_type() == WorkerType::Regular {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
                 }
@@ -309,7 +309,8 @@ impl RouterManager {
                     }
                 }
             }
-        }
+            (worker_id, policy)
+        };
 
         // Stateful policies (cache_aware) need init_workers() to build the
         // model's tree; without it every request takes the random fallback.

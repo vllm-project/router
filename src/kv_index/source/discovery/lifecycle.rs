@@ -62,6 +62,8 @@ impl WorkerRegistration {
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
+    // The initial revision survives refreshes, but not removal and re-add.
+    pub(super) admission: u64,
     // Retain the candidate across contradictory reports so a later refresh can re-admit it.
     pub(super) external_rank: Option<u32>,
     pub(super) external_rank_verified: bool,
@@ -181,14 +183,16 @@ impl WorkerLifecycle {
         layout: bool,
         descriptor: Option<WorkerDescriptor>,
     ) -> Self {
+        let revision = crate::kv_index::next_owner_incarnation();
         Self {
+            admission: revision,
             active,
             external_rank: None,
             external_rank_verified: false,
             external_hash: None,
             layout,
             state: Mutex::new(LifecycleState {
-                revision: crate::kv_index::next_owner_incarnation(),
+                revision,
                 info: None,
                 base_models: HashSet::new(),
                 descriptor,
@@ -775,6 +779,10 @@ impl KvIndexSupervisor {
 }
 
 impl KvIndexSupervisor {
+    pub(crate) fn worker_admission(&self, worker_url: &str) -> Option<u64> {
+        self.lifecycles.lock().get(worker_url).map(|l| l.admission)
+    }
+
     /// Shut down this worker's subscribers, clear its residency, release its
     /// identity ref.
     pub fn on_worker_removed(&self, worker_url: &str) {

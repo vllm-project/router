@@ -492,28 +492,36 @@ impl KvIndexSupervisor {
     /// Query both endpoints for `worker_url`, spawn one subscriber per rank into
     /// this worker's identity's indexer. A missing source route is a soft skip.
     pub async fn on_worker_added(&self, worker_url: &str) -> Result<WorkerKvInfo, String> {
+        if let Some(observers) = &self.observers {
+            return self.observe_worker(worker_url, observers).await;
+        }
         self.on_worker_added_with_models(worker_url)
             .await
             .map(|(info, _)| info)
     }
 
-    pub(crate) async fn on_worker_added_with_models(
-        &self,
-        worker_url: &str,
-    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
-        if let Some(observers) = &self.observers {
-            return self
-                .observe_worker(worker_url, observers)
-                .await
-                .map(|info| (info, None));
-        }
-        // Check the observed owner again after discovery before changing its bindings.
+    /// Capture the indexed worker's owner at admission, not when the HTTP
+    /// future is first polled. Replacement can happen between the two.
+    pub(crate) fn on_worker_added_with_models<'a>(
+        &'a self,
+        worker_url: &'a str,
+    ) -> impl std::future::Future<Output = Result<(WorkerKvInfo, Option<HashSet<String>>), String>> + 'a
+    {
         let (observed, lifecycle) = {
             let workers = self.installed.workers.lock();
             let owner = workers.get(worker_url).map(|worker| worker.active.clone());
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
+        self.discover_and_install(worker_url, observed, lifecycle)
+    }
+
+    async fn discover_and_install(
+        &self,
+        worker_url: &str,
+        observed: Option<Arc<AtomicBool>>,
+        lifecycle: Arc<WorkerLifecycle>,
+    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
         let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
         let fenced = lifecycle.state.lock().hash_fence.is_active();

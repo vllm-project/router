@@ -602,6 +602,9 @@ pub(crate) fn register_kv_target_for_policy(
     let Some(kv_aware) = kv_aware_policy(policy) else {
         return;
     };
+    // A pending retry can already have a lifecycle but no installed metadata.
+    // The original probe can identify its load slot, never a provider.
+    let registration = registration.filter(|r| r.info.is_some());
     let (info, provider) = match registration {
         Some(registration) => (registration.info.as_ref(), registration.provider.clone()),
         None => (fallback_info, None),
@@ -1591,12 +1594,15 @@ enum PredictionShape {
 }
 
 impl SelectionPlan {
-    fn placement_for(
-        &self,
-        position: usize,
-        range: Range<usize>,
-    ) -> impl Iterator<Item = &PlacementEvidence> {
-        let target = &self.bindings[position].index_target;
+    fn placement_for(&self, position: usize) -> impl Iterator<Item = &PlacementEvidence> {
+        let binding = &self.bindings[position];
+        // Independent publishers may reuse the same instance/rank. A single
+        // lookup owns only its range, including when served from the memo.
+        let range = match binding.prediction() {
+            PredictionShape::Single(range) => range.clone(),
+            _ => 0..self.placement.len(),
+        };
+        let target = &binding.index_target;
         // Keep lookup ranges stable when one worker falls back to local hits.
         // Dropping its StoreSelection also detaches its Store proofs.
         let include_store = self.store.contains_key(&position);
@@ -1617,9 +1623,7 @@ impl SelectionPlan {
         let target = &self.bindings[position].index_target;
         match self.bindings[position].prediction() {
             PredictionShape::Unavailable => None,
-            PredictionShape::Single(range)
-                if self.placement_for(position, range.clone()).next().is_some() =>
-            {
+            PredictionShape::Single(_) if self.placement_for(position).next().is_some() => {
                 Some(KvRoutePrediction::Single {
                     target: target.clone(),
                     cached_tokens: self
@@ -1635,14 +1639,6 @@ impl SelectionPlan {
         }
     }
 
-    fn history_placement(&self, position: usize) -> impl Iterator<Item = &PlacementEvidence> {
-        let range = match self.bindings[position].prediction() {
-            PredictionShape::Single(range) => range.clone(),
-            _ => 0..0,
-        };
-        self.placement_for(position, range)
-    }
-
     fn discard_revoked_credit(&mut self) {
         let mut revoked = HashMap::new();
         for proof in self.placement.iter().filter(|proof| proof.is_revoked()) {
@@ -1651,10 +1647,19 @@ impl SelectionPlan {
         if revoked.is_empty() {
             return;
         }
-        for (position, binding) in self.bindings.iter_mut().enumerate() {
-            let Some(only_pool_revoked) = revoked.get(&binding.index_target).copied() else {
+        for position in 0..self.bindings.len() {
+            let binding = &self.bindings[position];
+            let Some(mut only_pool_revoked) = revoked.get(&binding.index_target).copied() else {
                 continue;
             };
+            if matches!(binding.prediction(), PredictionShape::Single(_)) {
+                let mut stale = self
+                    .placement_for(position)
+                    .filter(|proof| proof.is_revoked());
+                let Some(first) = stale.next() else { continue };
+                only_pool_revoked = first.is_pool() && stale.all(PlacementEvidence::is_pool);
+            }
+            let binding = &mut self.bindings[position];
             if let Some(credit) = self.history_credit.get_mut(position) {
                 *credit = None;
             }
@@ -1848,7 +1853,12 @@ impl KvAwarePolicy {
                 // this target can predict a Prefill miss.
                 if tracks_prediction
                     && matches.hits.is_empty()
-                    && placement.is_some_and(|range| Some(range.start) == evidence_start)
+                    && Some(placement.start) == evidence_start
+                    && hashes.hashes.placement.as_ref().is_some_and(|proofs| {
+                        proofs[placement]
+                            .iter()
+                            .any(|proof| proof.target() == &binding.index_target)
+                    })
                 {
                     predicted_cached_tokens = Some(0);
                 }
@@ -2262,7 +2272,7 @@ impl KvAwarePolicy {
         lora_name: Option<&str>,
         fallback: Option<&'static str>,
         single_use: impl FnOnce() -> bool,
-    ) -> (Cow<'a, MatchLookup>, Option<Range<usize>>) {
+    ) -> (Cow<'a, MatchLookup>, Range<usize>) {
         let tokens = cache.hashes.canonical_prompt(tokens);
         let scoped = binding.matches.target_scoped();
         let mut lookup = |hashes: &mut RequestHashCache<'tokens>| {
@@ -2326,23 +2336,9 @@ impl KvAwarePolicy {
             }
             CachedMatches { matches, placement }
         };
-        let target_placement = |range: &Range<usize>, hashes: &RequestHashCache<'_>| {
-            if !hashes.track_misses {
-                return None;
-            }
-            hashes.placement.as_deref().and_then(|proofs| {
-                proofs[range.clone()]
-                    .iter()
-                    .any(|proof| proof.target() == &binding.index_target)
-                    .then(|| range.clone())
-            })
-        };
         if scoped && binding.generation != 0 && single_use() {
             let CachedMatches { matches, placement } = lookup(&mut cache.hashes);
-            return (
-                Cow::Owned(matches),
-                target_placement(&placement, &cache.hashes),
-            );
+            return (Cow::Owned(matches), placement);
         }
         let scope = if !scoped {
             MatchScope::Shared(
@@ -2358,7 +2354,7 @@ impl KvAwarePolicy {
             .matches
             .entry((scope, PromptKey(tokens), cache.hashes.track_misses))
             .or_insert_with(|| lookup(&mut cache.hashes));
-        let placement = target_placement(placement, &cache.hashes);
+        let placement = placement.clone();
         if scoped || matches.hits.is_empty() {
             (Cow::Borrowed(matches), placement)
         } else {
@@ -2648,8 +2644,7 @@ impl KvAwarePolicy {
                 && (!plan.grouped[position].is_empty()
                     || new_prefill_tokens < plan.input_tokens[position] as u64)
             {
-                let evidence = plan.placement_for(position, 0..plan.placement.len());
-                let Some(pins) = pin_credit(evidence) else {
+                let Some(pins) = pin_credit(plan.placement_for(position)) else {
                     pin_failed = true;
                     if let Some(record) = record {
                         record.release_ref();
@@ -2664,14 +2659,12 @@ impl KvAwarePolicy {
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
             let observation_pins = match plan.bindings[position].prediction() {
-                PredictionShape::Single(range)
+                PredictionShape::Single(_)
                     if prediction.is_some()
                         && placement_pins.is_none()
                         && history_pins.is_none() =>
                 {
-                    match PlacementEvidence::try_pin_all(
-                        plan.placement_for(position, range.clone()),
-                    ) {
+                    match PlacementEvidence::try_pin_all(plan.placement_for(position)) {
                         Ok(pins) => Some(pins),
                         Err(_) => {
                             prediction = None;
@@ -3056,9 +3049,7 @@ impl KvAwarePolicy {
                         },
                     );
                     if track_single {
-                        if let Some(range) = placement {
-                            prediction_shape = PredictionShape::Single(range);
-                        }
+                        prediction_shape = PredictionShape::Single(placement);
                     }
                     let params = CostParams {
                         block_size: binding.block_size,
@@ -7967,6 +7958,43 @@ mod tests {
             rendered.contains("reason=\"missing_evidence\""),
             "{rendered}"
         );
+
+        // A and B publish the same instance/rank under distinct cache keys.
+        // Use a fresh prompt: the previous case trained B, not C.
+        let other = register_empty_history_worker(&policy, &workers[0], &publishers[1], 8);
+        let mut retry = workers.clone();
+        retry.extend(decode_pool(&["http://c"]));
+        register_empty_history_worker(&policy, &retry[2], &target("third", 0), 16);
+        let request = history_request(&policy, &retry, "model");
+        let fresh = KvRequestTokens::Shared(Some(&[8; 33]));
+        *peer.before_lookup.lock() = None;
+        seed_history(&policy, &retry, fresh, &request, 2);
+        let check_tie = |case: &str| {
+            let (receipt, _, _) = select_with_kv_observation_and_history(
+                &policy,
+                &retry,
+                QualifiedKvInput {
+                    tokens: fresh,
+                    eligibility: None,
+                },
+                SelectionIdentity::default(),
+                &[retry[0].url().to_owned()],
+                Some(&request),
+            )
+            .unwrap();
+            release_receipt(&retry, &receipt);
+            assert_eq!(receipt.worker_index, 2, "{case}: C must beat B on history");
+            assert_eq!(receipt.new_prefill_tokens, 33);
+        };
+        check_tie("control");
+        *peer.before_lookup.lock() = Some(Box::new(move || other.begin_empty(0)));
+        check_tie("only excluded A revoked");
+
+        // Without history B's own hit survives revocation at either checkpoint.
+        warm_full(&peer.index, 0, &prompt[..32]);
+        select(single_tokens, 1, 1, Some(32));
+        *load.after_lookup.lock() = peer.before_lookup.lock().take();
+        select(single_tokens, 1, 1, Some(32));
     }
 
     #[test]

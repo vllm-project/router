@@ -162,7 +162,7 @@ pub(super) struct HttpHistoryAttempt {
 }
 
 impl HttpHistoryAttempt {
-    pub(super) fn observe(&mut self, chunk: &[u8]) -> (bool, bool) {
+    pub(super) fn observe(&mut self, chunk: Option<&[u8]>) -> (bool, bool) {
         let mut load_ready = false;
         let mut history_ready = false;
         self.observer.observe_with(chunk, |event, data| {
@@ -343,9 +343,9 @@ mod tests {
         event.resize(1024 * 1024 - 4, b' ');
         event.extend_from_slice(b"\r\n\r\n");
         let mut exact = completion_observer();
-        assert_eq!(exact.observe(b": ping\r\n\r"), (false, false));
+        assert_eq!(exact.observe(Some(b": ping\r\n\r")), (false, false));
         assert_eq!(
-            exact.observe(&[b"\n", event.as_slice()].concat()),
+            exact.observe(Some(&[b"\n", event.as_slice()].concat())),
             (true, true),
             "exact after ping"
         );
@@ -354,16 +354,35 @@ mod tests {
         let mut split = completion_observer();
         let (prefix, lf) = event.split_at(event.len() - 1);
         assert_eq!(
-            completion_observer().observe(&event),
+            completion_observer().observe(Some(&event)),
             (false, false),
             "oversized CRLF"
         );
-        assert_eq!(split.observe(prefix), (false, false), "pending last CR");
-        assert_eq!(split.observe(lf), (false, false), "oversized split CRLF");
+        assert_eq!(
+            split.observe(Some(prefix)),
+            (false, false),
+            "pending last CR"
+        );
+        assert_eq!(
+            split.observe(Some(lf)),
+            (false, false),
+            "oversized split CRLF"
+        );
+
+        assert_eq!(split.observe(None), (false, false), "no revival on EOF");
+        let mut load = CompletionOutputObserver::new(false);
+        assert!(!load.observe(Some(prefix)));
+        assert!(!load.observe(Some(b"")));
+        assert!(load.observe(None));
+        assert!(!load.observe(None));
 
         let mut bare = completion_observer();
-        assert_eq!(bare.observe(prefix), (false, false));
-        assert_eq!(bare.observe(b":"), (true, true), "bare CR at the limit");
+        assert_eq!(bare.observe(Some(prefix)), (false, false));
+        assert_eq!(
+            bare.observe(Some(b":")),
+            (true, true),
+            "bare CR at the limit"
+        );
     }
 
     #[test]
@@ -423,11 +442,11 @@ mod tests {
             ),
         ] {
             let mut split = completion_observer();
-            assert_eq!(split.observe(first), expected[0], "{case}: first chunk");
-            assert_eq!(split.observe(second), expected[1], "{case}: second chunk");
-            assert_eq!(split.observe(TEXT), (false, false), "{case}: no repeat");
+            assert_eq!(split.observe(Some(first)), expected[0], "{case}: first chunk");
+            assert_eq!(split.observe(Some(second)), expected[1], "{case}: second chunk");
+            assert_eq!(split.observe(Some(TEXT)), (false, false), "{case}: no repeat");
             assert_eq!(
-                completion_observer().observe(&[first, second].concat()),
+                completion_observer().observe(Some(&[first, second].concat())),
                 (
                     expected[0].0 || expected[1].0,
                     expected[0].1 || expected[1].1

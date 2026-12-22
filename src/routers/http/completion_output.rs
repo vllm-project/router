@@ -34,7 +34,12 @@ impl CompletionOutputObserver {
         }
     }
 
-    pub(super) fn observe(&mut self, chunk: &[u8]) -> bool {
+    fn stop(&mut self) {
+        self.event = Vec::new();
+        self.stopped = true;
+    }
+
+    pub(super) fn observe(&mut self, chunk: Option<&[u8]>) -> bool {
         self.observe_with(chunk, |event_type, data| {
             if event_type == Some(b"error".as_slice()) {
                 return ControlFlow::Continue(());
@@ -50,35 +55,36 @@ impl CompletionOutputObserver {
     }
 
     /// Return true only once, after a complete SSE event proves model output.
-    /// No EOF flush: an unterminated event is not evidence. Oversized events
-    /// permanently disable detection for this attempt without affecting bytes.
+    /// None is clean EOF, not an empty chunk. It only resolves a pending CR
+    /// delimiter; an unterminated event is never evidence.
     /// The bound counts wire bytes, including CRLF delimiters.
     pub(super) fn observe_with(
         &mut self,
-        mut chunk: &[u8],
+        chunk: Option<&[u8]>,
         mut predicate: impl FnMut(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
     ) -> bool {
         if self.stopped {
             return false;
         }
+        let eof = chunk.is_none();
+        let mut chunk = chunk.unwrap_or_default();
         // A split LF belongs to the completed event, not the next one's budget.
         if self.event.is_empty() && self.scanner.skip_lf && chunk.starts_with(b"\n") {
             self.scanner.skip_lf = false;
             chunk = &chunk[1..];
         }
-        while !chunk.is_empty() {
+        while !chunk.is_empty() || (eof && self.pending_cr_at_limit) {
             let remaining = MAX_OBSERVABLE_BYTES - self.event.len();
             let scan_len = chunk.len().min(remaining + 1);
             let end = if std::mem::take(&mut self.pending_cr_at_limit) {
                 self.scanner.skip_lf = false;
-                Some(usize::from(chunk[0] == b'\n'))
+                Some(usize::from(chunk.starts_with(b"\n")))
             } else {
                 self.scanner.frame_end(&chunk[..scan_len])
             };
             let consumed = end.unwrap_or(scan_len);
             if consumed > remaining {
-                self.event.clear();
-                self.stopped = true;
+                self.stop();
                 return false;
             }
             self.event.extend_from_slice(&chunk[..consumed]);
@@ -97,13 +103,15 @@ impl CompletionOutputObserver {
                 } else {
                     &self.event
                 };
-                let observation = inspect_event(event, &mut predicate);
-                self.event.clear();
-                if let ControlFlow::Break(output) = observation {
-                    self.stopped = true;
+                if let ControlFlow::Break(output) = inspect_event(event, &mut predicate) {
+                    self.stop();
                     return output;
                 }
+                self.event.clear();
             }
+        }
+        if eof {
+            self.stop();
         }
         false
     }
@@ -149,7 +157,7 @@ pub(super) fn inspect_completion_load(event_type: Option<&[u8]>, value: &Value) 
 mod tests {
     use super::*;
 
-    fn observe_callback(observer: &mut CompletionOutputObserver, chunk: &[u8]) -> bool {
+    fn observe_callback(observer: &mut CompletionOutputObserver, chunk: Option<&[u8]>) -> bool {
         observer.observe_with(chunk, |event, data| {
             assert!(event.is_none());
             let expected = br#""text":"output""#;
@@ -166,28 +174,31 @@ mod tests {
             (
                 "load",
                 CompletionOutputObserver::observe
-                    as fn(&mut CompletionOutputObserver, &[u8]) -> bool,
+                    as fn(&mut CompletionOutputObserver, Option<&[u8]>) -> bool,
             ),
             ("callback", observe_callback),
         ] {
             for split in 0..=event.len() {
                 let mut observer = CompletionOutputObserver::new(false);
                 assert_eq!(
-                    observe(&mut observer, &event[..split]),
+                    observe(&mut observer, Some(&event[..split])),
                     split >= complete_at,
                     "{mode}, split {split}"
                 );
                 assert_eq!(
-                    observe(&mut observer, &event[split..]),
+                    observe(&mut observer, Some(&event[split..])),
                     split < complete_at,
                     "{mode}, split {split}"
                 );
-                assert!(!observe(&mut observer, event), "{mode}: repeated output");
+                assert!(
+                    !observe(&mut observer, Some(event)),
+                    "{mode}: repeated output"
+                );
             }
             let mut observer = CompletionOutputObserver::new(false);
             for (index, byte) in event.iter().enumerate() {
                 assert_eq!(
-                    observe(&mut observer, &[*byte]),
+                    observe(&mut observer, Some(&[*byte])),
                     index + 1 == complete_at,
                     "{mode}, byte {index}"
                 );
@@ -220,8 +231,8 @@ mod tests {
             let event = format!("{prefix}data: {{\"choices\":[{{\"text\":\"not output\"}}]}}\r\r");
             for split in 0..=event.len() {
                 let mut observer = CompletionOutputObserver::new(false);
-                assert!(!observer.observe(&event.as_bytes()[..split]));
-                assert!(!observer.observe(&event.as_bytes()[split..]));
+                assert!(!observer.observe(Some(&event.as_bytes()[..split])));
+                assert!(!observer.observe(Some(&event.as_bytes()[split..])));
             }
         }
     }
@@ -255,18 +266,20 @@ mod tests {
             "data: not-json\n\n",
             "data: {\"choices\":[{\"text\":42}]}\n\n",
         ] {
-            assert!(!observer.observe(event.as_bytes()), "{event:?}");
+            assert!(!observer.observe(Some(event.as_bytes())), "{event:?}");
         }
-        assert!(observer.observe(b"data: {\"choices\":[{\"text\":\"yes\"}]}\n\n"));
+        assert!(observer.observe(Some(b"data: {\"choices\":[{\"text\":\"yes\"}]}\n\n")));
     }
 
     #[test]
     fn disabled_and_unterminated_events_cannot_prove_output() {
         let event = b"data: {\"choices\":[{\"text\":\"prompt echo\"}]}\n\n";
-        assert!(!CompletionOutputObserver::new(true).observe(event));
+        assert!(!CompletionOutputObserver::new(true).observe(Some(event)));
         let mut observer = CompletionOutputObserver::new(false);
-        assert!(!observer.observe(&event[..event.len() - 1]));
+        assert!(!observer.observe(Some(&event[..event.len() - 1])));
         assert!(!observer.stopped);
+        assert!(!observer.observe(None));
+        assert_eq!(observer.event.capacity(), 0);
     }
 
     #[test]
@@ -274,12 +287,12 @@ mod tests {
         let pending = vec![b'x'; MAX_OBSERVABLE_BYTES];
         let mut observer = CompletionOutputObserver::new(false);
         let unexpected = |_: Option<&[u8]>, _: &[u8]| panic!("oversized event reached callback");
-        assert!(!observer.observe_with(&pending, unexpected));
+        assert!(!observer.observe_with(Some(&pending), unexpected));
         assert_eq!(observer.event.len(), MAX_OBSERVABLE_BYTES);
-        assert!(!observer.observe_with(b"x\n\ndata: too late\n\n", unexpected));
-        assert!(observer.event.is_empty());
+        assert!(!observer.observe_with(Some(b"x\n\ndata: too late\n\n"), unexpected));
+        assert_eq!(observer.event.capacity(), 0);
         assert!(observer.stopped);
-        assert!(!observer.observe_with(b"data: still disabled\n\n", unexpected));
+        assert!(!observer.observe_with(Some(b"data: still disabled\n\n"), unexpected));
     }
 
     #[test]
@@ -290,14 +303,16 @@ mod tests {
             (Some(b"stop"), b"first\nsecond") => ControlFlow::Break(false),
             _ => panic!("stopped observer inspected another event"),
         };
-        assert!(!observer.observe_with(b"data: wait\n\n", inspect));
+        assert!(!observer.observe_with(Some(b"data: wait\n\n"), inspect));
         assert!(!observer.stopped);
+        assert!(observer.event.capacity() > 0);
         assert!(!observer.observe_with(
-            b"event: stop\r\ndata: first\r\ndata: second\r\n\r\ndata: too late\n\n",
+            Some(b"event: stop\r\ndata: first\r\ndata: second\r\n\r\ndata: too late\n\n"),
             inspect,
         ));
         assert!(observer.stopped);
-        assert!(!observer.observe_with(b"data: still stopped\n\n", inspect));
+        assert_eq!(observer.event.capacity(), 0);
+        assert!(!observer.observe_with(Some(b"data: still stopped\n\n"), inspect));
     }
 
     #[test]
