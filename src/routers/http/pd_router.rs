@@ -5962,47 +5962,38 @@ mod admission_tests {
         assert_eq!(pins.prefill.active_sessions(p[0].as_ref()), 0);
     }
 
-    /// `--pd-pair` limits decode to the peers of the chosen prefill, so a
-    /// decode pin holds as long as its prefill does.
+    /// `--pd-pair` limits decode to the peers of the chosen prefill. Its prefill
+    /// policy keeps its own placement, so a decode pin follows prefill.
     #[test]
-    fn worker_pairs_bound_the_decode_pin() {
+    fn decode_pin_follows_prefill_to_another_pair() {
         let p = pool("p", 2);
         let d = pool("d", 2);
-        let pair = |index: usize| {
+        let pairs = [0, 1].map(|index| {
             (
                 PdEndpoint::for_worker(p[index].as_ref()),
                 PdEndpoint::for_worker(d[index].as_ref()),
             )
-        };
-        let pairs = HashSet::from([pair(0), pair(1)]);
-        let policy = RoundRobinPolicy::new();
-        let turns = |pins: &StagePins| {
-            let mut context = pinned_context("body|s|", pins);
-            context.worker_pairs = Some(&pairs);
-            [(); 2].map(|()| {
-                let selected =
-                    select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &context, true)
-                        .unwrap();
-                assert_eq!(selected.prefill.worker_index, selected.decode.worker_index);
-                selected.decode
-            })
-        };
-
-        let [first, second] = turns(&stage_pins(true, true));
-        assert_eq!(first.worker_index, second.worker_index);
-        assert_eq!(second.affinity_outcome, Some("sticky_hit"));
-
-        // An unpinned prefill moves to the other pair and takes decode along.
-        let decode_only = stage_pins(false, true);
-        let prefill = RoundRobinPolicy::new();
-        let mut context = pinned_context("body|s|", &decode_only);
-        context.worker_pairs = Some(&pairs);
-        let [first, second] = [(); 2].map(|()| {
-            select_pd_pair(&Loads::new(), &p, &d, &prefill, &policy, &context, true).unwrap()
         });
-        assert_ne!(first.prefill.worker_index, second.prefill.worker_index);
-        assert_ne!(first.decode.worker_index, second.decode.worker_index);
-        assert_eq!(second.decode.affinity_outcome, None);
+        let policy = RoundRobinPolicy::new();
+        let pins = stage_pins(false, true);
+        let turn = |prefill: usize| {
+            let allowed = HashSet::from([pairs[prefill].clone()]);
+            let mut context = pinned_context("body|s|", &pins);
+            context.worker_pairs = Some(&allowed);
+            select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &context, true)
+                .unwrap()
+                .decode
+        };
+        for (prefill, outcome) in [
+            (0, None),
+            (0, Some("sticky_hit")),
+            (1, None),
+            (1, Some("sticky_hit")),
+        ] {
+            let decode = turn(prefill);
+            assert_eq!(decode.worker_index, prefill);
+            assert_eq!(decode.affinity_outcome, outcome);
+        }
     }
 
     #[test]

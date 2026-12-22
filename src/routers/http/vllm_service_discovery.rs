@@ -80,7 +80,8 @@ pub struct ServiceInstance {
     pub tp_size: usize,
     pub dp_size: Option<usize>,
     /// Changes when this address leaves the registry and registers again.
-    /// A heartbeat updates the same entry and keeps this value.
+    /// A heartbeat updates the same entry and keeps this value, and so does an
+    /// engine that restarts before its entry expires.
     pub generation: u64,
 }
 
