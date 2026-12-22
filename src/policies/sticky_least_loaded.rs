@@ -198,12 +198,18 @@ impl StickyLeastLoadedPolicy {
     }
 }
 
-impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
-    fn select_worker_with_headers(
+impl StickyLeastLoadedPolicy {
+    /// Select like [`LoadBalancingPolicy::select_worker_with_headers`], but
+    /// avoid `excluded_workers`, which already failed an attempt of this
+    /// request. A session whose worker is excluded is served elsewhere for
+    /// this attempt only: its mapping is kept, so it returns to its worker
+    /// (for example once a half-open probe there ends).
+    pub fn select_worker_excluding(
         &self,
         workers: &[Arc<dyn Worker>],
         request_text: Option<&str>,
         headers: Option<&RequestHeaders>,
+        excluded_workers: &[String],
     ) -> Option<usize> {
         let healthy_indices = get_healthy_worker_indices(workers);
         if healthy_indices.is_empty() {
@@ -214,6 +220,27 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             .iter()
             .map(|&idx| (idx, workers[idx].url().to_string()))
             .collect();
+
+        // New picks skip a half-open worker whose probe is in flight; an
+        // existing session keeps its worker (the router refuses the request
+        // with a retryable 503 until the probe ends).
+        // Retry attempts also skip workers that already failed them.
+        let fresh: Vec<(usize, String)> = {
+            let allowed = |url: &str| !excluded_workers.iter().any(|item| item == url);
+            let pick = |admitting_only: bool| -> Vec<(usize, String)> {
+                candidates
+                    .iter()
+                    .filter(|(idx, url)| {
+                        allowed(url) && (!admitting_only || workers[*idx].can_accept_new_request())
+                    })
+                    .cloned()
+                    .collect()
+            };
+            [pick(true), pick(false)]
+                .into_iter()
+                .find(|list| !list.is_empty())
+                .unwrap_or_else(|| candidates.clone())
+        };
 
         let session_id = routing_key::extract_session_id(request_text, headers);
         let now = Instant::now();
@@ -226,7 +253,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             Some(id) => id,
             None => {
                 let tie_break = request_text.unwrap_or("");
-                let idx = Self::select_least_loaded(&state.active_counts, &candidates, tie_break);
+                let idx = Self::select_least_loaded(&state.active_counts, &fresh, tie_break);
                 drop(state);
                 self.record_selection(&workers[idx]);
                 debug!("SLL: stateless request routed to '{}'", workers[idx].url());
@@ -248,7 +275,19 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             } else {
                 candidates.iter().find(|(_, url)| *url == worker_url)
             };
-            if let Some(&(idx, _)) = assigned {
+            if let Some(&(idx, ref url)) = assigned {
+                if excluded_workers.iter().any(|item| item == url) {
+                    // Retry bypass: serve this attempt elsewhere and keep the
+                    // session on its worker.
+                    let idx = Self::select_least_loaded(&state.active_counts, &fresh, &session_id);
+                    drop(state);
+                    self.record_selection(&workers[idx]);
+                    debug!(
+                        "SLL: session '{}' bypasses excluded replica '{}' for this attempt",
+                        session_id, worker_url
+                    );
+                    return Some(idx);
+                }
                 if let Some(entry) = state.sessions.get_mut(&session_id) {
                     entry.last_access = now;
                 }
@@ -274,7 +313,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
         }
 
         // New session: assign to least-loaded replica (tie-broken by hashing).
-        let idx = Self::select_least_loaded(&state.active_counts, &candidates, &session_id);
+        let idx = Self::select_least_loaded(&state.active_counts, &fresh, &session_id);
         let worker_url = workers[idx].url().to_string();
         state.sessions.insert(
             session_id.clone(),
@@ -293,6 +332,17 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             session_id, worker_url, new_count
         );
         Some(idx)
+    }
+}
+
+impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
+    fn select_worker_with_headers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<usize> {
+        self.select_worker_excluding(workers, request_text, headers, &[])
     }
 
     fn finish_session(&self, session_id: &str) {
@@ -400,6 +450,58 @@ mod tests {
                 "expected each replica to hold exactly one session"
             );
         }
+    }
+
+    #[test]
+    fn test_retry_bypass_keeps_the_session() {
+        let policy = StickyLeastLoadedPolicy::new();
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let headers = header_with_session("sess-retry");
+        let first = policy
+            .select_worker_with_headers(&workers, None, Some(&headers))
+            .unwrap();
+        let other = 1 - first;
+
+        // The session's worker refused this attempt (for example a half-open
+        // probe in flight): the retry goes elsewhere ...
+        let excluded = vec![workers[first].url().to_string()];
+        let retry = policy
+            .select_worker_excluding(&workers, None, Some(&headers), &excluded)
+            .unwrap();
+        assert_eq!(retry, other);
+        assert_eq!(policy.active_count_for(workers[first].url()), 1);
+        assert_eq!(policy.active_count_for(workers[other].url()), 0);
+
+        // ... and the session is still on its worker afterwards.
+        let again = policy
+            .select_worker_with_headers(&workers, None, Some(&headers))
+            .unwrap();
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn test_new_sessions_skip_a_probing_worker() {
+        use crate::core::CircuitBreakerConfig;
+        let policy = StickyLeastLoadedPolicy::new();
+        let probing: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let workers = vec![probing.clone(), make_workers(&["http://w2:8000"]).remove(0)];
+        probing.circuit_breaker().record_failure();
+        let probe = probing.circuit_breaker().try_admit().expect("probe");
+        for session in ["a", "b", "c", "d"] {
+            let headers = header_with_session(session);
+            let idx = policy
+                .select_worker_with_headers(&workers, None, Some(&headers))
+                .unwrap();
+            assert_eq!(idx, 1, "new session {session} must skip the probing worker");
+        }
+        drop(probe);
     }
 
     #[test]

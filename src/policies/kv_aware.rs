@@ -2238,7 +2238,9 @@ impl KvAwarePolicy {
         )?;
         let candidates = self.candidate_views(workers, &plan);
         let (costs, components) = self.score_candidates(&plan, &candidates)?;
-        let position = self.pick_position(plan.has_tokens, &costs, &components, None)?;
+        let eligible = Self::eligible_positions(workers, &plan, &[]);
+        let position =
+            self.pick_position(plan.has_tokens, &costs, &components, eligible.as_deref())?;
         let (worker_index, decision) =
             self.decision_for_position(&plan, &costs, &components, position);
         workers[worker_index].record_policy_decision(self.name());
@@ -3027,23 +3029,39 @@ impl KvAwarePolicy {
         Some((costs, components))
     }
 
-    /// Positions the picker may choose: every binding, minus workers that
-    /// already failed an attempt of this request. `None` when no exclusion
-    /// applies or every worker is excluded (retry them all).
+    /// Positions the picker may choose for a new (unbound) pick: every
+    /// binding, minus workers that already failed an attempt of this request
+    /// and half-open workers whose probe is in flight. A bound request does
+    /// not come here: it keeps its worker and gets a retryable 503 while the
+    /// probe runs, and its retry is excluded without rebinding. `None` when no
+    /// filter applies, or when every worker is filtered out (then only the
+    /// retry exclusion applies, and if it excludes everything, retry them all).
     fn eligible_positions(
         workers: &[Arc<dyn Worker>],
         plan: &SelectionPlan,
         excluded_workers: &[String],
     ) -> Option<Vec<usize>> {
+        let not_excluded = |position: usize| {
+            !excluded_workers
+                .iter()
+                .any(|url| workers[plan.healthy[position]].url() == url.as_str())
+        };
+        let admits = |position: usize| workers[plan.healthy[position]].can_accept_new_request();
+        let all = plan.bindings.len();
+        let eligible: Vec<usize> = (0..all)
+            .filter(|&position| not_excluded(position) && admits(position))
+            .collect();
+        if eligible.len() == all {
+            return None;
+        }
+        if !eligible.is_empty() {
+            return Some(eligible);
+        }
         if excluded_workers.is_empty() {
             return None;
         }
-        let eligible: Vec<usize> = (0..plan.bindings.len())
-            .filter(|&position| {
-                !excluded_workers
-                    .iter()
-                    .any(|url| workers[plan.healthy[position]].url() == url.as_str())
-            })
+        let eligible: Vec<usize> = (0..all)
+            .filter(|&position| not_excluded(position))
             .collect();
         (!eligible.is_empty()).then_some(eligible)
     }
@@ -6265,6 +6283,88 @@ mod tests {
             .unwrap();
         assert_eq!(third.worker_index, first.worker_index);
         release_receipt(&workers, &third);
+    }
+
+    #[test]
+    fn half_open_probe_keeps_binding_and_new_picks_skip_the_worker() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = ["http://a", "http://b"]
+            .iter()
+            .map(|url| {
+                Arc::new(
+                    BasicWorker::new((*url).into(), WorkerType::Regular)
+                        .with_circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 1,
+                            timeout_duration: std::time::Duration::ZERO,
+                            ..Default::default()
+                        }),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+        policy.register_target("http://a", target("instance-a", 0));
+        policy.register_target("http://b", target("instance-b", 0));
+        let key = affinity_key("session-a");
+
+        let first = policy
+            .select_worker_with_receipt(&workers, None, None, None, Some(&key), &[])
+            .unwrap();
+        let bound = first.worker_index;
+        release_receipt(&workers, &first);
+
+        // The bound worker fails, goes half-open, and its one probe is in flight.
+        let probing = &workers[bound];
+        probing.circuit_breaker().record_failure();
+        let probe = probing.circuit_breaker().try_admit().expect("probe");
+        assert_eq!(probing.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(probing.is_available() && !probing.can_accept_new_request());
+
+        // The bound request still selects its worker (the router then refuses
+        // it with a retryable 503); the binding is not moved.
+        let sticky = policy
+            .select_worker_with_receipt(&workers, None, None, None, Some(&key), &[])
+            .unwrap();
+        assert_eq!(sticky.worker_index, bound);
+        release_receipt(&workers, &sticky);
+
+        // Its retry excludes the worker and goes elsewhere without rebinding.
+        let excluded = vec![probing.url().to_string()];
+        let retry = policy
+            .select_worker_with_receipt(&workers, None, None, None, Some(&key), &excluded)
+            .unwrap();
+        assert_ne!(retry.worker_index, bound);
+        release_receipt(&workers, &retry);
+
+        // A new session is never placed on the probing worker.
+        for session in ["session-b", "session-c", "session-d", "session-e"] {
+            let fresh = policy
+                .select_worker_with_receipt(
+                    &workers,
+                    None,
+                    None,
+                    None,
+                    Some(&affinity_key(session)),
+                    &[],
+                )
+                .unwrap();
+            assert_ne!(fresh.worker_index, bound, "{session}");
+            release_receipt(&workers, &fresh);
+        }
+        // The generic (receipt-free) path skips it too.
+        for _ in 0..8 {
+            assert_ne!(
+                policy.select_worker_with_token_ids(&workers, None),
+                Some(bound)
+            );
+        }
+
+        // After the probe ends, the original session is still on its worker.
+        drop(probe);
+        let back = policy
+            .select_worker_with_receipt(&workers, None, None, None, Some(&key), &[])
+            .unwrap();
+        assert_eq!(back.worker_index, bound);
+        release_receipt(&workers, &back);
     }
 
     #[test]

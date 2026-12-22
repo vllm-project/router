@@ -63,8 +63,8 @@
 */
 
 use super::{
-    get_healthy_worker_indices, pick_tied, CacheAwareConfig, KvRequestTokens, LoadBalancingPolicy,
-    RequestHeaders, SelectionContext, WorkerTokenInputs,
+    get_admitting_worker_indices, pick_tied, CacheAwareConfig, KvRequestTokens,
+    LoadBalancingPolicy, RequestHeaders, SelectionContext, WorkerTokenInputs,
 };
 use crate::core::{Worker, WorkerLoadGuard};
 use crate::metrics::RouterMetrics;
@@ -311,7 +311,7 @@ impl CacheAwarePolicy {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<PreparedCacheSelection> {
-        let healthy = get_healthy_worker_indices(workers);
+        let healthy = get_admitting_worker_indices(workers);
         let first = workers.get(*healthy.first()?)?;
         // PD workers may have no model label. Request model/adapter names must
         // still isolate their cache history even when every label is unknown.
@@ -381,7 +381,7 @@ impl CacheAwarePolicy {
         prepared: Option<&PreparedCacheSelection>,
         stage: &'static str,
     ) -> Option<usize> {
-        let healthy = get_healthy_worker_indices(workers);
+        let healthy = get_admitting_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
         if imbalanced {
@@ -536,7 +536,12 @@ impl CacheAwarePolicy {
                 .position(|worker| worker.url() == result.tenant.as_ref())
                 .filter(|&idx| workers[idx].is_healthy())
             {
-                return Some((idx, false));
+                if workers[idx].can_accept_new_request() {
+                    return Some((idx, false));
+                }
+                // A half-open tenant with its probe in flight keeps its cache
+                // entry; this request goes elsewhere.
+                return Self::least_loaded(workers, healthy).map(|idx| (idx, false));
             }
             return Self::least_loaded(workers, healthy).map(|idx| (idx, true));
         }
@@ -559,7 +564,7 @@ impl CacheAwarePolicy {
         commit: impl FnOnce(usize) -> T,
     ) -> Option<(usize, T)> {
         let selection = context.lock.lock();
-        let healthy = get_healthy_worker_indices(workers);
+        let healthy = get_admitting_worker_indices(workers);
         let model_id = normalize_model_key(workers[*healthy.first()?].model_id());
         let (min, max) = self.load_range(workers, &healthy);
         if self.is_imbalanced(min, max) {
@@ -589,7 +594,7 @@ impl CacheAwarePolicy {
             .map(|tree| tree.prefix_match_with_counts(text));
 
         let selection = context.lock.lock();
-        let healthy = get_healthy_worker_indices(workers);
+        let healthy = get_admitting_worker_indices(workers);
         healthy.first()?;
         let (min, max) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min, max);
@@ -628,7 +633,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         request_text: Option<&str>,
         _headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let healthy = get_healthy_worker_indices(workers);
+        let healthy = get_admitting_worker_indices(workers);
         let model_id = normalize_model_key(workers[*healthy.first()?].model_id());
         let (min, max) = self.load_range(workers, &healthy);
         if self.is_imbalanced(min, max) {
@@ -751,7 +756,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             self.select_worker_with_headers(prefill_workers, request_text, headers)?;
 
         // Select decode worker using least-load logic
-        let healthy_decode = get_healthy_worker_indices(decode_workers);
+        let healthy_decode = get_admitting_worker_indices(decode_workers);
         if healthy_decode.is_empty() {
             return None;
         }
@@ -1407,12 +1412,54 @@ mod tests {
             Some((1, false))
         );
         workers[0].set_healthy(false);
-        let healthy = get_healthy_worker_indices(&workers);
+        let healthy = get_admitting_worker_indices(&workers);
         assert_eq!(
             policy.choose_from_affinity(&workers, &healthy, Some(&warm), "warm conversation"),
             Some((1, true))
         );
         drop(pending);
+    }
+
+    #[test]
+    fn prefix_hit_on_a_probing_worker_goes_elsewhere_and_keeps_its_tenant() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(
+                    BasicWorker::new(format!("http://w-{i}"), WorkerType::Regular)
+                        .with_circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 1,
+                            success_threshold: 1,
+                            timeout_duration: std::time::Duration::ZERO,
+                            window_duration: std::time::Duration::from_secs(60),
+                        }),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+        let tree = Tree::new();
+        tree.insert("shared system prompt", workers[0].url());
+        let warm = tree.prefix_match_with_counts("shared system prompt");
+        workers[0].record_outcome(false);
+        assert_eq!(workers[0].circuit_breaker().state(), CircuitState::HalfOpen);
+        let probe = workers[0].circuit_breaker().try_admit().unwrap();
+
+        let healthy = get_admitting_worker_indices(&workers);
+        assert_eq!(
+            policy.choose_from_affinity(&workers, &healthy, Some(&warm), "shared system prompt"),
+            Some((1, false)),
+            "routed elsewhere without dropping the cache entry"
+        );
+        drop(probe);
+        let healthy = get_admitting_worker_indices(&workers);
+        assert_eq!(
+            policy.choose_from_affinity(&workers, &healthy, Some(&warm), "shared system prompt"),
+            Some((0, false)),
+            "returns to the cached worker once the probe ends"
+        );
     }
 
     #[test]

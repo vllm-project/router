@@ -473,3 +473,154 @@ async fn test_openai_router_chat_with_reasoning_fields() {
     // Verify it's a valid chat completion response
     assert_eq!(chat_response["object"], "chat.completion");
 }
+
+/// Upstream whose status and response delay tests change at run time.
+struct ScriptedUpstream {
+    status: Arc<std::sync::atomic::AtomicU16>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    base_url: String,
+}
+
+async fn scripted_upstream() -> ScriptedUpstream {
+    use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+    let status = Arc::new(AtomicU16::new(200));
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let (s, d) = (status.clone(), delay_ms.clone());
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: axum::body::Bytes| {
+            let (s, d) = (s.clone(), d.clone());
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(d.load(Ordering::SeqCst)))
+                    .await;
+                let code = StatusCode::from_u16(s.load(Ordering::SeqCst)).unwrap();
+                let stream = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["stream"].as_bool())
+                    .unwrap_or(false);
+                let mut response = if stream {
+                    axum::response::Response::new(Body::from("data: [DONE]\n\n"))
+                } else {
+                    axum::response::Response::new(Body::from(
+                        json!({"object": "chat.completion", "choices": []}).to_string(),
+                    ))
+                };
+                *response.status_mut() = code;
+                response
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    ScriptedUpstream {
+        status,
+        delay_ms,
+        base_url: format!("http://{}", addr),
+    }
+}
+
+fn breaker_config(failure_threshold: u32) -> vllm_router_rs::config::CircuitBreakerConfig {
+    vllm_router_rs::config::CircuitBreakerConfig {
+        failure_threshold,
+        success_threshold: 1,
+        timeout_duration_secs: 1,
+        window_duration_secs: 10,
+    }
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// A non-streaming 5xx from upstream counts as a failure and opens the circuit.
+#[tokio::test]
+async fn test_openai_router_upstream_5xx_opens_circuit() {
+    let upstream = scripted_upstream().await;
+    upstream
+        .status
+        .store(500, std::sync::atomic::Ordering::SeqCst);
+    let router = OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(2)))
+        .await
+        .unwrap();
+    let request = create_minimal_chat_request();
+
+    for _ in 0..2 {
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let response = router.route_chat(None, &request, None).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(response).await, "Circuit breaker open");
+}
+
+/// While the half-open probe is in flight, a second request is refused; once
+/// the probe succeeds the circuit closes.
+#[tokio::test]
+async fn test_openai_router_half_open_admits_one_probe() {
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = Arc::new(
+        OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(1)))
+            .await
+            .unwrap(),
+    );
+    let request = create_minimal_chat_request();
+    upstream.status.store(500, Ordering::SeqCst);
+    let _ = router.route_chat(None, &request, None).await;
+    upstream.status.store(200, Ordering::SeqCst);
+    upstream.delay_ms.store(500, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let probe = {
+        let (router, request) = (router.clone(), request.clone());
+        tokio::spawn(async move { router.route_chat(None, &request, None).await.status() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let refused = router.route_chat(None, &request, None).await;
+
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_text(refused).await,
+        "Circuit breaker half-open with a probe in flight"
+    );
+    assert_eq!(probe.await.unwrap(), StatusCode::OK);
+    upstream.delay_ms.store(0, Ordering::SeqCst);
+    let after = router.route_chat(None, &request, None).await;
+    assert_eq!(after.status(), StatusCode::OK);
+}
+
+/// A streaming probe records its outcome from the response status, so a
+/// half-open circuit serving only streams can close.
+#[tokio::test]
+async fn test_openai_router_streaming_probe_closes_circuit() {
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(1)))
+        .await
+        .unwrap();
+    let request = create_minimal_chat_request();
+    upstream.status.store(500, Ordering::SeqCst);
+    let _ = router.route_chat(None, &request, None).await;
+    upstream.status.store(200, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut streaming = request.clone();
+    streaming.stream = true;
+
+    let probe = router.route_chat(None, &streaming, None).await;
+    assert_eq!(probe.status(), StatusCode::OK);
+    let (first, second) = tokio::join!(
+        router.route_chat(None, &streaming, None),
+        router.route_chat(None, &streaming, None)
+    );
+
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+    drop(probe);
+}

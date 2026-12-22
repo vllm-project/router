@@ -190,9 +190,19 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the circuit breaker for this worker
     fn circuit_breaker(&self) -> &CircuitBreaker;
 
-    /// Check if the worker is available (healthy + circuit closed/half-open)
+    /// Check if the worker is available (healthy + circuit closed/half-open).
+    /// This is status: it stays true while a half-open probe is in flight, so
+    /// session pins and KV bindings to the worker are kept.
     fn is_available(&self) -> bool {
         self.is_healthy() && self.circuit_breaker().can_execute()
+    }
+
+    /// Check if the worker can take a new request now: available, and not a
+    /// half-open worker whose single probe is already in flight. Use this to
+    /// choose among workers; a request pinned to a worker that refuses gets a
+    /// retryable 503, and the retry bypasses the worker without moving the pin.
+    fn can_accept_new_request(&self) -> bool {
+        self.is_healthy() && self.circuit_breaker().can_admit()
     }
 
     /// Record the outcome of a request to this worker

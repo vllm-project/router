@@ -66,10 +66,39 @@ impl CircuitState {
     }
 }
 
+/// Holds the single request slot a half-open circuit admits. Dropping it, on
+/// completion, cancellation or any error path, frees the slot, so the breaker
+/// cannot stay half-open with a probe nobody will finish.
+#[must_use = "dropping the admission immediately frees the half-open probe slot"]
+#[derive(Debug)]
+pub struct CircuitAdmission {
+    probe: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl CircuitAdmission {
+    /// Whether this admission holds the half-open probe slot.
+    pub fn is_probe(&self) -> bool {
+        self.probe.is_some()
+    }
+}
+
+impl Drop for CircuitAdmission {
+    fn drop(&mut self) {
+        if let Some((slot, token)) = self.probe.take() {
+            // Only free the slot this admission took: a later half-open period
+            // may already have handed it to a new probe.
+            let _ = slot.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 /// Circuit breaker implementation
 #[derive(Debug)]
 pub struct CircuitBreaker {
     state: Arc<RwLock<CircuitState>>,
+    /// Token of the request holding the half-open probe slot; 0 when free.
+    probe_slot: Arc<AtomicU64>,
+    next_probe_token: Arc<AtomicU64>,
     consecutive_failures: Arc<AtomicU32>,
     consecutive_successes: Arc<AtomicU32>,
     total_failures: Arc<AtomicU64>,
@@ -89,6 +118,8 @@ impl CircuitBreaker {
     pub fn with_config(config: CircuitBreakerConfig) -> Self {
         Self {
             state: Arc::new(RwLock::new(CircuitState::Closed)),
+            probe_slot: Arc::new(AtomicU64::new(0)),
+            next_probe_token: Arc::new(AtomicU64::new(1)),
             consecutive_failures: Arc::new(AtomicU32::new(0)),
             consecutive_successes: Arc::new(AtomicU32::new(0)),
             total_failures: Arc::new(AtomicU64::new(0)),
@@ -103,17 +134,70 @@ impl CircuitBreaker {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
-    /// Check if a request can be executed
+    /// Check if the circuit lets requests through at all (closed or
+    /// half-open). This is the worker's status: session pins and KV bindings
+    /// stay with a worker while this is true, even while a half-open probe is
+    /// in flight. To choose a worker for new traffic, use
+    /// [`CircuitBreaker::can_admit`].
     pub fn can_execute(&self) -> bool {
         // First check if we need to transition from Open to HalfOpen
         self.check_and_update_state();
 
         let state = *self.state.read().unwrap();
         match state {
+            CircuitState::Closed | CircuitState::HalfOpen => true,
+            CircuitState::Open => false,
+        }
+    }
+
+    /// Check if a new request would be admitted now: like
+    /// [`CircuitBreaker::can_execute`], but false while a half-open probe is
+    /// in flight. This does not reserve anything, so it is safe to call while
+    /// filtering candidate workers; call [`CircuitBreaker::try_admit`] for the
+    /// worker a request is sent to.
+    pub fn can_admit(&self) -> bool {
+        self.check_and_update_state();
+
+        let state = *self.state.read().unwrap();
+        match state {
             CircuitState::Closed => true,
             CircuitState::Open => false,
-            CircuitState::HalfOpen => true, // Allow limited requests in half-open state
+            // Half-open admits one probe at a time.
+            CircuitState::HalfOpen => self.probe_slot.load(Ordering::Acquire) == 0,
         }
+    }
+
+    /// Admit a request that is about to be sent. When the circuit is closed
+    /// every request is admitted. When it is half-open only one request at a
+    /// time is: it holds the probe slot until the returned admission is
+    /// dropped. Returns `None` when the circuit is open or the probe slot is
+    /// taken.
+    pub fn try_admit(&self) -> Option<CircuitAdmission> {
+        self.check_and_update_state();
+
+        // Hold the read lock across the slot claim: transitions take the write
+        // lock and clear the slot, so a claim cannot land in a state it no
+        // longer matches.
+        let state = self.state.read().unwrap();
+        match *state {
+            CircuitState::Closed => Some(CircuitAdmission { probe: None }),
+            CircuitState::Open => None,
+            CircuitState::HalfOpen => {
+                let token = self.next_probe_token.fetch_add(1, Ordering::Relaxed);
+                self.probe_slot
+                    .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
+                    .ok()
+                    .map(|_| CircuitAdmission {
+                        probe: Some((Arc::clone(&self.probe_slot), token)),
+                    })
+            }
+        }
+    }
+
+    /// Test helper: put the breaker in the half-open state directly.
+    #[cfg(test)]
+    pub(crate) fn force_half_open_for_test(&self) {
+        self.transition_to(CircuitState::HalfOpen);
     }
 
     /// Get the current state
@@ -219,6 +303,11 @@ impl CircuitBreaker {
             let mut last_change = self.last_state_change.write().unwrap();
             *last_change = Instant::now();
 
+            // Every transition starts without a probe in flight. A request
+            // admitted under an earlier state keeps a stale token and cannot
+            // free the slot of a newer probe.
+            self.probe_slot.store(0, Ordering::Release);
+
             // Reset counters based on transition
             match new_state {
                 CircuitState::Closed => {
@@ -322,6 +411,8 @@ impl Clone for CircuitBreaker {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            probe_slot: Arc::clone(&self.probe_slot),
+            next_probe_token: Arc::clone(&self.next_probe_token),
             consecutive_failures: Arc::clone(&self.consecutive_failures),
             consecutive_successes: Arc::clone(&self.consecutive_successes),
             total_failures: Arc::clone(&self.total_failures),
@@ -460,6 +551,129 @@ mod tests {
         // Circuit should reopen immediately
         assert_eq!(cb.state(), CircuitState::Open);
         assert!(!cb.can_execute());
+    }
+
+    /// A half-open breaker that will not leave half-open on its own: the
+    /// timeout is long, so the tests do not depend on scheduling.
+    fn half_open_breaker(success_threshold: u32) -> CircuitBreaker {
+        let cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold,
+            timeout_duration: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        cb.transition_to(CircuitState::HalfOpen);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        cb
+    }
+
+    #[test]
+    fn test_half_open_admits_one_probe_at_a_time() {
+        let cb = half_open_breaker(2);
+
+        let probe = cb.try_admit().expect("first probe is admitted");
+        assert!(probe.is_probe());
+        // While the probe is in flight, nothing else is admitted, and the
+        // worker is filtered out of selection for new traffic, but its status
+        // stays available so pins and bindings are kept.
+        assert!(cb.try_admit().is_none());
+        assert!(cb.try_admit().is_none());
+        assert!(!cb.can_admit());
+        assert!(cb.can_execute());
+
+        // The probe succeeds; one success is below the threshold of two.
+        cb.record_success();
+        drop(probe);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+
+        // The next probe is admitted only after the first finished.
+        let second = cb.try_admit().expect("second probe is admitted");
+        assert!(cb.try_admit().is_none());
+        cb.record_success();
+        drop(second);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        // Closed admits everything again.
+        let a = cb.try_admit().expect("closed admits");
+        let b = cb.try_admit().expect("closed admits");
+        assert!(!a.is_probe() && !b.is_probe());
+    }
+
+    #[test]
+    fn test_half_open_probe_failure_reopens() {
+        let cb = half_open_breaker(2);
+
+        let probe = cb.try_admit().expect("probe is admitted");
+        cb.record_failure();
+        drop(probe);
+
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(!cb.can_execute());
+        assert!(!cb.can_admit());
+        assert!(cb.try_admit().is_none());
+    }
+
+    #[test]
+    fn test_half_open_probe_slot_released_when_dropped_without_outcome() {
+        let cb = half_open_breaker(1);
+
+        // The probe request is cancelled before any outcome is recorded.
+        let probe = cb.try_admit().expect("probe is admitted");
+        assert!(!cb.can_admit());
+        drop(probe);
+
+        // The breaker is not stuck: another probe is admitted.
+        assert!(cb.can_admit());
+        let retry = cb
+            .try_admit()
+            .expect("a new probe is admitted after cancellation");
+        cb.record_success();
+        drop(retry);
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_stale_probe_does_not_free_a_newer_probe_slot() {
+        let cb = half_open_breaker(2);
+
+        // A probe fails and reopens the circuit, but its request is still
+        // being torn down when the next half-open period starts.
+        let stale = cb.try_admit().expect("probe is admitted");
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        cb.transition_to(CircuitState::HalfOpen);
+
+        let current = cb.try_admit().expect("new period admits a probe");
+        drop(stale);
+        // Dropping the stale admission must not free the current probe slot.
+        assert!(cb.try_admit().is_none());
+        drop(current);
+        assert!(cb.try_admit().is_some());
+    }
+
+    #[test]
+    fn test_half_open_concurrent_admission_is_single() {
+        use std::sync::Barrier;
+
+        let cb = Arc::new(half_open_breaker(2));
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let cb = Arc::clone(&cb);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    cb.try_admit()
+                })
+            })
+            .collect();
+        let admitted: Vec<_> = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect();
+        assert_eq!(admitted.len(), 1);
     }
 
     #[test]

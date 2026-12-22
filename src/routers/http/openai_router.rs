@@ -1,7 +1,7 @@
 //! OpenAI router implementation (reqwest-based)
 
 use crate::config::{CircuitBreakerConfig, DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS};
-use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig};
+use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig, CircuitState};
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerateRequest, InferenceGenerateRequest,
@@ -242,9 +242,17 @@ impl super::super::RouterTrait for OpenAIRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        if !self.circuit_breaker.can_execute() {
-            return (StatusCode::SERVICE_UNAVAILABLE, "Circuit breaker open").into_response();
-        }
+        // Held until this handler returns, after the response status is
+        // recorded as the outcome, so a half-open circuit admits one probe at
+        // a time.
+        let Some(_admission) = self.circuit_breaker.try_admit() else {
+            let reason = if self.circuit_breaker.state() == CircuitState::HalfOpen {
+                "Circuit breaker half-open with a probe in flight"
+            } else {
+                "Circuit breaker open"
+            };
+            return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+        };
 
         // Serialize request body, removing VLLM-only fields
         let mut payload = match serde_json::to_value(body) {
@@ -321,13 +329,16 @@ impl super::super::RouterTrait for OpenAIRouter {
 
         let status = StatusCode::from_u16(resp.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        // As in the regular router: 2xx and 4xx count as success, 5xx as an
+        // upstream failure.
+        let upstream_ok = status.is_success() || status.is_client_error();
 
         if !body.stream {
             // Capture Content-Type before consuming response body
             let content_type = resp.headers().get(CONTENT_TYPE).cloned();
             match resp.bytes().await {
                 Ok(body) => {
-                    self.circuit_breaker.record_success();
+                    self.circuit_breaker.record_outcome(upstream_ok);
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     if let Some(ct) = content_type {
@@ -345,6 +356,10 @@ impl super::super::RouterTrait for OpenAIRouter {
                 }
             }
         } else {
+            // Record the outcome from the status before streaming: without
+            // it, a half-open circuit serving only streaming traffic would
+            // never reach the success threshold and never close.
+            self.circuit_breaker.record_outcome(upstream_ok);
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.

@@ -20,8 +20,8 @@ use crate::core::worker::{
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
-    is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
-    RetryExecutor, Worker, WorkerRegistry, WorkerType,
+    is_retryable_status, BasicWorker, CircuitAdmission, CircuitBreakerConfig, DPAwareWorker,
+    HealthConfig, RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::inferred_lora_name;
@@ -1408,6 +1408,55 @@ impl Router {
         }
     }
 
+    /// Admit a request to the worker it was routed to, after `load` (the
+    /// request's load guard) is built. A half-open worker admits one probe at
+    /// a time; when the slot is taken, `load` is dropped here, which releases
+    /// any worker load or KV slot that selection reserved, and the caller gets
+    /// `None` and returns `circuit_probe_in_flight_response()`, a retryable
+    /// 503. The worker's status (`is_available`) does not change while the
+    /// probe runs, so pins and KV bindings stay; the typed path's retry
+    /// excludes the worker without rebinding.
+    fn admit_dispatch<L>(
+        &self,
+        worker: &Arc<dyn Worker>,
+        route: &str,
+        load: L,
+    ) -> Option<(CircuitAdmission, L)> {
+        match worker.circuit_breaker().try_admit() {
+            Some(admission) => Some((admission, load)),
+            None => {
+                drop(load);
+                RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                None
+            }
+        }
+    }
+
+    fn circuit_probe_in_flight_response() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Worker circuit is half-open with a probe in flight",
+        )
+            .into_response()
+    }
+
+    /// Record a dispatched attempt's outcome on the worker's circuit breaker,
+    /// then free its admission. Notifies the registry when the circuit state
+    /// changed.
+    fn record_attempt_outcome(
+        &self,
+        worker: &dyn Worker,
+        success: bool,
+        admission: Option<CircuitAdmission>,
+    ) {
+        let before = worker.circuit_breaker().state();
+        worker.record_outcome(success);
+        drop(admission);
+        if before != worker.circuit_breaker().state() {
+            self.worker_registry.notify_worker_state_change();
+        }
+    }
+
     fn program_target_unavailable_response(route: &str) -> Response {
         RouterMetrics::record_request_error(route, "program_target_unavailable");
         (
@@ -2057,17 +2106,18 @@ impl Router {
     ) -> Option<usize> {
         // Same rule as kv_aware: once every healthy worker has failed this
         // request, retry them all instead of returning no worker.
-        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
+        let every_healthy_failed = crate::policies::get_admitting_worker_indices(available)
             .iter()
             .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
         let excluded = if every_healthy_failed { &[] } else { excluded };
         let allowed = |url: &str| !excluded.iter().any(|item| item == url);
         if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
-            let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
-                .collect();
+            let loads: Vec<(usize, usize)> =
+                crate::policies::get_admitting_worker_indices(available)
+                    .into_iter()
+                    .filter(|&idx| allowed(available[idx].url()))
+                    .map(|idx| (idx, counts.get(available[idx].as_ref())))
+                    .collect();
             return policy.select_by_loads(available, &loads);
         }
         if excluded.is_empty() {
@@ -2230,6 +2280,19 @@ impl Router {
         {
             cache.select_worker_with_inputs(
                 available, token_ids, model_id, lora_name, cache_salt, "regular",
+            )?
+        } else if let Some(sticky) = policy
+            .as_any()
+            .downcast_ref::<crate::policies::StickyLeastLoadedPolicy>()
+        {
+            // A retry bypasses workers that refused or failed this request
+            // (such as a half-open worker with its probe in flight) without
+            // moving the session.
+            sticky.select_worker_excluding(
+                available,
+                text,
+                request_headers.as_ref(),
+                excluded_workers,
             )?
         } else {
             policy.select_worker_with_headers(available, text, request_headers.as_ref())?
@@ -2626,6 +2689,13 @@ impl Router {
                     let Some(worker) = worker else {
                         return Self::program_target_unavailable_response(route);
                     };
+                    // A program stays on its scheduled worker, as when that
+                    // worker's circuit is open: while its half-open probe is in
+                    // flight, refuse before reserving anything.
+                    if !worker.can_accept_new_request() {
+                        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                        return Self::circuit_probe_in_flight_response();
+                    }
                     if model_id.is_some_and(|model| {
                         worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
                     }) {
@@ -2721,6 +2791,18 @@ impl Router {
                     policy.tracks_request_load() || program_completion.is_some(),
                 );
 
+                // A half-open worker admits one probe at a time. Another request
+                // may have taken the slot since selection; this attempt then
+                // gets a retryable 503, and the retry skips the worker. The
+                // admission is held until the outcome is recorded (for a
+                // stream, when its status arrives), and freed on any early
+                // return or cancellation.
+                let Some((admission, load)) = self.admit_dispatch(&worker, route, load) else {
+                    // Let a retry pick another worker.
+                    failed_workers.lock().push(worker.url().to_string());
+                    return Self::circuit_probe_in_flight_response();
+                };
+
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -2744,11 +2826,11 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
-                let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
-                }
+                self.record_attempt_outcome(
+                    worker.as_ref(),
+                    status.is_success() || status.is_client_error(),
+                    Some(admission),
+                );
                 if is_retryable_status(status)
                     && (kv_ops.is_some()
                         || (self.policy_registry.session_affinity().is_enabled()
@@ -4468,6 +4550,17 @@ impl RouterTrait for Router {
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
             .then(|| RequestLoadGuard::from_selection(worker.clone(), kv_receipt, true));
+        // A half-open worker admits one probe at a time. The admission is
+        // freed when the response status is recorded as the outcome (for a
+        // stream, when its status arrives), or on any early return or
+        // cancellation.
+        let Some((admission, load)) = self.admit_dispatch(&worker, path, load) else {
+            if let Some(completion) = &program_completion {
+                completion.finish(false);
+            }
+            return Self::circuit_probe_in_flight_response();
+        };
+        let mut admission = Some(admission);
         let kv_attempt = load.as_ref().and_then(RequestLoadGuard::kv_attempt);
 
         let (body, mut transfers) = if let Some(epd) = &self.epd {
@@ -4584,11 +4677,11 @@ impl RouterTrait for Router {
                 });
                 // Keep the circuit breaker informed, as the typed path does:
                 // 2xx/4xx count as success, 5xx as worker failure.
-                let was_available = worker.is_available();
-                worker.record_outcome(status.is_success() || status.is_client_error());
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
-                }
+                self.record_attempt_outcome(
+                    worker.as_ref(),
+                    status.is_success() || status.is_client_error(),
+                    admission.take(),
+                );
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -4743,11 +4836,7 @@ impl RouterTrait for Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                let was_available = worker.is_available();
-                worker.record_outcome(false);
-                if was_available != worker.is_available() {
-                    self.worker_registry.notify_worker_state_change();
-                }
+                self.record_attempt_outcome(worker.as_ref(), false, admission.take());
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),
@@ -6633,6 +6722,180 @@ mod tests {
         server.abort();
     }
 
+    /// A half-open worker gets one probe at a time through the dispatch path,
+    /// and a cancelled probe frees the slot so the breaker cannot stay stuck.
+    #[tokio::test]
+    async fn test_transparent_half_open_probe_is_single_and_freed_on_cancel() {
+        use crate::core::CircuitState;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let app = {
+            let calls = calls.clone();
+            axum::Router::new().fallback(move || {
+                let calls = calls.clone();
+                let started_tx = started_tx.clone();
+                async move {
+                    // The first probe hangs until its client gives up.
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = started_tx.send(());
+                        std::future::pending::<()>().await;
+                    }
+                    (StatusCode::OK, "ok")
+                }
+            })
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(format!("http://{address}"), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        router.worker_registry.register(worker.clone());
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        let router = Arc::new(router);
+
+        // The first request becomes the probe and hangs at the worker.
+        let probe = {
+            let router = router.clone();
+            tokio::spawn(async move {
+                router
+                    .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+                    .await
+            })
+        };
+        started_rx.recv().await.unwrap();
+        assert!(!worker.circuit_breaker().can_admit());
+        assert!(worker.is_available());
+
+        // A second request while the probe is in flight is not sent.
+        let rejected = router
+            .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+            .await;
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Cancelling the probe frees the slot without recording an outcome.
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(worker.circuit_breaker().can_admit());
+
+        // The next probe succeeds and closes the circuit.
+        let ok = router
+            .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::Closed);
+        server.abort();
+    }
+
+    /// A request that lost the race for a half-open worker's probe slot after
+    /// selection is refused with a retryable 503, and the load its selection
+    /// reserved is released. When the probe ends, the worker admits again.
+    #[test]
+    fn test_admit_dispatch_refusal_releases_load() {
+        use crate::core::CircuitState;
+
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        router.worker_registry.register(worker.clone());
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+
+        // Another request already holds the probe.
+        let (probe, ()) = router
+            .admit_dispatch(&worker, "/v1/chat/completions", ())
+            .expect("first request becomes the probe");
+        assert!(probe.is_probe());
+
+        // This request was selected before the probe was taken; its selection
+        // reserved worker load.
+        let load = RequestLoadGuard::from_selection(worker.clone(), None, true);
+        assert_eq!(worker.load(), 1);
+        assert!(
+            router
+                .admit_dispatch(&worker, "/v1/chat/completions", load)
+                .is_none(),
+            "second request is refused while the probe is in flight"
+        );
+        assert_eq!(worker.load(), 0, "refusal must release the reserved load");
+
+        // Ending the probe without an outcome (cancellation) frees the slot.
+        assert!(worker.is_available(), "status is kept during the probe");
+        drop(probe);
+        assert!(worker.circuit_breaker().can_admit());
+    }
+
+    /// A refused request releases the KV request slot its selection reserved,
+    /// not only the worker load.
+    #[test]
+    fn test_admit_dispatch_refusal_releases_kv_slot() {
+        use crate::core::CircuitState;
+        use crate::policies::KvAwarePolicy;
+
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        router.worker_registry.register(worker.clone());
+        let policy = KvAwarePolicy::default();
+        let slots = policy.slot_manager().unwrap();
+        let target = policy.target_for_worker(worker.as_ref());
+        let receipt = policy
+            .select_worker_with_receipt(std::slice::from_ref(&worker), None, None, None, None, &[])
+            .expect("closed worker is selected");
+        assert!(receipt.slot.is_some());
+        assert_eq!(slots.sample(&target).active_requests, 1);
+
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        let (_probe, ()) = router
+            .admit_dispatch(&worker, "/v1/chat/completions", ())
+            .expect("first request becomes the probe");
+        let load = RequestLoadGuard::from_selection(worker.clone(), Some((receipt, None)), true);
+
+        assert!(router
+            .admit_dispatch(&worker, "/v1/chat/completions", load)
+            .is_none());
+        assert_eq!(worker.load(), 0, "refusal releases the reserved load");
+        assert_eq!(
+            slots.sample(&target).active_requests,
+            0,
+            "refusal releases the KV request slot"
+        );
+    }
+
     #[tokio::test]
     async fn test_transparent_response_preserves_encoding_and_filters_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7429,6 +7692,53 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn typed_retry_bypasses_a_probing_worker_and_keeps_the_binding() {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+        fixture.router.kv_aware_session_affinity_ttl_secs = Some(1800);
+        let body = serde_json::json!({"messages":[{"role":"user","content":"hello"}], "session_params":{"session_id":"session"}});
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        async fn route(fixture: &HttpKvFixture, request: &ChatCompletionRequest) -> Response {
+            fixture
+                .router
+                .route_typed_request(None, request, "/v1/chat/completions", None)
+                .await
+        }
+        assert_eq!(
+            selected_http_worker(route(&fixture, &request).await).await,
+            0
+        );
+
+        // The bound worker is half-open and another request holds its probe.
+        let breaker = fixture.workers[0].circuit_breaker();
+        breaker.force_half_open_for_test();
+        let probe = breaker.try_admit().expect("probe");
+        assert!(fixture.workers[0].is_available());
+
+        // The bound request is refused there and retried on the other worker.
+        fixture.calls.lock().clear();
+        assert_eq!(
+            selected_http_worker(route(&fixture, &request).await).await,
+            1
+        );
+        assert!(
+            fixture
+                .calls
+                .lock()
+                .iter()
+                .all(|(worker, path, _)| *worker == 1 || path.ends_with("/render")),
+            "nothing is dispatched to the probing worker"
+        );
+
+        // Once the probe ends, the session is back on its worker.
+        drop(probe);
+        assert_eq!(
+            selected_http_worker(route(&fixture, &request).await).await,
+            0
+        );
     }
 
     #[tokio::test]
@@ -9577,6 +9887,53 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A program-scheduled request pinned to a worker whose half-open probe is
+    /// in flight gets the retryable probe-in-flight 503 and reserves no load.
+    #[tokio::test]
+    async fn program_pinned_request_is_refused_while_its_worker_probes() {
+        use crate::core::CircuitState;
+
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        router.worker_registry.register(worker.clone());
+        router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+            ProgramSchedulerConfig::default(),
+        )));
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        let _probe = worker
+            .circuit_breaker()
+            .try_admit()
+            .expect("another request holds the probe");
+
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "model-a",
+            "messages": [{"role": "user", "content": "hello"}],
+            "vllm_xargs": {"agentic_context": {"program_id": "program-a"}}
+        }))
+        .unwrap();
+        let response = router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Worker circuit is half-open with a probe in flight"
+        );
+        assert_eq!(worker.load(), 0);
     }
 
     #[tokio::test]
