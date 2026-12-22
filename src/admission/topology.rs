@@ -137,15 +137,8 @@ impl AdmissionTransaction<'_> {
         if placement_invalidated {
             // A rank still served by another model keeps its last observation.
             // Invalidation fences the old completion, so retire this charge here.
-            if let Some(observation) = previous
-                .as_ref()
-                .and_then(|id| state.observations.get_mut(id))
-            {
-                observation.active_program_token_delta -= state
-                    .runtime
-                    .scheduled(program)
-                    .budget
-                    .private_tokens(self.ledger.config.progress_ttl.decode_buffer_tokens);
+            if let Some(target) = previous {
+                Admission::set_charge(state, program, &target, Default::default());
             }
         }
         if item.target_disappeared {

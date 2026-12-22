@@ -106,10 +106,7 @@ impl Admission {
             active
                 .iter()
                 .filter_map(|p| state.runtime.decision(p.reference))
-                .map(|d| {
-                    d.budget
-                        .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-                })
+                .map(|d| d.charge.total())
                 .sum()
         };
         let usage = self
