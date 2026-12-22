@@ -1432,6 +1432,15 @@ impl Router {
         }
     }
 
+    /// Called when selection found no worker: whether the candidates are
+    /// held back only by a half-open probe (none admits, at least one probes).
+    fn refused_only_by_probe(workers: &[Arc<dyn Worker>]) -> bool {
+        !workers.iter().any(|worker| worker.can_accept_new_request())
+            && workers
+                .iter()
+                .any(|worker| worker.is_available() && !worker.can_accept_new_request())
+    }
+
     fn circuit_probe_in_flight_response() -> Response {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2764,6 +2773,10 @@ impl Router {
                 let SelectedWorker { worker, kv_receipt } = match selected_worker {
                     Some(selection) => selection,
                     None => {
+                        if Self::refused_only_by_probe(&workers) {
+                            RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                            return Self::circuit_probe_in_flight_response();
+                        }
                         RouterMetrics::record_request_error(route, "no_available_workers");
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -4534,6 +4547,10 @@ impl RouterTrait for Router {
         let Some(SelectedWorker { worker, kv_receipt }) = selection else {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
+            }
+            if program_completion.is_none() && Self::refused_only_by_probe(&workers) {
+                RouterMetrics::record_request_error(path, "circuit_probe_in_flight");
+                return Self::circuit_probe_in_flight_response();
             }
             RouterMetrics::record_request_error(path, "no_available_workers");
             return (
@@ -6786,6 +6803,11 @@ mod tests {
             .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
             .await;
         assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Worker circuit is half-open with a probe in flight"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Cancelling the probe frees the slot without recording an outcome.
@@ -9887,6 +9909,46 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// With the only worker half-open and its probe in flight, a new request
+    /// gets the probe-in-flight 503, not "no available workers".
+    #[tokio::test]
+    async fn sole_probing_worker_refusal_reports_probe_in_flight() {
+        use crate::core::CircuitState;
+
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        router.worker_registry.register(worker.clone());
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        let _probe = worker.circuit_breaker().try_admit().unwrap();
+
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "model-a",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let response = router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Worker circuit is half-open with a probe in flight"
+        );
+        assert_eq!(worker.load(), 0);
     }
 
     /// A program-scheduled request pinned to a worker whose half-open probe is
