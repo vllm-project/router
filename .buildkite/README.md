@@ -492,9 +492,12 @@ keep the repository release profile so that perf baselines match the
 published binary. Only one variant of each pair runs per build.
 
 Premerge PRs try the public ECR image `router-rust-deps-<key>` in both
-jobs. Its key covers the Rust image tag, Cargo manifest and lockfile,
+jobs. Its key covers the Rust image tag, Cargo manifest, lockfile, `.cargo/config.toml`,
 dependency Dockerfile, package list and installer. The image contains the
 Cargo registry, Git dependencies and precompiled release dependencies.
+The wheel job copies the checkout's Cargo config into the container's
+Cargo home so the temporary source distribution uses the same static
+PCRE2 setting as the dependency image and CLI build.
 The two jobs get private writable copies of `/opt/router-target`. Cargo
 can rebuild crates with different features for the Python extension.
 Both jobs build the actual checkout and upload the usual artifacts.

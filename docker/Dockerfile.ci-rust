@@ -14,6 +14,7 @@ RUN bash -c 'source .buildkite/scripts/install_packages.sh python-wheel'
 # Compile the locked dependencies without copying any Router sources. Keep
 # Cargo's target directory outside the checkout (and the wheel's temp tree).
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo/config.toml .cargo/
 RUN mkdir src && touch src/lib.rs \
     && cargo build --locked --release --lib \
     && cargo clean --release -p vllm_router_rs

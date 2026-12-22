@@ -25,6 +25,7 @@ def build(tmp_path):
     for path in (
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo/config.toml",
         "docker/Dockerfile.ci-rust",
         ".buildkite/ci_apt_packages.conf",
         ".buildkite/scripts/install_packages.sh",
@@ -87,8 +88,15 @@ def test_pr_jobs_share_only_matching_dependencies(build, tmp_path):
     (tmp_path / "src/lib.rs").write_text("// changed source")
     assert build("wheel") == (calls, cache)
     assert build("rust", rust_image="rust:next")[1] != cache
-    (tmp_path / "Cargo.lock").write_text("# changed lockfile")
-    assert build("rust")[1] != cache
+
+
+@pytest.mark.parametrize("path", ["Cargo.lock", ".cargo/config.toml"])
+def test_dependency_inputs_invalidate_both_jobs(build, tmp_path, path):
+    _, original = build("rust")
+    (tmp_path / path).write_text("# changed input")
+    _, updated = build("rust")
+    assert updated != original
+    assert build("wheel")[1] == updated
 
 
 @pytest.mark.parametrize("job", ["rust", "wheel"])

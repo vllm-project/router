@@ -12,7 +12,7 @@ dockerfile=docker/Dockerfile.ci-rust
 key=$(
   {
     printf '%s\n' "${RUST_IMAGE:?}"
-    sha256sum Cargo.toml Cargo.lock "$dockerfile" \
+    sha256sum Cargo.toml Cargo.lock .cargo/config.toml "$dockerfile" \
       .buildkite/ci_apt_packages.conf .buildkite/scripts/install_packages.sh
   } | sha256sum | cut -c1-24
 )
@@ -65,6 +65,9 @@ docker run --rm --init -v "$PWD:/workdir" -w /workdir \
       else
         source .buildkite/scripts/install_packages.sh python-wheel
       fi
+      # The wheel builds from a temporary sdist outside the checkout.
+      # Give Cargo the same PCRE2 settings there as in the dependency image.
+      cp .cargo/config.toml "$CARGO_HOME/config.toml"
       python -m build
     fi
   ' bash "$job"
