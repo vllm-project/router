@@ -45,14 +45,14 @@ are fixed from GPU / RAM / disk weights of 1 / 0.6 / 0.3.
 
 | Group | Small scenarios | Simple example and assertion |
 | --- | --- | --- |
-| Discovery | Reported access; subscription disabled; missing or invalid layout; operator precedence; access removal and return | Manual pool binding overrides a different automatic report. A Store report disappearing leaves A's 16-token GPU credit intact. |
+| Discovery | Reported access; subscription disabled; missing or invalid layout; operator precedence; access removal and return | Manual pool binding overrides a different automatic report. Manual-only bindings, first grants and changed pool reports retain local GPU credit and require fresh Store evidence. |
 | Placement | Cold GPU; GPU versus Store; overlap; active load | A's 64-token RAM prefix credits 38 versus B's 32-token GPU prefix. Downgrade A to disk and B wins. GPU 32 plus overlapping RAM 64 credits 51, without double counting. |
-| Completeness | Incomplete/full block request boundaries; missing shards; early/middle/late gaps; hybrid checkpoint; block-interior restore | A chunk with two required objects gives no complete credit until both arrive. A hybrid attention prefix cannot restore without its exact checkpoint. |
-| Media | RAM; disk; mixed shards with capability on/off; RAM after disk | Four chunks `[disk, RAM, RAM, RAM]` credit 33, while `[RAM, disk, disk, disk]` credit 24. |
-| Isolation | Backend; tenant; model object prefix; real two-rank DP; LoRA namespace | Only rank 0 has the target Store binding. On Store removal, rank 1's shorter GPU prefix wins. Adapter objects must not credit base-model requests. |
-| Invalidation | Object removal; tenant clear; unrelated clear; local fallback | Delete Store coverage through token 64 and preserve the valid 16-token local prefix. Clearing another tenant changes neither. |
-| Recovery | Sequence gap; malformed/trailing bytes; disconnect/reconnect; Router restart; worker idle TTL | After losing event history, old objects get zero credit. New writes restore credit without a tenant clear. A pool survives a brief detach but expires after 60 seconds idle. |
-| P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes Prefill selection. Cold equal-load Decode choices rotate; after Store writes, two consecutive drained requests select the Store-backed Decode, reserve the full logical context, and release it after completion. |
+| Completeness | Incomplete/full block request boundaries; missing shards; early/middle/late gaps; hybrid checkpoint; block-interior restore | A chunk with two required objects gives no complete credit until both arrive. Shard revocation, joint hybrid boundaries, coarse Store chunks and sliding-window tails must respect the actual restore contract. |
+| Media | RAM; disk; mixed shards with capability on/off; RAM after disk | Independent RAM/disk copies survive removal of the other medium. Four chunks `[disk, RAM, RAM, RAM]` credit 33; `[RAM, disk, disk, disk]` credit 24. |
+| Isolation | Backend; tenant; model object prefix; real two-rank DP; LoRA namespace | Only rank 0 has the target Store binding. On Store removal, rank 1's shorter GPU prefix wins. Adapter-only objects carrying base hashes must not credit base requests; held rank 0 makes rank 1's negative Store evidence explicit. |
+| Invalidation | Object removal; tenant clear; unrelated clear; local fallback | Delete Store coverage through token 64 and preserve the valid 16-token local prefix. Clearing another tenant or backend changes neither; new writes after clear and same-batch ordering rebuild the correct prefix. |
+| Recovery | Sequence gap; malformed/trailing bytes; disconnect/reconnect; Router restart; worker idle TTL | After losing event history, old objects get zero credit. New writes restore credit without a tenant clear. Local GPU hits survive stream resets. Fresh-instance replacement and the last shared binding determine idle retention; public coverage and gap metrics track transitions. |
+| P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes Prefill selection; matching Decode Store objects leave NIXL-pull rotation unchanged. Cold equal-load Decode choices rotate; after Store writes, two consecutive drained requests select the Store-backed Decode, reserve the full logical context, and release it after completion. |
 
 The request-boundary checks use two classes: **incomplete block** (23 tokens)
 and **full blocks** (32 tokens), with a 16-token chunk size. Both start with
@@ -76,8 +76,8 @@ full/full with the same or different models, hybrid/full in both directions,
 and hybrid/hybrid with the same or different models. The resource target is
 one job with two L4 GPUs, one GPU per worker.
 
-This is an unimplemented real-worker design, separate from the 42 passing
-mock cases and their recorded timings. Model compatibility, actual transfers,
+This is an unimplemented real-worker design, separate from the 64 mock
+cases and their recorded timings. Model compatibility, actual transfers,
 L4 memory usage and scenario durations still require real execution.
 
 ## Synchronization and limits
@@ -94,9 +94,39 @@ The mock Store has no replay service or inventory API. Restart tests therefore
 require new writes. Tests retain Router logs and request observations in pytest's
 temporary directory; use `--basetemp=/path/to/artifacts` to choose its location.
 
-This suite covers HTTP routing and HTTP P/D dispatch. The engine-plugin RPC
-retry, native gRPC discovery, and exact lookup-to-commit revocation race have
-existing Python/Rust or debugger tests elsewhere; they are not simulated as
-successful engine behavior here. Real Mooncake restore, backend-version
-compatibility, generated-token correctness, and inference performance still
-require the matching real connector and topology.
+Exact per-request regular credit and native local-event ACKs currently use
+centralized parsers in `runtime.py`, because there is no public endpoint for
+those observations. A missing log observation fails explicitly. Disconnect
+invalidation instead waits on public `stream_reset` and credit observations.
+Disabled subscription is checked with a bounded negative XPUB handshake poll.
+
+This Python suite does **not** exercise the exact interleaving where a pool is
+withdrawn between lookup and commit while local GPU hits remain valid.
+Related regression coverage is explicit:
+
+- The pool-specific Rust test
+  [`store_revocation_preserves_local_prefill_and_decode_occupancy`](../../../../../src/policies/kv_aware/tests/mooncake_store.rs)
+  checks Store-proof revocation, local fallback and occupancy.
+- The debugger-controlled native-worker tests
+  [`test_revocation_between_lookup_and_reservation` and `test_disconnect_between_credit_pin_and_commit`](../../acc/test_kv_credit_revalidation.py)
+  check lookup/reservation and pin/commit races. They do not substitute for a
+  pool-specific Python race test.
+
+The engine-plugin RPC retry and native gRPC discovery are also outside this
+suite. Real Mooncake restore, backend-version compatibility, generated-token
+correctness and inference performance require the matching real connector
+and topology.
+
+## Idle-lifetime measurement
+
+The `timing_sensitive` cases deliberately exercise the production 60-second
+idle TTL. The expired-detach case first waits 65 seconds with one shared
+binding still attached, then waits another 65 seconds after the last binding
+leaves. Reattachment uses a fresh worker identity, publisher topic and URL.
+
+The Rust regression
+[`idle_pool_retirement_fences_only_the_expired_projection`](../../../../../src/kv_index/source/events/mooncake_store.rs)
+advances the supplied instant directly, without wall-clock waits. Keep that
+fast unit check separate from these process-level acceptance measurements.
+CI placement and any future controllable-clock integration remain deferred;
+`-m "not timing_sensitive"` excludes both real-time boundary cases.

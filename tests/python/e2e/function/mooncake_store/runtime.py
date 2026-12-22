@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from contextlib import ExitStack
 import json
 import re
 import time
@@ -26,6 +27,21 @@ BLOCK = 16
 MASTER = "store:50051"
 TENANT = "default"
 _DEFAULT_ACCESS = object()
+
+# Exact per-request credit and native event ACKs currently have no public
+# observation endpoint. Keep their log parsing together and fail on missing
+# observations, so a log change cannot silently turn into zero credit.
+_SEQUENCE_LOG = re.compile(r"\bkv_index (?:live|replay) sequence advanced\b")
+_DECISION_LOG = re.compile(r"\bKV prefix decision\b")
+_LOG_FIELDS = re.compile(
+    r'\b(source|rank|seq|worker|input_tokens|new_prefill_tokens)=("[^\"]*"|\S+)'
+)
+
+
+def _log_fields(line, marker):
+    if not marker.search(line):
+        return {}
+    return {name: value.strip('"') for name, value in _LOG_FIELDS.findall(line)}
 
 
 def pool(*, prefix="acc-model", shards=1, mixed=True, tenant=TENANT, backend=MASTER):
@@ -99,17 +115,24 @@ class StorePublisher:
                 return
         raise AssertionError("Router did not subscribe to the Store's empty topic")
 
-    def publish(self, events=(), *, sequence=None, payload=None):
+    def assert_unsubscribed(self, timeout=1):
+        """Bounded negative handshake observation on the actual XPUB socket."""
+        deadline = time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.socket.poll(max(1, int(min(remaining, 0.05) * 1000))):
+                assert self.socket.recv() != b"\x01", "Unexpected Store subscription"
+
+    def publish(
+        self, events=(), *, sequence=None, payload=None, topic=b"", frames=None
+    ):
         if sequence is not None:
             self.sequence = sequence
         if payload is None:
             payload = msgpack.packb([time.time(), list(events), 0], use_bin_type=True)
         self.socket.send_multipart(
-            [
-                b"",
-                self.sequence.to_bytes(8, "big"),
-                payload,
-            ]
+            frames
+            if frames is not None
+            else [topic, self.sequence.to_bytes(8, "big"), payload]
         )
         self.sequence += 1
 
@@ -151,10 +174,19 @@ class StoreCase(Scenario):
         adapters=(),
         decode_access=None,
         pd_connector="nixl",
+        shared_pool=False,
+        master_late=False,
     ):
         super().__init__(directory)
         directory.mkdir(parents=True)
+        assert not (shared_pool and (pd or dp))
         self.master = StorePublisher()
+        self.master_late = master_late
+        if master_late:
+            self.master.disconnect()
+        self.retired = []
+        self.shared_pool = shared_pool
+        self.control_worker = 2 if shared_pool else 1
         self.access = deepcopy(pool() if access is _DEFAULT_ACCESS else access)
         self.control = pool(prefix="control")
         self.groups = groups
@@ -170,7 +202,7 @@ class StoreCase(Scenario):
         self.router_options = None
 
     def start(self):
-        count = 4 if self.pd_mode else 2
+        count = 4 if self.pd_mode else (3 if self.shared_pool else 2)
         for index in range(count):
             proxy = KvEventProxy()
             self.proxies.append(proxy)
@@ -184,7 +216,11 @@ class StoreCase(Scenario):
             partial=self.partial,
             adapters=self.adapters,
         )
-        self.workers[1].capabilities = layout(self.workers[1], self.control)
+        self.workers[1].capabilities = layout(
+            self.workers[1], self.access if self.shared_pool else self.control
+        )
+        if self.shared_pool:
+            self.workers[2].capabilities = layout(self.workers[2], self.control)
         if self.pd_mode:
             self.workers[2].capabilities = layout(self.workers[2], self.decode_access)
             self.workers[3].capabilities = layout(self.workers[3], None)
@@ -266,7 +302,7 @@ class StoreCase(Scenario):
             extra_args=extra,
         )
         self.start_router(**self.router_options)
-        if self.enabled:
+        if self.enabled and not self.master_late:
             self.master.wait_subscribed()
             self.barrier()
         return self
@@ -321,7 +357,9 @@ class StoreCase(Scenario):
 
         def applied():
             result, credit = self.observe(prompt)
-            return credit == 9 and result["worker"] == (0 if self.dp else 1)
+            return credit == 9 and result["worker"] == (
+                0 if self.dp else self.control_worker
+            )
 
         wait_for(applied, "Store control prefix applied")
         return prompt
@@ -334,16 +372,80 @@ class StoreCase(Scenario):
         # Native HTTP discovery uses instance IDs for both regular and P/D
         # sources; static P/D sources use URLs, which this suite does not use.
         owner = self.workers[0].instance_id if self.dp else source.instance_id
+
+        def applied():
+            for line in self.lines()[before:]:
+                fields = _log_fields(line, _SEQUENCE_LOG)
+                if (
+                    fields.get("source") == owner
+                    and fields.get("rank") == str(source.rank)
+                    and fields.get("seq") == str(seq)
+                ):
+                    return True
+            return False
+
+        wait_for(applied, f"worker {index} rank {source.rank} local event")
+
+    def decision(self, worker_index, *, after, input_tokens=None, rank=None):
+        target = self.gateways[worker_index].url
+        if rank is not None:
+            target += f"@{rank}"
+
+        def observed():
+            for line in reversed(self.lines()[after:]):
+                fields = _log_fields(line, _DECISION_LOG)
+                if fields.get("worker") != target:
+                    continue
+                if input_tokens is not None and fields.get("input_tokens") != str(
+                    input_tokens
+                ):
+                    continue
+                if "new_prefill_tokens" in fields:
+                    return int(fields["new_prefill_tokens"]) + 1
+            return None
+
+        return wait_for(observed, f"KV decision for worker {worker_index}") - 1
+
+    def wait_credit(self, tokens, credit, *, worker=None):
+        def observed():
+            result, actual = self.observe(tokens)
+            return (
+                result
+                if actual == credit and (worker is None or result["worker"] == worker)
+                else None
+            )
+
+        return wait_for(observed, f"Router credit {credit} for worker {worker}")
+
+    def wait_pd_idle(self):
         wait_for(
-            lambda: any(
-                "sequence advanced" in line
-                and f"source={owner}" in line
-                and re.search(rf"\brank={source.rank}\b", line)
-                and re.search(rf"\bseq={seq}\b", line)
-                for line in self.lines()[before:]
+            lambda: all(
+                self.metric(metric) == 0
+                for metric in (
+                    "vllm_router_pd_active_prefill_tokens",
+                    "vllm_router_pd_active_decode_tokens",
+                    "vllm_router_pd_pending_decode_tokens",
+                )
             ),
-            f"worker {index} rank {source.rank} local event",
+            "all P/D token reservations released",
         )
+
+    def replace_worker(self, index):
+        """Replace a detached worker with a new identity, topic and HTTP URL."""
+        previous = self.workers[index]
+        proxy = KvEventProxy()
+        worker = ColdWorker(proxy)
+        worker.rank = previous.rank
+        worker.capabilities = deepcopy(previous.capabilities)
+        for rank in worker.capabilities["ranks"]:
+            rank["publisher_topic"] = proxy.topic.decode()
+        gateway = WorkerGateway(worker)
+        self.retired.append((self.gateways[index], self.proxies[index]))
+        self.workers[index] = worker
+        self.proxies[index] = proxy
+        self.gateways[index] = gateway
+        worker.clear()
+        assert worker.instance_id != previous.instance_id
 
     def observe(self, tokens, *, model="acc-model", extra=None):
         if self.pd_mode:
@@ -411,4 +513,8 @@ class StoreCase(Scenario):
         try:
             super().close()
         finally:
-            self.master.close()
+            with ExitStack() as cleanup:
+                cleanup.callback(self.master.close)
+                for gateway, proxy in self.retired:
+                    cleanup.callback(proxy.close)
+                    cleanup.callback(gateway.close)

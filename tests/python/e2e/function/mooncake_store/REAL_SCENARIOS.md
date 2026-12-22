@@ -1,7 +1,7 @@
 # Proposed real Mooncake Store acceptance matrix
 
-Status: design only. These groups are not implemented or included in the 42
-passing mock cases in PR #753. Their runtime and L4 memory usage are unmeasured.
+Status: design only. These groups are not implemented or included in the 64
+mock cases in PR #753. Their runtime and L4 memory usage are unmeasured.
 
 ## Resource and deployment contract
 
