@@ -4,8 +4,8 @@
 //! file owns atomic state access, target discovery, and observation rebasing.
 
 use super::scheduler_state::{
-    CapacityAccountingSource, PrefillPressure, ProgramDecisionState, ProgramSchedulerState,
-    RankObservationState,
+    CapacityAccountingSource, PlacementCharge, PrefillPressure, ProgramDecisionState,
+    ProgramSchedulerState, RankObservationState,
 };
 use super::{
     BackendObservation, ContextTokens, ProgramBindingCandidate, ProgramIdentity, ProgramRef,
@@ -237,23 +237,20 @@ impl Admission {
             let Some(checkpoint) = checkpoints.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens = state.runtime.decision(program.reference).map(|decision| {
-                decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-            });
+            let charge = state
+                .runtime
+                .decision(program.reference)
+                .map(|decision| decision.charge)
+                .unwrap_or_default();
             match program.status {
                 ProgramStatus::Reasoning => {
                     checkpoint.active_reasoning_programs += 1;
                     checkpoint.active_reasoning_requests += program.in_flight_requests;
-                    if let Some(private_tokens) = private_tokens {
-                        checkpoint.active_reasoning_private_tokens += private_tokens;
-                    }
+                    checkpoint.active_reasoning_private_tokens += charge.total();
+                    checkpoint.pending_growth += charge.pending_growth;
                 }
                 ProgramStatus::Acting => {
-                    if let Some(private_tokens) = private_tokens {
-                        checkpoint.active_acting_private_tokens += private_tokens;
-                    }
+                    checkpoint.active_acting_private_tokens += charge.total();
                 }
             }
         }
@@ -300,8 +297,11 @@ impl Admission {
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
+                    // A head waiting to dispatch at the checkpoint could not
+                    // have contributed to that checkpoint's running requests.
                     native_used * checkpoint.active_reasoning_programs.max(running) as f64
                         / running as f64
+                        + checkpoint.pending_growth
                 } else if checkpoint.active_reasoning_programs > 0 {
                     checkpoint.active_reasoning_private_tokens
                 } else {
@@ -395,9 +395,7 @@ impl Admission {
                 {
                     summary.active_programs += 1;
                     if let Some(decision) = state.runtime.decision(program.reference) {
-                        summary.router_usage += decision
-                            .budget
-                            .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                        summary.router_usage += decision.charge.total();
                     }
                 }
             }
@@ -410,9 +408,13 @@ impl Admission {
             let Some(summary) = summaries.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens = decision
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+            let private_tokens = if program.state == ProgramState::Active {
+                decision.charge.total()
+            } else {
+                decision
+                    .budget
+                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+            };
             if program.state == ProgramState::Active || program.status == ProgramStatus::Reasoning {
                 summary.accounted_programs += 1;
                 summary.accounted_tokens += private_tokens;
@@ -587,11 +589,7 @@ impl Admission {
             .views_in(ProgramState::Active)
             .filter(|program| program.placement == Some(target_id))
             .filter_map(|program| state.runtime.decision(program.reference))
-            .map(|decision| {
-                decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-            })
+            .map(|decision| decision.charge.total())
             .sum()
     }
 
@@ -754,16 +752,26 @@ impl Admission {
         self.config.max_active_programs_per_target
     }
 
-    pub(super) fn adjust_usage(
+    /// Replace one placement's charge. The rank observation can have been
+    /// rebased since admission, so only the difference belongs in its delta.
+    pub(super) fn set_charge(
         state: &mut ProgramSchedulerState,
-        target_id: &str,
-        delta_tokens: f64,
+        program: &ProgramRef,
+        target: &str,
+        charge: PlacementCharge,
     ) {
-        state
-            .observations
-            .entry(target_id.to_string())
-            .or_default()
-            .active_program_token_delta += delta_tokens;
+        let decision = state
+            .runtime
+            .decision_mut(program)
+            .expect("placed Program has decision state");
+        let previous = std::mem::replace(&mut decision.charge, charge);
+        let delta = charge.total() - previous.total();
+        if delta != 0.0 {
+            // A topology change can already have removed the last pool's rank.
+            if let Some(rank) = state.observations.get_mut(target) {
+                rank.active_program_token_delta += delta;
+            }
+        }
     }
 }
 
@@ -793,6 +801,7 @@ pub struct BackendObservationEpoch {
 #[derive(Debug, Clone, Default)]
 struct ObservationCheckpoint {
     ledger_checkpoint: f64,
+    pending_growth: f64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,
     active_reasoning_private_tokens: f64,
@@ -888,7 +897,11 @@ mod tests {
         let epoch = scheduler.begin_observation(std::slice::from_ref(&target));
         {
             let mut state = scheduler.test_ledger().state.lock();
-            Admission::adjust_usage(&mut state, "rank-0", 50.0);
+            state
+                .observations
+                .get_mut("rank-0")
+                .unwrap()
+                .active_program_token_delta += 50.0;
         }
         scheduler.apply_observations(
             epoch,

@@ -186,9 +186,6 @@ impl Admission {
         let Some(decision_before) = state.runtime.decision(dispatch.program()) else {
             return false;
         };
-        let accounted_tokens_before = decision_before
-            .budget
-            .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
         let shared_prefix_for_cost = decision_before
             .budget
             .shared_prefix_tokens
@@ -556,21 +553,15 @@ impl Admission {
                 }
             }
         }
-        if state
-            .runtime
-            .view(dispatch.program())
-            .is_some_and(|runtime| runtime.state == ProgramState::Active)
+        if completion_action != Some(CompletionAction::Terminate)
+            && state.runtime.placement(dispatch.program()).is_some()
         {
-            let accounted_tokens_after = state
+            let live = state
                 .runtime
                 .scheduled(dispatch.program())
                 .budget
                 .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-            Self::adjust_usage(
-                &mut state,
-                &target_id,
-                accounted_tokens_after - accounted_tokens_before,
-            );
+            self.reserve_head(&mut state, dispatch.program(), &target_id, live);
         }
         if let Some(sample) = request_sample {
             state
@@ -704,31 +695,16 @@ impl Admission {
         program: &ProgramRef,
         now: Instant,
     ) {
-        let active_relief = state
-            .runtime
-            .view(program)
-            .filter(|runtime| runtime.state == ProgramState::Active)
-            .and_then(|runtime| runtime.placement)
-            .and_then(|target_id| {
-                state.runtime.decision(program).map(|decision| {
-                    (
-                        target_id,
-                        decision
-                            .budget
-                            .private_tokens(self.config.progress_ttl.decode_buffer_tokens),
-                    )
-                })
-            });
         if state
             .runtime
             .view(program)
             .is_some_and(|v| v.in_flight_requests == 0 && v.waiting_requests == 0)
         {
+            if let Some(target) = state.runtime.placement(program).map(str::to_owned) {
+                Self::set_charge(state, program, &target, Default::default());
+            }
             self.detach_waiter(state, program);
             state.runtime.release_idle(program, now);
-            if let Some((target_id, tokens)) = active_relief {
-                Self::adjust_usage(state, &target_id, -tokens);
-            }
         }
     }
 
@@ -797,9 +773,7 @@ impl Admission {
                 }
                 let decision = state.runtime.decision(program.reference);
                 if let Some(decision) = decision {
-                    let private_tokens = decision
-                        .budget
-                        .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                    let private_tokens = decision.charge.total();
                     router_usage += private_tokens;
                     if program.status == ProgramStatus::Reasoning && decision.pause_when_idle {
                         marked_reasoning_count += 1;
@@ -875,11 +849,7 @@ impl Admission {
                 // Preserve the original commit-time accounting point: an earlier
                 // victim may have changed scheduler state since candidates were
                 // ranked, so only the sort key is frozen by the runtime scan.
-                let private_tokens = state
-                    .runtime
-                    .scheduled(&victim.reference)
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                let private_tokens = state.runtime.scheduled(&victim.reference).charge.total();
                 let relief = private_tokens
                     + if victim.status == ProgramStatus::Reasoning {
                         average_completion
@@ -937,6 +907,27 @@ mod tests {
     use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
+
+    fn simulate_growth(
+        scheduler: &ProgramScheduler,
+        state: &mut ProgramSchedulerState,
+        dispatch: &ProgramDispatch,
+        tokens: usize,
+    ) {
+        state
+            .runtime
+            .decision_mut(dispatch.program())
+            .unwrap()
+            .budget
+            .set_context_tokens(tokens);
+        let ledger = scheduler.test_ledger();
+        let live = state
+            .runtime
+            .scheduled(dispatch.program())
+            .budget
+            .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens);
+        ledger.reserve_head(state, dispatch.program(), &dispatch.target_id, live);
+    }
 
     fn identity(name: &str) -> ProgramIdentity {
         ProgramIdentity::from_request(
@@ -1393,18 +1384,8 @@ mod tests {
                 .decision_mut(first.program())
                 .unwrap()
                 .pause_when_idle = true;
-            state
-                .runtime
-                .decision_mut(first.program())
-                .unwrap()
-                .budget
-                .set_context_tokens(140);
-            state
-                .runtime
-                .decision_mut(second.program())
-                .unwrap()
-                .budget
-                .set_context_tokens(140);
+            simulate_growth(&scheduler, &mut state, &first, 140);
+            simulate_growth(&scheduler, &mut state, &second, 140);
             assert!(!scheduler.test_ledger().repair_capacity(&mut state, now));
             assert!(state.runtime.scheduled(first.program()).pause_when_idle);
             assert!(!state.runtime.scheduled(second.program()).pause_when_idle);
@@ -1524,12 +1505,7 @@ mod tests {
         let now = Instant::now();
         let mut state = scheduler.test_ledger().state.lock();
         for dispatch in [&high_value, &low_value] {
-            state
-                .runtime
-                .decision_mut(dispatch.program())
-                .unwrap()
-                .budget
-                .set_context_tokens(300);
+            simulate_growth(&scheduler, &mut state, dispatch, 300);
         }
         let high = state.runtime.decision_mut(high_value.program()).unwrap();
         high.ttl_deadline = Some(now + Duration::from_secs(10));
@@ -1918,12 +1894,7 @@ mod tests {
             decision.ttl_deadline = Some(now + Duration::from_secs(10));
             decision.last_cache_miss_impact_seconds = 2.0;
             decision.segment_started_at = Some(now - Duration::from_secs(20));
-            state
-                .runtime
-                .decision_mut(fresh.program())
-                .unwrap()
-                .budget
-                .set_context_tokens(300);
+            simulate_growth(&scheduler, &mut state, &fresh, 300);
             assert_eq!(
                 state.runtime.scheduled(fresh.program()).completed_requests,
                 0
@@ -1958,23 +1929,13 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         let mut state = scheduler.test_ledger().state.lock();
-        state
-            .runtime
-            .decision_mut(first.program())
-            .unwrap()
-            .budget
-            .set_context_tokens(300);
+        simulate_growth(&scheduler, &mut state, &first, 300);
         state
             .runtime
             .decision_mut(first.program())
             .unwrap()
             .segment_started_at = Some(now - Duration::from_secs(10));
-        state
-            .runtime
-            .decision_mut(second.program())
-            .unwrap()
-            .budget
-            .set_context_tokens(300);
+        simulate_growth(&scheduler, &mut state, &second, 300);
         assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
         assert!(state.runtime.scheduled(first.program()).pause_when_idle);
         assert!(!state.runtime.scheduled(second.program()).pause_when_idle);
