@@ -176,12 +176,14 @@ class StoreCase(Scenario):
         pd_connector="nixl",
         shared_pool=False,
         master_late=False,
+        test_idle_ttl=None,
     ):
         super().__init__(directory)
         directory.mkdir(parents=True)
         assert not (shared_pool and (pd or dp))
         self.master = StorePublisher()
         self.master_late = master_late
+        self.test_idle_ttl = test_idle_ttl
         if master_late:
             self.master.disconnect()
         self.retired = []
@@ -300,6 +302,11 @@ class StoreCase(Scenario):
             pd=self.pd_mode,
             static_events=False,
             extra_args=extra,
+            extra_env=(
+                {"VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS": str(self.test_idle_ttl)}
+                if self.test_idle_ttl is not None
+                else {}
+            ),
         )
         self.start_router(**self.router_options)
         if self.enabled and not self.master_late:

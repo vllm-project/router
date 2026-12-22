@@ -636,25 +636,41 @@ class TestRecovery:
         case.expect(prompt, 38, worker=0)
 
     @pytest.mark.timing_sensitive
-    @pytest.mark.parametrize("idle", [4, 65], ids=["brief-detach", "expired-detach"])
-    def test_last_worker_detach_retains_only_within_idle_ttl(self, store_case, idle):
-        case = store_case(shared_pool=True)
+    @pytest.mark.parametrize(
+        "expired", [False, True], ids=["brief-detach", "expired-detach"]
+    )
+    def test_last_worker_detach_retains_only_within_idle_ttl(self, store_case, expired):
+        case = store_case(shared_pool=True, test_idle_ttl=5)
         prompt = case.new_prompt(65)
         case.barrier(case.objects(prompt))
         case.expect(prompt, 38)
         case.register_worker(0, add=False)
-        if idle == 65:
-            # One binding remains, so even a full TTL must not start expiry.
-            time.sleep(idle)
+        if expired:
+            # Longer than test TTL + the one-second maintenance cadence.
+            time.sleep(7)
             case.expect(prompt, 38, worker=1)
-        case.register_worker(1, add=False)
-        # This is the product behavior under test, not event synchronization.
-        time.sleep(idle)
+        # Prepare the cold replacement while a binding still protects the pool.
         case.replace_worker(0)
+        case.register_worker(1, add=False)
+        if expired:
+
+            def pool_expired():
+                if case.metric("vllm_router_mooncake_pools", state="visible") == 1:
+                    return True
+                time.sleep(0.1)
+                return False
+
+            wait_for(
+                pool_expired,
+                "idle pool expiry (requires a debug Router with test TTL support)",
+                timeout=10,
+            )
+        else:
+            time.sleep(0.5)
         case.register_worker(0)
         assert case.proxies[0].subscribed.wait(15), "Replacement worker not subscribed"
         case.barrier()
-        case.expect(prompt, 38 if idle == 4 else 0, worker=0 if idle == 4 else None)
+        case.expect(prompt, 0 if expired else 38, worker=None if expired else 0)
         case.barrier(case.objects(prompt))
         case.expect(prompt, 38, worker=0)
 

@@ -420,6 +420,7 @@ class Scenario:
         policy="kv_aware",
         extra_args=(),
         static_events=True,
+        extra_env=None,
     ):
         self.pd = pd
         port, metrics_port = find_distinct_available_ports(2)
@@ -477,6 +478,7 @@ class Scenario:
                 "NO_PROXY": "127.0.0.1,localhost",
                 "RUST_LOG_STYLE": "never",
                 "TOKIO_WORKER_THREADS": "8",
+                **(extra_env or {}),
             },
         )
         for index in worker_indices if cache_workers is None else cache_workers:
