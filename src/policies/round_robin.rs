@@ -2,7 +2,6 @@
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -38,11 +37,11 @@ impl LoadBalancingPolicy for RoundRobinPolicy {
         // Get and increment counter atomically
         let count = self.counter.fetch_add(1, Ordering::Relaxed);
         let selected_idx = count % healthy_indices.len();
-        let worker = workers[healthy_indices[selected_idx]].url();
+        let index = healthy_indices[selected_idx];
+        let worker = &workers[index];
 
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
-        Some(healthy_indices[selected_idx])
+        worker.record_processed_policy_decision(self.name());
+        Some(index)
     }
 
     fn name(&self) -> &'static str {

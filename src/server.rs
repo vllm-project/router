@@ -78,7 +78,13 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
@@ -574,8 +580,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -1168,17 +1175,7 @@ pub async fn startup_with_prefill_bypass(
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager

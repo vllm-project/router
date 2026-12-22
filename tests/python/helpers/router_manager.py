@@ -188,6 +188,7 @@ class RouterManager:
                 "intra_node_data_parallel_size": "--intra-node-data-parallel-size",
                 "api_key": "--api-key",
                 # Health/monitoring
+                "worker_metric_label": "--worker-metric-label",
                 "worker_startup_check_interval": "--worker-startup-check-interval",
                 "worker_startup_timeout_secs": "--worker-startup-timeout-secs",
                 # Cache-aware tuning

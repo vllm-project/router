@@ -261,8 +261,11 @@ proto media fields and adding parity tests against vLLM HTTP behavior.
 `--vllm-pd-disaggregation` accepts all-`grpc://` prefill and decode pools.
 The router sends P a unary one-token `Generate` and D a `GenerateStream`, both
 carrying the connector's JSON in `GenerateRequest.kv.kv_transfer_params`.
-P's `FinishInfo.kv_transfer_params` is handed to D. NIXL push mode runs both
-legs concurrently once P's push identity is cached.
+When D needs P's `FinishInfo.kv_transfer_params` or routing can change D
+after prefill, the router waits for P. With a final D placement, NIXL push
+can overlap both stages using P's cached identity. Static Mooncake V1 pools
+can do the same using P's bootstrap metadata and the shared transfer ID.
+Mooncake V2 still requires P's handoff.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
