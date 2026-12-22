@@ -249,10 +249,10 @@ impl Admission {
 mod tests {
     use super::*;
     use crate::admission::scheduler_state::ProgramPauseReason;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::{
+    use crate::program_core::{
         ProgramIdentity, ProgramResumeOrder, ProgramSchedulerConfig, ProgramTarget,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -295,14 +295,13 @@ mod tests {
         at: Instant,
     ) -> ProgramRef {
         let id = identity(name);
-        let context = crate::program_scheduling::ContextTokens::estimated(tokens);
+        let context = crate::program_core::ContextTokens::estimated(tokens);
         let h = state.runtime.retain_request(&id, context, None, at);
         let p = h.program().clone();
         ledger.ensure_decision_state(state, &id, p.clone(), context, at, Some(rank.into()));
         let decision = state.runtime.decision_mut(&p).unwrap();
         decision.last_pause_reason = Some(ProgramPauseReason::TtlExpired);
-        decision.wait.since = Some(at);
-        state.waiters.insert("model", &p);
+        ledger.enqueue_bound(state, &p, rank, at);
         p
     }
 
@@ -324,7 +323,7 @@ mod tests {
         let arrived = now - Duration::from_secs(2);
         for factors in state.rank_factors.values_mut() {
             factors.push_request(
-                crate::program_scheduling::RequestSample {
+                crate::program_core::RequestSample {
                     prompt_tokens: 100,
                     completion_tokens: 10,
                     cached_prompt_tokens: 0,

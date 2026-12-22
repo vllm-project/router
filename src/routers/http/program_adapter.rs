@@ -1,10 +1,11 @@
 //! HTTP and gRPC response adaptation for Program lifecycle and token observations.
 //!
-//! This module understands transport envelopes only. Identity parsing and all
-//! scheduling decisions remain in `program_scheduling`.
+//! This module handles transport envelopes. Identity parsing and admission
+//! decisions happen before dispatch.
 
 use crate::backend::EngineOutcomeObserver;
-use crate::program_scheduling::{ProgramDispatch, ProgramScheduler, ProgramUsageObservation};
+use crate::program_core::{ProgramDispatch, ProgramUsageObservation};
+use crate::routers::program::ProgramScheduler;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateCalibration};
 use axum::{
     body::{Body, Bytes},
@@ -586,7 +587,7 @@ mod tests {
             serde_json::Value::Bool(true)
         );
     }
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
     use crate::token_estimator::TokenEstimateScope;
 
     #[test]
@@ -856,7 +857,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_one_pd_restart_is_allowed_before_output_or_finish() {
-        use crate::program_scheduling::BackendObservation;
+        use crate::program_core::BackendObservation;
         use std::time::Duration;
         let mut config = ProgramSchedulerConfig {
             pd_mode: true,
@@ -951,7 +952,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )

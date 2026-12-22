@@ -370,8 +370,8 @@ impl Admission {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
 
     #[test]
@@ -396,25 +396,21 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
-            None,
+            Some("rank-0".into()),
         );
-        state.waiters.insert("rank-0", handle.program());
-        scheduler.test_ledger().set_force_resume_deadline(
-            &mut state,
-            "rank-0",
-            handle.program(),
-            now,
-        );
+        scheduler
+            .test_ledger()
+            .enqueue_bound(&mut state, handle.program(), "rank-0", now);
         assert_eq!(
             state.runtime.scheduled(handle.program()).wait.force_at,
             Some(now + scheduler.test_ledger().config.force_resume_timeout)

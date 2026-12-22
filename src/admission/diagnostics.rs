@@ -625,10 +625,10 @@ impl Admission {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::{
+    use crate::program_core::{
         ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ProgressTtlConfig,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
 
     #[tokio::test]
@@ -651,7 +651,7 @@ mod tests {
         let _dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(123),
+                crate::program_core::ContextTokens::estimated(123),
                 std::slice::from_ref(&target),
                 None,
             )
