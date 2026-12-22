@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use axum::response::Response;
 
 use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
-use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
+use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::preprocess::{
     tokenize_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
@@ -86,6 +86,15 @@ impl EngineFrontend {
             tokenizer: Arc::new(TokenizerCache::new()),
             grpc: GrpcEngineBackend::with_timeouts(Duration::from_secs(10), request_timeout),
         }
+    }
+
+    pub(crate) fn with_worker_auth(mut self, auth: super::WorkerAuth) -> Self {
+        self.grpc.auth = auth;
+        self
+    }
+
+    pub(crate) fn worker_key(&self, url: &str) -> Option<Arc<str>> {
+        self.grpc.auth.key_for(url)
     }
 
     /// Enable L0 with a shared budget across models.
@@ -304,15 +313,16 @@ impl EngineFrontend {
 
     /// Convert + GenerateStream + detok on the selected worker URL.
     pub async fn dispatch(&self, worker_url: &str, prepared: PreparedRequest) -> Response {
-        self.dispatch_with_first_output(worker_url, prepared, None, None)
+        self.dispatch_with_callbacks(worker_url, prepared, None, None, None)
             .await
     }
 
-    pub(crate) async fn dispatch_with_first_output(
+    pub(crate) async fn dispatch_with_callbacks(
         &self,
         worker_url: &str,
         prepared: PreparedRequest,
         on_first_output: Option<FirstOutputCallback>,
+        on_progress: Option<PrefillProgressCallback>,
         observer: Option<std::sync::Arc<super::outcome::EngineOutcomeObserver>>,
     ) -> Response {
         self.grpc
@@ -320,6 +330,7 @@ impl EngineFrontend {
                 worker_url,
                 prepared,
                 on_first_output,
+                on_progress,
                 KvHandoff::default(),
                 observer,
             )
@@ -358,7 +369,7 @@ impl EngineFrontend {
             kv_transfer_params,
         };
         self.grpc
-            .dispatch_prepared(worker_url, prepared, None, handoff, None)
+            .dispatch_prepared(worker_url, prepared, None, None, handoff, None)
             .await
     }
 }
