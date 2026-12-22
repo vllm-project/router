@@ -83,6 +83,7 @@ struct Router {
     wasm_middleware_routes: Vec<String>,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    allow_plaintext_grpc_worker_auth: bool,
     api_key_validation_urls: Vec<String>,
     log_dir: Option<String>,
 
@@ -269,6 +270,7 @@ impl Router {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
             metrics,
@@ -438,7 +440,8 @@ impl Router {
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
-        worker_metric_label = String::from("slot")
+        worker_metric_label = String::from("slot"),
+        allow_plaintext_grpc_worker_auth = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -532,6 +535,7 @@ impl Router {
         pd_bypass_policy: Option<&str>,
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
+        allow_plaintext_grpc_worker_auth: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -607,6 +611,7 @@ impl Router {
             enable_program_scheduling,
             intra_node_data_parallel_size,
             api_key,
+            allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             log_dir,
             log_level,
