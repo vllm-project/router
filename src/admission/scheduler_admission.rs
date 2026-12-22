@@ -2619,7 +2619,7 @@ mod tests {
         let request = ProgramIdentity::from_request(
             None,
             Some(&json!({"vllm_xargs":{"agentic_context":{
-            "program_id":"ttl-off","expected_resume":true,"kv_retention_ttl_seconds":60.0}}})),
+            "program_id":"ttl-off","expected_resume":true,"kv_retention_ttl_seconds":1e19}}})),
             Some("model"),
         )
         .unwrap()
@@ -2665,7 +2665,7 @@ mod tests {
         let request = ProgramIdentity::from_request(
             None,
             Some(&json!({"vllm_xargs":{"agentic_context":{
-            "program_id":"ttl-clamp","expected_resume":true,"kv_retention_ttl_seconds":60.0}}})),
+            "program_id":"ttl-clamp","expected_resume":true,"kv_retention_ttl_seconds":1e19}}})),
             Some("model"),
         )
         .unwrap()
@@ -2677,14 +2677,9 @@ mod tests {
         scheduler.complete(&dispatch, true, false, None, None);
         {
             let state = scheduler.test_ledger().state.lock();
-            let deadline = state
-                .runtime
-                .scheduled(dispatch.program())
-                .ttl_deadline
-                .unwrap();
-            assert!(
-                deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(20)
-            );
+            let decision = state.runtime.scheduled(dispatch.program());
+            assert_eq!(decision.last_applied_acting_ttl, Duration::from_millis(20));
+            assert!(decision.ttl_deadline.is_some());
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
         scheduler.tick();
