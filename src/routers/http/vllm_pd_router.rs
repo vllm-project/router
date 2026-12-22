@@ -3,11 +3,15 @@
 use super::completion_route::reject_full_report;
 use super::dp_utils;
 use super::logprobs_merge;
+use super::pd_profiling::PdProfiler;
 use super::pd_program_adapter::{self, PdProgramRuntime};
+use super::pd_request_error::{
+    decode_stream, pd_error_description, prefill_first, InternalErrorReason, PdDispatchError,
+    PdPhase, PdRequestError, RequestMetrics,
+};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    error_chain, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage,
-    StagePricing,
+    PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
 };
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
@@ -41,7 +45,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Once, RwLock};
 use std::time::Instant;
-use tokio::sync::{Mutex, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -53,6 +57,13 @@ type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+
+/// Sessions actually started by this HTTP attempt; provisional workers own none.
+#[derive(Default)]
+struct RequestProfiling {
+    prefill: Option<Uuid>,
+    decode: Option<Uuid>,
+}
 
 /// Mooncake prefill bootstrap info (engine_id per dp_rank)
 #[derive(Debug, Clone)]
@@ -70,7 +81,7 @@ struct DecodeResponseContext<'a> {
     prefill_http: &'a str,
     decode_http: &'a str,
     decode_base_url: &'a str,
-    start_time: Instant,
+    profiling: &'a mut Option<Uuid>,
     request: &'a Value,
 }
 
@@ -99,10 +110,6 @@ fn program_unavailable(
     (StatusCode::SERVICE_UNAVAILABLE, message.to_string()).into_response()
 }
 
-// Serialize profiling operations per worker without holding the registry
-// lock across HTTP I/O. The timer keeps its slot alive until stop or expiry.
-type ProfileSlot = Mutex<Option<tokio::task::AbortHandle>>;
-
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
 #[derive(Debug)]
 pub struct VllmPDRouter {
@@ -125,12 +132,8 @@ struct PdRuntime {
     policy_registry: Arc<PolicyRegistry>,
     /// Whether this router uses service discovery (true) or direct URLs (false)
     use_discovery: bool,
-    /// Enable profiling calls to vLLM workers
-    enable_profiling: bool,
-    /// Profiling timeout in seconds
-    profile_timeout_secs: u64,
-    /// Active profiling timeout tasks keyed by worker URL
-    profiling_tasks: Arc<Mutex<HashMap<String, std::sync::Weak<ProfileSlot>>>>,
+    /// Opt-in profiling sessions on vLLM workers
+    profiler: PdProfiler,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -289,22 +292,116 @@ fn cache_aware_prefill_tokens(
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
+fn needs_logprobs_merge(request: &Value) -> bool {
+    request.get("logprobs").is_some() || request.get("echo").and_then(Value::as_bool) == Some(true)
+}
+
+/// Mooncake V1 overlaps Prefill with Decode. Validate even discarded values
+/// (IgnoredAny skips invalid surrogates and overflowing numbers), but keep only
+/// the fields consumed by usage, cache observation and logprobs merging.
+fn mooncake_prefill_fields(bytes: &[u8], logprobs: bool) -> serde_json::Result<Value> {
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use Field::*;
+
+    #[derive(Clone, Copy)]
+    enum Field {
+        Root(bool),
+        Choices(bool),
+        Choice(bool),
+        Response,
+        Meta,
+        Skip,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Field {
+        type Value = Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Field {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            if let Choices(logprobs) = self {
+                let mut choices = Vec::new();
+                while let Some(choice) = seq.next_element_seed(Choice(logprobs))? {
+                    choices.push(choice);
+                }
+                return Ok(Value::Array(choices));
+            }
+            while seq.next_element_seed(Skip)?.is_some() {}
+            Ok(Value::Null)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            if matches!(self, Skip | Choices(_)) {
+                while map.next_entry_seed(Skip, Skip)?.is_some() {}
+                return Ok(Value::Null);
+            }
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = match (self, key.as_str()) {
+                    (Root(_), "usage" | "object" | "type" | "status" | "error")
+                    | (Response, "usage" | "status")
+                    | (Choice(_), "finish_reason")
+                    | (Root(true), "prompt_logprobs")
+                    | (Choice(true), "prompt_logprobs" | "logprobs")
+                    | (Meta, "input_token_logprobs") => map.next_value::<Value>()?,
+                    (Root(logprobs), "choices") => map.next_value_seed(Choices(logprobs))?,
+                    (Root(_), "response") => map.next_value_seed(Response)?,
+                    (Root(true), "meta_info") => map.next_value_seed(Meta)?,
+                    _ => {
+                        map.next_value_seed(Skip)?;
+                        continue;
+                    }
+                };
+                fields.insert(key, value);
+            }
+            Ok(Value::Object(fields))
+        }
+    }
+
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let fields = Root(logprobs).deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(fields)
+}
+
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
-async fn read_prefill_body(response: reqwest::Response, url: &str) -> Result<Bytes, PDRouterError> {
+async fn read_prefill_body(
+    response: reqwest::Response,
+    _url: &str,
+) -> Result<Bytes, PdRequestError> {
     match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
         .await
-        .map_err(|error| PDRouterError::NetworkError {
-            message: format!("Failed to read response body from {url}: {error}"),
-        })? {
+        .map_err(|error| PdRequestError::from_reqwest(PdPhase::Prefill, error))?
+    {
         ResponseBody::Buffered(body) => Ok(body),
         ResponseBody::Passthrough(_) => {
             RouterMetrics::record_pd_body_over_limit("prefill");
-            Err(PDRouterError::NetworkError {
-                message: format!(
-                    "Response body from {url} exceeds the {} MiB router buffer limit",
-                    PD_BUFFERED_BODY_LIMIT_BYTES / (1024 * 1024)
-                ),
-            })
+            Err(PdRequestError::protocol(PdPhase::Prefill))
         }
     }
 }
@@ -314,6 +411,8 @@ enum ResponseBody {
     Passthrough(Body),
 }
 
+// Only Decode forwards Passthrough bodies. Prefill drops them without polling
+// the stream, so the Decode-specific stream error mapping does not run for it.
 async fn read_response_body(
     response: reqwest::Response,
     limit: usize,
@@ -322,9 +421,9 @@ async fn read_response_body(
         .content_length()
         .is_some_and(|length| length > limit as u64)
     {
-        return Ok(ResponseBody::Passthrough(Body::from_stream(
+        return Ok(ResponseBody::Passthrough(Body::from_stream(decode_stream(
             response.bytes_stream(),
-        )));
+        ))));
     }
     let mut buffered = Vec::new();
     let mut source = response.bytes_stream();
@@ -335,9 +434,9 @@ async fn read_response_body(
                 Ok::<_, reqwest::Error>(Bytes::from(buffered)),
                 Ok(chunk),
             ]);
-            return Ok(ResponseBody::Passthrough(Body::from_stream(
+            return Ok(ResponseBody::Passthrough(Body::from_stream(decode_stream(
                 prefix.chain(source),
-            )));
+            ))));
         }
         buffered.extend_from_slice(&chunk);
     }
@@ -408,14 +507,14 @@ fn response_with_body(
     status: StatusCode,
     headers: &HeaderMap,
     body: Body,
-) -> Result<Response, String> {
+) -> Result<Response, PdRequestError> {
     let mut builder = Response::builder().status(status);
     for (name, value) in headers {
         builder = builder.header(name, value);
     }
     builder
         .body(body)
-        .map_err(|error| format!("Failed to build Decode response: {error}"))
+        .map_err(|_| PdRequestError::Internal(InternalErrorReason::BuildResponse))
 }
 
 /// Rewrite successful SSE responses; relay all other streams unchanged.
@@ -424,7 +523,7 @@ fn finalize_decode_stream(
     prefill_response_json: Option<&Value>,
     path: &str,
     observation: Option<&Arc<KvRouteAttempt>>,
-) -> Result<Response, String> {
+) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
     let is_encoded = response_is_encoded(decode_response.headers());
     let mut headers = header_utils::preserve_response_headers(decode_response.headers());
@@ -434,7 +533,7 @@ fn finalize_decode_stream(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
-    let stream = decode_response.bytes_stream();
+    let stream = decode_stream(decode_response.bytes_stream());
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
             let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
@@ -465,6 +564,19 @@ fn finalize_decode_stream(
     response_with_body(status, &headers, body)
 }
 
+/// Worker response headers that are safe to log; cookies and other values stay out.
+fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
+    [
+        "content-type",
+        "content-length",
+        "content-encoding",
+        "transfer-encoding",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, headers.get(name)?.to_str().ok()?)))
+    .collect()
+}
+
 fn response_is_encoded(headers: &HeaderMap) -> bool {
     headers
         .get_all(http::header::CONTENT_ENCODING)
@@ -484,7 +596,7 @@ fn finalize_decode_body(
     path: &str,
     needs_logprobs: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
-) -> Result<Response, String> {
+) -> Result<Response, PdRequestError> {
     let is_encoded = response_is_encoded(&headers);
     let mut headers = header_utils::preserve_response_headers(&headers);
     headers.remove(http::header::CONTENT_LENGTH);
@@ -509,16 +621,20 @@ fn finalize_decode_body(
             warn!("Cannot parse successful PD Decode response for cached-token reconciliation: {error}");
             return response_with_body(status, &headers, Body::from(original));
         }
-        Err(error) => return Err(format!("Failed to parse Decode response as JSON: {error}")),
+        Err(_) => return Err(PdRequestError::protocol(PdPhase::Decode)),
     };
 
     let mut changed = false;
     if needs_logprobs {
         let empty_json = Value::Null;
-        changed |= logprobs_merge::merge_logprobs_in_json(
+        let merged = logprobs_merge::merge_logprobs_in_json(
             prefill_response_json.unwrap_or(&empty_json),
             &mut json,
         );
+        if merged {
+            debug!("Successfully merged logprobs from prefill and decode responses");
+        }
+        changed |= merged;
     }
     if reconcile_cache {
         if let Some(attempt) = observation {
@@ -549,7 +665,7 @@ fn finalize_decode_body(
     if changed {
         drop(original);
         let encoded = serde_json::to_vec(&json)
-            .map_err(|error| format!("Failed to serialize Decode response: {error}"))?;
+            .map_err(|_| PdRequestError::Internal(InternalErrorReason::SerializeResponse))?;
         headers.remove(axum::http::header::CONTENT_ENCODING);
         response_with_body(status, &headers, Body::from(encoded))
     } else {
@@ -857,7 +973,7 @@ impl PdRuntime {
                 .is_some_and(Self::valid_mooncake_v2_handoff)
     }
 
-    fn invalid_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
+    fn invalid_grpc_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
         const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
         warn!(prefill_url = prefill, path, "{MESSAGE}");
         RouterMetrics::record_pd_prefill_error(prefill);
@@ -1097,86 +1213,6 @@ impl PdRuntime {
             .get_zmq_address(address, service_type.clone())
             .or_else(|| self.service_registry.get_zmq_address(base, service_type))
             .unwrap_or_else(|| base.to_owned())
-    }
-
-    // Both completion and timeout must still own the active profile. A peer
-    // drain may finish after another request has started on the same worker.
-    async fn start_profiling(&self, worker_url: &str) -> Option<tokio::task::Id> {
-        if !self.enable_profiling {
-            return None;
-        }
-        let slot = {
-            let mut tasks = self.profiling_tasks.lock().await;
-            tasks.retain(|_, entry| entry.strong_count() > 0);
-            tasks
-                .get(worker_url)
-                .and_then(std::sync::Weak::upgrade)
-                .unwrap_or_else(|| {
-                    let slot = Arc::new(ProfileSlot::default());
-                    tasks.insert(worker_url.to_owned(), Arc::downgrade(&slot));
-                    slot
-                })
-        };
-        // Profiling is optional. Do not queue inference behind a slow start/stop.
-        let mut active = slot.try_lock().ok()?;
-        if let Some(previous) = active.take() {
-            previous.abort();
-        } else if !self.pd_router.start_profiling(worker_url).await {
-            return None;
-        }
-        let timeout = tokio::time::Duration::from_secs(self.profile_timeout_secs);
-        let url = worker_url.to_owned();
-        let router = self.pd_router.clone();
-        let timer_slot = slot.clone();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(timeout).await;
-            let mut active = timer_slot.lock().await;
-            if active
-                .as_ref()
-                .is_some_and(|task| task.id() == tokio::task::id())
-            {
-                info!("Profiling timeout reached for {}", url);
-                router.stop_profiling(&url).await;
-                *active = None;
-            }
-        });
-        *active = Some(timer.abort_handle());
-        Some(timer.id())
-    }
-
-    fn stop_profiling(
-        &self,
-        worker_url: &str,
-        owner: Option<tokio::task::Id>,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let profile = owner.map(|id| {
-            (
-                id,
-                self.profiling_tasks.clone(),
-                self.pd_router.clone(),
-                worker_url.to_owned(),
-            )
-        });
-        async move {
-            let Some((id, profiles, router, url)) = profile else {
-                return;
-            };
-            let Some(slot) = profiles
-                .lock()
-                .await
-                .get(&url)
-                .and_then(std::sync::Weak::upgrade)
-            else {
-                return;
-            };
-            let mut active = slot.lock().await;
-            if let Some(task) = active.as_ref().filter(|task| task.id() == id) {
-                // Keep the timer armed if this future is cancelled during the POST.
-                router.stop_profiling(&url).await;
-                task.abort();
-                *active = None;
-            }
-        }
     }
 
     /// Modify request for prefill stage (limit output to 1 token)
@@ -1830,7 +1866,8 @@ impl VllmPDRouter {
             );
 
             // ZMQ advertisements are untrusted destinations for KV probe credentials.
-            let pd_router = PdRouterBase::new_with_kv_probe_key(vec![], vec![], ctx, None).await?;
+            let pd_router =
+                PdRouterBase::new_with_kv_probe_auth(vec![], vec![], ctx, false).await?;
 
             // Initialize service discovery
             let mut service_registry = ServiceRegistry::new();
@@ -1858,14 +1895,16 @@ impl VllmPDRouter {
                         .epd
                         .clone()
                         .map(super::epd::EncoderStage::new),
+                    profiler: PdProfiler::new(
+                        ctx.router_config.enable_profiling,
+                        ctx.router_config.profile_timeout_secs,
+                        pd_router.client.clone(),
+                    ),
                     pd_router,
                     service_registry,
                     http_client,
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: true,
-                    enable_profiling: ctx.router_config.enable_profiling,
-                    profile_timeout_secs: ctx.router_config.profile_timeout_secs,
-                    profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -1904,6 +1943,7 @@ impl VllmPDRouter {
                 .filter(|url| crate::backend::is_grpc_url(url))
                 .collect();
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
+            let grpc_frontend = grpc_frontend.with_worker_auth(pd_router.worker_auth.clone());
 
             // No service discovery in direct URL mode
             let service_registry = Arc::new(ServiceRegistry::new());
@@ -1968,8 +2008,11 @@ impl VllmPDRouter {
             }
 
             if !grpc_workers.is_empty() {
-                crate::backend::warn_old_grpc_pd_workers(grpc_workers.iter().map(String::as_str))
-                    .await;
+                crate::backend::control::warn_old_grpc_pd_workers_with_auth(
+                    grpc_workers.iter().map(String::as_str),
+                    &pd_router.worker_auth,
+                )
+                .await;
             }
 
             Ok(Self {
@@ -1980,14 +2023,16 @@ impl VllmPDRouter {
                         .epd
                         .clone()
                         .map(super::epd::EncoderStage::new),
+                    profiler: PdProfiler::new(
+                        ctx.router_config.enable_profiling,
+                        ctx.router_config.profile_timeout_secs,
+                        pd_router.client.clone(),
+                    ),
                     pd_router,
                     service_registry,
                     http_client,
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: false,
-                    enable_profiling: ctx.router_config.enable_profiling,
-                    profile_timeout_secs: ctx.router_config.profile_timeout_secs,
-                    profiling_tasks: Arc::new(Mutex::new(HashMap::new())),
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2139,11 +2184,8 @@ impl RouterTrait for VllmPDRouter {
     ) -> Response {
         let request_json = match serde_json::to_value(body) {
             Ok(json) => json,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Serialization error: {}", e),
-                )
+            Err(_) => {
+                return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
                     .into_response()
             }
         };
@@ -2159,11 +2201,8 @@ impl RouterTrait for VllmPDRouter {
     ) -> Response {
         let request_json = match serde_json::to_value(body) {
             Ok(json) => json,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Serialization error: {}", e),
-                )
+            Err(_) => {
+                return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
                     .into_response()
             }
         };
@@ -2195,8 +2234,9 @@ impl RouterTrait for VllmPDRouter {
         if self.program_turn_enabled(headers, &body.other) {
             let request = match serde_json::to_value(body) {
                 Ok(request) => request,
-                Err(error) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+                Err(_) => {
+                    return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
+                        .into_response()
                 }
             };
             if let Some(response) = self
@@ -2211,11 +2251,9 @@ impl RouterTrait for VllmPDRouter {
                 self.route_transparent(headers, "/v1/chat/completions", &Method::POST, body)
                     .await
             }
-            Err(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Serialization error: {error}"),
-            )
-                .into_response(),
+            Err(_) => {
+                PdRequestError::Internal(InternalErrorReason::SerializeRequest).into_response()
+            }
         }
     }
 
@@ -2234,8 +2272,9 @@ impl RouterTrait for VllmPDRouter {
         if self.program_turn_enabled(headers, &body.other) {
             let request = match serde_json::to_value(body) {
                 Ok(request) => request,
-                Err(error) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
+                Err(_) => {
+                    return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
+                        .into_response()
                 }
             };
             if let Some(response) = self
@@ -2254,11 +2293,9 @@ impl RouterTrait for VllmPDRouter {
                 self.route_transparent(headers, "/v1/completions", &Method::POST, body)
                     .await
             }
-            Err(error) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Serialization error: {error}"),
-            )
-                .into_response(),
+            Err(_) => {
+                PdRequestError::Internal(InternalErrorReason::SerializeRequest).into_response()
+            }
         }
     }
 
@@ -2270,11 +2307,8 @@ impl RouterTrait for VllmPDRouter {
     ) -> Response {
         let request_json = match serde_json::to_value(body) {
             Ok(json) => json,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Serialization error: {}", e),
-                )
+            Err(_) => {
+                return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
                     .into_response()
             }
         };
@@ -2316,11 +2350,8 @@ impl RouterTrait for VllmPDRouter {
     ) -> Response {
         let request_json = match serde_json::to_value(body) {
             Ok(json) => json,
-            Err(e) => {
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Serialization error: {}", e),
-                )
+            Err(_) => {
+                return PdRequestError::Internal(InternalErrorReason::SerializeRequest)
                     .into_response()
             }
         };
@@ -2449,7 +2480,7 @@ mod tests {
         path: &str,
         streaming: bool,
         logprobs: bool,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, PdRequestError> {
         if streaming {
             finalize_decode_stream(response, prefill, path, None)
         } else {
@@ -2457,7 +2488,7 @@ mod tests {
             let headers = response.headers().clone();
             match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
                 .await
-                .map_err(|error| format!("Failed to read response body: {error}"))?
+                .map_err(|error| PdRequestError::from_reqwest(PdPhase::Decode, error))?
             {
                 ResponseBody::Buffered(bytes) => {
                     finalize_decode_body(status, headers, bytes, prefill, path, logprobs, None)
@@ -2564,6 +2595,84 @@ mod tests {
         assert_eq!((p.load(), d.load()), (1, 1));
         drop(control);
         assert_eq!((p.load(), d.load()), (0, 0));
+    }
+
+    mod profiling_lifecycle {
+        use super::*;
+        use crate::routers::http::pd_profiling::test_support::spawn_profile_backend;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        #[tokio::test]
+        async fn failed_sequential_prefill_preserves_unstarted_decode_profile() {
+            let (decode_url, backend) = spawn_profile_backend().await;
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.kv_connector = KvConnector::Nixl;
+            router.runtime.profiler = PdProfiler::new(true, 1, reqwest::Client::new());
+            let _existing_profile = router.runtime.profiler.start(&decode_url).await;
+            let prefill_url = spawn_test_server(
+                axum::Router::new()
+                    .fallback(|| async { (StatusCode::SERVICE_UNAVAILABLE, "prefill failed") }),
+            )
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let request = json!({"model":"test", "prompt":"test", "max_tokens":1});
+            let Admission { attempt, .. } = router
+                .runtime
+                .admit_pair(
+                    std::slice::from_ref(&prefill),
+                    std::slice::from_ref(&decode),
+                    &request,
+                    "/v1/completions",
+                    None,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            let error = router
+                .runtime
+                .process_vllm_two_stage_request(
+                    request,
+                    prefill.clone(),
+                    decode.clone(),
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.into_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                backend.starts.load(Ordering::SeqCst),
+                1,
+                "this attempt must not start Decode profiling"
+            );
+            assert_eq!(
+                backend.stops.load(Ordering::SeqCst),
+                0,
+                "failed Prefill must leave another request's Decode profile alone"
+            );
+            assert_eq!(prefill.load(), 0);
+            assert_eq!(decode.load(), 0);
+            backend.release_stop.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(2), backend.stop_entered.notified())
+                .await
+                .expect("the existing Decode profile must retain its timeout");
+            assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
@@ -3407,7 +3516,7 @@ mod tests {
             super::super::pd_kv_state::PdKvState::start(
                 reqwest::Client::new(),
                 None,
-                None,
+                Default::default(),
                 std::time::Duration::from_millis(
                     crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
                 ),
@@ -3457,6 +3566,94 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mooncake_prefill_projection_preserves_merge_and_observation() {
+        let original = json!({
+            "id": "ignored",
+            "prompt_logprobs": [null, {"1": 0.1}],
+            "meta_info": {"input_token_logprobs": [1], "unused": [2]},
+            "response": {"usage": {"input_tokens": 7, "input_tokens_details": {"cached_tokens": 3}}, "output": [1]},
+            "choices": [{"text": "unused"}, {"finish_reason":"stop", "prompt_logprobs": [2],
+                "logprobs": {"tokens": ["a","b"], "token_logprobs": [0.1,0.2]}}]
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        for logprobs in [false, true] {
+            let fields = mooncake_prefill_fields(&bytes, logprobs).unwrap();
+            assert_eq!(pd_prefill_cache(Some(&fields)), Ok(3));
+            assert!(fields.get("id").is_none());
+            assert!(fields.pointer("/response/output").is_none());
+            assert_eq!(fields["choices"][0], json!({}));
+            assert_eq!(
+                fields["choices"][1].get("prompt_logprobs").is_some(),
+                logprobs
+            );
+            assert_eq!(fields.get("prompt_logprobs").is_some(), logprobs);
+            assert_eq!(fields.get("meta_info").is_some(), logprobs);
+            let merge = |prefill: &Value| {
+                let mut decode = json!({"choices":[{},{"logprobs":{"tokens":["c"],"token_logprobs":[0.3]}}],
+                    "meta_info":{"input_token_logprobs":[2]}, "usage":{"output_tokens":2}});
+                if logprobs {
+                    logprobs_merge::merge_logprobs_in_json(prefill, &mut decode);
+                }
+                usage_merge::merge_pd_usage(prefill, &mut decode);
+                decode
+            };
+            assert_eq!(merge(&fields), merge(&original));
+        }
+        for failed in [
+            json!({"error":{}}),
+            json!({"type":"response.failed"}),
+            json!({"status":"cancelled"}),
+            json!({"object":"error"}),
+            json!({"response":{"status":"failed"}}),
+            json!({"choices":[{"finish_reason":"abort"}]}),
+        ] {
+            let fields =
+                mooncake_prefill_fields(&serde_json::to_vec(&failed).unwrap(), false).unwrap();
+            assert!(is_failed_response(&fields));
+        }
+    }
+
+    #[test]
+    fn mooncake_projection_preserves_last_duplicate_key() {
+        let bytes = br#"{
+            "response":{"status":"failed"},
+            "response":{"usage":{"input_tokens":1,"input_tokens":7}},
+            "choices":[{"logprobs":{"tokens":["old"]},"logprobs":{"tokens":["new"]}}]
+        }"#;
+        let full: Value = serde_json::from_slice(bytes).unwrap();
+        for logprobs in [false, true] {
+            let fields = mooncake_prefill_fields(bytes, logprobs).unwrap();
+            let mut expected = full.clone();
+            if !logprobs {
+                expected["choices"][0] = json!({});
+            }
+            assert_eq!(fields, expected);
+        }
+    }
+
+    #[test]
+    fn prefill_validation_matches_value_without_building_the_tree() {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for input in [
+            br#"{"key":[true,false,null,-1,0,1.2e10,"\ud83d\ude00"]}"#.as_slice(),
+            br#"{"\ud800":0}"#,
+            br#"{"id":"\ud800"}"#,
+            br#"{"choices":[{"prompt_logprobs":[{"bad":"\ud800"}]}]}"#,
+            br#"{"usage":{"x":1e999}}"#,
+            b"[1e999]",
+            b"{} {}",
+            b"[\x22\xff\x22]",
+            deep.as_bytes(),
+        ] {
+            assert_eq!(
+                mooncake_prefill_fields(input, false).is_ok(),
+                serde_json::from_slice::<Value>(input).is_ok(),
+                "{input:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn prefill_body_limit_rejects_oversized_responses() {
         let url = spawn_test_server(axum::Router::new().fallback(|| async {
@@ -3474,7 +3671,12 @@ mod tests {
         let client = reqwest::Client::new();
         let response = client.get(&url).send().await.unwrap();
         let error = read_prefill_body(response, &url).await.unwrap_err();
-        assert!(error.to_string().contains("exceeds"));
+        assert!(matches!(
+            error,
+            PdRequestError::Protocol {
+                phase: PdPhase::Prefill
+            }
+        ));
     }
 
     #[tokio::test]
@@ -3715,10 +3917,11 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        start_time: Instant::now(),
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,
+                    &mut RequestMetrics::new("/v1/chat/completions"),
                 )
                 .await
                 .expect("large successful decode response must be preserved");
@@ -3800,10 +4003,11 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        start_time: Instant::now(),
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,
+                    &mut RequestMetrics::new("/v1/chat/completions"),
                 )
                 .await
                 .unwrap();
@@ -3871,10 +4075,11 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        start_time: Instant::now(),
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,
+                    &mut RequestMetrics::new("/v1/chat/completions"),
                 )
                 .await
                 .unwrap();
@@ -4028,13 +4233,18 @@ mod tests {
                             .await;
                         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                         assert_eq!(response.headers()["retry-after"], "7");
-                        assert_eq!(
-                            axum::body::to_bytes(response.into_body(), 4096)
-                                .await
-                                .unwrap()
-                                .as_ref(),
-                            b"overloaded"
-                        );
+                        assert_eq!(response.headers()["content-type"], "application/json");
+                        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        let error: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(error["error"]["type"], "rate_limit_error");
+                        assert_eq!(error["error"]["code"], "429");
+                        assert!(error["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("decode"));
+                        assert!(!std::str::from_utf8(&bytes).unwrap().contains("overloaded"));
                     }
                 }
             }
@@ -4662,7 +4872,7 @@ mod tests {
                     .await
                     .is_err());
             } else {
-                assert!(result.unwrap_err().contains("Failed to read response body"));
+                assert!(matches!(result, Err(PdRequestError::Transport(_))));
             }
             server.await.unwrap();
         }
@@ -5135,6 +5345,9 @@ mod tests {
             }
             gates.entered.send("P").unwrap();
             gates.p.acquire().await.unwrap().forget();
+            if body["prompt"] == "invalid-surrogate" {
+                return r#"{"id":"\ud800"}"#.into_response();
+            }
             if body["prompt"] == "malformed-prefill" {
                 return "<html>".into_response();
             }
@@ -5219,6 +5432,15 @@ mod tests {
                 )
                 .route("/p/health", get(|| async { "ok" }))
                 .route("/d/health", get(|| async { "ok" }))
+                .route("/{stage}/start_profile", post(|| async {}))
+                .route(
+                    "/p/stop_profile",
+                    post(|State(g): State<Gates>| async move { g.entered.send("stop P").unwrap() }),
+                )
+                .route(
+                    "/d/stop_profile",
+                    post(|State(g): State<Gates>| async move { g.entered.send("stop D").unwrap() }),
+                )
                 .route("/p/v1/completions", post(prefill))
                 .route("/d/v1/completions", post(decode))
                 .with_state(gates.clone());
@@ -5287,7 +5509,7 @@ mod tests {
                     })
                     .unwrap();
             }
-            let router = Arc::new(router);
+            let mut router = Arc::new(router);
             if concurrent && connector == KvConnector::Nixl {
                 router.runtime.store_nixl_info(
                     &p,
@@ -5445,6 +5667,11 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                 ),
                 (
+                    "invalid-surrogate",
+                    Stage::Prefill,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                ),
+                (
                     "malformed-prefill",
                     Stage::Prefill,
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -5457,6 +5684,11 @@ mod tests {
             ] {
                 if !mooncake_overlap && prompt != "prefill-client-error" {
                     continue;
+                }
+                if mooncake_overlap {
+                    // Isolate each case from the previous peer's in-flight stop.
+                    Arc::get_mut(&mut router).unwrap().runtime.profiler =
+                        PdProfiler::new(true, 60, reqwest::Client::new());
                 }
                 let request = router.route_transparent(
                     None,
@@ -5489,8 +5721,16 @@ mod tests {
                     let snapshot = router.runtime.pd_router.pd_load.snapshot();
                     assert_eq!(snapshot.len(), 1, "{prompt}: {snapshot:?}");
                     assert_eq!(snapshot.keys().next().unwrap().0, remaining);
-                    peer.add_permits(1);
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        let (first, last) = match failed {
+                            Stage::Prefill => ("stop P", "stop D"),
+                            Stage::Decode => ("stop D", "stop P"),
+                        };
+                        assert_eq!(events.recv().await, Some(first));
+                        assert!(events.try_recv().is_err());
+                        peer.add_permits(1);
+                        assert_eq!(events.recv().await, Some(last));
+                        assert!(events.try_recv().is_err());
                         while !router.runtime.pd_router.pd_load.snapshot().is_empty() {
                             tokio::task::yield_now().await;
                         }
@@ -7282,6 +7522,17 @@ mod tests {
         for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
             let response = dispatch_reservation_test_request(&router, path).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["type"], "server_error");
+            assert_eq!(body["error"]["code"], "502");
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("prefill"));
             assert_eq!(decode.load(), 0);
         }
         assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
@@ -7404,10 +7655,11 @@ mod tests {
                     },
                     "/v1/chat/completions",
                     None,
-                    Instant::now(),
                     None,
                     attempt,
                     None,
+                    &mut RequestMetrics::new("/v1/chat/completions"),
+                    &mut RequestProfiling::default(),
                 )
                 .await
         });
@@ -7439,53 +7691,24 @@ mod tests {
     #[tokio::test]
     async fn late_drain_cannot_stop_a_newer_profile() {
         let mut router = test_vllm_pd_router().await;
-        router.runtime.enable_profiling = true;
-        router.runtime.profile_timeout_secs = 60;
-        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let url = spawn_test_server(
-            axum::Router::new()
-                .route(
-                    "/start_profile",
-                    axum::routing::post(move || {
-                        let first = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
-                        async move {
-                            if first {
-                                StatusCode::SERVICE_UNAVAILABLE
-                            } else {
-                                StatusCode::OK
-                            }
-                        }
-                    }),
-                )
-                .route(
-                    "/stop_profile",
-                    axum::routing::post(|| async { StatusCode::OK }),
-                ),
-        )
-        .await;
-        let url = url.as_str();
-        assert!(router.runtime.start_profiling(url).await.is_none());
-        let first = router.runtime.start_profiling(url).await;
+        router.runtime.profiler = PdProfiler::new(true, 60, reqwest::Client::new());
+        let (url, backend) =
+            crate::routers::http::pd_profiling::test_support::spawn_profile_backend().await;
+        use std::sync::atomic::Ordering;
+        backend.start_status.store(503, Ordering::SeqCst);
+        assert!(router.runtime.profiler.start(&url).await.is_none());
+        backend.start_status.store(200, Ordering::SeqCst);
+        let first = router.runtime.profiler.start(&url).await;
         assert!(first.is_some());
-        let late = router.runtime.stop_profiling(url, first);
-        let second = router.runtime.start_profiling(url).await;
+        let late = router.runtime.profiler.stop(&url, first);
+        let second = router.runtime.profiler.start(&url).await;
+        assert!(second.is_some());
         assert_ne!(first, second);
         late.await;
-        let slot = router.runtime.profiling_tasks.lock().await[url]
-            .upgrade()
-            .unwrap();
-        let active = slot.lock().await;
-        assert_eq!(active.as_ref().map(|task| task.id()), second);
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            router.runtime.start_profiling(url)
-        )
-        .await
-        .unwrap()
-        .is_none());
-        drop(active);
-        router.runtime.stop_profiling(url, second).await;
-        assert!(slot.lock().await.is_none());
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        backend.release_stop.add_permits(1);
+        router.runtime.profiler.stop(&url, second).await;
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
     }
 
     /// Poll the shared sequential/concurrent prefill body consumer after HTTP
@@ -7533,11 +7756,12 @@ mod tests {
             .send()
             .await
             .unwrap();
+        let mut profiling = None;
         let mut stage = Box::pin(router.runtime.finish_prefill_response(
             Ok(response),
             &prefill_url,
-            None,
             &attempt,
+            &mut profiling,
         ));
         assert!(matches!(
             futures_util::poll!(&mut stage),
@@ -7642,17 +7866,21 @@ mod tests {
                     tokio::time::timeout(std::time::Duration::from_millis(100), &mut request).await;
                 assert_eq!(
                     decode.load(),
-                    2,
-                    "the error body still owns its reservation: {concurrent} {shape}"
+                    1,
+                    "error capture must release only its reservation: {concurrent} {shape}"
                 );
-                if shape == "buffered" {
-                    assert!(response.is_err(), "the stalled body must remain pending");
+                if shape == "oversized" {
+                    let response = response
+                        .expect("known oversized body must be skipped")
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                } else {
+                    assert!(
+                        response.is_err(),
+                        "unknown length must still use bounded capture"
+                    );
                     request.abort();
                     assert!(request.await.unwrap_err().is_cancelled());
-                } else {
-                    let response = response.expect("passthrough headers must arrive").unwrap();
-                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-                    drop(response);
                 }
                 assert_eq!(decode.load(), 1, "another request's load must survive");
                 drop(unrelated);
@@ -8076,11 +8304,7 @@ mod tests {
                     "{path} {mode}: {}",
                     response.status()
                 );
-                assert_eq!(
-                    decode.load(),
-                    if mode == "decode_http" { 2 } else { 1 },
-                    "{path} {mode}"
-                );
+                assert_eq!(decode.load(), 1, "{path} {mode}");
                 drop(response);
                 assert_eq!(
                     decode.load(),
