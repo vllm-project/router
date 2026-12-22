@@ -22,6 +22,13 @@ fn default_session_affinity_ttl_secs() -> u64 {
     7200
 }
 
+/// Default maximum wait for downstream SSE queue capacity.
+pub const DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS: u64 = 120;
+
+fn default_sse_forward_stall_timeout_secs() -> u64 {
+    DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+}
+
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
@@ -40,11 +47,22 @@ pub struct RouterConfig {
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
+    /// Operator-selected publisher for Mooncake Store residency events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mooncake_store_events: Option<String>,
     /// Worker connection mode
     #[serde(default)]
     pub connection_mode: ConnectionMode,
     /// Policy configuration
     pub policy: PolicyConfig,
+    /// Optional separate policy for prefill workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_policy: Option<PolicyConfig>,
+    /// Optional separate policy for decode workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_policy: Option<PolicyConfig>,
     /// Server host address
     pub host: String,
     /// Server port
@@ -53,6 +71,9 @@ pub struct RouterConfig {
     pub max_payload_size: usize,
     /// Request timeout in seconds
     pub request_timeout_secs: u64,
+    /// Maximum time a single HTTP SSE frame may wait for downstream queue capacity.
+    #[serde(default = "default_sse_forward_stall_timeout_secs")]
+    pub sse_forward_stall_timeout_secs: u64,
     /// Worker startup timeout in seconds
     pub worker_startup_timeout_secs: u64,
     /// Worker health check interval in seconds
@@ -1361,6 +1382,17 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How registry-backed workers identify themselves in Prometheus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMetricLabel {
+    #[default]
+    #[value(name = "slot")]
+    Slot,
+    #[value(name = "url")]
+    Url,
+}
+
 /// Metrics configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -1368,6 +1400,9 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
+    #[serde(default)]
+    pub worker_metric_label: WorkerMetricLabel,
 }
 
 impl Default for MetricsConfig {
@@ -1375,6 +1410,7 @@ impl Default for MetricsConfig {
         Self {
             port: 29000,
             host: "127.0.0.1".to_string(),
+            worker_metric_label: WorkerMetricLabel::default(),
         }
     }
 }
@@ -1431,11 +1467,15 @@ impl Default for RouterConfig {
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
             request_timeout_secs: 1800,    // 30 minutes
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
@@ -2173,6 +2213,9 @@ mod tests {
 
         assert_eq!(config.port, 29000);
         assert_eq!(config.host, "127.0.0.1");
+        let legacy: MetricsConfig =
+            serde_json::from_str(r#"{"host":"127.0.0.1","port":29000}"#).unwrap();
+        assert_eq!(legacy.worker_metric_label, WorkerMetricLabel::Slot);
     }
 
     #[test]
@@ -2180,6 +2223,7 @@ mod tests {
         let config = MetricsConfig {
             port: 9090,
             host: "0.0.0.0".to_string(),
+            ..Default::default()
         };
 
         assert_eq!(config.port, 9090);
@@ -2335,13 +2379,17 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3000,
             max_payload_size: 1048576,
             request_timeout_secs: 120,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
@@ -2355,6 +2403,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9090,
                 host: "0.0.0.0".to_string(),
+                ..Default::default()
             }),
             log_dir: Some("/var/log/vllm".to_string()),
             log_level: Some("info".to_string()),
@@ -2406,6 +2455,7 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
                 balance_abs_threshold: 5,
@@ -2413,10 +2463,13 @@ mod tests {
                 eviction_interval_secs: 600,
                 max_tree_size: 10000,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536870912,
             request_timeout_secs: 300,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
@@ -2478,11 +2531,15 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,
+            prefill_policy: None,
+            decode_policy: None,
             host: "::1".to_string(), // IPv6
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
             request_timeout_secs: 900,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
@@ -2501,6 +2558,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9999,
                 host: "::".to_string(), // IPv6 any
+                ..Default::default()
             }),
             log_dir: Some("/opt/logs/vllm".to_string()),
             log_level: Some("trace".to_string()),

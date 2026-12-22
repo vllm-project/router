@@ -28,7 +28,7 @@ pub(super) struct RegistrationProbe {
 
 #[derive(PartialEq)]
 pub(super) struct WorkerDescriptor {
-    server_info: ServerInfo,
+    pub(super) server_info: ServerInfo,
     sources: Option<KvEventSourcesResponse>,
     model_id: Result<Option<String>, String>,
     hybrid: Option<CacheCapabilities>,
@@ -59,7 +59,7 @@ pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescri
         server_info,
         sources,
         model_id: worker.model_id.clone(),
-        hybrid: worker.hybrid.clone(),
+        hybrid: worker.hybrid.as_ref().map(CacheCapabilities::local_layout),
         assumed_plain_full: worker.assumed_plain_full,
         connector: None,
     })
@@ -75,7 +75,13 @@ impl KvIndexSupervisor {
         deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            if worker.sources.as_ref().is_err_and(|e| !e.probe.retryable()) {
+                state.retry_sources = false;
+            }
+            state.hash_fence.is_active()
+        };
         if fenced {
             let report = self.probe_startup_hash(base, &mut worker, true).await;
             let state = lifecycle.state.lock();
@@ -122,7 +128,10 @@ impl KvIndexSupervisor {
                     .unwrap_or_default(),
             });
         }
-        if fenced || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor) {
+        if fenced
+            || lifecycle.external_rank.is_some()
+            || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor)
+        {
             self.probe_admission_hashes(base, &mut worker, Some(deadline))
                 .await;
             if !fenced {
@@ -164,7 +173,7 @@ impl KvIndexSupervisor {
                 .await;
                 sources.is_ok_and(|sources| {
                     sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
-                }) && layout.ok().flatten().is_some_and(|layout| {
+                }) && layout.ok().flatten().is_some_and(|(layout, _)| {
                     matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
                 }) && get_grpc_server_info(url, CONTROL_TIMEOUT)
                     .await
@@ -246,6 +255,7 @@ pub(super) fn grpc_kv_event_source_entries(
 ) -> KvEventSourcesResponse {
     sources
         .into_iter()
+        .filter(has_kv_event_endpoint)
         .filter_map(|source| {
             let Some(rank) = source.data_parallel_rank else {
                 warn!(
@@ -272,6 +282,12 @@ pub(super) fn grpc_kv_event_source_entries(
             ))
         })
         .collect()
+}
+
+fn has_kv_event_endpoint(source: &KvEventSource) -> bool {
+    // The native frontend also advertises its live-only stream for each rank.
+    // Router subscribes to the ZMQ publisher, which has a replay endpoint.
+    source.transport != "grpc" || !source.endpoint.is_empty()
 }
 
 pub(super) fn server_model_id(server_info: &ServerInfo) -> Option<String> {
@@ -303,7 +319,9 @@ pub(super) fn layout_model<'a>(
 ) -> &'a str {
     info.model_path
         .as_deref()
-        .filter(|path| layout.ranks.iter().all(|rank| rank.model == *path))
+        .into_iter()
+        .chain(info.served_model_aliases.iter().map(String::as_str))
+        .find(|name| layout.ranks.iter().all(|rank| rank.model == *name))
         .unwrap_or(served_model)
 }
 
@@ -395,6 +413,9 @@ pub(super) async fn fetch_kv_event_sources(
     })
 }
 
+/// The native report pairs the public cache layout with the worker's local prefill opt-in.
+pub(super) type NativeLayout = (CacheCapabilities, bool);
+
 /// Read the source list and its automatically published cache contract.
 pub(super) async fn fetch_native_sources(
     client: &reqwest::Client,
@@ -403,14 +424,18 @@ pub(super) async fn fetch_native_sources(
     timeout: Duration,
 ) -> (
     Result<KvEventSourcesResponse, SourcesUnavailable>,
-    Result<Option<CacheCapabilities>, String>,
+    Result<Option<NativeLayout>, String>,
 ) {
     if crate::backend::is_grpc_url(worker_url) {
         let response = match get_grpc_kv_event_sources(worker_url, timeout).await {
             Ok(response) => response,
             Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
         };
-        let rank_count = response.sources.len();
+        let rank_count = response
+            .sources
+            .iter()
+            .filter(|source| has_kv_event_endpoint(source))
+            .count();
         let sources = grpc_kv_event_source_entries(worker_url, response.sources);
         if sources.len() != rank_count {
             return (Ok(sources), Err("invalid KV event source ranks".into()));
@@ -443,7 +468,7 @@ async fn fetch_http_layout(
     worker_url: &str,
     api_key: Option<&str>,
     attempt_timeout: Duration,
-) -> Result<Option<CacheCapabilities>, String> {
+) -> Result<Option<NativeLayout>, String> {
     let url = format!(
         "{}/kv_routing_capabilities",
         worker_url.trim_end_matches('/')
@@ -472,7 +497,7 @@ async fn fetch_http_layout(
 }
 
 /// Invalid or incompatible declarations are distinct from an absent endpoint.
-fn parse_native_layout(body: serde_json::Value) -> Result<CacheCapabilities, String> {
+fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> {
     let ranks = body
         .get("ranks")
         .and_then(serde_json::Value::as_array)
@@ -487,6 +512,7 @@ fn parse_native_layout(body: serde_json::Value) -> Result<CacheCapabilities, Str
     let reports_partial_hits = ranks
         .iter()
         .all(|rank| rank.get("partial_hash_hits").is_some());
+    let local_prefill = body["nixl_pull_local_prefill"].as_bool().unwrap_or(false);
     let mut capability: CacheCapabilities =
         serde_json::from_value(body).map_err(|e| format!("kv_routing_capabilities parse: {e}"))?;
     if !capability.is_plain_full_attention() && !reports_partial_hits {
@@ -500,7 +526,7 @@ fn parse_native_layout(body: serde_json::Value) -> Result<CacheCapabilities, Str
         return Err("worker did not declare the number of KV groups".into());
     }
     capability.ranks.sort_unstable_by_key(|rank| rank.rank);
-    Ok(capability)
+    Ok((capability, local_prefill))
 }
 
 fn grpc_sources_unavailable(worker_url: &str, status: tonic::Status) -> SourcesUnavailable {
@@ -1020,5 +1046,29 @@ mod tests {
         assert_eq!(entries["0"].encoding, None);
         assert_eq!(entries["0"].schema_version, None);
         assert!(super::super::events_enabled(&entries["0"]));
+    }
+
+    #[test]
+    fn grpc_live_stream_does_not_shadow_the_zmq_publisher() {
+        let publisher = KvEventSource {
+            transport: "zmq".to_owned(),
+            endpoint: "tcp://*:5557".to_owned(),
+            replay_endpoint: "tcp://*:5657".to_owned(),
+            topic: "boot-42".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let live_stream = KvEventSource {
+            transport: "grpc".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let entries =
+            grpc_kv_event_source_entries("grpc://worker:50051", vec![publisher, live_stream]);
+        assert_eq!(entries["5"].topic, "boot-42");
+        assert_eq!(
+            entries["5"].replay_endpoint.as_deref(),
+            Some("tcp://*:5657")
+        );
     }
 }
