@@ -139,6 +139,10 @@ class RealStorePair:
         self.directory = directory
         self.group = group
         self.models = PAIRS[group]
+        # The pinned GDN_ATTN backend rejects batch-invariant mode.
+        self.batch_invariant = [
+            "0" if "Qwen3.5" in model else "1" for model in self.models
+        ]
         self.same_model = self.models[0] == self.models[1]
         self.hybrid = group.startswith("hybrid")
         self.cleanup = ExitStack()
@@ -341,8 +345,7 @@ class RealStorePair:
                 extra_env={
                     "MOONCAKE_CONFIG_PATH": str(store_path),
                     "VLLM_SERVER_DEV_MODE": "1",
-                    # Cold and restored prefills have different compute shapes.
-                    "VLLM_BATCH_INVARIANT": "1",
+                    "VLLM_BATCH_INVARIANT": self.batch_invariant[index],
                     "VLLM_PLUGINS": "vllm-router-kv-aware",
                     "VLLM_HOST_IP": address,
                     "OMP_NUM_THREADS": "2",
@@ -869,6 +872,7 @@ class RealStorePair:
                 for path in Path(__file__).parent.glob("*.py")
             },
             "models": self.models,
+            "worker_batch_invariant": self.batch_invariant,
             "checkpoints": {model: self.manifest[model] for model in set(self.models)},
             "gpus": self.gpus,
             "hardware": self.hardware,
