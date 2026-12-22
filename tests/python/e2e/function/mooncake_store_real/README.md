@@ -24,6 +24,8 @@ Each group has `full-block` and `incomplete-block`: **10 collected cases**.
 Let U be the least common multiple of the reported hash units, cacheable GPU
 block sizes and Store chunk sizes across the pair. Full input has 3U tokens;
 incomplete input has 3U + U/2 tokens. Seed genuine prefixes of 2U, 3U and 4U, preserving earlier hybrid checkpoints.
+Each warmup request has one additional input token so the engine can export
+state at the intended boundary before final-token recomputation.
 Expected reuse is computed independently from the complete native object
 inventory: all required attention chunks and an exact checkpoint must exist,
 at an alignment permitted by the actual layout, capped before the final input
@@ -94,7 +96,7 @@ the intended private interface.
 Workers use eager execution, context 4096 and one sequence. Hybrid workers use
 batch budget 4096 to accommodate their runtime-selected attention blocks
 (the inspected Qwen3.5-0.8B stack selects 576 tokens); full workers use 512.
-The context bound is checked against the actual 4U seed and output length.
+The context bound includes the actual 4U prefix, trailing input and output length.
 Each worker has 1 GiB explicit GPU
 KV cache and 1 GiB embedded CPU Store segment each. These bounds target L4
 capacity; actual L4 memory use still needs an L4 run.

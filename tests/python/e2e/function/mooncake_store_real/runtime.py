@@ -144,6 +144,7 @@ class RealStorePair:
         self.cleanup = ExitStack()
         self.router = None
         self.observations = []
+        self.seed_observations = []
         self.session = self.cleanup.enter_context(requests.Session())
         self.session.trust_env = False
 
@@ -390,7 +391,7 @@ class RealStorePair:
                 ]
             ]
         )
-        assert self.unit > 0 and 4 * self.unit + 4 <= 4096, (
+        assert self.unit > 0 and 4 * self.unit + 5 <= 4096, (
             f"Restore probes exceed the configured context: unit={self.unit}: {self.layouts}"
         )
         self.start_router()
@@ -665,22 +666,39 @@ class RealStorePair:
         # boundary available. Full-block probes must still recompute their last
         # token, rather than passing just because later Store objects are absent.
         extended = tokens + [
-            1000 + index for index in range(4 * self.unit - len(tokens))
+            1000 + index for index in range(4 * self.unit + 1 - len(tokens))
         ]
         for length in (2 * self.unit, 3 * self.unit, 4 * self.unit):
             prefix = extended[:length]
             required = self.required_keys(sender, prefix)
-            self.completion(self.urls[sender], sender, prefix)
-            self.cold()
+            phase = {
+                "sender": sender,
+                "probe_prompt_tokens": len(tokens),
+                "prefix_tokens": length,
+                "warm_prompt_tokens": length + 1,
+                "required_keys": sorted(required),
+            }
+            self.seed_observations.append(phase)
+            self.write_evidence()
+            try:
+                # The last input token is recomputed. One trailing input token
+                # lets the engine export the checkpoint at the target boundary.
+                self.completion(self.urls[sender], sender, extended[: length + 1])
+                self.cold()
 
-            def written():
+                def written():
+                    self.master_feed.drain()
+                    return required <= self.master_feed.keys
+
+                wait(
+                    written,
+                    f"all {len(required)} real KV/checkpoint objects for {length} tokens",
+                )
+            finally:
                 self.master_feed.drain()
-                return required <= self.master_feed.keys
-
-            wait(
-                written,
-                f"all {len(required)} real KV/checkpoint objects for {length} tokens",
-            )
+                phase["observed_keys"] = sorted(self.master_feed.keys)
+                phase["missing_keys"] = sorted(required - self.master_feed.keys)
+                self.write_evidence()
             self.sync_store()
 
     def expected_restore(self, receiver, tokens):
@@ -855,6 +873,7 @@ class RealStorePair:
             "layouts": getattr(self, "layouts", []),
             "restore_unit": getattr(self, "unit", None),
             "observations": self.observations,
+            "seed_observations": self.seed_observations,
         }
         (self.directory / "evidence.json").write_text(json.dumps(data, indent=2))
 
