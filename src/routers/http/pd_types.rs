@@ -781,9 +781,9 @@ impl PdAttempt {
             return;
         }
         let mut loads = self.0.loads.lock();
-        let load = loads
-            .get_mut(&(Stage::Prefill, self.0.prefill.clone()))
-            .expect("admitted prefill");
+        let Some(load) = loads.get_mut(&(Stage::Prefill, self.0.prefill.clone())) else {
+            return;
+        };
         if load.restate_prefill(state.prefill_tokens, remaining) {
             state.prefill_tokens = Some(remaining);
             load.publish(Stage::Prefill, &self.0.prefill);

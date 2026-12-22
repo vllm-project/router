@@ -343,6 +343,7 @@ impl EngineFrontend {
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
     /// engine's `kv_transfer_params` for the decode leg, if it sent any.
+    /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
     pub async fn prefill(
         &self,
         worker_url: &str,
