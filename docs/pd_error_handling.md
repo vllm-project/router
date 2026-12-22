@@ -1,9 +1,7 @@
 # Handling HTTP P/D errors
 
-The router preserves the original HTTP status returned by the Prefill
-or Decode worker. For example, an upstream 400, 429, or 503 is returned
-to the client with the same HTTP status, even if the error body cannot
-be read.
+The router preserves HTTP 4xx and 5xx status codes returned by the Prefill
+or Decode worker, even if it cannot read the error body.
 
 The router returns a normalized JSON error response. `error.code`
 defaults to the HTTP status as a string. For 4xx responses, the router

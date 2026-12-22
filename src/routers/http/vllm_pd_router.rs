@@ -78,7 +78,7 @@ struct DecodeResponseContext<'a> {
     prefill_http: &'a str,
     decode_http: &'a str,
     decode_base_url: &'a str,
-    profiling: Option<Uuid>,
+    profiling: &'a mut Option<Uuid>,
     request: &'a Value,
 }
 
@@ -2341,7 +2341,8 @@ impl VllmPDRouter {
         );
         // Detached so the upstream timeout cannot expire while the body waits
         // for this worker's profiling lock.
-        self.profiler.stop_detached(decode_base_url, profiling);
+        self.profiler
+            .stop_detached(decode_base_url, profiling.take());
         let is_streaming = request
             .get("stream")
             .and_then(Value::as_bool)
@@ -3022,7 +3023,7 @@ impl VllmPDRouter {
                 prefill_http: &prefill_base_url,
                 decode_http: &decode_base_url,
                 decode_base_url: &decode_base_url,
-                profiling: profiling.decode,
+                profiling: &mut profiling.decode,
                 request: &original_request,
             },
             &attempt,
@@ -3596,7 +3597,7 @@ impl VllmPDRouter {
                 prefill_http,
                 decode_http,
                 decode_base_url: &decode_base_url,
-                profiling: profiling.decode,
+                profiling: &mut profiling.decode,
                 request: &decode_request,
             },
             &attempt,
@@ -5632,7 +5633,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        profiling: None,
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,
@@ -5716,7 +5717,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        profiling: None,
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,
@@ -5785,7 +5786,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
-                        profiling: None,
+                        profiling: &mut None,
                         request: &request,
                     },
                     &attempt,

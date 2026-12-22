@@ -11,6 +11,18 @@ use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
+async fn decode_body_timeout_stops_profile_once() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::profiled(Duration::from_millis(400)).await;
+    f.control.prefill_pull.store(true, Ordering::SeqCst);
+    f.control.profile_stop_wait.store(true, Ordering::SeqCst);
+    let response = f.request("/v1/completions", "d-body-timeout", false).await;
+    assert_eq!(response.status(), 504);
+    f.wait_profile_stops(1, 1).await;
+    f.control.profile_stop_release.notify_waiters();
+}
+
+#[tokio::test]
 async fn decode_failure_does_not_repeat_detached_prefill_stop() {
     use std::sync::atomic::Ordering;
     let f = Fixture::profiled(Duration::from_secs(5)).await;
