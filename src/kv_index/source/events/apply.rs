@@ -327,6 +327,9 @@ impl SourceBinding {
             }
         }
         // A later rejection invalidates the whole batch, including earlier writes.
+        if cleared > 0 {
+            state.observed_only = false;
+        }
         for (kind, n) in [
             (EventKind::Stored, stored),
             (EventKind::Removed, removed),

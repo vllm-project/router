@@ -9,7 +9,7 @@ use super::{
     UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
-use crate::backend::{control::get_grpc_server_info, is_grpc_url, PreparedRequest};
+use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::worker::worker_get;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
@@ -134,7 +134,9 @@ fn eligible_request(path: &str, request: &Value) -> bool {
 // Both HTTP control endpoints share one deadline and the normal P/D body limit reader.
 async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>) -> Option<u64> {
     if is_grpc_url(base) {
-        let info = get_grpc_server_info(base, CONTROL_TIMEOUT).await.ok()?;
+        let info = get_grpc_server_info_with_auth(base, key, CONTROL_TIMEOUT)
+            .await
+            .ok()?;
         return (info.max_batched_tokens > 0).then_some(info.max_batched_tokens);
     }
     let fetch = |path: &'static str| async move {
