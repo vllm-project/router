@@ -351,7 +351,13 @@ impl EngineFrontend {
         kv_transfer_params: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, Response> {
         self.grpc
-            .prefill_prepared(worker_url, prepared, engine_request_id, kv_transfer_params)
+            .prefill_prepared(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                None::<fn(u64)>,
+            )
             .await
     }
 
@@ -365,12 +371,12 @@ impl EngineFrontend {
         on_progress: impl FnMut(u64),
     ) -> Result<Option<serde_json::Value>, Response> {
         self.grpc
-            .prefill_prepared_streaming(
+            .prefill_prepared(
                 worker_url,
                 prepared,
                 engine_request_id,
                 kv_transfer_params,
-                on_progress,
+                Some(on_progress),
             )
             .await
     }

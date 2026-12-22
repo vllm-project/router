@@ -410,6 +410,10 @@ async fn check_mooncake_timeout(timeout_prefill: bool) {
     wait_for_aborts(&stalled, &id, 2).await;
     assert_eq!(worker.load(), 1);
     gate.add_permits(1);
+    wait_for_idle(worker.as_ref()).await;
+}
+
+async fn wait_for_idle(worker: &dyn vllm_router_rs::core::Worker) {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while worker.load() != 0 {
             tokio::task::yield_now().await;
@@ -2177,64 +2181,91 @@ async fn grpc_pd_sends_the_api_key_on_both_legs() {
     assert!(captured[0].authorization.is_none());
 }
 
-fn long_completion(stream: bool) -> CompletionRequest {
-    let ids: Vec<u32> = (0..4096).collect();
-    completion(json!(ids), stream)
-}
-
 async fn wait_gauge(prefill: &MockVllmRsServer, want: f64) {
+    // Match the port because the worker label can use the HTTP base URL.
+    let port = prefill.grpc_url.rsplit(':').next().unwrap();
+    let worker = format!(":{port}\"");
     for _ in 0..300 {
-        if gauge(prefill) == want {
+        let value = metrics()
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with("vllm_router_pd_active_prefill_tokens{") && line.contains(&worker)
+            })
+            .and_then(|line| line.rsplit(' ').next()?.parse::<f64>().ok());
+        if value == Some(want) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    panic!("the ledger never reached {want}, last {}", gauge(prefill));
-}
-
-fn gauge(prefill: &MockVllmRsServer) -> f64 {
-    // The series carries `worker` and `rank`, and the worker's HTTP base may
-    // differ from its gRPC URL, so match on the port.
-    let port = prefill.grpc_url.rsplit(':').next().unwrap();
-    metrics()
-        .render()
-        .lines()
-        .filter(|line| line.starts_with("vllm_router_pd_active_prefill_tokens{"))
-        .find(|line| line.contains(&format!(":{port}\"")))
-        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
-        .unwrap_or(0.0)
+    panic!("prefill charge for {port} never reached {want}");
 }
 
 #[tokio::test]
-async fn grpc_pd_reports_the_ledger_while_progress_grows() {
+async fn grpc_pd_kv_aware_routes_by_the_latest_prefill_report() {
     let gate = HoldGate::hold_all();
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        progress: vec![1000, 2500],
+    let a = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![1, 6],
         progress_gate: Some(gate.clone()),
         ..Default::default()
     })
     .await;
+    let b = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
     let decode = MockVllmRsServer::spawn().await;
-    let router = pd_router(&prefill, &decode).await;
-
-    let body = long_completion(false);
-    let request = router.route_completion(None, &body, None);
-    let probe = async {
-        wait_gauge(&prefill, 2500.0).await;
-        gate.release();
+    let policy = serde_json::from_value(json!({"type": "kv_aware"})).unwrap();
+    let router = pd_router_with_pools(&[&a, &b], &decode, 1, policy).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    let worker_b = router.worker_registry().get_by_url(&b.grpc_url).unwrap();
+    worker_b.set_healthy(false);
+    let first = completion(json!([1, 2]), false);
+    let second = completion(json!([3, 4, 5, 6]), false);
+    let held = async {
+        tokio::join!(router.route_completion(None, &first, None), async {
+            wait_gauge(&a, 6.0).await;
+            worker_b.set_healthy(true);
+            router.route_completion(None, &second, None).await
+        })
     };
-    let (response, ()) = tokio::join!(request, probe);
-    assert!(response.status().is_success());
-    let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(gauge(&prefill), 0.0, "nothing stays charged");
+    tokio::pin!(held);
+    tokio::select! {
+        _ = &mut held => panic!("prefills should still be in flight"),
+        _ = wait_gauge(&b, 4.0) => {}
+    }
+
+    // Keep both requests unpolled during selection. B's estimate (4) beats
+    // A's latest report (6), but would lose to its original estimate (2).
+    gate.release();
+    let probe = router.route_completion(None, &first, None).await;
+    assert!(probe.status().is_success());
+    let (r1, r2) = held.await;
+    assert!(r1.status().is_success() && r2.status().is_success());
+    assert_eq!(b.captured().len(), 2);
+    wait_gauge(&a, 0.0).await;
+    wait_gauge(&b, 0.0).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_rejected_prefill_does_not_send_abort() {
+    let prefill = MockVllmRsServer::spawn().await;
+    *prefill.state.next_generate.lock().unwrap() =
+        Some(Err(tonic::Status::invalid_argument("bad prompt")));
+    let decode = MockVllmRsServer::spawn().await;
+    let (router, _) = mooncake_router(&prefill, &decode).await;
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    // Mooncake holds the worker until any pending Abort has finished.
+    wait_for_idle(router.worker_registry().get_prefill_workers()[0].as_ref()).await;
+    assert!(prefill.aborts().is_empty());
 }
 
 #[tokio::test]
 async fn grpc_pd_releases_prefill_charge_when_the_stream_is_cancelled() {
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        progress: vec![2000],
+        progress: vec![2],
         progress_gate: Some(HoldGate::hold_all()),
         ..Default::default()
     })
@@ -2242,11 +2273,11 @@ async fn grpc_pd_releases_prefill_charge_when_the_stream_is_cancelled() {
     let decode = MockVllmRsServer::spawn().await;
     let (router, _) = mooncake_router(&prefill, &decode).await;
 
-    let body = long_completion(false);
+    let body = completion(json!([1, 2, 3]), false);
     let mut request = Box::pin(router.route_completion(None, &body, None));
     tokio::select! {
         _ = &mut request => panic!("the request should still be in flight"),
-        _ = wait_gauge(&prefill, 2000.0) => {}
+        _ = wait_gauge(&prefill, 2.0) => {}
     }
 
     drop(request);

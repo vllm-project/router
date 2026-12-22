@@ -347,90 +347,15 @@ impl GrpcEngineBackend {
         }
     }
 
-    /// P/D prefill leg as unary `Generate`. Returns the engine's
-    /// `FinishInfo.kv_transfer_params`, which the decode leg consumes.
+    /// Use `GenerateStream` for progress reports, otherwise unary `Generate`.
+    /// Both return the KV transfer parameters for the decode leg.
     pub(crate) async fn prefill_prepared(
         &self,
         worker_url: &str,
         prepared: &PreparedRequest,
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
-    ) -> Result<Option<serde_json::Value>, Response> {
-        let mut proto = chat_to_generate_request(
-            prepared.request.as_ref(),
-            prepared.tokenized.token_ids.as_ref().to_vec(),
-            engine_request_id.clone(),
-        )
-        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
-        limit_to_prefill(&mut proto);
-        set_kv_transfer_params(&mut proto, kv_transfer_params)
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
-
-        let channel = self.channel_for(worker_url).await.map_err(|error| {
-            error!(error = %error, "grpc prefill connect failed");
-            (StatusCode::BAD_GATEWAY, error).into_response()
-        })?;
-        let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
-        let abort = EngineAbortGuard::new(
-            &channel,
-            Some(&engine_request_id),
-            self.connect_timeout,
-            authorization.clone(),
-        );
-        let mut client = InferenceClient::new(channel);
-        let mut tonic_req = tonic::Request::new(proto);
-        tonic_req.set_timeout(self.request_timeout);
-        if let Some(rank) = parse_dp_rank(worker_url) {
-            tonic_req
-                .metadata_mut()
-                .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
-        }
-        set_bearer_metadata(&mut tonic_req, authorization);
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let response = match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
-            Ok(Ok(response)) => {
-                abort.disarm();
-                response.into_inner()
-            }
-            Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
-                abort.disarm();
-                warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
-                return Err((
-                    grpc_status_code(&status),
-                    format!("grpc Generate: {}", status.message()),
-                )
-                    .into_response());
-            }
-            Ok(Err(_)) | Err(_) => {
-                return Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "grpc Generate exceeded request timeout",
-                )
-                    .into_response());
-            }
-        };
-        let finish = response.outputs.and_then(|outputs| outputs.finish_info);
-        if finish
-            .as_ref()
-            .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
-        {
-            warn!(%engine_request_id, "prefill Generate finished aborted");
-            return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
-        }
-        Ok(finish
-            .and_then(|finish| finish.kv_transfer_params)
-            .map(|params| proto_struct_to_json(&params)))
-    }
-
-    /// P/D prefill leg as `GenerateStream`: the same `FinishInfo` as the unary
-    /// call, plus each prefill progress report the engine emits for the request.
-    pub(crate) async fn prefill_prepared_streaming(
-        &self,
-        worker_url: &str,
-        prepared: &PreparedRequest,
-        engine_request_id: String,
-        kv_transfer_params: &serde_json::Value,
-        mut on_progress: impl FnMut(u64),
+        mut on_progress: Option<impl FnMut(u64)>,
     ) -> Result<Option<serde_json::Value>, Response> {
         let mut proto = chat_to_generate_request(
             prepared.request.as_ref(),
@@ -461,11 +386,13 @@ impl GrpcEngineBackend {
                 .metadata_mut()
                 .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
         }
-
         set_bearer_metadata(&mut tonic_req, authorization);
-        // Opening the stream and reading all frames share one request budget.
         let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let read = async {
+        let generate = async {
+            let Some(on_progress) = &mut on_progress else {
+                let response = client.generate(tonic_req).await?.into_inner();
+                return Ok(response.outputs.and_then(|outputs| outputs.finish_info));
+            };
             let mut stream = client.generate_stream(tonic_req).await?.into_inner();
             abort.answered();
             let mut finish = None;
@@ -479,37 +406,47 @@ impl GrpcEngineBackend {
             }
             Ok::<_, tonic::Status>(finish)
         };
-        let finish = match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(Some(finish))) => finish,
-            Ok(Ok(None)) => {
+        let finish = match tokio::time::timeout_at(deadline, generate).await {
+            Ok(Ok(None)) if on_progress.is_some() => {
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     "grpc prefill stream ended without a finish frame",
                 )
                     .into_response());
             }
+            Ok(Ok(finish)) => {
+                abort.disarm();
+                finish
+            }
             Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
-                warn!(code = ?status.code(), msg = %status.message(), "prefill GenerateStream failed");
+                // A rejected RPC has no live stream to abort. A read error can leave one.
+                if !abort.answered {
+                    abort.disarm();
+                }
+                warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
                 return Err((
                     grpc_status_code(&status),
-                    format!("grpc GenerateStream: {}", status.message()),
+                    format!("grpc Generate: {}", status.message()),
                 )
                     .into_response());
             }
             Ok(Err(_)) | Err(_) => {
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
-                    "grpc GenerateStream exceeded request timeout",
+                    "grpc Generate exceeded request timeout",
                 )
                     .into_response());
             }
         };
-        if finish.finish_reason == FinishReason::Aborted as i32 {
-            return Err((StatusCode::BAD_GATEWAY, "grpc prefill aborted").into_response());
+        if finish
+            .as_ref()
+            .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
+        {
+            warn!(%engine_request_id, "prefill Generate finished aborted");
+            return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
         }
-        abort.disarm();
         Ok(finish
-            .kv_transfer_params
+            .and_then(|finish| finish.kv_transfer_params)
             .map(|params| proto_struct_to_json(&params)))
     }
 
