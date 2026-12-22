@@ -12,6 +12,7 @@ use tonic_health::pb::HealthCheckRequest;
 use url::{Position, Url};
 
 use super::detect::{grpc_connect_uri, is_grpc_url, strip_dp_suffix};
+use super::grpc::ChannelTaskExecutor;
 use super::set_bearer_auth;
 
 /// Keep only the scheme, host, port and path in health diagnostics.
@@ -47,6 +48,7 @@ pub(crate) async fn check_grpc_health_with_auth(
         .map_err(|e| format!("invalid grpc uri {}: {e}", target()))?
         .connect_timeout(timeout)
         .timeout(timeout)
+        .executor(ChannelTaskExecutor::default())
         .connect()
         .await
         .map_err(|e| format!("grpc health connect {}: {e}", target()))?;

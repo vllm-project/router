@@ -3,6 +3,7 @@
 //! Tokenize on the router, send `token_ids`, detok the returned ids.
 //! Channel cache is per connect URI.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use dashmap::DashMap;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{metadata::AsciiMetadataValue, transport::Channel};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
 use uuid::Uuid;
 
 use super::auth::set_bearer_metadata;
@@ -41,7 +42,42 @@ use crate::protocols::spec::Usage;
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy)]
+pub(super) struct ChannelTaskExecutor {
+    otel_enabled: fn() -> bool,
+}
+
+impl Default for ChannelTaskExecutor {
+    fn default() -> Self {
+        Self {
+            otel_enabled: crate::otel_trace::is_otel_enabled,
+        }
+    }
+}
+
+impl<F> hyper::rt::Executor<F> for ChannelTaskExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, future: F) {
+        if (self.otel_enabled)() {
+            // Connections and their buffer workers outlive individual RPCs.
+            // Inheriting the current span would keep a request's dispatch and
+            // decision alive until the cached channel closes, also on reconnect.
+            // Keep ordinary connection logs on the caller's dispatcher.
+            tokio::spawn(future.with_current_subscriber());
+        } else {
+            // kube-client enables hyper-util/tracing in the unified dependency
+            // graph. Its TokioExecutor inherits the span even when Router OTel
+            // is off, so preserve that behavior for ordinary logs.
+            tokio::spawn(future.in_current_span());
+        }
+    }
+}
+
 pub(crate) type FirstOutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub(crate) type PrefillProgressCallback = Box<dyn Fn(u64) + Send + Sync>;
 
 /// P/D fields layered on a prepared chat. Default is a colocated request.
 #[derive(Clone, Debug, Default)]
@@ -250,6 +286,7 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
+    channel_executor: ChannelTaskExecutor,
     connect_timeout: Duration,
     request_timeout: Duration,
     pub(super) auth: super::WorkerAuth,
@@ -281,6 +318,7 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            channel_executor: ChannelTaskExecutor::default(),
             connect_timeout,
             request_timeout,
             auth: Default::default(),
@@ -295,6 +333,7 @@ impl GrpcEngineBackend {
         let channel = Channel::from_shared(uri.clone())
             .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
             .connect_timeout(self.connect_timeout)
+            .executor(self.channel_executor)
             .connect()
             .await
             .map_err(|e| format!("grpc connect {uri}: {e}"))?;
@@ -388,6 +427,7 @@ impl GrpcEngineBackend {
         worker_url: &str,
         prepared: PreparedRequest,
         on_first_output: Option<FirstOutputCallback>,
+        on_progress: Option<PrefillProgressCallback>,
         handoff: KvHandoff,
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
@@ -522,6 +562,7 @@ impl GrpcEngineBackend {
             stages,
             t_req,
             on_first_output,
+            on_progress,
             fail_on_abort: abort_request_id.is_some(),
             abort,
             observer,
@@ -553,6 +594,7 @@ struct ChatReply {
     stages: serde_json::Value,
     t_req: Instant,
     on_first_output: Option<FirstOutputCallback>,
+    on_progress: Option<PrefillProgressCallback>,
     /// A P/D decode leg reports an `abort` finish as an error, so the push
     /// path can cancel P instead of returning an aborted reply as success.
     fail_on_abort: bool,
@@ -612,6 +654,21 @@ async fn read_generation(
     }
 }
 
+/// Progress can precede prompt info. It must not emit a chat role chunk or
+/// hide an output if a worker includes both fields in the same message.
+fn progress_only(
+    msg: &super::pb::GenerateResponse,
+    callback: Option<&PrefillProgressCallback>,
+) -> bool {
+    let Some(progress) = &msg.prefill_progress else {
+        return false;
+    };
+    if let Some(report) = callback {
+        report(progress.remaining_prefill_tokens);
+    }
+    msg.prompt_info.is_none() && msg.outputs.is_none()
+}
+
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
@@ -633,6 +690,7 @@ async fn stream_openai(
         mut stages,
         t_req,
         on_first_output: _,
+        on_progress,
         fail_on_abort: _,
         abort,
         observer,
@@ -656,6 +714,9 @@ async fn stream_openai(
                 match read_generation(&mut stream, request_timeout, deadline).await {
                     Ok(None) => break,
                     Ok(Some(msg)) => {
+                        if progress_only(&msg, on_progress.as_ref()) {
+                            continue;
+                        }
                         if stages.get("first_grpc_msg_ms").is_none() {
                             stages["first_grpc_msg_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -842,6 +903,7 @@ async fn collect_openai(
         mut stages,
         t_req,
         on_first_output,
+        on_progress,
         fail_on_abort,
         abort,
         observer,
@@ -856,13 +918,17 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
-    let mut first_message = true;
+    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                if first_message {
-                    first_message = false;
+                // Even a progress-only frame rules out retrying a refusal.
+                received_message = true;
+                if progress_only(&msg, on_progress.as_ref()) {
+                    continue;
+                }
+                if stages.get("first_grpc_msg_ms").is_none() {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -915,7 +981,7 @@ async fn collect_openai(
                 // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    first_message.then_some(axum::Extension(status)),
+                    (!received_message).then_some(axum::Extension(status)),
                     message,
                 )
                     .into_response();
@@ -1054,6 +1120,125 @@ mod tests {
     use crate::backend::pb::{GenerateResponse, PromptInfo, SequenceOutput};
     use std::sync::atomic::Ordering;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn enabled_channel_task_keeps_local_subscriber_without_retaining_span() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+        struct CountEvents(Arc<std::sync::atomic::AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for CountEvents {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "grpc_executor_subscriber" {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountEvents(events.clone()));
+        let subscriber_guard = tracing::subscriber::set_default(subscriber);
+        let request = tracing::info_span!("local_grpc_request");
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        {
+            let _entered = request.enter();
+            hyper::rt::Executor::execute(
+                &ChannelTaskExecutor {
+                    otel_enabled: || true,
+                },
+                async move {
+                    tracing::info!(target: "grpc_executor_subscriber", "connection task still logs");
+                    let _ = finished_tx.send(tracing::Span::current().is_none());
+                },
+            );
+        }
+        drop(request);
+        // A current-thread runtime cannot poll the spawned task before this
+        // scope ends. Its dispatcher must survive independently of the caller.
+        drop(subscriber_guard);
+        assert!(tokio::time::timeout(Duration::from_secs(5), finished_rx)
+            .await
+            .unwrap()
+            .unwrap());
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            1,
+            "detached tasks retain the dispatcher for ordinary connection logs"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn channel_executor_detaches_enabled_tasks_and_preserves_disabled_context() {
+        use tracing_subscriber::{
+            layer::{Context, SubscriberExt},
+            registry::LookupSpan,
+            Layer,
+        };
+
+        struct CloseRequest(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+
+        impl<S> Layer<S> for CloseRequest
+        where
+            S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
+        {
+            fn on_close(&self, id: tracing::span::Id, context: Context<'_, S>) {
+                if context
+                    .span(&id)
+                    .is_none_or(|span| span.name() != "grpc_channel_request")
+                {
+                    return;
+                }
+                if let Some(closed) = self.0.lock().unwrap().take() {
+                    let _ = closed.send(());
+                }
+            }
+        }
+
+        for enabled in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("grpc://{}", listener.local_addr().unwrap());
+            let (_, health) = tonic_health::server::health_reporter();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(health)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            // Avoid changing process-global OTel state in parallel library tests.
+            let backend = GrpcEngineBackend {
+                channel_executor: ChannelTaskExecutor {
+                    otel_enabled: if enabled { || true } else { || false },
+                },
+                ..Default::default()
+            };
+            let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
+            let close = CloseRequest(Arc::new(std::sync::Mutex::new(Some(closed_tx))));
+            let _subscriber =
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(close));
+            let request = tracing::info_span!(target: "otel_trace", "grpc_channel_request");
+            let channel = backend.channel_for(&url).instrument(request).await.unwrap();
+            let mut client = tonic_health::pb::health_client::HealthClient::new(channel);
+            client
+                .check(tonic_health::pb::HealthCheckRequest::default())
+                .await
+                .unwrap();
+            drop(client);
+            assert_eq!(backend.clients.len(), 1);
+            if !enabled {
+                assert!(matches!(
+                    closed_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                backend.remove_client(&url);
+            }
+            tokio::time::timeout(Duration::from_secs(5), closed_rx)
+                .await
+                .expect("only disabled tracing may retain the request until eviction")
+                .unwrap();
+            server.abort();
+        }
+    }
+
     #[test]
     fn generation_deadline_distinguishes_tonic_expiry_from_early_cancellation() {
         let now = tokio::time::Instant::now();
@@ -1078,6 +1263,7 @@ mod tests {
     #[test]
     fn prompt_info_does_not_count_as_generated_output() {
         let prompt_info = GenerateResponse {
+            prefill_progress: None,
             prompt_info: Some(PromptInfo {
                 num_prompt_tokens: 32,
                 ..Default::default()
@@ -1096,6 +1282,7 @@ mod tests {
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
 
         let output = GenerateResponse {
+            prefill_progress: None,
             prompt_info: None,
             outputs: Some(SequenceOutput {
                 num_tokens: 1,
@@ -1122,6 +1309,7 @@ mod tests {
                 ..Default::default()
             }),
             prompt_info: None,
+            prefill_progress: None,
         };
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
