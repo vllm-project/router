@@ -329,7 +329,13 @@ warns at startup when a worker reports an older `engine_version`, and
 
 ### Prefill progress
 
-gRPC P/D always uses `GenerateStream` for prefill. Set `--enable-prefill-progress`
-on all supported vLLM Rust prefill workers to report remaining tokens.
-In a mixed pool, the router uses reported counts for workers that send updates
-and admission estimates for the others. HTTP workers do not report progress.
+In [gRPC P/D](kv_aware.md#grpc-pd), route requests based on how many prefill
+tokens each worker has left to process.
+
+1. **Router** — Set `--prefill-policy kv_aware`.
+2. **Prefill workers** — Check that `vllm serve --help=all` lists
+   `--enable-prefill-progress`, then add it to each prefill worker's startup
+   command. With `vllm-rs serve`, put the flag after `--`.
+
+Reporting is off by default. If a worker sends no updates, the router keeps
+its initial estimate for that request. HTTP workers do not report progress.
