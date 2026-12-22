@@ -30,9 +30,11 @@ use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub enum PolicyType {
     Random,
     RoundRobin,
+    #[cfg_attr(test, default)]
     CacheAware,
     KvAware,
     PowerOfTwo,
@@ -43,6 +45,7 @@ pub enum PolicyType {
 
 #[pyclass]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 struct Router {
     host: String,
     port: u16,
@@ -80,6 +83,7 @@ struct Router {
     wasm_middleware_routes: Vec<String>,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    allow_plaintext_grpc_worker_auth: bool,
     api_key_validation_urls: Vec<String>,
     log_dir: Option<String>,
 
@@ -93,6 +97,7 @@ struct Router {
     bootstrap_port_annotation: String,
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
+    worker_metric_label: config::WorkerMetricLabel,
     request_timeout_secs: u64,
     listen_backlog: u32,
     sse_forward_stall_timeout_secs: u64,
@@ -238,13 +243,12 @@ impl Router {
         };
 
         // Metrics configuration
-        let metrics = match (self.prometheus_port, self.prometheus_host.as_ref()) {
-            (Some(port), Some(host)) => Some(MetricsConfig {
-                port,
-                host: host.clone(),
-            }),
-            _ => None,
-        };
+        let defaults = MetricsConfig::default();
+        let metrics = Some(MetricsConfig {
+            port: self.prometheus_port.unwrap_or(defaults.port),
+            host: self.prometheus_host.clone().unwrap_or(defaults.host),
+            worker_metric_label: self.worker_metric_label,
+        });
 
         Ok(config::RouterConfig {
             epd: None,
@@ -254,6 +258,8 @@ impl Router {
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
+            prefill_policy: self.prefill_policy.as_ref().map(convert_policy),
+            decode_policy: self.decode_policy.as_ref().map(convert_policy),
             host: self.host.clone(),
             port: self.port,
             connection_mode: config::ConnectionMode::Http,
@@ -264,6 +270,7 @@ impl Router {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
             metrics,
@@ -432,7 +439,9 @@ impl Router {
         pd_bypass_d_max_tokens = 2048,
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
-        pd_bypass_p_busy_ratio = None
+        pd_bypass_p_busy_ratio = None,
+        worker_metric_label = String::from("slot"),
+        allow_plaintext_grpc_worker_auth = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -525,7 +534,12 @@ impl Router {
         pd_bypass_d_max_ratio: f64,
         pd_bypass_policy: Option<&str>,
         pd_bypass_p_busy_ratio: Option<f64>,
+        worker_metric_label: String,
+        allow_plaintext_grpc_worker_auth: bool,
     ) -> PyResult<Self> {
+        use clap::ValueEnum;
+        let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         let session_affinity = match session_affinity.as_str() {
             "off" => config::SessionAffinityMode::Off,
             "hard" => config::SessionAffinityMode::Hard,
@@ -597,6 +611,7 @@ impl Router {
             enable_program_scheduling,
             intra_node_data_parallel_size,
             api_key,
+            allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             log_dir,
             log_level,
@@ -609,6 +624,7 @@ impl Router {
             bootstrap_port_annotation,
             prometheus_port,
             prometheus_host,
+            worker_metric_label,
             request_timeout_secs,
             listen_backlog,
             sse_forward_stall_timeout_secs,
@@ -681,14 +697,13 @@ impl Router {
             None
         };
 
-        // Create Prometheus config if enabled
-        let prometheus_config = Some(PrometheusConfig {
-            port: self.prometheus_port.unwrap_or(29000),
-            host: self
-                .prometheus_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string()),
-        });
+        let prometheus_config = router_config
+            .metrics
+            .as_ref()
+            .map(|metrics| PrometheusConfig {
+                port: metrics.port,
+                host: metrics.host.clone(),
+            });
 
         // Use tokio runtime instead of actix-web System for better compatibility
         let runtime = tokio::runtime::Runtime::new()
@@ -740,7 +755,29 @@ fn vllm_router_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use config::KvConnector;
+    use config::{KvConnector, PolicyConfig};
+
+    #[test]
+    fn python_igw_stage_policies_survive_config_conversion() {
+        let router = Router {
+            enable_igw: true,
+            vllm_pd_disaggregation: true,
+            policy: PolicyType::RoundRobin,
+            prefill_policy: Some(PolicyType::CacheAware),
+            decode_policy: Some(PolicyType::ConsistentHash),
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let config = router.to_router_config().unwrap();
+        assert!(matches!(
+            config.prefill_policy,
+            Some(PolicyConfig::CacheAware { .. })
+        ));
+        assert!(matches!(
+            config.decode_policy,
+            Some(PolicyConfig::ConsistentHash { .. })
+        ));
+    }
 
     #[test]
     fn python_kv_connector_parsing_reports_valid_values() {

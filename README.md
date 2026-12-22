@@ -113,6 +113,10 @@ v0.1 resource / fail-closed defaults on attached routes (not configurable via CL
 Prometheus metrics for the WASM runtime are deferred to a later revision.
 
 #### Prefill-Decode Disaggregation
+
+See [Handling HTTP P/D errors](docs/pd_error_handling.md) for what each error
+status means and when to retry.
+
 ```bash
 # When vLLM runs the NIXL connector, prefill/decode URLs are required.
 # See a working example in scripts/llama3.1/ folder.
@@ -176,6 +180,10 @@ vllm-router --api-key-validation-urls https://codebase.helmholtz.cloud/api/v4/us
 ### Metrics
 
 Prometheus metrics endpoint available at `127.0.0.1:29000` by default.
+
+Request and retry metrics group custom transparent-proxy paths under
+`route="unmatched"`. Built-in inference routes such as `/v1/completions` keep
+their own labels.
 
 ```bash
 # Custom metrics configuration

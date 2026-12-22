@@ -58,6 +58,15 @@ its baseline. `retry: 2` allows up to three measurements in total.
 immediately. After the last attempt misses its targets, pytest fails the case and
 prints the metrics that missed.
 
+The four NVIDIA Buildkite nightly performance jobs override these local retry
+counts: they measure each scenario once, then request at most one job retry for
+pure performance-threshold failures. The new allocation resumes only failed or
+unfinished pytest scenarios and restores earlier passed results. Functional
+failures, invalid metrics and mixed failures do not automatically retry. See
+[performance job retries](../../../../.buildkite/README.md#shared-hardware-retry)
+for the manifest, artifact and fallback behavior. New job allocations can still
+land on the same physical machine.
+
 For gRPC and L1 Encode, list each load separately in `bench.waves` when its
 metrics have different baselines. Set `hit_rate`, `concurrency`, `requests`, and
 `baseline_metrics` on the same entry. Wave baselines apply to runs that match
