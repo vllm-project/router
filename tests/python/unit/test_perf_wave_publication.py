@@ -79,7 +79,6 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
 ):
     config = json.loads(case_file.read_text(encoding="utf-8"))
     case = config[0] if isinstance(config, list) else config
-    case.pop("baseline_reference", None)
     case["bench"].pop("hit_rates", None)
     case["bench"]["waves"] = [
         {
@@ -227,10 +226,41 @@ def _calibrated_l1_case():
         where="synthetic L1 test baseline",
     )
     return replace(
-        case,
-        baseline_reference=None,
-        waves=tuple(replace(wave, baseline=baseline) for wave in case.waves),
+        case, waves=tuple(replace(wave, baseline=baseline) for wave in case.waves)
     )
+
+
+@pytest.mark.parametrize("case_index", [0, 1], ids=["on", "off"])
+def test_l1_pending_fixed_targets_publish_raw_timings_once(monkeypatch, case_index):
+    case = l1_cases.load_cases()[case_index]
+    assert not case.baseline.metrics
+    assert all(w.baseline is None or not w.baseline.metrics for w in case.waves)
+    wave = next(w for w in case.waves if w.hit_rate > 0.99 and w.concurrency == 4)
+    output_dir = path.get_perf_results_dir("l1_encode") / "pending"
+    output_dir.mkdir(parents=True)
+    payload = _wave_result(
+        wave.requests, encode_ms=100, reuse=0.998 if case.l1_on else 0
+    )
+    calls = []
+
+    def measure(*args, **kwargs):
+        calls.append(kwargs)
+        return payload
+
+    stack = SimpleNamespace(
+        router_url=ROUTER_URL,
+        start=lambda: None,
+        router_log_text=lambda: "L1 enabled" if case.l1_on else "",
+        l1_metrics_text=lambda: "",
+    )
+    monkeypatch.setattr(bench, "run_prefix_kvhit_wave", measure)
+    l1_test._bind_case(case)().test_l1_encode(stack, case, output_dir, bench, wave)
+
+    assert len(calls) == 1
+    result = json.loads(next(output_dir.glob("*.json")).read_text(encoding="utf-8"))
+    assert result["wave"]["summary"]["encode_ms"]["avg"] == 100
+    assert result["l1_enabled"] is case.l1_on
+    assert not {"reference", "relative", "baseline_comparison"} & result.keys()
 
 
 def test_l1_functional_failure_archives_measurement_with_no_active_baseline(
@@ -391,65 +421,3 @@ def test_l1_next_wave_recovers_after_retry_start_fails(monkeypatch):
 
     assert len(launches) == 3
     assert [p.name for p in output_dir.glob("*.json")] == ["hit0.30_c16_r32.json"]
-
-
-@pytest.mark.parametrize("concurrency", [4, 16])
-@pytest.mark.parametrize("slow_metric", ["encode_ms", "frontend_ms", None])
-def test_l1_high_reuse_must_improve_time_over_its_off_reference(
-    monkeypatch, concurrency, slow_metric
-):
-    case = l1_cases.load_cases()[0]
-    wave = next(
-        w for w in case.waves if w.hit_rate > 0.99 and w.concurrency == concurrency
-    )
-    output_dir = path.get_perf_results_dir("l1_encode") / "on"
-    output_dir.mkdir(parents=True)
-    active = {}
-    measurements = []
-
-    def stack(on):
-        return SimpleNamespace(
-            router_url=ROUTER_URL,
-            tokenizer_source=case.model,
-            tokenizer_dir=case.model,
-            prepare=lambda: None,
-            start=lambda: active.update(on=on),
-            stop=lambda: None,
-            router_log_text=lambda: "L1 enabled" if on else "",
-            l1_metrics_text=lambda: "",
-        )
-
-    def measure(settings, *, requests, **kwargs):
-        on = active["on"]
-        measurements.append(on)
-        result = _wave_result(
-            requests, encode_ms=1 if on else 10, reuse=0.998 if on else 0
-        )
-        result["wave"]["summary"]["frontend_ms"]["avg"] = 1 if on else 10
-        if on and slow_metric:
-            result["wave"]["summary"][slow_metric]["avg"] = 10
-        return result
-
-    monkeypatch.setattr(l1_test, "L1Stack", lambda *args: stack(False), raising=False)
-    monkeypatch.setattr(bench, "run_prefix_kvhit_wave", measure)
-    if slow_metric:
-        with pytest.raises(BaselineRegression, match=slow_metric):
-            l1_test._bind_case(case)().test_l1_encode(
-                stack(True), case, output_dir, bench, wave
-            )
-        assert not list(output_dir.glob("*.json"))
-        assert measurements == [False, True] * 3
-    else:
-        l1_test._bind_case(case)().test_l1_encode(
-            stack(True), case, output_dir, bench, wave
-        )
-        assert measurements == [False, True]
-        payload = json.loads(
-            next(output_dir.glob("*.json")).read_text(encoding="utf-8")
-        )
-        assert payload["reference"]["wave"]["summary"]["encode_ms"]["avg"] == 10
-        assert payload["baseline_comparison"]["passed"]
-        assert all(
-            m["baseline"] == 1
-            for m in payload["baseline_comparison"]["metrics"].values()
-        )

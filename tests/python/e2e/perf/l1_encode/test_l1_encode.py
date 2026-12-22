@@ -1,7 +1,7 @@
 """L1 prefix encoding cache perf: Qwen3-4B-Instruct-2507, 16k, shape turns.
 
-Each ``test_name`` in the case JSON is one pytest class. Stacks start lazily;
-gated L1-on attempts measure fresh L1-off and L1-on stacks separately.
+Each ``test_name`` in the case JSON is one pytest class. That class starts one
+worker and one router and keeps them for every hit rate and wave.
 
     cargo build --release --example mock_vllm_rs_serve
     # optional local snapshot; default is Qwen/Qwen3-4B-Instruct-2507
@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import replace
 
 import pytest
 
@@ -35,36 +34,12 @@ from tests.python.e2e.perf.l1_encode.check import (
     check_l1_startup_log,
     format_scenario_result,
     l1_bypass_lines,
-    reference_comparison,
     wave_id,
     write_result,
 )
 from tests.python.e2e.perf.waves import WaveSpec
-from tests.python.e2e.perf.l1_encode.stack_launcher import L1Stack
 
 pytestmark = pytest.mark.cpu
-
-
-def _off_reference(l1_stack, case, settings, bench_mod, wave):
-    """Measure the same wave with L1 off, independently of pytest case ordering."""
-    l1_stack.stop()
-    reference = L1Stack(replace(case, l1_on=False, baseline_reference=None), case.model)
-    try:
-        reference.prepare()
-        reference.start()
-        payload = bench_mod.run_prefix_kvhit_wave(
-            {**settings, "router_url": reference.router_url},
-            hit_rate=wave.hit_rate,
-            concurrency=wave.concurrency,
-            requests=wave.requests,
-            shape="turns",
-            turns=case.turns,
-        )
-        log = reference.router_log_text()
-    finally:
-        reference.stop()
-    payload.update(backend="cpu_mock", worker_backend="mock_grpc", l1_enabled=False)
-    return payload, log
 
 
 def _bind_case(case):
@@ -116,15 +91,6 @@ def _bind_case(case):
             )
 
             def run(attempt: BaselineAttempt) -> None:
-                reference = None
-                if (
-                    comparable
-                    and l1_case.baseline_reference == "l1_off"
-                    and attempt.metrics
-                ):
-                    reference, reference_log = _off_reference(
-                        l1_stack, l1_case, settings, bench_mod, wave
-                    )
                 if attempt.number > 1 or (attempt.metrics and not settings["warmup"]):
                     l1_stack.stop()
                 l1_stack.start()
@@ -149,8 +115,6 @@ def _bind_case(case):
                     ),
                     tokenizer_dir=settings["model_dir"],
                 )
-                if reference is not None:
-                    payload["reference"] = reference
                 with attempt.archive_wave(
                     payload,
                     suite="l1_encode",
@@ -159,11 +123,6 @@ def _bind_case(case):
                     diagnostic_only=not comparable,
                 ):
                     summary = bench_mod.assert_wave_summary(payload["wave"], requests)
-                    if reference is not None:
-                        off = bench_mod.assert_wave_summary(reference["wave"], requests)
-                        check_encode_reuse(off, l1_on=False, hit_rate=hit_rate)
-                        check_l1_startup_log(reference_log, l1_on=False)
-                        attempt = reference_comparison(attempt, payload, reference)
                     check_encode_reuse(summary, l1_on=l1_on, hit_rate=hit_rate)
                     check_l1_startup_log(l1_stack.router_log_text(), l1_on=l1_on)
                     if l1_on:

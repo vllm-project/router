@@ -38,7 +38,6 @@ class L1Case:
     test_name: str
     l1_on: bool
     baseline: BaselineConfig
-    baseline_reference: str | None = None
 
 
 def _optional_str(raw: Any) -> str | None:
@@ -86,35 +85,6 @@ def _section(data: dict[str, Any], name: str, where: str) -> dict[str, Any]:
     return raw
 
 
-def _relative_bench(bench: dict[str, Any], *, retry: int, where: str) -> dict[str, Any]:
-    """Keep percentage targets active until the measured L1-off times are known."""
-    raw_waves = bench.get("waves")
-    if not isinstance(raw_waves, list):
-        return bench
-    waves = []
-    for index, wave in enumerate(raw_waves):
-        if not isinstance(wave, dict) or "baseline_metrics" not in wave:
-            waves.append(wave)
-            continue
-        label = f"{where}: bench.waves[{index}]"
-        BaselineConfig.from_case({**wave, "retry": retry}, where=label)
-        metrics = wave["baseline_metrics"]
-        if any(metric["baseline"] is not None for metric in metrics.values()):
-            raise ValueError(f"{label}: L1-off references require null fixed baselines")
-        # One is a normalized reference, never a millisecond timing target.
-        # Each attempt substitutes the actual off measurement before checking.
-        waves.append(
-            {
-                **wave,
-                "baseline_metrics": {
-                    name: {**metric, "baseline": 1.0}
-                    for name, metric in metrics.items()
-                },
-            }
-        )
-    return {**bench, "waves": waves}
-
-
 def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
     where = f"{case_path.name}[{index}]"
     test_name = str(item.get("test_name", "")).strip()
@@ -137,16 +107,6 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
     baseline_model = _optional_str(item.get("model")) or DEFAULT_MODEL
     model = os.environ.get("MODEL", "").strip() or baseline_model
     baseline = BaselineConfig.from_case(item, where=where)
-    l1_on = _parse_l1_mode(router.get("l1"), where=where)
-    baseline_reference = _optional_str(item.get("baseline_reference"))
-    if baseline_reference not in (None, "l1_off"):
-        raise ValueError(f"{where}: baseline_reference must be 'l1_off'")
-    if baseline_reference:
-        if not l1_on or baseline.metrics:
-            raise ValueError(
-                f"{where}: relative references require L1 on and wave targets"
-            )
-        bench = _relative_bench(bench, retry=baseline.retry, where=where)
     return L1Case(
         path=case_path,
         model=model,
@@ -167,9 +127,8 @@ def _parse_case(item: dict[str, Any], case_path: Path, index: int) -> L1Case:
             bench, retry=baseline.retry, where=where, artifact_id=wave_id
         ),
         test_name=test_name,
-        l1_on=l1_on,
+        l1_on=_parse_l1_mode(router.get("l1"), where=where),
         baseline=baseline,
-        baseline_reference=baseline_reference,
     )
 
 

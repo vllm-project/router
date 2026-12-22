@@ -48,32 +48,26 @@ measurement parameters. The mock output count follows `PERF_MAX_TOKENS`.
 ## Checks and results
 
 Each L1 arm starts a fresh mock worker and Router, with L0 disabled and stage
-metrics enabled. A gated L1-on attempt first measures the same wave using a
-fresh L1-off stack, then starts its on stack. Retries repeat both measurements
-with fresh processes. This works when selecting only the on case and when a
-Buildkite retry resumes one failed case. The suite keeps its request
+metrics enabled. Waves reuse that arm's stack; retries of configured timing
+gates start fresh processes. The suite keeps its request
 completion, timing, L1 startup, reuse-band, and bypass checks. Failure to fetch
 L1 metrics fails the on arm. L1 off requires zero encode reuse; high-reuse L1 on
 requires reuse above 0.90. Shape remains `turns`, with eight turns and 16K input.
 
 Results stay under `tests/python/e2e/results/perf/l1_encode/` and use a distinct
 `cpu_mock` backend label. Attempts and failed measurements remain under
-`tests/python/e2e/run/perf/l1_encode/`. GPU-era absolute timing baselines are
-replaced by `baseline_reference: "l1_off"` on the on case. For each gated wave,
-`encode_ms.avg` and `frontend_ms.avg` are compared with the off reference from
-the same attempt, using the original percentage requirements:
+`tests/python/e2e/run/perf/l1_encode/`. Keep the existing fixed-baseline design:
+each wave's `baseline_metrics` compares the measured raw milliseconds with
+the configured `baseline`, using `improvement_pct` as its threshold. No
+same-run L1-off reference or normalized ratio is computed.
 
-| Reuse target | Concurrency | Encode improvement | Frontend improvement |
-|---|---:|---:|---:|
-| 0.30 | 4 / 16 | >= -5% | >= -5% |
-| 0.99999 | 4 | > 50% | > 50% |
-| 0.99999 | 16 | > 80% | > 75% |
-
-The fixed `baseline: null` entries select measured references in this mode;
-they do not disable these gates. JSON retains raw on/off timings in `wave` and
-`reference`, and stores on/off ratios under `relative`. Comparisons use a
-dimensionless baseline of one, so a new job allocation can remeasure the
-reference without changing the threshold identity used by job retry.
+Both `baseline` and `improvement_pct` are currently `null` for encode/frontend
+metrics. Timing gates remain inactive while nightly runs collect several days
+of CPU data on the dashboard. Functional checks and raw result publication
+remain active. After reviewing those measurements, fill in positive fixed
+baselines and numeric improvement targets for the same CPU lane, tokenizer
+and workload; the existing gate and retry logic then applies. Old GPU timings
+and percentages are not reused as CPU calibration.
 
 Alternate models/tokenizers, no-warmup runs,
 and `VLLM_ROUTER_L1_VERIFY=1` are diagnostic and do not publish as the default

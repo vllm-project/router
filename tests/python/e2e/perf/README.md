@@ -17,8 +17,9 @@ Fill in `baseline_metrics` in each case JSON with the dotted paths you want to
 compare. Set each `baseline` to a positive measured value in the metric's units,
 `direction` to `lower` or `higher`, and `improvement_pct` to the target percentage
 change. Set `baseline` to `null` to keep a metric inactive while collecting
-initial measurements on the same hardware, model, and workload settings. A
-positive value enables comparison for that metric.
+initial measurements on the same hardware, model, and workload settings.
+`improvement_pct` may also be `null` while `baseline` is `null`. Fill in a positive
+baseline and a numeric improvement target to enable comparison for that metric.
 
 | Suite | Configured mean metrics | Units |
 |---|---|---|
