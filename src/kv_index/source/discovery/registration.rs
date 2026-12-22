@@ -466,6 +466,14 @@ impl KvIndexSupervisor {
         workers.insert(
             worker_url.to_string(),
             WorkerSubs {
+                coverage: super::coverage::IndexCoverage::new(
+                    if self.http_pd {
+                        "unassigned"
+                    } else {
+                        "regular"
+                    },
+                    &provider,
+                ),
                 active,
                 key: key.clone(),
                 source_id,

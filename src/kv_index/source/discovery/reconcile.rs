@@ -183,6 +183,19 @@ impl KvIndexSupervisor {
         };
         self.refresh_registrations(refresh, plain_only, prefill_bases)
             .await;
+        // Pool roles can change without a descriptor change or a new subscription.
+        if self.http_pd {
+            let mut workers = self.installed.workers.lock();
+            for base in bases {
+                if let Some(worker) = workers.get_mut(base) {
+                    worker.coverage.set_role(if prefill_bases.contains(base) {
+                        "prefill"
+                    } else {
+                        "decode"
+                    });
+                }
+            }
+        }
         self.worker_registrations()
     }
 

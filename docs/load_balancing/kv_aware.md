@@ -317,6 +317,8 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | Metric | What it tells you |
 | --- | --- |
 | `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
+| `vllm_router_kv_index_sources{state}` | Installed worker/rank subscriptions by local index visibility. A `visible` rank has current worker trust, an active binding and a published local generation. All others are `unavailable`. Sampled at installation and before each layout probe. Visibility does not guarantee a hit or include remote pool matches. |
+| `vllm_router_kv_index_ranks{role}` | Installed ranks, including unavailable ones, by `regular`, `prefill` or `decode` role. P/D ranks are `unassigned` until pool reconciliation. Removing a worker drops its contribution to both gauges. |
 | `vllm_router_kv_source_state{source,state}` | Sampled every second for indexed subscriptions. The current state is 1 and the other three are 0. |
 | `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
 | `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. For a rejected store, `root_hash_mismatch` means the first block failed the inferred root check. Check the publisher and Router hash settings. Malformed blocks still report `invalid_block`. |

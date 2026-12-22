@@ -19,6 +19,7 @@ use crate::kv_index::EventSubscriberHandle;
 use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
+mod coverage;
 mod lifecycle;
 mod mooncake;
 pub(super) use mooncake::StoreIndexPin;
@@ -213,6 +214,7 @@ pub(crate) struct SourcesUnavailable {
 
 /// Per-worker subscriber state retained for removal-time cleanup.
 struct WorkerSubs {
+    coverage: coverage::IndexCoverage,
     active: Arc<AtomicBool>,
     key: CacheKey,
     source_id: SourceId,

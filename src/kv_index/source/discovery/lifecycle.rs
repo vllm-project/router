@@ -411,6 +411,19 @@ pub(super) struct LayoutWorkerProvider {
 }
 
 impl LayoutWorkerProvider {
+    /// Local index visibility only. A cold local index can still use a remote pool.
+    pub(super) fn visible_rank_count(&self) -> usize {
+        if !self.lifecycle.trusted(&self.lifecycle.state.lock()) {
+            return 0;
+        }
+        self.indexes
+            .values()
+            .filter(|rank| {
+                rank.control.generation() != 0
+                    && rank.binding.as_ref().is_none_or(|lease| lease.is_active())
+            })
+            .count()
+    }
     fn fence_runtime_hashes(
         &self,
         worker: &str,
@@ -639,6 +652,9 @@ impl KvIndexSupervisor {
                 }
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
+                }
+                if let Some(installed) = installed.upgrade() {
+                    installed.sample_index_coverage(&worker, &provider);
                 }
                 let (outcome, observed_layout) = if let Some(config) = &static_config {
                     (
