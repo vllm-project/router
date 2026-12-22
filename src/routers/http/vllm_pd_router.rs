@@ -23,6 +23,7 @@ use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, Service
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
+use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -45,7 +46,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Once, RwLock, Weak};
 use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 use uuid::Uuid;
 
 mod prefill_bypass;
@@ -226,7 +227,7 @@ struct AdmittedPair {
 
 /// Admission result, carrying what a deferred commitment needs to re-decide.
 struct Admission {
-    selection: super::pd_types::PdSelection,
+    selection: super::pd_types::ObservedPdSelection,
     attempt: PdAttempt,
     decode_tokens: Option<WorkerTokenInputs>,
     /// Resolved once at admission so the commitment does not re-read the
@@ -2016,7 +2017,7 @@ impl VllmPDRouter {
                     .iter()
                     .map(|(_, worker)| worker.clone())
                     .collect::<Vec<_>>();
-                if let Some(index) =
+                if let Some((index, prefill_trace)) =
                     self.select_program_prefill_index(&prefill_workers, &request, path, headers)
                 {
                     // The target and the worker it charges travel together, so
@@ -2041,6 +2042,7 @@ impl VllmPDRouter {
                         index,
                         &self.pd_router.pd_load,
                         decode_worker.clone(),
+                        prefill_trace.clone(),
                     )
                     .await
                     {
@@ -2049,11 +2051,11 @@ impl VllmPDRouter {
                         return Some(match result {
                             Ok((response, Some(context))) => {
                                 pd_program_adapter::track_warm_remote_response(
-                                    response, completion, streaming, context,
+                                    response, completion, streaming, path, context,
                                 )
                             }
                             Ok((response, None)) => pd_program_adapter::track_forwarded_response(
-                                response, completion, streaming,
+                                response, completion, streaming, path,
                             ),
                             Err(error) => {
                                 RouterMetrics::record_pd_error("program_warm_remote");
@@ -2065,11 +2067,12 @@ impl VllmPDRouter {
                     // execute() declined the warm/local protocol for this turn
                     // (request shape, engine capability): the cold path reuses
                     // the P selected above rather than consuming a second one.
-                    selected = Some(prefill_candidates[index].clone());
+                    let (id, worker) = prefill_candidates[index].clone();
+                    selected = Some((id, worker, prefill_trace));
                 }
             }
         }
-        let Some((prefill_id, prefill_worker)) = selected
+        let Some((prefill_id, prefill_worker, prefill_trace)) = selected
             .or_else(|| self.select_program_prefill(&prefill_candidates, &request, path, headers))
         else {
             RouterMetrics::record_pd_error("server_selection");
@@ -2094,10 +2097,11 @@ impl VllmPDRouter {
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
-        let attempt = self
-            .pd_router
-            .pd_load
-            .admit_bound(prefill_worker.clone(), decode_worker.clone());
+        let attempt = self.pd_router.pd_load.admit_bound_with_trace(
+            prefill_worker.clone(),
+            decode_worker.clone(),
+            prefill_trace,
+        );
         let result = self
             .process_vllm_two_stage_request(
                 request,
@@ -2115,6 +2119,7 @@ impl VllmPDRouter {
                 attempt.track_response(response),
                 completion,
                 streaming,
+                path,
             ),
             Err(error) => {
                 completion.finish(false);
@@ -2177,7 +2182,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
-    ) -> Option<(String, Arc<dyn Worker>)> {
+    ) -> Option<(String, Arc<dyn Worker>, Option<KvDecisionTrace>)> {
         if candidates.is_empty() {
             return None;
         }
@@ -2185,8 +2190,11 @@ impl VllmPDRouter {
             .iter()
             .map(|(_, worker)| worker.clone())
             .collect::<Vec<_>>();
-        let index = self.select_program_prefill_index(&workers, request, path, headers)?;
-        candidates.get(index).cloned()
+        let (index, trace) = self.select_program_prefill_index(&workers, request, path, headers)?;
+        candidates
+            .get(index)
+            .cloned()
+            .map(|(id, worker)| (id, worker, trace))
     }
 
     /// The single place Program turns ask the prefill policy for an index.
@@ -2201,7 +2209,7 @@ impl VllmPDRouter {
         request: &Value,
         path: &str,
         headers: Option<&HeaderMap>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<KvDecisionTrace>)> {
         if workers.is_empty() {
             return None;
         }
@@ -2235,13 +2243,21 @@ impl VllmPDRouter {
         // returns an out-of-range index is a policy bug, but it must degrade to
         // the same "no feasible P" 503 as an empty pool instead of panicking the
         // request task.
-        policy
+        let kv = kv_aware_ops(policy.as_ref());
+        let started = kv.map(|_| std::time::Instant::now());
+        // Call the configured selector once. A decorator can opt into KV
+        // observation by exposing its inner KvAwarePolicy via as_any().
+        let index = policy
             .select_worker_with_headers(
                 &projected,
                 request_text.as_deref(),
                 policy_headers.as_ref(),
             )
-            .filter(|index| *index < projected.len())
+            .filter(|index| *index < projected.len())?;
+        let trace = kv.zip(started).and_then(|(kv, started)| {
+            kv.observe_pure_selection(index, KvDecisionStage::Prefill, started)
+        });
+        Some((index, trace))
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
@@ -3008,18 +3024,22 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
-        let prefill_response = otel_http::prepare_client_request(
-            prefill_request_builder.json(&prefill_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &prefill_url,
-                route: Some(path),
-                request_phase: Some("prefill"),
-            },
-        )
-        .with_error_description(pd_error_description)
-        .send()
+        let prefill_response = async {
+            otel_http::prepare_client_request(
+                prefill_request_builder.json(&prefill_request),
+                headers,
+                ClientRequestOptions {
+                    method: "POST",
+                    url: &prefill_url,
+                    route: Some(path),
+                    request_phase: Some("prefill"),
+                },
+            )
+            .with_error_description(pd_error_description)
+            .send()
+            .await
+        }
+        .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
         .await;
         let finished_prefill = self
             .finish_prefill_response(
@@ -3143,7 +3163,10 @@ impl VllmPDRouter {
         attempt.begin_decode();
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
-        let decode_response = match sent.await {
+        let decode_response = match sent
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
@@ -3247,12 +3270,14 @@ impl VllmPDRouter {
 
         let prefill_result = self
             .grpc_frontend
-            .prefill(
+            .prefill_streaming(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
                 &prefill_params,
+                |remaining| attempt.apply_prefill_progress(remaining),
             )
+            .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
             .await;
         attempt.finish_prefill();
         let prefill_kv = match prefill_result {
@@ -3324,6 +3349,7 @@ impl VllmPDRouter {
         let response = self
             .grpc_frontend
             .dispatch_decode(decode_worker.url(), prepared, request_id, decode_params)
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
             .await;
         let decode_outcome = grpc_decode_outcome(&response);
         let response = own_grpc_decode(response, attempt);
@@ -3367,11 +3393,19 @@ impl VllmPDRouter {
         attempt.begin_decode();
         // Count each dispatched leg on first poll, including non-success
         // responses and cancellation, independently of completion order.
+        let prefill_span = attempt.dispatch_span(KvDecisionStage::Prefill);
         let prefill_id = request_id.clone();
         let prefill = async {
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
             self.grpc_frontend
-                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .prefill_streaming(
+                    prefill_worker.url(),
+                    &prepared,
+                    prefill_id,
+                    &prefill_params,
+                    |remaining| attempt.apply_prefill_progress(remaining),
+                )
+                .instrument(prefill_span)
                 .await
         };
         // Dropping a held response, e.g. when P fails after D's stream opened,
@@ -3386,6 +3420,7 @@ impl VllmPDRouter {
                     request_id,
                     Some(decode_params),
                 )
+                .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
                 .await;
             let decode_failed = response
                 .extensions()
@@ -3553,25 +3588,24 @@ impl VllmPDRouter {
 
     /// Static Mooncake can fail either leg first. Transfer the unfinished
     /// leg and its profile to the drain so the error path releases only its own load.
-    async fn overlap_mooncake(
+    async fn overlap_mooncake<F>(
         &self,
-        (prefill, prefill_base, prefill_permit): (
-            otel_http::PreparedClientRequest,
-            &str,
-            Option<OwnedSemaphorePermit>,
-        ),
-        (decode, decode_base): (otel_http::PreparedClientRequest, &str),
+        (prefill, prefill_base, prefill_permit): (F, &str, Option<OwnedSemaphorePermit>),
+        (decode, decode_base): (F, &str),
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
-    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError> {
+    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
+    where
+        F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
+    {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
         let mut p = Box::pin(async move {
             let _permit = prefill_permit;
-            Self::consume_prefill_response(prefill.send().await, &base, &pending).await
+            Self::consume_prefill_response(prefill.await, &base, &pending).await
         });
-        let mut d = Box::pin(decode.send());
+        let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
             result = &mut d => {
@@ -3655,44 +3689,50 @@ impl VllmPDRouter {
             "Bearer {}",
             std::env::var("OPENAI_API_KEY").unwrap_or_default()
         );
-        let stage_builder = |url: &str, rank: Option<usize>| {
-            dp_utils::add_dp_rank_header(
-                self.pd_router
-                    .client
-                    .post(url)
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", auth.as_str())
-                    .header("X-Request-Id", request_id.as_str()),
-                rank,
-            )
-        };
+        let prepare_stage =
+            |stage: KvDecisionStage, url: &str, rank: Option<usize>, request: &Value| {
+                let builder = dp_utils::add_dp_rank_header(
+                    self.pd_router
+                        .client
+                        .post(url)
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", auth.as_str())
+                        .header("X-Request-Id", request_id.as_str()),
+                    rank,
+                );
+                let dispatch = attempt.dispatch_span(stage);
+                let prepared = dispatch.in_scope(|| {
+                    otel_http::prepare_client_request(
+                        builder.json(request),
+                        headers,
+                        ClientRequestOptions {
+                            method: "POST",
+                            url,
+                            route: Some(path),
+                            request_phase: Some(stage.as_str()),
+                        },
+                    )
+                    .with_error_description(pd_error_description)
+                });
+                prepared.send().instrument(dispatch)
+            };
 
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
-        let prefill = otel_http::prepare_client_request(
-            stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &prefill_url,
-                route: Some(path),
-                request_phase: Some("prefill"),
-            },
-        )
-        .with_error_description(pd_error_description);
-        let decode = otel_http::prepare_client_request(
-            stage_builder(&decode_url, decode_dp_rank).json(&decode_request),
-            headers,
-            ClientRequestOptions {
-                method: "POST",
-                url: &decode_url,
-                route: Some(path),
-                request_phase: Some("decode"),
-            },
-        )
-        .with_error_description(pd_error_description);
+        let prefill = prepare_stage(
+            KvDecisionStage::Prefill,
+            &prefill_url,
+            prefill_dp_rank,
+            &prefill_request,
+        );
         attempt.begin_decode();
+        let decode = prepare_stage(
+            KvDecisionStage::Decode,
+            &decode_url,
+            decode_dp_rank,
+            &decode_request,
+        );
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),
@@ -3707,7 +3747,7 @@ impl VllmPDRouter {
             let prefill_fut = async {
                 let _permit = prefill_permit;
                 self.finish_prefill_response(
-                    prefill.send().await,
+                    prefill.await,
                     &prefill_base_url,
                     &attempt,
                     &mut profiling.prefill,
@@ -3715,7 +3755,7 @@ impl VllmPDRouter {
                 .await
             };
             // Only expand the optional JSON once both legs have completed.
-            prefill_first(prefill_fut, decode.send())
+            prefill_first(prefill_fut, decode)
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };
@@ -4371,6 +4411,16 @@ impl RouterTrait for VllmPDRouter {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Only POST requests are supported for transparent proxy",
+            )
+                .into_response();
+        }
+
+        // The gRPC frontend has no Messages RPC. Reject before preparing
+        // policy inputs or admitting a P/D pair; gRPC chat uses its typed path.
+        if path == "/v1/messages" && !self.use_discovery && self.uses_grpc_pools() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Messages requests are not supported by gRPC P/D workers",
             )
                 .into_response();
         }
@@ -6258,7 +6308,7 @@ mod tests {
         let second = [fresh("http://p0:8000"), fresh("http://p1:8000")];
         assert_eq!(second[0].load(), 0);
         assert_eq!(second[1].load(), 0);
-        let picked = router
+        let (picked, _) = router
             .select_program_prefill_index(&second, &request, "/v1/completions", None)
             .unwrap();
         assert_ne!(picked, busy);
@@ -7207,7 +7257,7 @@ mod tests {
 
     #[tokio::test]
     async fn pd_dispatch_distinguishes_request_and_response_body_errors() {
-        use super::super::pd_types::{PdSelection, StageDecision};
+        use super::super::pd_types::{ObservedPdSelection, StageDecision};
         use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -7285,9 +7335,11 @@ mod tests {
                     .admit_with(
                         |_| {
                             Some((
-                                PdSelection {
+                                ObservedPdSelection {
                                     prefill: decision(&prefill),
                                     decode: decision(&decode),
+                                    prefill_trace: None,
+                                    decode_trace: None,
                                 },
                                 Some(prediction()),
                             ))
@@ -8491,6 +8543,7 @@ mod tests {
     async fn pd_adapter_admission_preserves_plain_binding_and_forwarding() {
         use super::super::pd_types::Stage;
         use crate::config::{PolicyConfig, RouterConfig};
+        use crate::kv_decision::KvDecisionOutcome;
         use axum::{extract::State, routing::post, Json, Router};
         use tokio::sync::{mpsc, Semaphore};
 
@@ -8705,6 +8758,10 @@ mod tests {
             );
             assert_eq!(selection.prefill.new_prefill_tokens, None);
             assert_eq!(selection.prefill.credited_prefix_tokens, None);
+            let receipt = &selection.prefill_trace.as_ref().unwrap().receipt;
+            assert_eq!(receipt.outcome, KvDecisionOutcome::PoolEstimateUnavailable);
+            assert_eq!(receipt.new_prefill_tokens, None);
+            assert_eq!(receipt.credited_tokens, None);
             assert_eq!(
                 selection.decode.affinity_outcome, outcome,
                 "{field}: {value}"
@@ -9431,7 +9488,7 @@ mod tests {
         let mut picked = std::collections::HashSet::new();
         for _ in 0..20 {
             let candidates = router.program_prefill_candidates().unwrap();
-            let (_, worker) = router
+            let (_, worker, _) = router
                 .select_program_prefill(&candidates, &request, "/v1/completions", None)
                 .unwrap();
             picked.insert(worker.url().to_owned());

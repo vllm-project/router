@@ -46,8 +46,7 @@ pub(crate) async fn flush_worker_cache(
     api_key: Option<&str>,
 ) -> Result<(), String> {
     let request = client.post(format!("{base_url}/flush_cache"));
-    let response = worker_http_auth(request, api_key)
-        .send()
+    let response = crate::otel_http::send_request(worker_http_auth(request, api_key))
         .await
         .map_err(|error| format!("error: {error}"))?;
     let status = response.status();
@@ -68,7 +67,8 @@ pub(crate) async fn fetch_worker_load(
     // does not produce `//get_load`.
     let base_url = base_url.trim_end_matches('/');
     let url = format!("{base_url}/get_load");
-    let response = match worker_get(client, &url, api_key).send().await {
+    let request = worker_get(client, &url, api_key);
+    let response = match crate::otel_http::send_request(request).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {
             tracing::debug!(%base_url, status = %response.status(), "Worker load request failed");

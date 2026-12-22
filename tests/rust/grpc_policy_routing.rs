@@ -18,9 +18,11 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue};
 use common::create_test_context;
-use common::mock_vllm_rs::{AuthorizationCheck, MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
+use vllm_router_rs::policies::{KvAwarePolicy, LoadSample};
 use vllm_router_rs::protocols::spec::CompletionRequest;
 use vllm_router_rs::routers::http::router::Router;
 use vllm_router_rs::routers::RouterTrait;
@@ -130,6 +132,15 @@ async fn complete_with_headers(
         String::from_utf8_lossy(&payload)
     );
     grew(&before, &hits(servers))
+}
+
+fn chat(stream: bool) -> vllm_router_rs::protocols::spec::ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }))
+    .unwrap()
 }
 
 fn prompt(ids: &[i32], extra: Value) -> Value {
@@ -413,6 +424,144 @@ async fn cache_aware_prefix_overrides_load() {
         cached,
         "cached prefix should stay despite the load"
     );
+}
+
+#[tokio::test]
+async fn kv_aware_progress_updates_live_streams_and_collected_requests() {
+    let gate = HoldGate::hold_all();
+    let a = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![50, 1500],
+        progress_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let b = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress_gate: Some(HoldGate::hold_all()),
+        ..Default::default()
+    })
+    .await;
+    let urls = vec![a.grpc_url.clone(), b.grpc_url.clone()];
+    let ctx = create_test_context(config(urls.clone(), kv_aware()));
+    let router = Router::new(urls, &ctx).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+    let policy = ctx.policy_registry.get_default_policy();
+    let kv = policy.as_any().downcast_ref::<KvAwarePolicy>().unwrap();
+    let slots = kv.slot_manager().unwrap();
+    let worker_a = ctx.worker_registry.get_by_url(&a.grpc_url).unwrap();
+    let worker_b = ctx.worker_registry.get_by_url(&b.grpc_url).unwrap();
+    let target = kv.target_for_worker(worker_a.as_ref());
+    let sample = || slots.sample(&target);
+    let reported = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sample().active_prefill_tokens != 1500 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the report replaces the admission estimate");
+    };
+    let request = |tokens, stream| {
+        serde_json::from_value(prompt(&vec![1; tokens], json!({"stream": stream}))).unwrap()
+    };
+
+    // Start B without progress, then A. Their estimates alone would prefer A.
+    worker_a.set_healthy(false);
+    let held_b = router
+        .route_completion(None, &request(1000, true), None)
+        .await;
+    worker_a.set_healthy(true);
+    assert!(held_b.status().is_success());
+    assert_eq!(worker_b.load(), 1);
+    assert_eq!(
+        slots
+            .sample(&kv.target_for_worker(worker_b.as_ref()))
+            .active_prefill_tokens,
+        1000
+    );
+    let held_a = router.route_chat(None, &chat(true), None).await;
+    assert!(held_a.status().is_success());
+    let mut held_a = held_a.into_body().into_data_stream();
+    reported().await;
+    // The ledger has seen both reports. Prompt info and the role chunk are still gated.
+    assert!(futures_util::poll!(held_a.next()).is_pending());
+    assert_eq!(worker_a.load(), 1);
+    let probe = router.route_completion(None, &request(1, true), None).await;
+    assert!(probe.status().is_success());
+    assert_eq!(b.captured().len(), 2, "1500 > 1000, so the probe goes to B");
+    drop((probe, held_a, held_b));
+    assert_eq!(sample(), LoadSample::default());
+    assert_eq!(worker_a.load(), 0);
+
+    worker_b.set_healthy(false);
+    let collected = request(100, false);
+    let (response, ()) = tokio::join!(router.route_completion(None, &collected, None), async {
+        reported().await;
+        gate.release();
+    });
+    assert!(response.status().is_success());
+    assert_eq!(sample(), LoadSample::default());
+}
+
+#[tokio::test]
+async fn progress_without_a_slot_keeps_chat_and_completion_output() {
+    use vllm_router_rs::backend::pb::{self, GenerateResponse};
+
+    let worker = MockVllmRsServer::spawn().await;
+    let router = start_router(std::slice::from_ref(&worker), PolicyConfig::RoundRobin).await;
+    let progress = GenerateResponse {
+        prefill_progress: Some(pb::PrefillProgress {
+            remaining_prefill_tokens: 3,
+        }),
+        ..Default::default()
+    };
+    let mixed = GenerateResponse {
+        outputs: Some(pb::SequenceOutput {
+            text: "answer".into(),
+            num_tokens: 1,
+            finish_info: Some(pb::FinishInfo {
+                finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..progress.clone()
+    };
+    for stream in [true, false] {
+        for is_chat in [true, false] {
+            *worker.state.next_generate.lock().unwrap() =
+                Some(Ok(vec![Ok(progress.clone()), Ok(mixed.clone())]));
+            let response = if is_chat {
+                router.route_chat(None, &chat(stream), None).await
+            } else {
+                let request =
+                    serde_json::from_value(prompt(&[1], json!({"stream": stream}))).unwrap();
+                router.route_completion(None, &request, None).await
+            };
+            assert!(response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            let data = if stream {
+                assert!(body.contains("data: [DONE]"));
+                body.lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap()
+            } else {
+                body
+            };
+            let value: Value = serde_json::from_str(data).unwrap();
+            let choice = &value["choices"][0];
+            assert_eq!(choice["finish_reason"], "stop");
+            if is_chat {
+                let message = &choice[if stream { "delta" } else { "message" }];
+                assert_eq!(message["role"], "assistant");
+                assert_eq!(message["content"], "answer");
+            } else {
+                assert_eq!(choice["text"], "answer");
+            }
+        }
+    }
 }
 
 #[tokio::test]
