@@ -185,7 +185,7 @@ impl PdRuntime {
         };
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
             attempt.release();
-            return Self::invalid_mooncake_v2_handoff(&prefill_base_url, path, start_time);
+            return Self::invalid_grpc_mooncake_v2_handoff(&prefill_base_url, path, start_time);
         }
 
         // Prefill is done, so the decode pool can be read live. The committed

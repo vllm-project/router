@@ -265,7 +265,7 @@ impl PdRuntime {
             .await
         {
             Ok(response) => attempt.track_response(response),
-            Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+            Err(error) => error.into_response(),
         }
     }
 
@@ -375,19 +375,7 @@ impl PdRuntime {
                 .await
             {
                 Ok(response) => attempt.track_response(response),
-                Err(e) => {
-                    error!(
-                        "Transparent proxy request failed: prefill={}, decode={}, error={}",
-                        prefill_worker.url(),
-                        decode_worker.url(),
-                        e
-                    );
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Transparent proxy request failed: {}", e),
-                    )
-                        .into_response()
-                }
+                Err(error) => error.into_response(),
             }
         }
     }

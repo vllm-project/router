@@ -150,9 +150,8 @@ impl PdRuntime {
                 None,
             ),
             Err(error) => {
-                attempt.release();
                 completion.finish(false);
-                (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
+                error.into_response()
             }
         }
     }

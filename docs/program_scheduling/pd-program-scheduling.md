@@ -119,11 +119,14 @@ to FIFO deployments that previously received a separate P wait budget. A
 late handoff returns HTTP 429 before the next attempt starts. Work already
 running and stream delivery use their own transport timeouts.
 
-The Router forwards ordinary upstream rejections with their original status,
-headers and body. A warm read failure (5xx or transport error) or a local
-append failure before generated output can start one cold attempt if time and
-capacity allow. No path retries after publishing
-output. Dropping the response releases the attempt.
+For cold HTTP P/D requests, the Router preserves the upstream HTTP status
+and returns a [normalized JSON error](../pd_error_handling.md). A 429 can
+include `Retry-After`. Warm reads from a reused source follow a separate path.
+A warm read failure (5xx or transport error) or a local append failure before
+generated output can start one cold attempt if time and capacity allow.
+No path retries after publishing output. Dropping the response releases the
+attempt. Local guard failures, such as a stream ending before any output,
+remain Router 503s.
 
 ## Configuration reference
 
@@ -255,7 +258,7 @@ Do **not** enable the automatic TTL when the interactive tail matters more than 
 | `candidate_rejected_prefix` grows | successor prompt does not start with the previous prompt | check that the framework sends the conversation prefix unchanged; rewrites/new branches are rejected by design |
 | 429 queue timeouts | Admission, preparation or P waiting consumed the shared budget | Locate the slow stage before tuning its capacity, retention TTL or the total queue budget |
 | Request p99 regresses | seat retention or affinity queueing | lower `max_acting_ttl_seconds`, disable `automatic_ttl`, or reduce affinity pressure |
-| Client receives a backend 4xx/429 | upstream rejection forwarded unchanged (by design) | fix the request or back off using `Retry-After`; check `warm_read_cold_retry` to confirm read failures are still retried |
+| Client receives a backend 4xx/429 | cold HTTP P/D preserves the status and [normalizes the error body](../pd_error_handling.md) | fix the request or back off using `Retry-After`; check `warm_read_cold_retry` to confirm read failures are still retried |
 | `PD response envelope too large` | non-streaming completion exceeded `max_response_bytes` | raise it (bounded) or stream the response |
 
 ## Limitations and roadmap
