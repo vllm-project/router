@@ -341,6 +341,8 @@ class RealStorePair:
                 extra_env={
                     "MOONCAKE_CONFIG_PATH": str(store_path),
                     "VLLM_SERVER_DEV_MODE": "1",
+                    # Cold and restored prefills have different compute shapes.
+                    "VLLM_BATCH_INVARIANT": "1",
                     "VLLM_PLUGINS": "vllm-router-kv-aware",
                     "VLLM_HOST_IP": address,
                     "OMP_NUM_THREADS": "2",
