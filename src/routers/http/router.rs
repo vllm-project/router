@@ -1819,11 +1819,12 @@ impl Router {
             // Need to extract the URL from "http://host:port@dp_rank"
             match dp_utils::extract_dp_rank(worker_url) {
                 Ok((worker_url_prefix, _dp_rank)) => worker_url_prefix,
-                Err(e) => {
-                    error!("Failed to extract dp_rank for health check: {}", e);
+                Err(_) => {
+                    let target = health_diagnostic_target(worker_url);
+                    error!(worker_url = %target, "Failed to extract dp_rank for health check");
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to extract dp_rank: {}", e),
+                        format!("Failed to extract dp_rank for health check on {target}"),
                     )
                         .into_response();
                 }
@@ -1845,49 +1846,30 @@ impl Router {
             };
         }
 
-        let request_builder = worker_get(
-            &self.client,
-            &worker_health_url(base_url, &self.health_config.endpoint),
-            self.api_key.as_deref(),
-        );
+        let health_url = worker_health_url(base_url, &self.health_config.endpoint);
+        let probe_error = |message: &str, error: reqwest::Error| {
+            let target = health_diagnostic_target(&health_url);
+            let error = error.without_url();
+            error!(worker_url = %target, %error, "{message}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{message} {target}: {error}"),
+            )
+                .into_response()
+        };
 
-        let response = match request_builder.send().await {
+        let request = worker_get(&self.client, &health_url, self.api_key.as_deref());
+        match request.send().await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
                 match res.bytes().await {
                     Ok(body) => (status, body).into_response(),
-                    Err(e) => {
-                        error!(
-                            worker_url = %base_url,
-                            error = %e,
-                            "Failed to read health response body"
-                        );
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Failed to read response body: {}", e),
-                        )
-                            .into_response()
-                    }
+                    Err(error) => probe_error("Failed to read health response from", error),
                 }
             }
-            Err(e) => {
-                error!(
-                    worker_url = %base_url,
-                    error = %e,
-                    "Failed to send health request to worker"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to send request to worker {}: {}", base_url, e),
-                )
-                    .into_response()
-            }
-        };
-
-        // Don't record metrics for health checks
-        response
+            Err(error) => probe_error("Failed to send health request to", error),
+        }
     }
 
     // Helper method to proxy GET requests to the first available worker
@@ -10211,6 +10193,33 @@ mod tests {
             StatusCode::OK
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_health_error_redacts_private_url_components() {
+        let mut router = create_test_regular_router();
+        // Reject the HTTP request locally, before any network I/O.
+        router.client = Client::builder().https_only(true).build().unwrap();
+        router.health_config.endpoint = "/readyz?probe=private#details".into();
+        for (dp_size, suffix, expected_path) in
+            [(1, "", "/prefix/readyz"), (2, "@bad", "/prefix@bad")]
+        {
+            router.intra_node_data_parallel_size = dp_size;
+            let worker = format!("http://probe-user:probe-pass@worker:8000/prefix{suffix}");
+            let response = router.send_health_check(&worker).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let message = std::str::from_utf8(&body).unwrap();
+            assert!(
+                message.contains(&format!("http://worker:8000{expected_path}")),
+                "{message}"
+            );
+            for private in ["probe-user", "probe-pass", "probe=private", "details"] {
+                assert!(!message.contains(private), "{message}");
+            }
+        }
     }
 
     #[tokio::test]
