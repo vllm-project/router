@@ -271,14 +271,16 @@ impl SourceBinding {
                 ref ram_tail,
             } = restore;
             queried = true;
-            if ram_end != 0 || disk_end != 0 || track_misses {
+            let has_hit = ram_end != 0 || disk_end != 0;
+            if has_hit || track_misses {
                 proofs.push(PlacementEvidence::new(
                     pool.snapshot.clone(),
                     source.control.clone(),
                     self.binding.clone(),
+                    has_hit,
                 ));
             }
-            if ram_end != 0 || disk_end != 0 {
+            if has_hit {
                 let mut ram = (ram_end != 0)
                     .then_some((0, ram_end))
                     .into_iter()

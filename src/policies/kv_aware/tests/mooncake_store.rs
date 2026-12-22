@@ -134,7 +134,8 @@ impl TieredMatchProvider for StoreMatches {
     ) -> ObservedMatches {
         let matches = self.matches_with_fallback(tokens, block_size, lora, rank, cache);
         ObservedMatches {
-            available: tokens.last() != Some(&8) || !matches.hits.is_empty(),
+            available: tokens.last() != Some(&6)
+                && (tokens.last() != Some(&8) || !matches.hits.is_empty()),
             matches,
         }
     }
@@ -146,14 +147,14 @@ impl TieredMatchProvider for StoreMatches {
         rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> MatchLookup {
-        // The last token marks an unavailable local view.
+        // A final 8 marks a cold local source, 6 marks an incomplete Store view.
         let mut hits = if tokens.last() == Some(&8) {
             Vec::new()
         } else {
             self.local
                 .matches_with_cache(tokens, block_size, lora, rank, cache)
         };
-        if !cache.allow_pool {
+        if !cache.allow_pool || tokens.last() == Some(&6) {
             return hits.into();
         }
         let start = cache.placement.as_ref().unwrap().len();
@@ -220,7 +221,12 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
     let worker = &workers[0];
     // A cold local stream may still consume a Store hit. A Store miss
     // alone says nothing about residency on the worker.
-    for (first, last, expected) in [(7, 8, Some(32)), (9, 9, Some(0)), (9, 8, None)] {
+    for (first, last, expected) in [
+        (7, 8, Some(32)),
+        (9, 9, Some(0)),
+        (9, 8, None),
+        (9, 6, None),
+    ] {
         let mut prompt = vec![first; 33];
         prompt[32] = last;
         let (_, regular, trace) = observe_selection(
@@ -255,6 +261,57 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
             (expected, expected)
         );
     }
+}
+
+#[test]
+fn revoked_local_miss_cannot_change_a_store_reservation() {
+    struct ResetLocal(Arc<StoreMatches>);
+    impl LoadProvider for ResetLocal {
+        fn sample(&self, _: &RoutableTarget) -> LoadSample {
+            self.0.local.begin_empty(2);
+            LoadSample::default()
+        }
+    }
+    let (mut policy, workers, source) = store_fixture();
+    source.local.begin_empty(1);
+    policy.load = Arc::new(ResetLocal(source));
+    let prompts = WorkerTokenInputs::from([(
+        workers[0].base_url().into(),
+        Arc::from([vec![7; 33], vec![7; 33]]),
+    )]);
+    let (receipt, _, trace) = observe_selection(
+        &policy,
+        &workers[..1],
+        KvRequestTokens::PerWorker(&prompts),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(receipt.new_prefill_tokens, 38);
+    assert_eq!(trace.receipt.credited_tokens, None);
+    release_receipt(&workers, &receipt);
+}
+
+#[test]
+fn zero_weight_store_hit_is_not_a_miss() {
+    let (mut policy, workers, _) = store_fixture();
+    policy.params.transfer_credits.external = 0.0;
+    policy.params.transfer_credits.disk = 0.0;
+    let mut prompt = [7; 33];
+    prompt[32] = 8;
+    let (receipt, prediction, trace) = observe_selection(
+        &policy,
+        &workers[..1],
+        KvRequestTokens::Shared(Some(&prompt)),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(receipt.new_prefill_tokens, 33);
+    assert_eq!(prediction.unwrap().cached_tokens(), Some(32));
+    assert_eq!(trace.receipt.credited_tokens, Some(0));
+    assert_eq!(trace.receipt.outcome, KvDecisionOutcome::PrefixCost);
+    release_receipt(&workers, &receipt);
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]

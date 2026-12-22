@@ -189,6 +189,8 @@ pub struct PrefillWorkEstimate {
 pub(crate) struct ObservedPrefillWork {
     pub new_prefill_tokens: u64,
     pub placement_verified: bool,
+    /// Physical reuse can have zero transfer credit.
+    pub has_prefix: bool,
     /// Whether every contributing query had a usable view and its credit
     /// survived the commit check. This does not describe recovery state.
     pub lookup_available: bool,
@@ -215,6 +217,7 @@ struct LookupCoverage {
 
 struct PdWorkPrice {
     local_available: bool,
+    has_prefix: bool,
     additional_tokens: u64,
     local_additional_tokens: Option<u64>,
     decode_pool_credit: u64,
@@ -231,6 +234,7 @@ impl PdWorkPrice {
             new_prefill_tokens,
             placement_verified: self.identity_verified,
             lookup_available: self.lookup_available,
+            has_prefix: self.has_prefix,
         }
     }
 }
@@ -297,14 +301,20 @@ impl ValidatedWorkPrices<'_> {
 }
 
 fn pin_credit<'a>(
-    evidence: impl Iterator<Item = &'a PlacementEvidence>,
-) -> Option<smallvec::SmallVec<[SourceReadGuard<'a>; 1]>> {
-    let outcome = match PlacementEvidence::try_pin_all(evidence) {
-        Ok(guards) => return Some(guards),
+    evidence: impl Iterator<Item = &'a PlacementEvidence> + Clone,
+) -> Option<(smallvec::SmallVec<[SourceReadGuard<'a>; 1]>, bool)> {
+    let outcome = match PlacementEvidence::try_pin_all(evidence.clone()) {
+        Ok(guards) => return Some((guards, true)),
         Err(PlacementPinError::Busy) => "credit_pin_busy",
         Err(PlacementPinError::Revoked) => "credit_pin_revoked",
         Err(PlacementPinError::Missing) => "credit_pin_missing",
     };
+    // A stale miss invalidates the observation, not independently priced hits.
+    if evidence.clone().any(|proof| !proof.has_hit) {
+        if let Ok(guards) = PlacementEvidence::try_pin_all(evidence.filter(|proof| proof.has_hit)) {
+            return Some((guards, false));
+        }
+    }
     crate::metrics::RouterMetrics::record_kv_placement_lookup(outcome);
     None
 }
@@ -344,10 +354,11 @@ impl PdWorkPrices {
                     || has_prediction
                     || has_decode_credit
                     || price.local_additional_tokens != Some(price.additional_tokens);
-                if let Some(guards) = pin(include_pool) {
+                if let Some((guards, complete)) = pin(include_pool) {
                     pins.extend(guards);
                     work = price.prefill_estimate(price.additional_tokens);
-                    prediction = price.predicted_cached_tokens;
+                    work.lookup_available &= complete;
+                    prediction = price.predicted_cached_tokens.filter(|_| complete);
                     if has_decode_credit {
                         decode_pool_credits.insert(url.clone(), price.decode_pool_credit);
                     }
@@ -355,10 +366,10 @@ impl PdWorkPrices {
                     .local_additional_tokens
                     .filter(|&local| include_pool && local < price.input_tokens)
                 {
-                    if let Some(guards) = pin(false) {
+                    if let Some((guards, complete)) = pin(false) {
                         pins.extend(guards);
                         work.new_prefill_tokens = local;
-                        work.lookup_available = price.local_available;
+                        work.lookup_available = price.local_available && complete;
                     }
                 }
             }
@@ -1500,7 +1511,7 @@ struct StoreSelection {
 enum PredictionShape {
     Unavailable,
     Single,
-    MultiPrompt,
+    MultiPrompt { has_prefix: bool },
 }
 
 impl SelectionPlan {
@@ -1523,6 +1534,9 @@ impl SelectionPlan {
                     .predicted_cached_tokens;
                 // A Store hit can establish reuse on its own. A Store miss
                 // cannot rule out a worker-local prefix.
+                if cached_tokens == 0 && !self.lookup_available[position] {
+                    return None;
+                }
                 self.placement
                     .iter()
                     .any(|proof| {
@@ -1533,7 +1547,7 @@ impl SelectionPlan {
                         cached_tokens,
                     })
             }
-            PredictionShape::MultiPrompt => Some(KvRoutePrediction::MultiPrompt {
+            PredictionShape::MultiPrompt { .. } => Some(KvRoutePrediction::MultiPrompt {
                 target: target.clone(),
             }),
         }
@@ -1541,7 +1555,11 @@ impl SelectionPlan {
 
     fn discard_revoked_credit(&mut self) {
         let mut revoked = HashMap::new();
-        for proof in self.placement.iter().filter(|proof| proof.is_revoked()) {
+        for proof in self
+            .placement
+            .iter()
+            .filter(|proof| proof.has_hit && proof.is_revoked())
+        {
             *revoked.entry(proof.target().clone()).or_insert(true) &= proof.is_pool();
         }
         if revoked.is_empty() {
@@ -1652,6 +1670,7 @@ impl KvAwarePolicy {
             let mut uses_pool = false;
             let mut decode_pool_credit = 0u64;
             let mut predicted_cached_tokens = None;
+            let mut has_prefix = false;
             let (count, copies) = WorkerPrompts::Batch(prompts).pricing_inputs(
                 identity_verified
                     && matches!(stage, WorkStage::Prefill)
@@ -1697,7 +1716,8 @@ impl KvAwarePolicy {
                             &params,
                             &matches.store_disk_continuations,
                         );
-                        if prompts.len() == 1 {
+                        has_prefix |= prefix.predicted_cached_tokens != 0;
+                        if prompts.len() == 1 && (has_prefix || coverage.local) {
                             predicted_cached_tokens = Some(prefix.predicted_cached_tokens);
                         }
                         prefix.remaining_work(tokens.len())
@@ -1767,6 +1787,7 @@ impl KvAwarePolicy {
             }
             PdWorkPrice {
                 local_available,
+                has_prefix,
                 additional_tokens: if identity_verified {
                     additional_tokens
                 } else {
@@ -2060,16 +2081,18 @@ impl KvAwarePolicy {
                     .unwrap_or_default();
                 // Each lookup must prove its own hits before they enter the memo.
                 matches.retain_hits(|hit, is_local| {
-                    let verified = evidence
-                        .iter()
-                        .any(|proof| proof.target() == &hit.target && proof.is_pool() != is_local);
+                    let verified = evidence.iter().any(|proof| {
+                        proof.has_hit
+                            && proof.target() == &hit.target
+                            && proof.is_pool() != is_local
+                    });
                     observed.available &= verified;
                     !verify_hits || verified
                 });
                 if !matches.store_disk_continuations.is_empty()
-                    && !evidence
-                        .iter()
-                        .any(|proof| proof.is_pool() && proof.target() == &binding.index_target)
+                    && !evidence.iter().any(|proof| {
+                        proof.has_hit && proof.is_pool() && proof.target() == &binding.index_target
+                    })
                 {
                     observed.available = false;
                     matches.store_disk_continuations.clear();
@@ -2434,10 +2457,13 @@ impl KvAwarePolicy {
             } else {
                 None
             };
-            let mut prediction = observe
+            let complete = placement_pins
+                .as_ref()
+                .is_none_or(|(_, complete)| *complete);
+            let mut lookup_available = plan.lookup_available[position] && complete;
+            let mut prediction = (observe && complete)
                 .then(|| plan.prediction_at(position, prefix.as_ref()))
                 .flatten();
-            let mut lookup_available = plan.lookup_available[position];
             // A known miss is an observation too, including batch and public
             // receipt calls without a physical cache prediction or slot.
             let _observation_pins = if placement_pins.is_none()
@@ -2529,9 +2555,16 @@ impl KvAwarePolicy {
                 && input.allows_credit(worker_index, workers.len())
                 && plan.bindings[position].cache_key.is_some()
                 && lookup_available;
+            let has_prefix = match plan.prediction_shapes[position] {
+                PredictionShape::MultiPrompt { has_prefix } => has_prefix,
+                _ => plan
+                    .mixed_prefix(position)
+                    .or(prefix.as_ref())
+                    .is_some_and(|prefix| prefix.predicted_cached_tokens != 0),
+            };
             let trace = KvDecisionTrace::new(KvDecisionReceipt::new(
                 KvDecisionStage::Regular,
-                KvDecisionOutcome::from_reason(observation_outcome),
+                KvDecisionOutcome::from_reason(observation_outcome).with_prefix_match(has_prefix),
                 worker_index,
                 known_input
                     .filter(|_| credit_known)
@@ -2773,6 +2806,7 @@ impl KvAwarePolicy {
             let mut total_prefill = 0u64;
             let mut local_prefill = 0u64;
             let mut has_pool = false;
+            let mut has_prefix = false;
             let mut single_matches = Vec::new();
             let mut available = has_tokens && !prompts.is_empty();
             let mut local_available = available;
@@ -2851,7 +2885,9 @@ impl KvAwarePolicy {
                         }
                         continue;
                     }
-                    let additional = estimate().remaining_work(ids.len());
+                    let prefix = estimate();
+                    has_prefix |= prefix.predicted_cached_tokens != 0;
+                    let additional = prefix.remaining_work(ids.len());
                     let local_hits = matches.local_hits();
                     has_pool |= local_hits.is_some();
                     let local = local_hits.map_or(additional, |hits| {
@@ -2876,7 +2912,7 @@ impl KvAwarePolicy {
                 total_input = known_input_tokens;
             }
             prediction_shapes.push(if prompts.len() > 1 {
-                PredictionShape::MultiPrompt
+                PredictionShape::MultiPrompt { has_prefix }
             } else if prediction_eligible {
                 PredictionShape::Single
             } else {
@@ -3987,17 +4023,17 @@ mod tests {
                 self.0.shared_prefix_lookup(rank)
             }
 
-            fn matches_with_cache<'a>(
+            fn observed_matches_with_cache<'a>(
                 &self,
                 tokens: &'a [u32],
                 block_size: u32,
                 lora: Option<&str>,
                 rank: u32,
                 cache: &mut RequestHashCache<'a>,
-            ) -> Vec<TierMatch> {
+            ) -> ObservedMatches {
                 self.1.fetch_add(1, Ordering::Relaxed);
                 self.0
-                    .matches_with_cache(tokens, block_size, lora, rank, cache)
+                    .observed_matches_with_cache(tokens, block_size, lora, rank, cache)
             }
         }
 
@@ -4146,7 +4182,7 @@ mod tests {
         let prompts = [vec![7; 33]];
         let inputs = [(workers[0].as_ref(), prompts.as_slice(), true)];
         let regular_prediction = || {
-            let (receipt, prediction, _) = select_with_kv_observation(
+            let (receipt, prediction, trace) = select_with_kv_observation(
                 &policy,
                 &workers,
                 QualifiedKvInput {
@@ -4162,16 +4198,27 @@ mod tests {
             .unwrap();
             assert_eq!(receipt.new_prefill_tokens, 33);
             release_receipt(&workers, &receipt);
-            prediction.and_then(|sample| sample.cached_tokens())
+            (
+                prediction.and_then(|sample| sample.cached_tokens()),
+                trace.receipt.outcome,
+            )
         };
-        assert_eq!(regular_prediction(), None);
+        let unavailable = (None, KvDecisionOutcome::PlacementUnavailable);
+        assert_eq!(regular_prediction(), unavailable);
         source.begin_empty(0);
-        assert_eq!(regular_prediction(), Some(0));
+        assert_eq!(
+            regular_prediction(),
+            (Some(0), KvDecisionOutcome::NoReusablePrefix)
+        );
         let mut store = full_store(&prompts[0][..32], 16, None);
         store.medium = Some("CPU".into());
         source
             .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
             .unwrap();
+        assert_eq!(
+            regular_prediction(),
+            (Some(32), KvDecisionOutcome::PrefixCost)
+        );
         let mut hashes = PromptHashes::new();
         let warm = policy.prepare_prefill_prices(&inputs, &mut hashes).unwrap();
         {
@@ -4190,7 +4237,7 @@ mod tests {
             );
         }
         assert!(source.apply_batch(2, &event_batch(Vec::new())).is_err());
-        assert_eq!(regular_prediction(), None);
+        assert_eq!(regular_prediction(), unavailable);
         let revoked = warm.validate(&workers);
         assert!(revoked.prefill_prediction(workers[0].url()).is_none());
         assert!(
@@ -4248,12 +4295,12 @@ mod tests {
             },
             Arc::new(Forward(source.clone())),
         );
-        let select = |policy: &KvAwarePolicy| {
+        let select = |policy: &KvAwarePolicy, tokens: &[u32]| {
             let (receipt, prediction, trace) = select_with_kv_observation(
                 policy,
                 &workers,
                 QualifiedKvInput {
-                    tokens: KvRequestTokens::Shared(Some(&prompt)),
+                    tokens: KvRequestTokens::Shared(Some(tokens)),
                     eligibility: None,
                     cache_read_fallback: None,
                 },
@@ -4263,13 +4310,27 @@ mod tests {
                 &[],
             )
             .unwrap();
-            assert_eq!(trace.receipt.credited_tokens, None);
             release_receipt(&workers, &receipt);
-            prediction.and_then(|p| p.cached_tokens())
+            (
+                prediction.and_then(|p| p.cached_tokens()),
+                trace.receipt.credited_tokens,
+            )
         };
-        assert_eq!(select(&policy), Some(16));
+        assert_eq!(select(&policy, &prompt), (Some(16), Some(16)));
+        assert_eq!(select(&policy, &[8; 33]), (None, None));
+        let prompts = [prompt.to_vec()];
+        let inputs = [(workers[0].as_ref(), prompts.as_slice(), true)];
+        let prices = policy
+            .prepare_prefill_prices(&inputs, &mut PromptHashes::new())
+            .unwrap();
+        let work = prices
+            .validate(&workers)
+            .prefill_work(workers[0].url())
+            .unwrap();
+        assert_eq!(work.new_prefill_tokens, 17);
+        assert!(work.lookup_available);
         policy.load = Arc::new(Revoke(source));
-        assert_eq!(select(&policy), None);
+        assert_eq!(select(&policy, &prompt), (None, None));
     }
 
     #[test]
@@ -6008,6 +6069,39 @@ mod tests {
         assert_eq!(recovered.worker_index, rebound);
         assert_eq!(recovered.new_prefill_tokens, prompt.len() as u64);
         release_receipt(&workers, &recovered);
+    }
+
+    #[test]
+    fn sticky_hit_preserves_the_selection_reason_on_a_verified_miss() {
+        let policy = KvAwarePolicy::default();
+        let workers = registered_worker_pair(&policy);
+        register_full(&policy, workers[0].url(), target("cold", 0), "m", 16);
+        let warm = register_full(&policy, workers[1].url(), target("warm", 0), "m", 16);
+        let prompt = [7; 33];
+        warm_full(&warm, 0, &prompt[..32]);
+        let key = affinity_key("cold");
+        let first = policy
+            .select_worker_with_receipt(&workers[..1], None, None, None, Some(&key), &[])
+            .unwrap();
+        release_receipt(&workers, &first);
+        let (receipt, _, trace) = select_with_kv_observation(
+            &policy,
+            &workers,
+            QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(&prompt)),
+                eligibility: None,
+                cache_read_fallback: None,
+            },
+            None,
+            None,
+            Some(&key),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(receipt.worker_index, 0);
+        assert_eq!(trace.receipt.credited_tokens, Some(0));
+        assert_eq!(trace.receipt.outcome, KvDecisionOutcome::StickyHit);
+        release_receipt(&workers, &receipt);
     }
 
     #[test]

@@ -427,13 +427,18 @@ With [OpenTelemetry enabled](../cli_reference.md), each supported inference
 
 A numeric field with insufficient evidence is JSON `null` in
 `KvDecisionReceipt` and `unavailable` in the span. A verified miss has
-numeric zero credit. For a batch, every prompt must have usable evidence.
+numeric zero credit. A zero-weight tier can also yield zero credit for a
+real hit. Only a verified prefix miss produces `no_reusable_prefix`, and
+a session pin keeps its `sticky_hit` reason even at zero credit.
+For a batch, every prompt must have usable evidence.
 If Store access expires, a local hit for one prompt cannot establish credit
 for the whole batch. Integers above `i64::MAX` appear as decimal strings in OTel.
 
-In native P/D, each stage has its own `kv_route` span. Look for
+In native P/D, a rejected pair emits no decision spans. Each admitted
+KV-aware stage has its own `kv_route` span. Look for
 `prefill_dispatch` under the Prefill decision and `decode_dispatch` under
-the Decode decision. A failed Prefill can end the request before Decode.
+the Decode decision. Both dispatch spans cover their HTTP sends, including
+when the stages run concurrently. A failed Prefill can end the request before Decode.
 An accepted Prefill bypass sends only a Decode request, so no
 `prefill_dispatch` is expected for that attempt.
 A transport span alone does not imply a routing decision. For example,

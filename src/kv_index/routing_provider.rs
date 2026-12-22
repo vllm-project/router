@@ -40,10 +40,11 @@ pub struct ObservedMatches {
 /// for hits with evidence from that lookup. Hits from custom providers
 /// without evidence are scored as misses, and their workers remain eligible.
 /// To retain credit, forward `matches_with_cache` and its cache to the
-/// source provider that produced the hit.
+/// source provider that produced the hit. Forward `observed_matches_with_cache`
+/// instead to certify misses as well.
 pub trait TieredMatchProvider: Send + Sync {
-    /// Observe the same query. Existing providers conservatively leave
-    /// availability unknown, including when their result is empty.
+    /// Forwarding providers retain credited hits with their source evidence.
+    /// Empty results need an explicit observation to certify a miss.
     /// Overrides that report availability must uphold the complete-domain
     /// evidence contract on [ObservedMatches].
     #[doc(hidden)]
@@ -55,10 +56,22 @@ pub trait TieredMatchProvider: Send + Sync {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> ObservedMatches {
-        ObservedMatches {
-            matches: self.matches_with_fallback(tokens, block_size, lora_name, dp_rank, cache),
-            available: false,
-        }
+        let start = cache.placement.as_ref().map_or(0, Vec::len);
+        let matches = self.matches_with_fallback(tokens, block_size, lora_name, dp_rank, cache);
+        // Legacy forwarding does not establish coverage of empty results.
+        let available = !matches.hits.is_empty()
+            && cache.placement.as_ref().is_some_and(|proofs| {
+                let proofs = &proofs[start..];
+                proofs.iter().all(|proof| {
+                    proof.has_hit
+                        && !proof.is_pool()
+                        && matches.hits.iter().any(|hit| &hit.target == proof.target())
+                }) && matches
+                    .hits
+                    .iter()
+                    .all(|hit| proofs.iter().any(|proof| proof.target() == &hit.target))
+            });
+        ObservedMatches { available, matches }
     }
     /// Resolve the index rank without changing the rank forwarded to the worker.
     fn index_rank(&self, local: u32) -> Option<u32> {
@@ -239,6 +252,7 @@ impl PlacementMatch {
                 self.snapshot,
                 binding.control.clone(),
                 binding.binding.clone(),
+                !self.hits.is_empty(),
             ));
         }
         self.hits
@@ -247,6 +261,8 @@ impl PlacementMatch {
 
 /// Trust evidence for a placement lookup, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
+    /// Misses can certify observations but never contribute routing credit.
+    pub(crate) has_hit: bool,
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
@@ -282,8 +298,10 @@ impl PlacementEvidence {
         snapshot: PlacementSnapshot,
         control: Arc<StreamControl>,
         lease: Option<SourceLease>,
+        has_hit: bool,
     ) -> Self {
         Self {
+            has_hit,
             snapshot,
             control,
             lease,

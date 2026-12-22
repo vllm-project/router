@@ -54,6 +54,16 @@ pub enum KvDecisionOutcome {
 }
 
 impl KvDecisionOutcome {
+    // Transfer weights can give a real match zero credit. Only a verified
+    // miss changes a prefix-cost decision, and affinity keeps its own reason.
+    pub(crate) fn with_prefix_match(self, has_prefix: bool) -> Self {
+        if self == Self::PrefixCost && !has_prefix {
+            Self::NoReusablePrefix
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn from_reason(reason: &str) -> Self {
         match reason {
             "prefix_cost" => Self::PrefixCost,
@@ -132,20 +142,12 @@ pub struct KvDecisionReceipt {
 impl KvDecisionReceipt {
     pub fn new(
         stage: KvDecisionStage,
-        mut outcome: KvDecisionOutcome,
+        outcome: KvDecisionOutcome,
         target_index: usize,
         credited_tokens: Option<u64>,
         new_prefill_tokens: Option<u64>,
         started: std::time::Instant,
     ) -> Self {
-        if credited_tokens == Some(0)
-            && matches!(
-                outcome,
-                KvDecisionOutcome::PrefixCost | KvDecisionOutcome::StickyHit
-            )
-        {
-            outcome = KvDecisionOutcome::NoReusablePrefix;
-        }
         Self {
             policy: "kv_aware",
             stage,
@@ -312,7 +314,7 @@ mod tests {
             Some(8),
             std::time::Instant::now(),
         );
-        assert_eq!(zero.outcome, KvDecisionOutcome::NoReusablePrefix);
+        assert_eq!(zero.outcome, KvDecisionOutcome::PrefixCost);
         assert_eq!(serde_json::to_value(zero).unwrap()["credited_tokens"], 0);
     }
 

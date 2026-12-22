@@ -1,5 +1,5 @@
 use crate::core::Worker;
-use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
+use crate::kv_decision::{KvDecisionReceipt, KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::KvRouteAttempt;
 use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
@@ -287,7 +287,7 @@ pub struct PdSelection {
 
 // Keep tracing internal so downstream code can still construct and
 // destructure StageDecision and PdSelection without observation fields.
-pub(super) type ObservedStageDecision = (StageDecision, Option<KvDecisionTrace>);
+pub(super) type ObservedStageDecision = (StageDecision, Option<KvDecisionReceipt>);
 
 #[derive(Debug, Clone)]
 pub(super) struct ObservedPdSelection {
@@ -444,7 +444,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        let (decision, trace) = select(&loads)?;
+        let (decision, receipt) = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
             .or_default();
@@ -458,7 +458,7 @@ impl PdLoadManager {
         }
         d.publish(Stage::Decode, &decision.endpoint);
         state.decode_endpoint = Some(decision.endpoint.clone());
-        state.decode_trace = trace;
+        state.decode_trace = receipt.map(KvDecisionTrace::new);
         state.affinity = decision.affinity.clone();
         state.pending_since = Some(std::time::Instant::now());
         state.decode = DecodeState::Pending;

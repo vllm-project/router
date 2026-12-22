@@ -1490,6 +1490,52 @@ async fn profiling_connections_release_the_request_span() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn rejected_decode_admission_exports_no_prefill_decision() {
+    use vllm_router_rs::core::Worker;
+    use vllm_router_rs::policies::{LoadBalancingPolicy, RequestHeaders};
+
+    #[derive(Debug, Default)]
+    struct RejectDecode(AtomicUsize);
+    impl LoadBalancingPolicy for RejectDecode {
+        fn select_worker_with_headers(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: Option<&str>,
+            _: Option<&RequestHeaders>,
+        ) -> Option<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
+        fn name(&self) -> &'static str {
+            "reject-decode"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let (_session, exporter) = trace_session().await;
+    let p = HttpWorker::spawn(true, false, false).await;
+    let d = HttpWorker::spawn(false, false, false).await;
+    let cfg = config(pd_mode(&p.url, &d.url));
+    let context = common::create_test_context(cfg.clone());
+    let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
+    let reject = Arc::new(RejectDecode::default());
+    context.policy_registry.set_decode_policy(reject.clone());
+    let app = common::test_app::create_test_app(router, reqwest::Client::new(), &cfg);
+    assert_eq!(
+        route(app, payload("trace-model"), 63).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(reject.0.load(Ordering::Relaxed), 1);
+    assert!(p.calls.lock().unwrap().is_empty());
+    assert!(d.calls.lock().unwrap().is_empty());
+    assert_decisions(&exporter, 63, &[]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn failed_prefill_skips_decode() {
     let (_session, exporter) = trace_session().await;
     // A failed Prefill never dispatches Decode and therefore has no Decode decision.

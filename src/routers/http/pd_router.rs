@@ -128,7 +128,7 @@ pub(super) fn select_pd_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_trace) = select_stage(
+    let (prefill, prefill_receipt) = select_stage(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -141,7 +141,7 @@ pub(super) fn select_pd_pair(
         decode_indices
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
     }
-    let (decode, decode_trace) = if bind_decode {
+    let (decode, decode_receipt) = if bind_decode {
         select_stage(
             loads,
             Stage::Decode,
@@ -162,11 +162,13 @@ pub(super) fn select_pd_pair(
         )
     };
 
+    // Measure each stage during selection, but open spans only once the
+    // pair succeeds. Decode can still reject a tentative Prefill pick.
     Some(ObservedPdSelection {
         prefill,
         decode,
-        prefill_trace,
-        decode_trace,
+        prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
+        decode_trace: decode_receipt.map(KvDecisionTrace::new),
     })
 }
 
@@ -323,6 +325,11 @@ fn select_stage(
                 let (input, tokens, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
+                let credited_tokens = tokens
+                    .iter()
+                    .map(|ids| ids.len() as u64)
+                    .sum::<u64>()
+                    .saturating_sub(new_tokens);
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
@@ -338,13 +345,7 @@ fn select_stage(
                         endpoint: endpoints[selected_indices[picked]].clone(),
                         score: Some(costs[picked]),
                         new_prefill_tokens: Some(new_tokens),
-                        credited_prefix_tokens: Some(
-                            tokens
-                                .iter()
-                                .map(|ids| ids.len() as u64)
-                                .sum::<u64>()
-                                .saturating_sub(new_tokens),
-                        ),
+                        credited_prefix_tokens: Some(credited_tokens),
                         fallback_reason: input
                             .fallback_reason
                             .or((!estimate.placement_verified).then_some("unverified_placement")),
@@ -352,7 +353,7 @@ fn select_stage(
                         affinity: None,
                     },
                     decision_started.map(|started| {
-                        KvDecisionTrace::new(KvDecisionReceipt::new(
+                        KvDecisionReceipt::new(
                             KvDecisionStage::Prefill,
                             KvDecisionOutcome::from_reason(input.fallback_reason.unwrap_or(
                                 if estimate.placement_verified && !estimate.lookup_available {
@@ -360,18 +361,14 @@ fn select_stage(
                                 } else {
                                     outcome
                                 },
-                            )),
+                            ))
+                            .with_prefix_match(estimate.has_prefix),
                             selected_indices[picked],
-                            (estimate.placement_verified && estimate.lookup_available).then(|| {
-                                tokens
-                                    .iter()
-                                    .map(|ids| ids.len() as u64)
-                                    .sum::<u64>()
-                                    .saturating_sub(new_tokens)
-                            }),
+                            (estimate.placement_verified && estimate.lookup_available)
+                                .then_some(credited_tokens),
                             Some(new_tokens),
                             started,
-                        ))
+                        )
                     }),
                 ));
             }
@@ -559,7 +556,7 @@ fn select_stage(
             affinity: affinity_binding,
         },
         decision_started.map(|started| {
-            KvDecisionTrace::new(KvDecisionReceipt::new(
+            KvDecisionReceipt::new(
                 if stage == Stage::Prefill {
                     KvDecisionStage::Prefill
                 } else {
@@ -570,7 +567,7 @@ fn select_stage(
                 None,
                 selected_tokens,
                 started,
-            ))
+            )
         }),
     ))
 }
@@ -4173,10 +4170,33 @@ mod admission_tests {
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn pd_receipt_distinguishes_lookup_availability_from_verified_identity() {
+        use crate::kv_index::source::test_support::{event_batch, full_binding, full_store};
+        use crate::kv_index::{CacheKey, KVEvent};
+        use crate::policies::{CostParams, TransferCredits};
+
         let p = pool("single-observation", 1);
         let d = pool("decode-observation", 1);
         let tokens: Vec<_> = (0..33).collect();
-        let policy = prefix_policy_with_blocks(&p, &tokens, 0);
+        let policy = KvAwarePolicy::new(CostParams {
+            transfer_credits: TransferCredits {
+                host_pinned: 0.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let target = policy.target_for_worker(p[0].as_ref());
+        let key = CacheKey {
+            model: "model".into(),
+            block_size: 16,
+        };
+        let source = Arc::new(full_binding(target.clone(), 16));
+        source.begin_empty(0);
+        policy.register_target_with_cache_identity(
+            p[0].url(),
+            target.clone(),
+            key.clone(),
+            source.clone(),
+        );
         let observe = || {
             let (inputs, prices) = token_inputs(&p, &tokens, &policy);
             let validated = prices.validate(&p);
@@ -4200,15 +4220,23 @@ mod admission_tests {
         let known = observe();
         assert_eq!(known.credited_tokens, Some(0));
         assert_eq!(known.outcome, KvDecisionOutcome::NoReusablePrefix);
+
+        let mut store = full_store(&tokens[..32], 16, None);
+        store.medium = Some("CPU".into());
+        source
+            .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+            .unwrap();
+        let hit = observe();
+        assert_eq!(hit.credited_tokens, Some(0));
+        assert_eq!(hit.new_prefill_tokens, Some(33));
+        assert_eq!(hit.outcome, KvDecisionOutcome::PrefixCost);
+
         struct UnknownProvider;
         impl crate::policies::TieredMatchProvider for UnknownProvider {}
         policy.register_target_with_cache_identity(
             p[0].url(),
-            policy.target_for_worker(p[0].as_ref()),
-            crate::kv_index::CacheKey {
-                model: "model".into(),
-                block_size: 16,
-            },
+            target,
+            key,
             Arc::new(UnknownProvider),
         );
         let unknown = observe();
@@ -4780,11 +4808,11 @@ mod admission_tests {
         d[0].set_healthy(false);
         let decision = manager
             .commit_decode(&attempt, |loads| {
-                let (decision, trace) = select_decode_stage(loads, &d, &policy, &context())?;
-                let receipt = trace.as_ref().unwrap().receipt;
+                let (decision, receipt) = select_decode_stage(loads, &d, &policy, &context())?;
+                let receipt = receipt.unwrap();
                 assert_eq!(receipt.stage, KvDecisionStage::Decode);
                 assert_eq!(receipt.target_index, decision.worker_index);
-                Some((decision, trace))
+                Some((decision, Some(receipt)))
             })
             .unwrap();
         assert!(!attempt.decode_pending_commit());
