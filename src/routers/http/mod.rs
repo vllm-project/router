@@ -20,6 +20,7 @@ mod producer_stream;
 mod program_adapter;
 mod response_usage;
 pub mod router;
+mod scheduler_gauges;
 mod sse;
 mod usage_merge;
 mod usage_stream;
