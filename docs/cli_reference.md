@@ -217,6 +217,17 @@ when the same key appears more than once, the last value wins. In PD mode,
 use `--prefill-selector` and `--decode-selector` for the two worker roles.
 The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 
+In PD mode with `--kv-connector mooncake`, a dynamically discovered prefill
+pod is queried at its Mooncake bootstrap server (`vllm.ai/bootstrap-port`,
+default `8998`) when it is added; the reply maps each DP rank to its engine
+ID so decode requests carry `kv_transfer_params`. The runtime query retries
+three times (5 s per request) and requires a reply covering every DP rank the
+pod will serve. If it still fails, the pod is admitted fail-open — an error
+is logged and decode requests proceed without `kv_transfer_params` (decode
+recomputes the prompt), matching the degraded behavior before dynamic
+registration. Static `--prefill` URLs keep the startup query that retries up
+to 30 times and fails router startup on failure.
+
 ## Retries
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
