@@ -11,6 +11,23 @@ use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
+async fn decode_failure_does_not_repeat_detached_prefill_stop() {
+    use std::sync::atomic::Ordering;
+    let f = Fixture::profiled(Duration::from_secs(5)).await;
+    f.control.prefill_pull.store(true, Ordering::SeqCst);
+    f.control.p_profile_stop_wait.store(true, Ordering::SeqCst);
+    let response = tokio::time::timeout(
+        Duration::from_millis(900),
+        f.request("/v1/chat/completions", "d-429", false),
+    )
+    .await
+    .expect("Decode failure must not wait for the one-second Prefill stop");
+    assert_eq!(response.status(), 429);
+    f.wait_profile_stops(1, 1).await;
+    f.control.profile_stop_release.notify_waiters();
+}
+
+#[tokio::test]
 async fn slow_profile_cleanup_preserves_json_diagnostics() {
     use std::sync::atomic::Ordering;
     let f = Fixture::profiled(Duration::from_millis(500)).await;

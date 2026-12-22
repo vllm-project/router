@@ -129,6 +129,7 @@ async fn serve_decode(app: Router, flushed: Arc<Notify>) -> Server {
 
 #[derive(Default)]
 pub struct Controls {
+    pub p_profile_stop_wait: std::sync::atomic::AtomicBool,
     pub profile_stop_wait: std::sync::atomic::AtomicBool,
     pub profile_stop_release: Notify,
     /// Hold Decode's `/start_profile` until released, then reject it with 409.
@@ -195,7 +196,9 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
         if stage.prefill {
             stage.control.p_profile_stopped.notify_one();
         }
-        if stage.control.profile_stop_wait.load(Ordering::SeqCst) {
+        if stage.control.profile_stop_wait.load(Ordering::SeqCst)
+            || (stage.prefill && stage.control.p_profile_stop_wait.load(Ordering::SeqCst))
+        {
             stage.control.profile_stop_release.notified().await;
         }
         return "ok".into_response();

@@ -269,6 +269,32 @@ fn valid_delay(text: &str) -> bool {
     text.bytes().all(|c| c.is_ascii_digit()) && text.parse::<u64>().is_ok()
 }
 
+// The SDK also accepts fractional milliseconds. Keep the integer overflow
+// bound and do not broaden the standard Retry-After grammar.
+fn valid_delay_ms(text: &str) -> bool {
+    match text.split_once('.') {
+        None => valid_delay(text),
+        Some((whole, fraction)) => {
+            valid_delay(whole)
+                && !fraction.is_empty()
+                && fraction.bytes().all(|c| c.is_ascii_digit())
+        }
+    }
+}
+
+fn is_json_media_type(text: &str) -> bool {
+    text.split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .parse::<mime::Mime>()
+        .is_ok_and(|m| {
+            m.type_() == mime::APPLICATION
+                && (m.suffix() == Some(mime::JSON)
+                    || (m.suffix().is_none() && m.subtype() == mime::JSON))
+        })
+}
+
 // Accept only delay-seconds or a round-tripped HTTP-date. chrono is already a
 // direct dependency; no dependency/lockfile change is needed for this header.
 fn valid_retry_after(value: &HeaderValue) -> bool {
@@ -336,7 +362,7 @@ pub(super) async fn capture_upstream_error(
     }
     if let Some(value) = upstream
         .get("retry-after-ms")
-        .filter(|v| v.to_str().is_ok_and(valid_delay))
+        .filter(|v| v.to_str().is_ok_and(valid_delay_ms))
     {
         headers.insert("retry-after-ms", value.clone());
     }
@@ -361,17 +387,21 @@ pub(super) async fn capture_upstream_error(
         && upstream
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
-    let (body, body_state) = if capture {
+            .is_some_and(is_json_media_type);
+    let (body, body_state) = if !capture {
+        (Bytes::new(), ErrorBodyState::Skipped)
+    } else if response
+        .content_length()
+        .is_some_and(|len| len > MAX_UPSTREAM_ERROR_BODY_BYTES as u64)
+    {
+        (Bytes::new(), ErrorBodyState::LimitExceeded)
+    } else {
         capture_body(
             response
                 .bytes_stream()
                 .map(|chunk| chunk.map_err(|e| classify_transport(&e))),
         )
         .await
-    } else {
-        (Bytes::new(), ErrorBodyState::Skipped)
     };
     // IntoResponse logs the safe Debug representation, including capture
     // metadata. The body may echo caller input and must stay out of logs.
@@ -778,6 +808,13 @@ mod tests {
     async fn retry_after_ms_is_validated_after_connection_filtering() {
         for (value, connection, keep) in [
             ("2200", "close", true),
+            ("2200.0", "close", true),
+            ("2200.5", "close", true),
+            ("0.25", "close", true),
+            ("2200.5", "Retry-After-Ms", false),
+            ("-0.5", "close", false),
+            ("1.2.3", "close", false),
+            ("inf", "close", false),
             ("0", "close", true),
             ("2200", "Retry-After-Ms", false),
             ("-1", "close", false),
@@ -890,6 +927,8 @@ mod tests {
         for (status, content_type, body, code, retained) in [
             (400, "application/json; charset=utf-8", json!({"error":{"message":"bad max_tokens", "param":"max_tokens", "code":"context_length", "type":"private", "traceback":"private-detail"}}).to_string(), "context_length", true),
             (429, "Application/JSON", json!({"error":{"message":"retry later", "code":429}}).to_string(), "429", true),
+            (429, "Application/Problem+JSON; charset=utf-8", json!({"error":{"message":"quota", "code":"quota_exceeded","param":"requests"}}).to_string(), "quota_exceeded", true),
+            (429, "text/problem+json", json!({"error":{"message":"quota"}}).to_string(), "429", false),
             (422, "application/json", json!({"error":{"message":"invalid input", "param":7, "code":null}}).to_string(), "422", true),
             (400, "application/json", "invalid JSON".to_owned(), "400", false),
             (400, "application/json", json!({"error":{"message":7}}).to_string(), "400", false),
@@ -1141,14 +1180,7 @@ mod network_tests {
                         kind: TransportErrorKind::Timeout,
                     },
                 ),
-                (
-                    65536,
-                    65537,
-                    true,
-                    ErrorBodyState::ReadFailed {
-                        kind: TransportErrorKind::Timeout,
-                    },
-                ),
+                (0, 65537, true, ErrorBodyState::LimitExceeded),
                 (65536, 65536, false, ErrorBodyState::Complete),
                 (65537, 65537, false, ErrorBodyState::LimitExceeded),
             ] {
@@ -1160,7 +1192,7 @@ mod network_tests {
                     panic!("HTTP status lost");
                 };
                 if status == 429 {
-                    assert_eq!(e.body.len(), size.min(65536));
+                    assert_eq!(e.body.len(), if declared > 65536 { 0 } else { size });
                     assert_eq!(e.body_state, expected);
                 } else {
                     assert!(e.body.is_empty());

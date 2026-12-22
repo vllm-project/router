@@ -283,57 +283,101 @@ fn cache_aware_prefill_tokens(
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
 
-/// Walk the same JSON tokens as Value without retaining a tree while Decode
-/// is pending. IgnoredAny skips string decoding, number and depth checks.
-fn validate_prefill_json(bytes: &[u8]) -> serde_json::Result<()> {
+fn needs_logprobs_merge(request: &Value) -> bool {
+    request.get("logprobs").is_some() || request.get("echo").and_then(Value::as_bool) == Some(true)
+}
+
+/// Mooncake V1 overlaps Prefill with Decode. Validate even discarded values
+/// (IgnoredAny skips invalid surrogates and overflowing numbers), but keep only
+/// the fields consumed by usage, cache observation and logprobs merging.
+fn mooncake_prefill_fields(bytes: &[u8], logprobs: bool) -> serde_json::Result<Value> {
     use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use Field::*;
 
     #[derive(Clone, Copy)]
-    struct Validate;
+    enum Field {
+        Root(bool),
+        Choices(bool),
+        Choice(bool),
+        Response,
+        Meta,
+        Skip,
+    }
 
-    impl<'de> DeserializeSeed<'de> for Validate {
-        type Value = ();
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+    impl<'de> DeserializeSeed<'de> for Field {
+        type Value = Value;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
             d.deserialize_any(self)
         }
     }
 
-    impl<'de> Visitor<'de> for Validate {
-        type Value = ();
+    impl<'de> Visitor<'de> for Field {
+        type Value = Value;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON value")
         }
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
+        fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            while seq.next_element_seed(self)?.is_some() {}
-            Ok(())
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            if let Choices(logprobs) = self {
+                let mut choices = Vec::new();
+                while let Some(choice) = seq.next_element_seed(Choice(logprobs))? {
+                    choices.push(choice);
+                }
+                return Ok(Value::Array(choices));
+            }
+            while seq.next_element_seed(Skip)?.is_some() {}
+            Ok(Value::Null)
         }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            while map.next_entry_seed(self, self)?.is_some() {}
-            Ok(())
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            if matches!(self, Skip | Choices(_)) {
+                while map.next_entry_seed(Skip, Skip)?.is_some() {}
+                return Ok(Value::Null);
+            }
+            let mut fields = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let value = match (self, key.as_str()) {
+                    (Root(_), "usage" | "object" | "type" | "status" | "error")
+                    | (Response, "usage" | "status")
+                    | (Choice(_), "finish_reason")
+                    | (Root(true), "prompt_logprobs")
+                    | (Choice(true), "prompt_logprobs" | "logprobs")
+                    | (Meta, "input_token_logprobs") => map.next_value::<Value>()?,
+                    (Root(logprobs), "choices") => map.next_value_seed(Choices(logprobs))?,
+                    (Root(_), "response") => map.next_value_seed(Response)?,
+                    (Root(true), "meta_info") => map.next_value_seed(Meta)?,
+                    _ => {
+                        map.next_value_seed(Skip)?;
+                        continue;
+                    }
+                };
+                fields.insert(key, value);
+            }
+            Ok(Value::Object(fields))
         }
     }
 
     let mut parser = serde_json::Deserializer::from_slice(bytes);
-    Validate.deserialize(&mut parser)?;
-    parser.end()
+    let fields = Root(logprobs).deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(fields)
 }
 
 /// Prefill control metadata must fit in the buffer; Decode may stream the rest.
@@ -2205,11 +2249,11 @@ impl VllmPDRouter {
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
         attempt: &PdAttempt,
-        profiling: Option<Uuid>,
+        profiling: &mut Option<Uuid>,
     ) -> Result<Bytes, PdDispatchError> {
         let result = Self::consume_prefill_response(response, base, attempt).await;
         if result.is_ok() {
-            self.profiler.stop_detached(base, profiling);
+            self.profiler.stop_detached(base, profiling.take());
         }
         result
     }
@@ -2302,11 +2346,7 @@ impl VllmPDRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let needs_logprobs = request.get("logprobs").is_some()
-            || request
-                .get("echo")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        let needs_logprobs = needs_logprobs_merge(request);
         if is_streaming {
             finalize_decode_stream(
                 decode_response,
@@ -2852,7 +2892,7 @@ impl VllmPDRouter {
                 prefill_response,
                 &prefill_base_url,
                 &attempt,
-                profiling.prefill,
+                &mut profiling.prefill,
             )
             .await;
         // Program permits cover successful Prefill body consumption, not Decode.
@@ -3351,10 +3391,14 @@ impl VllmPDRouter {
     /// leg and its profile to the drain so the error path releases only its own load.
     async fn overlap_mooncake(
         &self,
-        (prefill, prefill_base): (otel_http::PreparedClientRequest, &str),
+        (prefill, prefill_base, prefill_permit): (
+            otel_http::PreparedClientRequest,
+            &str,
+            Option<OwnedSemaphorePermit>,
+        ),
         (decode, decode_base): (otel_http::PreparedClientRequest, &str),
+        merge_logprobs: bool,
         attempt: &PdAttempt,
-        prefill_permit: Option<OwnedSemaphorePermit>,
         profiling: &mut RequestProfiling,
     ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError> {
         let base = prefill_base.to_owned();
@@ -3364,7 +3408,7 @@ impl VllmPDRouter {
             Self::consume_prefill_response(prefill.send().await, &base, &pending).await
         });
         let mut d = Box::pin(decode.send());
-        let (prefill_result, mut early_decode) = tokio::select! {
+        let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
             result = &mut d => {
                 if !result.as_ref().is_ok_and(|response| response.status().is_success()) {
@@ -3381,20 +3425,12 @@ impl VllmPDRouter {
                 (p.await, Some(result))
             }
         };
-        let validated: Result<Value, PdDispatchError> = async {
-            let bytes = prefill_result?;
+        let validated = prefill_result.and_then(|bytes| {
             self.profiler
                 .stop_detached(prefill_base, profiling.prefill.take());
-            let malformed = |_| PdRequestError::protocol(PdPhase::Prefill);
-            if early_decode.is_none() {
-                // Reject malformed control data promptly without retaining a
-                // large logprobs tree while Decode headers are pending.
-                validate_prefill_json(&bytes).map_err(malformed)?;
-                early_decode = Some(d.as_mut().await);
-            }
-            Ok(serde_json::from_slice(&bytes).map_err(malformed)?)
-        }
-        .await;
+            mooncake_prefill_fields(&bytes, merge_logprobs)
+                .map_err(|_| PdRequestError::protocol(PdPhase::Prefill).into())
+        });
         let decode_result = async move {
             match early_decode {
                 Some(response) => response,
@@ -3495,10 +3531,11 @@ impl VllmPDRouter {
         attempt.begin_decode();
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
-                (prefill, &prefill_base_url),
+                (prefill, &prefill_base_url, prefill_permit),
                 (decode, &decode_base_url),
+                decode_request.get("stream").and_then(Value::as_bool) != Some(true)
+                    && needs_logprobs_merge(&decode_request),
                 &attempt,
-                prefill_permit,
                 profiling,
             )
             .await
@@ -3509,7 +3546,7 @@ impl VllmPDRouter {
                     prefill.send().await,
                     &prefill_base_url,
                     &attempt,
-                    profiling.prefill,
+                    &mut profiling.prefill,
                 )
                 .await
             };
@@ -5266,19 +5303,69 @@ mod tests {
     }
 
     #[test]
+    fn mooncake_prefill_projection_preserves_merge_and_observation() {
+        let original = json!({
+            "id": "ignored",
+            "prompt_logprobs": [null, {"1": 0.1}],
+            "meta_info": {"input_token_logprobs": [1], "unused": [2]},
+            "response": {"usage": {"input_tokens": 7, "input_tokens_details": {"cached_tokens": 3}}, "output": [1]},
+            "choices": [{"text": "unused"}, {"finish_reason":"stop", "prompt_logprobs": [2],
+                "logprobs": {"tokens": ["a","b"], "token_logprobs": [0.1,0.2]}}]
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        for logprobs in [false, true] {
+            let fields = mooncake_prefill_fields(&bytes, logprobs).unwrap();
+            assert_eq!(pd_prefill_cache(Some(&fields)), Ok(3));
+            assert!(fields.get("id").is_none());
+            assert!(fields.pointer("/response/output").is_none());
+            assert_eq!(fields["choices"][0], json!({}));
+            assert_eq!(
+                fields["choices"][1].get("prompt_logprobs").is_some(),
+                logprobs
+            );
+            assert_eq!(fields.get("prompt_logprobs").is_some(), logprobs);
+            assert_eq!(fields.get("meta_info").is_some(), logprobs);
+            let merge = |prefill: &Value| {
+                let mut decode = json!({"choices":[{},{"logprobs":{"tokens":["c"],"token_logprobs":[0.3]}}],
+                    "meta_info":{"input_token_logprobs":[2]}, "usage":{"output_tokens":2}});
+                if logprobs {
+                    logprobs_merge::merge_logprobs_in_json(prefill, &mut decode);
+                }
+                usage_merge::merge_pd_usage(prefill, &mut decode);
+                decode
+            };
+            assert_eq!(merge(&fields), merge(&original));
+        }
+        for failed in [
+            json!({"error":{}}),
+            json!({"type":"response.failed"}),
+            json!({"status":"cancelled"}),
+            json!({"object":"error"}),
+            json!({"response":{"status":"failed"}}),
+            json!({"choices":[{"finish_reason":"abort"}]}),
+        ] {
+            let fields =
+                mooncake_prefill_fields(&serde_json::to_vec(&failed).unwrap(), false).unwrap();
+            assert!(is_failed_response(&fields));
+        }
+    }
+
+    #[test]
     fn prefill_validation_matches_value_without_building_the_tree() {
         let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
         for input in [
             br#"{"key":[true,false,null,-1,0,1.2e10,"\ud83d\ude00"]}"#.as_slice(),
             br#"{"\ud800":0}"#,
             br#"{"id":"\ud800"}"#,
+            br#"{"choices":[{"prompt_logprobs":[{"bad":"\ud800"}]}]}"#,
+            br#"{"usage":{"x":1e999}}"#,
             b"[1e999]",
             b"{} {}",
             b"[\x22\xff\x22]",
             deep.as_bytes(),
         ] {
             assert_eq!(
-                validate_prefill_json(input).is_ok(),
+                mooncake_prefill_fields(input, false).is_ok(),
                 serde_json::from_slice::<Value>(input).is_ok(),
                 "{input:?}"
             );
@@ -9280,8 +9367,13 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let mut stage =
-            Box::pin(router.finish_prefill_response(Ok(response), &prefill_url, &attempt, None));
+        let mut profiling = None;
+        let mut stage = Box::pin(router.finish_prefill_response(
+            Ok(response),
+            &prefill_url,
+            &attempt,
+            &mut profiling,
+        ));
         assert!(matches!(
             futures_util::poll!(&mut stage),
             std::task::Poll::Pending
@@ -9380,14 +9472,19 @@ mod tests {
                     1,
                     "error capture must release only its reservation: {concurrent} {shape}"
                 );
-                // Error bodies use bounded capture for every response shape;
-                // they no longer enter the successful streaming passthrough.
-                assert!(
-                    response.is_err(),
-                    "stalled error capture must remain pending"
-                );
-                request.abort();
-                assert!(request.await.unwrap_err().is_cancelled());
+                if shape == "oversized" {
+                    let response = response
+                        .expect("known oversized body must be skipped")
+                        .unwrap();
+                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                } else {
+                    assert!(
+                        response.is_err(),
+                        "unknown length must still use bounded capture"
+                    );
+                    request.abort();
+                    assert!(request.await.unwrap_err().is_cancelled());
+                }
                 assert_eq!(decode.load(), 1, "another request's load must survive");
                 drop(unrelated);
                 assert_eq!(decode.load(), 0);
