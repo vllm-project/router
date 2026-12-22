@@ -30,11 +30,32 @@ async fn identical_selectors_fail_before_kubernetes_client_setup() {
     assert!(error.to_string().contains("identical selectors"), "{error}");
 }
 
-async fn pd_pool() -> (
-    Arc<crate::server::AppContext>,
-    Arc<dyn RouterTrait>,
-    ServiceDiscoveryConfig,
-) {
+#[tokio::test]
+async fn zmq_router_rejects_kubernetes_watcher_before_client_setup() {
+    let router = Arc::new(
+        VllmPDRouter::new(vec![], vec![], Some("127.0.0.1:0".into()), &test_context())
+            .await
+            .unwrap(),
+    );
+    // The caller can set the watcher's mode independently of the router.
+    for pd_mode in [true, false] {
+        let config = ServiceDiscoveryConfig {
+            pd_mode,
+            selector: [("app".into(), "vllm".into())].into(),
+            ..create_pd_config()
+        };
+        let error = start_service_discovery(config, router.clone())
+            .await
+            .unwrap_err();
+        let kube::Error::Api(response) = error else {
+            panic!("expected a configuration error before client setup, got {error}");
+        };
+        assert_eq!(response.reason, "ConfigurationError");
+        assert!(response.message.contains("ZMQ"), "{}", response.message);
+    }
+}
+
+async fn start_dp_worker() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -48,10 +69,55 @@ async fn pd_pool() -> (
             .fallback(|| async { axum::Json(serde_json::json!({})) });
         axum::serve(listener, app).await.unwrap();
     });
+    port
+}
+
+async fn pd_pool() -> (
+    Arc<crate::server::AppContext>,
+    Arc<dyn RouterTrait>,
+    ServiceDiscoveryConfig,
+) {
+    let port = start_dp_worker().await;
     let ctx = test_context();
     let router: Arc<dyn RouterTrait> =
         Arc::new(VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap());
     (ctx, router, pd_config(port))
+}
+
+#[tokio::test]
+async fn overlapping_pod_cannot_withdraw_static_prefill_ranks() {
+    let port = start_dp_worker().await;
+    let config = pd_config(port);
+    let ctx = test_context();
+    let url = format!("http://127.0.0.1:{port}");
+    let router: Arc<dyn RouterTrait> = Arc::new(
+        VllmPDRouter::new(vec![(url, None)], vec![], None, &ctx)
+            .await
+            .unwrap(),
+    );
+    let original = ctx.worker_registry.get_prefill_workers();
+    assert_eq!(original.len(), 2);
+    let mut state = PodMembership::default();
+    let tracked = PodTracker::default();
+    let pod = create_pd_k8s_pod("worker", "127.0.0.1", "prefill", None);
+    let mut unready = pod.clone();
+    unready.status.as_mut().unwrap().conditions = None;
+
+    // The Pod can claim this IP, but a duplicate add never grants ownership of the ranks.
+    for (update, eligible) in [
+        (pod.clone(), true),
+        (with_decode_label(pod.clone()), false),
+        (pod, true),
+        (unready, false),
+    ] {
+        process_watch_event(Event::Apply(update), &mut state, &config, &tracked, &router).await;
+        assert_eq!(state.claims.pods.contains_key("/worker"), eligible);
+        assert!(tracked.lock().unwrap().is_empty());
+        for worker in &original {
+            let registered = ctx.worker_registry.get_by_url(worker.url()).unwrap();
+            assert!(Arc::ptr_eq(worker, &registered));
+        }
+    }
 }
 
 #[tokio::test]
@@ -192,6 +258,7 @@ async fn unready_dual_match_warns_once_and_withdraws_all_ranks() {
     assert_eq!(warnings.len(), 1, "{output}");
     assert!(warnings[0].contains("namespace=\"inference\""));
     assert!(warnings[0].contains("pod=\"worker\""));
+    assert!(warnings[0].contains("Kubernetes discovery"));
 }
 
 #[tokio::test]

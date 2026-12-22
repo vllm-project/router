@@ -2,6 +2,8 @@ use super::*;
 use crate::program_scheduling::ProgramBindingStrategy;
 use std::collections::HashMap;
 
+pub(crate) const MIXED_PD_DISCOVERY_ERROR: &str = "P/D worker discovery requires a single source. Choose either --service-discovery (Kubernetes) or --vllm-discovery-address (ZMQ).";
+
 pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> ConfigResult<()> {
     // ZMQ selects from a separate registry, so removing a Pod cannot drain it there.
     if let RoutingMode::VllmPrefillDecode {
@@ -10,7 +12,7 @@ pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> Config
     } = mode
     {
         return Err(ConfigError::IncompatibleConfig {
-            reason: "P/D worker discovery requires a single source. Choose either --service-discovery (Kubernetes) or --vllm-discovery-address (ZMQ).".into(),
+            reason: MIXED_PD_DISCOVERY_ERROR.into(),
         });
     }
     Ok(())

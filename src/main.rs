@@ -144,8 +144,8 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     vllm_pd_disaggregation: bool,
 
-    /// ZMQ service discovery address for vLLM P2P NCCL coordination (e.g., "0.0.0.0:30001")
-    /// Required for --vllm-pd-disaggregation mode. Workers register their HTTP and ZMQ addresses here.
+    /// Set this address for vLLM ZMQ registration (e.g., "0.0.0.0:30001").
+    /// In P/D mode it cannot be combined with --service-discovery.
     #[arg(long)]
     vllm_discovery_address: Option<String>,
 

@@ -214,8 +214,11 @@ when the same key appears more than once, the last value wins. In PD mode,
 use `--prefill-selector` and `--decode-selector` for the two worker roles.
 The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 With Kubernetes P/D discovery enabled, identical non-empty selectors prevent
-startup. Other selectors that can overlap trigger a startup warning. A Pod
-matching both selectors is excluded from both pools. See the
+startup. Other selectors that can overlap trigger a startup warning.
+Kubernetes discovery excludes Pods matching both selectors from both roles.
+Keep static `--prefill` and `--decode` URLs and manually registered endpoints
+separate from discovered Pod addresses. The watcher only removes registrations
+it owns. See the
 [Pod discovery contract and upgrade guide](kubernetes/worker-discovery.md).
 
 ## Retries

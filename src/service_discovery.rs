@@ -1,6 +1,6 @@
 pub mod service_endpoints;
 
-use crate::routers::RouterTrait;
+use crate::routers::{http::vllm_pd_router::VllmPDRouter, RouterTrait};
 
 use futures::TryStreamExt;
 use k8s_openapi::api::core::v1::Pod;
@@ -115,7 +115,7 @@ impl PodInfo {
                 warn!(
                     namespace = pod.metadata.namespace.as_deref().unwrap_or_default(),
                     pod = pod.metadata.name.as_deref().unwrap_or_default(),
-                    "Pod matches both prefill and decode selectors. Excluding it from both pools"
+                    "Pod matches both prefill and decode selectors. Kubernetes discovery excludes it from both roles and only removes registrations it owns"
                 );
                 return false;
             }
@@ -256,13 +256,25 @@ pub async fn start_service_discovery(
         return Err(config_error("Disabled", "Service discovery is disabled"));
     }
 
+    // Direct Rust callers can attach a watcher to an already constructed router.
+    if router
+        .as_any()
+        .downcast_ref::<VllmPDRouter>()
+        .is_some_and(VllmPDRouter::uses_zmq_discovery)
+    {
+        return Err(config_error(
+            "Failure",
+            crate::config::MIXED_PD_DISCOVERY_ERROR,
+        ));
+    }
+
     if config.pd_mode {
         let prefill = &config.prefill_selector;
         let decode = &config.decode_selector;
         crate::config::validate_pd_selectors(prefill, decode)
             .map_err(|message| config_error("Failure", message))?;
         if selectors_may_overlap(prefill, decode) {
-            warn!("Prefill and decode selectors may overlap. Pods matching both will be excluded from both pools. Use distinct values for a shared label such as role");
+            warn!("Prefill and decode selectors may overlap. Kubernetes discovery excludes Pods matching both selectors from both roles. Use distinct values for a shared label such as role");
         }
     }
 
@@ -685,8 +697,6 @@ async fn handle_pod_event(
 
             // Handle PD mode with specific pod types
             let result = if pd_mode && pod_info.pod_type.is_some() {
-                use crate::routers::http::vllm_pd_router::VllmPDRouter;
-
                 if let Some(vllm_pd_router) = router.as_any().downcast_ref::<VllmPDRouter>() {
                     // Support --vllm-pd-disaggregation mode with K8s service discovery
                     match &pod_info.pod_type {
@@ -793,8 +803,6 @@ async fn remove_worker_from_router(
     pd_mode: bool,
 ) {
     if pd_mode {
-        use crate::routers::http::vllm_pd_router::VllmPDRouter;
-
         if let Some(vllm_pd_router) = router.as_any().downcast_ref::<VllmPDRouter>() {
             // Support --vllm-pd-disaggregation mode with K8s service discovery
             match pod_type {

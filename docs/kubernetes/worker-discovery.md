@@ -2,7 +2,7 @@
 
 > **Upgrade note** — Choose one discovery source per P/D router before upgrading. Router now rejects `--service-discovery` (Kubernetes) together with `--vllm-discovery-address` (vLLM ZMQ). Keep the Kubernetes flag for Pod-based rollouts, or keep the ZMQ address for workers that register themselves.
 >
-> Check both P/D selectors. Router rejects identical non-empty selectors at startup, even when the labels are listed in a different order. If distinct selectors can overlap, Router warns once at startup. Each Pod that matches both is logged and excluded from both pools, even when unready. Previously, a Ready Pod matching both entered the prefill pool.
+> Check both P/D selectors. Router rejects identical non-empty selectors at startup, even when the labels are listed in a different order. If distinct selectors can overlap, Router warns once at startup. Kubernetes discovery logs each Pod that matches both and excludes it from both roles, even when unready. Previously, a Ready Pod matching both entered the prefill pool.
 >
 > For example, `app=vllm` for prefill alongside `app=vllm role=decode` for decode excludes every decode Pod and can leave the decode pool empty. Use a shared key with different values such as `role=prefill` and `role=decode`.
 
@@ -67,7 +67,9 @@ Pod discovery does not have an encode selector. Give encoder Pods a distinct lab
 | DP rank | In P/D mode, registration reads the DP size from engine metrics (with a configured fallback). Expanded ranks such as `http://10.0.0.8:8000@0` and `@1` share one base endpoint and are removed together. |
 | Prefill annotation | Optional `vllm.ai/bootstrap-port` (`u16`) read at registration time. Updating only this annotation leaves the existing registration in place. Ignored on decode Pods. |
 
-The router tracks Pods by `namespace/name` and uses the UID to identify the current incarnation, storing the role and DP ranks for that registration. Duplicate watch events for the same eligible Pod are a no-op. Note that a Pod UID survives container restarts, so do not assume KV cache state is still valid just because the UID, IP, or rank did not change. Keep manual and discovered worker addresses disjoint. When `--service-discovery` is disabled, static URLs and manual registration work without Kubernetes credentials.
+The router tracks Pods by `namespace/name` and uses the UID to identify the current incarnation, storing the role and DP ranks for that registration. Duplicate watch events for the same eligible Pod are a no-op. Note that a Pod UID survives container restarts, so do not assume KV cache state is still valid just because the UID, IP, or rank did not change. When `--service-discovery` is disabled, static URLs and manual registration work without Kubernetes credentials.
+
+**Keep static `--prefill` and `--decode` URLs and manually registered workers separate from Kubernetes-discovered endpoints.** The watcher only removes registrations it owns. If a static or manual registration already exists for a Pod's address, the watcher cannot take it over. That worker can still receive requests after the Pod matches both selectors or becomes unready.
 
 ## Lifecycle and rollout
 

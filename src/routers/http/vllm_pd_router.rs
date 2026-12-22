@@ -526,6 +526,10 @@ fn finalize_decode_body(
 }
 
 impl VllmPDRouter {
+    pub(crate) fn uses_zmq_discovery(&self) -> bool {
+        self.use_discovery
+    }
+
     /// Match the worker's base URL, stripping only the routing @rank suffix.
     fn mooncake_prefill_target(
         prefill_url: &str,
