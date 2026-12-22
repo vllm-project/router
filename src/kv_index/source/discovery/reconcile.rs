@@ -154,7 +154,7 @@ impl KvIndexSupervisor {
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
     ) -> HashMap<String, WorkerRegistration> {
-        self.refresh_pd_workers(bases, plain_only, prefill_bases, None, |_| false)
+        self.refresh_pd_workers(bases, plain_only, prefill_bases, None, |_| unreachable!())
             .await
     }
 
@@ -191,7 +191,7 @@ impl KvIndexSupervisor {
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
         registry: Option<&WorkerRegistry>,
-        is_replaced: impl Fn(&Arc<dyn Worker>) -> bool,
+        current_bases: impl Fn(&WorkerRegistry) -> HashSet<String>,
     ) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
         let reconcile = |bases: &HashSet<String>| {
@@ -230,13 +230,7 @@ impl KvIndexSupervisor {
         // Reconcile removal and stage probes against the same live topology.
         // A stale snapshot must neither retain nor allocate a source.
         let refresh = match registry {
-            Some(registry) => registry.with_topology_lock(|| {
-                reconcile(&Self::current_pd_source_bases(
-                    registry,
-                    bases,
-                    &is_replaced,
-                ))
-            }),
+            Some(registry) => registry.with_topology_lock(|| reconcile(&current_bases(registry))),
             None => reconcile(bases),
         };
         self.refresh_registrations(refresh, plain_only, prefill_bases)
@@ -390,7 +384,7 @@ pub(super) async fn native_sources_match(
     api_key: Option<&str>,
     expected: Option<&CacheCapabilities>,
     bound: &BoundSources,
-) -> (StaticHybridMatch, Option<CacheCapabilities>) {
+) -> (StaticHybridMatch, Option<super::probe::NativeLayout>) {
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(
         timeout,
@@ -405,7 +399,7 @@ pub(super) async fn native_sources_match(
     };
     if layout
         .as_ref()
-        .map(CacheCapabilities::local_layout)
+        .map(|(cache, _)| cache.local_layout())
         .as_ref()
         == expected
         && bound_sources_match(&host, bound, &sources)

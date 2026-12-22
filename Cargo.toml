@@ -166,6 +166,10 @@ path = "benches/otel_disabled_path.rs"
 # Adding a file there requires a matching [[test]] entry; pre-commit hook
 # check-rust-tests enforces that.
 [[test]]
+name = "queue_timeout_http_test"
+path = "tests/rust/queue_timeout_http_test.rs"
+
+[[test]]
 name = "worker_canary"
 path = "tests/rust/worker_canary.rs"
 
@@ -296,6 +300,18 @@ path = "tests/rust/test_openai_routing.rs"
 [[test]]
 name = "test_pd_warm_remote"
 path = "tests/rust/test_pd_warm_remote.rs"
+
+[[test]]
+name = "test_pd_compatibility"
+path = "tests/rust/test_pd_compatibility.rs"
+
+[[test]]
+name = "test_pd_error_observability"
+path = "tests/rust/test_pd_error_observability.rs"
+
+[[test]]
+name = "test_pd_error_passthrough"
+path = "tests/rust/test_pd_error_passthrough.rs"
 
 [[test]]
 name = "test_pd_program_scheduling"

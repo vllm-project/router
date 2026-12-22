@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue};
 use common::create_test_context;
-use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{AuthorizationCheck, MockVllmRs, MockVllmRsServer};
 use serde_json::{json, Value};
 use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
 use vllm_router_rs::protocols::spec::CompletionRequest;
@@ -653,5 +653,252 @@ async fn power_of_two_prefers_the_less_loaded_worker() {
     assert_eq!(
         avoided, 12,
         "power-of-two should avoid the in-flight worker"
+    );
+}
+
+async fn assert_control_requests(router: &Router, server: &MockVllmRsServer) {
+    // KV discovery tolerates failed RPCs, so check what the worker saw at startup.
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    let get = || axum::http::Request::new(axum::body::Body::empty());
+    for (path, response) in [
+        ("/get_model_info", router.get_model_info(get()).await),
+        ("/get_server_info", router.get_server_info(get()).await),
+        ("/v1/models", router.get_models(get()).await),
+    ] {
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn public_worker_api_key_keeps_grpc_health_anonymous() {
+    use vllm_router_rs::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
+
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..Default::default()
+    })
+    .await;
+    let key: Arc<str> = Arc::from("worker-secret");
+    let basic = BasicWorker::new(server.grpc_url.clone(), WorkerType::Regular)
+        .with_worker_api_key(Some(key.clone()));
+    let rank = DPAwareWorker::new(server.grpc_url.clone(), 1, 2, WorkerType::Regular)
+        .with_worker_api_key(Some(key));
+
+    let basic_health = basic.check_health_async().await;
+    let rank_health = rank.check_health_async().await;
+    assert!(
+        basic_health.is_ok() && rank_health.is_ok(),
+        "BasicWorker {basic_health:?}, DPAwareWorker {rank_health:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_key_reaches_grpc_health_control_and_generate() {
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+        ..MockVllmRs::default()
+    })
+    .await;
+    let urls = vec![server.grpc_url.clone()];
+    let mut cfg = config(urls.clone(), kv_aware());
+    cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let router = Router::new(urls, &create_test_context(cfg))
+        .await
+        .expect("the startup grpc health check must pass with the api key");
+    assert_control_requests(&router, &server).await;
+    router.pin_test_token_ids(vec![1]);
+
+    let response = router.send_health_check(&server.grpc_url).await;
+    assert!(
+        response.status().is_success(),
+        "the manual health probe must carry the api key too"
+    );
+
+    complete(
+        &router,
+        std::slice::from_ref(&server),
+        prompt(&[1], json!({})),
+    )
+    .await;
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].authorization.as_deref(),
+        Some("Bearer worker-secret"),
+        "generate must send the api key as authorization metadata"
+    );
+
+    router.remove_worker(&server.grpc_url);
+    router
+        .add_worker(&server.grpc_url)
+        .await
+        .expect("re-registering a configured worker must authenticate its startup probe");
+}
+
+#[tokio::test]
+async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker() {
+    let servers = [
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+            ..MockVllmRs::default()
+        })
+        .await,
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await,
+    ];
+    let urls = vec![servers[0].grpc_url.clone()];
+    let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
+    cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let ctx = create_test_context(cfg);
+    let router = Router::new(urls, &ctx).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+
+    router
+        .add_worker(&servers[1].grpc_url)
+        .await
+        .expect("an unconfigured worker must pass its startup probe without the shared key");
+
+    for server in &servers {
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker.check_health_async().await.unwrap();
+    }
+
+    // One round-robin cycle exercises both transports while both are registered.
+    for _ in &servers {
+        complete(&router, &servers, prompt(&[1], json!({}))).await;
+    }
+    let configured = servers[0].captured();
+    assert_eq!(configured.len(), 1);
+    assert_eq!(
+        configured[0].authorization.as_deref(),
+        Some("Bearer worker-secret")
+    );
+    let unconfigured = servers[1].captured();
+    assert_eq!(unconfigured.len(), 1);
+    assert_eq!(unconfigured[0].authorization, None);
+}
+
+/// Configuring an API key alone must not enable plaintext gRPC credentials.
+#[tokio::test]
+async fn grpc_workers_receive_no_authorization_without_opt_in() {
+    for api_key in [None, Some("worker-secret".to_string())] {
+        let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await;
+        let urls = vec![server.grpc_url.clone()];
+        let mut cfg = config(urls.clone(), kv_aware());
+        cfg.api_key = api_key;
+        let ctx = create_test_context(cfg);
+        let router = Router::new(urls, &ctx)
+            .await
+            .expect("startup gRPC health must omit credentials without opt-in");
+        assert_control_requests(&router, &server).await;
+        router.pin_test_token_ids(vec![1]);
+
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker
+            .check_health_async()
+            .await
+            .expect("periodic health must omit credentials");
+        assert!(router
+            .send_health_check(&server.grpc_url)
+            .await
+            .status()
+            .is_success());
+
+        complete(
+            &router,
+            std::slice::from_ref(&server),
+            prompt(&[1], json!({})),
+        )
+        .await;
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].authorization.is_none());
+    }
+}
+
+#[tokio::test]
+async fn igw_registration_discovery_and_inference_omit_the_shared_api_key() {
+    use vllm_router_rs::routers::{
+        http::vllm_pd_router::VllmPDRouter,
+        router_manager::{RouterId, RouterManager},
+    };
+
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..MockVllmRs::default()
+    })
+    .await;
+    let mut cfg = config(vec![], kv_aware());
+    cfg.enable_igw = true;
+    cfg.api_key = Some("worker-secret".into());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let ctx = create_test_context(cfg);
+    let manager = RouterManager::new(
+        ctx.router_config.clone(),
+        ctx.client.clone(),
+        ctx.worker_registry.clone(),
+        ctx.policy_registry.clone(),
+    );
+    let regular = Router::new(vec![], &ctx).await.unwrap();
+    regular.pin_test_token_ids(vec![1]);
+    manager.register_router(RouterId::new("http-regular".into()), Arc::new(regular));
+    let registration =
+        serde_json::from_value(json!({"url": server.grpc_url, "worker_type": "prefill"})).unwrap();
+    let worker = manager
+        .add_worker(registration)
+        .await
+        .unwrap()
+        .worker
+        .unwrap();
+    assert_eq!(worker.model_id, "mock-model");
+
+    // P/D refresh reads the same registry as IGW registration.
+    let _router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+
+    manager
+        .remove_worker_from_registry(&server.grpc_url)
+        .await
+        .unwrap();
+    let registration =
+        serde_json::from_value(json!({"url": server.grpc_url, "model_id": "mock-model"})).unwrap();
+    server.state.control_calls.lock().unwrap().clear();
+    manager.add_worker(registration).await.unwrap();
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    let request = serde_json::from_value(prompt(&[1], json!({"model": "mock-model"}))).unwrap();
+    let response = manager.route_completion(None, &request, None).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(server.captured().last().unwrap().authorization.is_none());
+}
+
+/// A wrong key surfaces as a failed startup wait, as on the HTTP path.
+#[tokio::test]
+async fn wrong_api_key_fails_the_grpc_startup_health_check() {
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+        ..MockVllmRs::default()
+    })
+    .await;
+    let urls = vec![server.grpc_url.clone()];
+    let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
+    cfg.api_key = Some("other-key".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let error = Router::new(urls, &create_test_context(cfg))
+        .await
+        .expect_err("a wrong key must fail the startup wait");
+    assert!(
+        error
+            .to_ascii_lowercase()
+            .contains("authentication credentials"),
+        "the rejection should surface in the startup error: {error}"
     );
 }

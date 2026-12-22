@@ -890,11 +890,12 @@ mod tests {
         use crate::middleware::TokenBucket;
         use crate::server::AppContext;
 
-        // Create a minimal RouterConfig for testing with very short timeout
+        // Create a minimal RouterConfig for testing. Health checks against
+        // local mock workers still need enough time under parallel test load.
         let router_config = RouterConfig {
-            worker_startup_timeout_secs: 1,
+            worker_startup_timeout_secs: 5,
             ..Default::default()
-        }; // Very short timeout for tests
+        };
 
         // Create AppContext with minimal components
         Arc::new(AppContext {

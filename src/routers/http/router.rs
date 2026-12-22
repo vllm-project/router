@@ -15,8 +15,9 @@ use crate::backend::{
     PrepareError,
 };
 use crate::config::types::RetryConfig;
-use crate::core::worker::worker_get;
-use crate::core::worker::UNLABELED_WORKER_MODEL_ID;
+use crate::core::worker::{
+    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+};
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
@@ -366,11 +367,22 @@ pub(super) struct RequestLoadGuard {
 
 impl RequestLoadGuard {
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
+        Self::with_attempt(worker, kv_slot, None)
+    }
+
+    fn with_attempt(
+        worker: Option<Arc<dyn Worker>>,
+        kv_slot: Option<KvRequestSlot>,
+        kv_attempt: Option<Arc<KvRouteAttempt>>,
+    ) -> Self {
+        if let Some(load) = worker.as_ref().and_then(|w| w.load_state()) {
+            load.track_running_requests();
+        }
         Self {
             state: Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
-                kv_attempt: None,
+                kv_attempt,
                 released: AtomicBool::new(false),
             }),
         }
@@ -382,11 +394,8 @@ impl RequestLoadGuard {
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
-        if tracked {
-            if receipt.is_none() {
-                worker.increment_load();
-            }
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
+        if tracked && receipt.is_none() {
+            worker.increment_load();
         }
         let (kv_slot, kv_attempt) = match receipt {
             Some((receipt, prediction)) => {
@@ -395,14 +404,7 @@ impl RequestLoadGuard {
             }
             None => (None, None),
         };
-        Self {
-            state: Arc::new(RequestLoadState {
-                worker: tracked.then_some(worker),
-                kv_slot,
-                kv_attempt,
-                released: AtomicBool::new(false),
-            }),
-        }
+        Self::with_attempt(tracked.then_some(worker), kv_slot, kv_attempt)
     }
 
     fn tracks_worker(&self) -> bool {
@@ -449,7 +451,6 @@ impl RequestLoadGuard {
         }
         if let Some(worker) = &self.state.worker {
             worker.decrement_load();
-            RouterMetrics::set_running_requests(worker.url(), worker.load());
         }
     }
 }
@@ -693,11 +694,16 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let worker_auth = crate::backend::WorkerAuth::new(
+            ctx.router_config.api_key.as_deref(),
+            worker_urls.iter().map(String::as_str),
+            ctx.router_config.allow_plaintext_grpc_worker_auth,
+        )?;
         let default_policy = ctx.policy_registry.get_default_policy();
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
                 crate::kv_index::KvIndexSupervisor::new_http_full_attention(ctx.client.clone());
-            supervisor.set_api_key(ctx.router_config.api_key.clone());
+            supervisor.set_worker_auth(worker_auth.clone());
             supervisor.set_strict_recovery(ctx.router_config.kv_event_strict_recovery);
             let static_sources = match &ctx.router_config.policy {
                 crate::config::PolicyConfig::KvAware {
@@ -735,14 +741,15 @@ impl Router {
         } else {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
-        };
+        }
+        .with_worker_auth(worker_auth.clone());
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
-            Self::wait_for_healthy_workers(
+            Self::wait_for_healthy_workers_with_auth(
                 &worker_urls,
                 ctx.router_config.worker_startup_timeout_secs,
                 ctx.router_config.worker_startup_check_interval_secs,
-                ctx.router_config.api_key.as_deref(),
+                |url| worker_auth.key_for(url),
             )
             .await?;
         }
@@ -778,7 +785,6 @@ impl Router {
             failure_threshold: ctx.router_config.health_check.failure_threshold,
             success_threshold: ctx.router_config.health_check.success_threshold,
         };
-        let worker_api_key: Option<Arc<str>> = ctx.router_config.api_key.as_deref().map(Arc::from);
         let mut kv_worker_info = HashMap::new();
         let kv_index_supervisor = if let Some((supervisor, signals)) = pending_kv_supervisor {
             drop(signals);
@@ -801,6 +807,7 @@ impl Router {
         };
         for url in &worker_urls {
             let (base_url, dp_rank) = dp_utils::parse_worker_url(url);
+            let worker_api_key = worker_auth.key_for(url);
             // KV-aware placement distinguishes base aliases from adapter names.
             // Other policies retain the original unlabeled worker behavior.
             let labels = if kv_aware_ops(default_policy.as_ref()).is_some() {
@@ -830,7 +837,7 @@ impl Router {
                     .with_labels(labels)
                     .with_circuit_breaker_config(core_cb_config.clone())
                     .with_health_config(health_config.clone())
-                    .with_worker_api_key(worker_api_key.clone()),
+                    .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             } else {
                 Arc::new(
@@ -838,7 +845,7 @@ impl Router {
                         .with_labels(labels)
                         .with_circuit_breaker_config(core_cb_config.clone())
                         .with_health_config(health_config.clone())
-                        .with_worker_api_key(worker_api_key.clone()),
+                        .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             };
             ctx.worker_registry
@@ -878,6 +885,7 @@ impl Router {
             let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
+            let monitor_api_key = ctx.router_config.api_key.clone();
 
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
@@ -886,6 +894,7 @@ impl Router {
                     monitor_interval,
                     policy_clone,
                     client_clone,
+                    monitor_api_key,
                 )
                 .await;
             })))
@@ -1611,36 +1620,34 @@ impl Router {
 
     /// Wait until at least one of `worker_urls` passes its health check.
     ///
-    /// `api_key` is the bearer token for HTTP health requests. With `None`
-    /// they carry no `Authorization` header.
+    /// Use the same bearer token for all of these workers.
     pub(crate) async fn wait_for_healthy_workers(
         worker_urls: &[String],
         worker_startup_timeout_secs: u64,
         worker_startup_check_interval_secs: u64,
         api_key: Option<&str>,
     ) -> Result<(), String> {
+        let api_key = api_key.map(Arc::<str>::from);
+        Self::wait_for_healthy_workers_with_auth(
+            worker_urls,
+            worker_startup_timeout_secs,
+            worker_startup_check_interval_secs,
+            |_| api_key.clone(),
+        )
+        .await
+    }
+
+    pub(super) async fn wait_for_healthy_workers_with_auth(
+        worker_urls: &[String],
+        worker_startup_timeout_secs: u64,
+        worker_startup_check_interval_secs: u64,
+        key_for: impl Fn(&str) -> Option<Arc<str>>,
+    ) -> Result<(), String> {
         if worker_urls.is_empty() {
             return Err(
                 "Timeout waiting for workers to become healthy: no workers provided".to_string(),
             );
         }
-
-        // Perform health check asynchronously
-        Self::wait_for_healthy_workers_async(
-            worker_urls,
-            worker_startup_timeout_secs,
-            worker_startup_check_interval_secs,
-            api_key,
-        )
-        .await
-    }
-
-    async fn wait_for_healthy_workers_async(
-        worker_urls: &[String],
-        worker_startup_timeout_secs: u64,
-        worker_startup_check_interval_secs: u64,
-        api_key: Option<&str>,
-    ) -> Result<(), String> {
         // Extract unique base URLs (hosts) for health checks
         // This deduplicates DP-aware URLs like http://host:8081@0, @1, @2, @3
         // to only check http://host:8081 once
@@ -1676,7 +1683,6 @@ impl Router {
             .timeout(Duration::from_secs(2))
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-        let api_key: Option<Arc<str>> = api_key.map(Arc::from);
         let mut unhealthy_hosts: Vec<(String, String)> = Vec::new();
 
         loop {
@@ -1698,11 +1704,17 @@ impl Router {
             for base_url in &unique_hosts_vec {
                 let client_clone = client.clone();
                 let url_clone = base_url.clone();
-                let api_key = api_key.clone();
+                let api_key = key_for(base_url);
 
                 let check_health = tokio::spawn(async move {
                     if crate::backend::is_grpc_url(&url_clone) {
-                        match check_grpc_health_within(&url_clone, probe_timeout).await {
+                        match check_grpc_health_within(
+                            &url_clone,
+                            api_key.as_deref(),
+                            probe_timeout,
+                        )
+                        .await
+                        {
                             Ok(()) => None,
                             Err(e) => Some((url_clone, e)),
                         }
@@ -1819,7 +1831,13 @@ impl Router {
         };
 
         if crate::backend::is_grpc_url(health_url) {
-            return match check_grpc_health_within(health_url, Duration::from_secs(2)).await {
+            return match check_grpc_health_within(
+                health_url,
+                self.frontend.worker_key(health_url).as_deref(),
+                Duration::from_secs(2),
+            )
+            .await
+            {
                 Ok(()) => StatusCode::OK.into_response(),
                 Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
             };
@@ -2102,8 +2120,7 @@ impl Router {
             {
                 cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
             }
-            RouterMetrics::record_processed_request(worker.url());
-            RouterMetrics::record_policy_decision(policy.name(), worker.url());
+            worker.record_processed_policy_decision(policy.name());
         }
         Some(worker)
     }
@@ -3327,7 +3344,7 @@ impl Router {
             .timeout(health_timeout)
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-        let worker_api_key: Option<Arc<str>> = self.api_key.as_deref().map(Arc::from);
+        let worker_api_key = self.frontend.worker_key(worker_url);
         let mut last_health_error = String::from("none");
 
         loop {
@@ -3343,7 +3360,12 @@ impl Router {
             let health_result = if crate::backend::is_grpc_url(worker_url) {
                 // No test covers this limit: it shortens a 2 s probe, so a test
                 // would hinge on a sub-second wall-clock bound.
-                check_grpc_health_within(worker_url, budget.probe(Duration::from_secs(2))).await
+                check_grpc_health_within(
+                    worker_url,
+                    worker_api_key.as_deref(),
+                    budget.probe(Duration::from_secs(2)),
+                )
+                .await
             } else {
                 let health_url = format!("{base}/health");
                 match worker_get(&client, &health_url, self.api_key.as_deref())
@@ -3411,7 +3433,7 @@ impl Router {
                             .with_labels(labels)
                             .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                             .with_health_config(self.health_config.clone())
-                            .with_worker_api_key(worker_api_key.clone());
+                            .with_selected_worker_api_key(worker_api_key.clone());
                             added |= self.register_new_worker(Arc::new(new_worker), pending)?;
                         }
                         if !added {
@@ -3449,7 +3471,7 @@ impl Router {
                                 .with_labels(labels)
                                 .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                                 .with_health_config(self.health_config.clone())
-                                .with_worker_api_key(worker_api_key.clone());
+                                .with_selected_worker_api_key(worker_api_key.clone());
 
                         if !self.register_new_worker(Arc::new(new_worker), pending)? {
                             return Err(format!("Worker {} already exists", worker_url));
@@ -3599,55 +3621,7 @@ impl Router {
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
-        let worker_url = if self.intra_node_data_parallel_size > 1 {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    error!("Failed to extract dp_rank: {}", e);
-                    return None;
-                }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
-
-        match self
-            .client
-            .get(format!("{}/get_load", worker_url))
-            .send()
-            .await
-        {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        Self::get_worker_load_static(&self.client, worker_url, self.api_key.as_deref()).await
     }
 
     // Background task to monitor worker loads
@@ -3657,6 +3631,7 @@ impl Router {
         interval_secs: u64,
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
+        api_key: Option<String>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
@@ -3665,25 +3640,27 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
+                if let Some(load) =
+                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
+                {
                     loads.insert(url.clone(), load);
                 }
             }
 
-            if !loads.is_empty() {
-                // Update policy with new loads
-                policy.update_loads(&loads);
-
-                // Send to watchers
-                if let Err(e) = tx.send(loads) {
-                    error!("Failed to send load update: {}", e);
-                }
+            // An empty poll clears the last samples so selection uses local load.
+            policy.update_loads(&loads);
+            if tx.send(loads).is_err() {
+                break;
             }
         }
     }
 
     // Static version of get_worker_load for use in monitoring task
-    async fn get_worker_load_static(client: &reqwest::Client, worker_url: &str) -> Option<isize> {
+    async fn get_worker_load_static(
+        client: &reqwest::Client,
+        worker_url: &str,
+        api_key: Option<&str>,
+    ) -> Option<isize> {
         let worker_url = if worker_url.contains("@") {
             // Need to extract the URL from "http://host:port@dp_rank"
             let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
@@ -3698,36 +3675,7 @@ impl Router {
             worker_url
         };
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
+        fetch_worker_load(client, worker_url, api_key).await
     }
 
     async fn build_rerank_response(
@@ -3773,6 +3721,10 @@ impl WorkerManagement for Router {
 
     fn get_worker_urls(&self) -> Vec<String> {
         Router::get_worker_urls(self)
+    }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
     }
 }
 
@@ -3831,8 +3783,9 @@ impl RouterTrait for Router {
     async fn get_server_info(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_server_info(
+                return match crate::backend::control::get_grpc_server_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -3854,8 +3807,9 @@ impl RouterTrait for Router {
     async fn get_models(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_model_info(
+                return match crate::backend::control::get_grpc_model_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -3877,8 +3831,9 @@ impl RouterTrait for Router {
     async fn get_model_info(&self, req: Request<Body>) -> Response {
         match self.select_first_worker() {
             Ok(worker_url) if crate::backend::is_grpc_url(&worker_url) => {
-                return match crate::backend::get_grpc_model_info(
+                return match crate::backend::control::get_grpc_model_info_with_auth(
                     &worker_url,
+                    self.frontend.worker_key(&worker_url).as_deref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -4035,39 +3990,37 @@ impl RouterTrait for Router {
         // Get all worker URLs
         let worker_urls = self.get_worker_urls();
 
-        // Send requests to all workers concurrently without headers
+        // Send one flush per physical endpoint, concurrently.
+        let mut endpoints = std::collections::HashSet::new();
         let mut tasks = Vec::new();
         for worker_url in &worker_urls {
-            let worker_url = if self.intra_node_data_parallel_size > 1 {
-                // Need to extract the URL from "http://host:port@dp_rank"
-                let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                    Ok(tup) => tup,
-                    Err(e) => {
-                        error!("Failed to extract dp_rank: {}", e);
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Failed to extract dp_rank: {}", e),
-                        )
-                            .into_response();
-                    }
-                };
-                worker_url_prefix
-            } else {
-                worker_url
-            };
-            let request_builder = self.client.post(format!("{}/flush_cache", worker_url));
-            tasks.push(request_builder.send());
+            let base_url = match dp_utils::extract_dp_rank(worker_url) {
+                Ok((base_url, _)) => base_url,
+                Err(e) if self.intra_node_data_parallel_size > 1 => {
+                    error!("Failed to extract dp_rank: {}", e);
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Failed to extract dp_rank: {}", e),
+                    )
+                        .into_response();
+                }
+                Err(_) => worker_url,
+            }
+            .trim_end_matches('/');
+            if endpoints.insert(base_url) {
+                tasks.push(flush_worker_cache(
+                    &self.client,
+                    base_url,
+                    self.api_key.as_deref(),
+                ));
+            }
         }
 
         // Wait for all responses
         let results = futures_util::future::join_all(tasks).await;
 
         // Check if all succeeded
-        let all_success = results.iter().all(|r| {
-            r.as_ref()
-                .map(|res| res.status().is_success())
-                .unwrap_or(false)
-        });
+        let all_success = results.iter().all(Result::is_ok);
 
         if all_success {
             (StatusCode::OK, "Cache flushed on all servers").into_response()
@@ -4713,6 +4666,7 @@ mod tests {
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
+    use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
     use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -8962,6 +8916,40 @@ mod tests {
         assert_eq!(worker.load(), 0);
     }
 
+    #[test]
+    fn first_tracked_request_survives_same_url_handoff() {
+        use crate::config::WorkerMetricLabel;
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+
+        let url = "http://same";
+        for (mode, label) in [
+            (WorkerMetricLabel::Slot, "0"),
+            (WorkerMetricLabel::Url, url),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let registry = WorkerRegistry::with_metric_label(mode);
+            let worker = || Arc::new(BasicWorker::new(url.into(), WorkerType::Regular));
+            let old = worker();
+            registry.register(old.clone());
+            // Replace between reservation and guard construction in from_selection.
+            old.increment_load();
+            registry.register(worker());
+            let request = RequestLoadGuard::new(Some(old), None);
+            let check = |n: usize| {
+                let text = handle.render();
+                for metric in ["worker_load", "running_requests"] {
+                    let sample = format!(r#"vllm_router_{metric}{{worker="{label}"}} {n}"#);
+                    assert!(text.lines().any(|line| line == sample), "{text}");
+                }
+            };
+            check(1);
+            drop(request);
+            check(0);
+        }
+    }
+
     fn admitted_kv_load(
         worker: Arc<dyn Worker>,
         manager: Arc<crate::policies::InMemorySlotManager>,
@@ -10567,6 +10555,9 @@ mod tests {
     fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         use crate::core::{BasicWorker, WorkerType};
         use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
             ..CacheAwareConfig::default()
@@ -10579,6 +10570,10 @@ mod tests {
                 )) as Arc<dyn Worker>
             })
             .collect();
+        let registry = crate::core::WorkerRegistry::new();
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let pick = |key: &str, ids: &[u32]| {
             Router::select_with_session_affinity(
@@ -10602,6 +10597,20 @@ mod tests {
         let second: Vec<u32> = (1..=16).collect();
         let pinned = pick("a", &first);
         assert_eq!(pick("a", &second), pinned);
+        let slot = registry.list_with_load_slots().1[&pinned];
+        let scrape = handle.render();
+        assert!(scrape
+            .lines()
+            .any(|line| line
+                == format!(r#"vllm_router_processed_requests_total{{worker="{slot}"}} 2"#)));
+        assert!(scrape.lines().any(|line| line
+            == format!(
+                r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
+            )));
+        assert!(!scrape.lines().any(|line| {
+            line.starts_with("vllm_router_policy_decisions_total{")
+                && line.contains(r#"worker="unregistered""#)
+        }));
         // The other worker is idle: only the second turn's recorded prefix
         // sends a new session that shares it to the pinned worker.
         workers
@@ -10640,7 +10649,7 @@ mod tests {
     async fn test_wait_for_healthy_workers_preserves_host_after_userinfo() {
         let (url, server) = start_healthy_mock_server().await;
         let url = url.replacen("http://", "http://@", 1);
-        Router::wait_for_healthy_workers(&[url], 1, 1, None)
+        Router::wait_for_healthy_workers(&[url], 5, 1, None)
             .await
             .unwrap();
         server.abort();
@@ -11346,35 +11355,6 @@ mod tests {
         server.abort();
     }
 
-    /// Helper: start a mock server whose /health returns 200 only for the given
-    /// bearer token, or only without an Authorization header when the key is
-    /// `None`. Anything else gets 401.
-    async fn start_auth_mock_server(
-        api_key: Option<&str>,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
-        use tokio::net::TcpListener;
-
-        let expected = api_key.map(|key| format!("Bearer {key}"));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = AxumRouter::new().route(
-            "/health",
-            get(move |headers: HeaderMap| async move {
-                let sent = headers.get(AUTHORIZATION).map(|value| value.as_bytes());
-                if sent == expected.as_deref().map(str::as_bytes) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::UNAUTHORIZED
-                }
-            }),
-        );
-        let handle = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        (format!("http://{}", addr), handle)
-    }
-
     /// Helper: start a server that accepts connections and never answers.
     /// Also returns the number of connections it has accepted.
     async fn start_silent_mock_server() -> (
@@ -11417,8 +11397,8 @@ mod tests {
     async fn assert_health_checks_pass(api_key: Option<&str>, dp_size: usize) {
         use crate::config::RouterConfig;
 
-        let (startup_url, startup_server) = start_auth_mock_server(api_key).await;
-        let (added_url, added_server) = start_auth_mock_server(api_key).await;
+        let (startup_url, startup_server, _) = start_admin_auth_mock_server(api_key).await;
+        let (added_url, added_server, _) = start_admin_auth_mock_server(api_key).await;
         let config = RouterConfig {
             api_key: api_key.map(str::to_owned),
             intra_node_data_parallel_size: dp_size,
@@ -11470,10 +11450,10 @@ mod tests {
     async fn test_wait_for_healthy_workers_reports_rejected_api_key() {
         use crate::config::RouterConfig;
 
-        let (url, server) = start_auth_mock_server(Some("worker-key")).await;
+        let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
 
         let error =
-            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 1, 1, Some("other-key"))
+            Router::wait_for_healthy_workers(std::slice::from_ref(&url), 5, 1, Some("other-key"))
                 .await
                 .unwrap_err();
         assert!(error.contains("401"), "{error}");
@@ -11481,7 +11461,7 @@ mod tests {
         // add_worker reports the rejected key the same way.
         let config = RouterConfig {
             api_key: Some("other-key".to_string()),
-            worker_startup_timeout_secs: 1,
+            worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
             ..Default::default()
         };
@@ -11495,6 +11475,202 @@ mod tests {
         let error = worker.check_health_async().await.unwrap_err().to_string();
         assert!(error.contains("401"), "{error}");
 
+        server.abort();
+    }
+
+    async fn assert_admin_requests_use_api_key(api_key: Option<&str>, dp_size: usize) {
+        use crate::config::RouterConfig;
+
+        let (url, server, requests) = start_admin_auth_mock_server(api_key).await;
+        let config = RouterConfig {
+            api_key: api_key.map(str::to_owned),
+            intra_node_data_parallel_size: dp_size,
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, _ctx) = start_router(config, vec![url.clone()]).await;
+
+        let flush = router.flush_cache().await;
+        assert_eq!(flush.status(), StatusCode::OK, "flush_cache");
+        assert_eq!(
+            requests
+                .borrow()
+                .iter()
+                .filter(|(path, _)| path == "/flush_cache")
+                .count(),
+            1
+        );
+
+        let loads = router.get_worker_loads().await;
+        assert_eq!(loads.status(), StatusCode::OK, "get_loads");
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let workers = payload["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), dp_size);
+        assert!(
+            workers.iter().all(|worker| worker["load"] == 7),
+            "{payload}"
+        );
+        assert_eq!(
+            Router::get_worker_load_static(&Client::new(), &url, api_key).await,
+            Some(7)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_send_api_key() {
+        assert_admin_requests_use_api_key(Some("worker-key"), 2).await;
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_send_no_authorization_without_api_key() {
+        assert_admin_requests_use_api_key(None, 1).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_load_normalizes_trailing_slash() {
+        use crate::config::RouterConfig;
+
+        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = RouterConfig {
+            api_key: Some("worker-key".to_string()),
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![]).await;
+        ctx.worker_registry.register(Arc::new(
+            BasicWorker::new(format!("{url}/"), WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from("worker-key"))),
+        ));
+        let load_probes = || {
+            requests
+                .borrow()
+                .iter()
+                .filter(|(path, _)| path.ends_with("get_load"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // The background monitor uses get_worker_load_static directly.
+        let slash_url = format!("{url}/");
+        assert_eq!(
+            Router::get_worker_load_static(&Client::new(), &slash_url, Some("worker-key")).await,
+            Some(7)
+        );
+        let loads = router.get_worker_loads().await;
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["workers"][0]["load"], 7, "{payload}");
+        assert_eq!(
+            load_probes(),
+            [
+                ("/get_load".to_string(), StatusCode::OK),
+                ("/get_load".to_string(), StatusCode::OK)
+            ]
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_flush_cache_and_get_load_fail_without_matching_api_key() {
+        use crate::config::RouterConfig;
+
+        let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let config = RouterConfig {
+            api_key: Some("other-key".to_string()),
+            worker_startup_timeout_secs: 1,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![]).await;
+        ctx.worker_registry.register(Arc::new(
+            BasicWorker::new(url.clone(), WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from("other-key"))),
+        ));
+
+        let flush = router.flush_cache().await;
+        assert_eq!(flush.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let loads = router.get_worker_loads().await;
+        let body = axum::body::to_bytes(loads.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["workers"][0]["load"], -1, "{payload}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_load_poll_clears_stale_samples_after_rejected_key() {
+        let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
+        let app = axum::Router::new().route(
+            "/get_load",
+            axum::routing::get(move |headers: HeaderMap| {
+                let authorized = headers.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some(*key.borrow());
+                async move {
+                    if authorized {
+                        Ok(Json(serde_json::json!({"load": 4})))
+                    } else {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular)),
+        ];
+        // A positive report plus the local load favors the peer before the
+        // failed poll. Local in-flight counts favor the first worker afterward.
+        workers[0].increment_load();
+        workers[1].increment_load();
+        workers[1].increment_load();
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            vec![url.clone()],
+            tx,
+            1,
+            policy.clone(),
+            Client::new(),
+            Some("worker-key".into()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), monitored.changed())
+            .await
+            .expect("successful poll must publish the worker's load")
+            .unwrap();
+        assert_eq!(*monitored.borrow(), HashMap::from([(url, 4)]));
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        expected_key.send("Bearer rotated-key").unwrap();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                monitored.wait_for(HashMap::is_empty),
+            )
+            .await
+            .expect("failed poll must publish an empty map")
+            .unwrap(),
+        );
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+
+        monitor.abort();
         server.abort();
     }
 
