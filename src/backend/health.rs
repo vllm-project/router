@@ -12,6 +12,7 @@ use tonic_health::pb::HealthCheckRequest;
 use url::{Position, Url};
 
 use super::detect::{grpc_connect_uri, is_grpc_url, strip_dp_suffix};
+use super::set_bearer_auth;
 
 /// Keep only the scheme, host, port and path in health diagnostics.
 pub(crate) fn health_diagnostic_target(raw_url: &str) -> String {
@@ -32,6 +33,14 @@ pub(crate) fn health_diagnostic_target(raw_url: &str) -> String {
 
 /// `Ok(())` when `grpc.health.v1` reports `SERVING`.
 pub async fn check_grpc_health(worker_url: &str, timeout: Duration) -> Result<(), String> {
+    check_grpc_health_with_auth(worker_url, None, timeout).await
+}
+
+pub(crate) async fn check_grpc_health_with_auth(
+    worker_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
     let uri = grpc_connect_uri(worker_url)?;
     let target = || health_diagnostic_target(&uri);
     let channel = Channel::from_shared(uri.clone())
@@ -42,15 +51,14 @@ pub async fn check_grpc_health(worker_url: &str, timeout: Duration) -> Result<()
         .await
         .map_err(|e| format!("grpc health connect {}: {e}", target()))?;
     let mut client = HealthClient::new(channel);
-    let resp = tokio::time::timeout(
-        timeout,
-        client.check(HealthCheckRequest {
-            service: String::new(),
-        }),
-    )
-    .await
-    .map_err(|_| format!("grpc health check timeout {}", target()))?
-    .map_err(|e| format!("grpc health check {}: {e}", target()))?;
+    let mut request = tonic::Request::new(HealthCheckRequest {
+        service: String::new(),
+    });
+    set_bearer_auth(&mut request, api_key)?;
+    let resp = tokio::time::timeout(timeout, client.check(request))
+        .await
+        .map_err(|_| format!("grpc health check timeout {}", target()))?
+        .map_err(|e| format!("grpc health check {}: {e}", target()))?;
     match ServingStatus::try_from(resp.into_inner().status) {
         Ok(ServingStatus::Serving) => Ok(()),
         Ok(other) => Err(format!("grpc health {}: {other:?}", target())),
@@ -63,16 +71,20 @@ pub async fn check_grpc_health(worker_url: &str, timeout: Duration) -> Result<()
 /// this, since exceeding `limit` takes a slow TCP connect.
 pub(crate) async fn check_grpc_health_within(
     worker_url: &str,
+    api_key: Option<&str>,
     limit: Duration,
 ) -> Result<(), String> {
-    tokio::time::timeout(limit, check_grpc_health(worker_url, limit))
-        .await
-        .unwrap_or_else(|_| {
-            Err(format!(
-                "grpc health check timed out: {}",
-                health_diagnostic_target(worker_url)
-            ))
-        })
+    tokio::time::timeout(
+        limit,
+        check_grpc_health_with_auth(worker_url, api_key, limit),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "grpc health check timed out: {}",
+            health_diagnostic_target(worker_url)
+        ))
+    })
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
