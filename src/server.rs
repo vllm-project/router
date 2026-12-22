@@ -79,7 +79,13 @@ impl AppContext {
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
@@ -667,8 +673,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -916,6 +923,33 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 /// at `net.core.somaxconn`.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -1095,7 +1129,28 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_prefill_bypass(config, canary_interval, Default::default()).await
+}
+
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1134,6 +1189,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1216,17 +1272,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager
@@ -1253,6 +1299,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 None,
             )
         };
+    if let Some(feature) = prefill_bypass {
+        feature.install(router.as_ref())?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context
@@ -1262,6 +1311,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         "Started health checker for workers with {}s interval",
         config.router_config.health_check.check_interval_secs
     );
+
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
 
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
@@ -1388,12 +1451,13 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.

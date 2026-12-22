@@ -45,6 +45,8 @@ pub struct CapturedGrpcGenerate {
     pub received_at: Option<Instant>,
 }
 
+type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
+
 #[derive(Clone)]
 pub struct MockVllmRs {
     pub captured: Arc<Mutex<Vec<CapturedGrpcGenerate>>>,
@@ -68,10 +70,12 @@ pub struct MockVllmRs {
     pub aborted_finishes_remaining: Arc<AtomicUsize>,
     /// Request ids received by `Control.Abort`.
     pub aborts: Arc<Mutex<Vec<String>>>,
+    pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
     pub kv_block_size: u32,
     pub served_model_name: String,
+    pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -133,9 +137,11 @@ impl Default for MockVllmRs {
             stream_failures_remaining: Arc::new(AtomicUsize::new(0)),
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
+            abort_gate: None,
             hold: None,
             kv_block_size: 0,
             served_model_name: String::new(),
+            next_generate: Default::default(),
         }
     }
 }
@@ -332,6 +338,9 @@ impl Inference for MockVllmRs {
         {
             return Err(Status::unavailable("retry test"));
         }
+        if let Some(reply) = self.next_generate.lock().unwrap().take() {
+            return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
+        }
         if let Some(hold) = &self.hold {
             hold.wait().await;
         }
@@ -428,6 +437,7 @@ macro_rules! mock_control {
                     .lock()
                     .unwrap()
                     .extend(request.into_inner().request_ids);
+                if let Some(gate) = &self.abort_gate { gate.acquire().await.unwrap().forget(); }
                 Ok(Response::new(pb::AbortResponse {}))
             }
 

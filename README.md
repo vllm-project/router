@@ -37,7 +37,7 @@ cargo --version
 
 ```
 
-**Python with pip installed**
+**Python with pip installed:**
 
 ### Installation & Basic Usage
 
@@ -48,11 +48,14 @@ cargo build --release
 ```
 
 #### Python Package
-Install from PyPI
-```bash
-pip install vllm-router                                                                                                                                                        ```
 
-To build from source:
+Install from PyPI:
+
+```bash
+pip install vllm-router
+```
+
+Build from source:
 ```bash
 pip install setuptools-rust wheel build
 python -m build
@@ -173,6 +176,10 @@ vllm-router --api-key-validation-urls https://codebase.helmholtz.cloud/api/v4/us
 ### Metrics
 
 Prometheus metrics endpoint available at `127.0.0.1:29000` by default.
+
+Request and retry metrics group custom transparent-proxy paths under
+`route="unmatched"`. Built-in inference routes such as `/v1/completions` keep
+their own labels.
 
 ```bash
 # Custom metrics configuration
