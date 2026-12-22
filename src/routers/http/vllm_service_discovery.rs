@@ -506,13 +506,19 @@ impl ServiceRegistry {
             .unwrap_or((1, 1))
     }
 
-    /// Snapshot all registered endpoints and their optional DP sizes under a
+    /// Snapshot all live endpoints and their optional DP sizes under a
     /// single registry lock.
     pub fn get_instance_snapshots(
         &self,
         service_type: ServiceType,
     ) -> Vec<(String, String, Option<usize>)> {
-        self.snapshots(service_type, |i, _| i.zmq_address.clone())
+        self.live_snapshots(service_type, |http, instance, _| {
+            (
+                http.to_owned(),
+                instance.zmq_address.clone(),
+                instance.dp_size,
+            )
+        })
     }
 
     /// Native P/D needs live endpoints with their generation from the same
@@ -521,6 +527,20 @@ impl ServiceRegistry {
         &self,
         service_type: ServiceType,
     ) -> Vec<DiscoveredInstance> {
+        self.live_snapshots(service_type, |http, instance, generation| {
+            DiscoveredInstance {
+                http_address: http.to_owned(),
+                dp_size: instance.dp_size,
+                generation,
+            }
+        })
+    }
+
+    fn live_snapshots<T>(
+        &self,
+        service_type: ServiceType,
+        project: impl Fn(&str, &ServiceInstance, u64) -> T,
+    ) -> Vec<T> {
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
             ServiceType::Decode => &self.decode_instances,
@@ -533,23 +553,11 @@ impl ServiceRegistry {
         guard
             .iter()
             .filter(|(_, (instance, _))| instance.expires_at > now)
-            .map(|(http, (instance, identity))| DiscoveredInstance {
-                http_address: http.clone(),
-                dp_size: instance.dp_size,
-                generation: identity.generation,
-            })
+            .map(|(http, (instance, identity))| project(http, instance, identity.generation))
             .collect()
     }
 
-    pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
-        self.snapshots(role, |_, sender| Arc::downgrade(sender))
-    }
-
-    fn snapshots<T>(
-        &self,
-        service_type: ServiceType,
-        value: impl Fn(&ServiceInstance, &Arc<[u8]>) -> T,
-    ) -> Vec<Snapshot<T>> {
+    pub(super) fn registrations(&self, service_type: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
             ServiceType::Decode => &self.decode_instances,
@@ -560,7 +568,7 @@ impl ServiceRegistry {
             .map(|(http, (instance, identity))| {
                 (
                     http.clone(),
-                    value(instance, &identity.sender),
+                    Arc::downgrade(&identity.sender),
                     instance.dp_size,
                 )
             })
@@ -835,6 +843,8 @@ mod tests {
         assert!(registry
             .live_instance_snapshots(ServiceType::Decode)
             .is_empty());
+        // Program dispatch also rechecks the public endpoint view after a wait.
+        assert!(registry.get_decode_instances().is_empty());
         assert_ne!(register(2, 9001, 2, 2).await, dp);
     }
 
