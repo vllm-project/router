@@ -4,7 +4,7 @@ use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::ProgramCompletion;
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
-use crate::kv_index::{HashMode, KvIndexSupervisor};
+use crate::kv_index::KvIndexSupervisor;
 use crate::program_scheduling::{
     max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramIdentity,
     ProgramScheduler, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
@@ -74,7 +74,6 @@ impl PdProgramRuntime {
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
         );
-        let kv_config = config.pd.clone();
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -90,15 +89,10 @@ impl PdProgramRuntime {
         let kv_services = services.clone();
         let kv_interval = scheduler.metrics_interval().max(Duration::from_secs(1));
         let kv_warm_remote = warm_remote.clone();
-        let kv_observer = if kv_config.kv_events {
-            let strict_recovery = ctx.router_config.kv_event_strict_recovery;
+        let kv_observer = if config.pd.kv_events {
             Some(
                 tokio::spawn(async move {
-                    let (mut supervisor, mut signals) = KvIndexSupervisor::new(
-                        kv_client,
-                        HashMode::parse_config(&kv_config.kv_hash_mode),
-                    );
-                    supervisor.set_strict_recovery(strict_recovery);
+                    let (supervisor, mut signals) = KvIndexSupervisor::new_observer(kv_client);
                     let mut previous = BTreeSet::new();
                     let mut subscribed = BTreeSet::new();
                     let mut loss_epoch = crate::kv_index::signal_loss_epoch();
@@ -109,17 +103,17 @@ impl PdProgramRuntime {
                         while let Ok(signal) = signals.try_recv() {
                             use crate::kv_index::IngestionSignal;
                             if let Some(warm_remote) = &kv_warm_remote {
-                                let invalidation = match signal {
+                                let (source, rank) = match signal {
+                                    IngestionSignal::Invalidated {
+                                        source, dp_rank, ..
+                                    } => (source, Some(dp_rank as usize)),
                                     IngestionSignal::Gap { source, .. }
                                     | IngestionSignal::IncarnationReset { source, .. } => {
-                                        Some(source)
+                                        (source, None)
                                     }
-                                    _ => None,
                                 };
-                                if let Some(source) = invalidation {
-                                    for url in supervisor.worker_urls_for_source(&source) {
-                                        warm_remote.invalidate_target(&url, None);
-                                    }
+                                for url in supervisor.worker_urls_for_source(&source) {
+                                    warm_remote.invalidate_target(&url, rank);
                                 }
                             }
                         }
@@ -542,8 +536,14 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode)),
-        None => Arc::new(BasicWorker::new(url, WorkerType::Decode).with_dp_size(size)),
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
+        None => Arc::new(
+            BasicWorker::new(url, WorkerType::Decode)
+                .with_dp_size(size)
+                .with_discovery_metrics(),
+        ),
     })
 }
 
@@ -873,6 +873,15 @@ mod tests {
             discovered_decode_instance_by_id(&services, 1, &selected_id),
             Some(("new-d:8000".into(), "new-zmq".into()))
         );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        worker.increment_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://new-d:8000"} 1"#));
     }
 
     #[tokio::test]
@@ -899,8 +908,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (supervisor, _signals) =
-            KvIndexSupervisor::new(reqwest::Client::new(), HashMode::Sha256);
+        let (supervisor, _signals) = KvIndexSupervisor::new_observer(reqwest::Client::new());
         let urls = BTreeSet::from([format!("http://{address}")]);
         let mut previous = BTreeSet::new();
         let mut subscribed = BTreeSet::new();

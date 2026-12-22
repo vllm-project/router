@@ -22,7 +22,7 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | API | Status | Behavior |
 |---|---|---|
 | `/v1/chat/completions` | Supported | The router renders the chat template and tokenizes, then sends `TokenIds`. |
-| `/v1/completions` | Supported, token-id prompts only | `prompt` must be `list[int]`; ids go straight to the wire. Text prompts and fields the chat shape cannot express (`suffix`, `best_of`, `n > 1`, `json_schema`, `logprobs`, `echo`, `return_hidden_states`, `documents`) are rejected with `400`. |
+| `/v1/completions` | Supported, single prompt | On the regular gRPC pool, `prompt` may be `str`, `list[str]`, `list[int]`, or `list[list[int]]`; a text prompt is tokenized once with the model tokenizer (`add_special_tokens` defaults to `true`) and ids go straight to the wire. On a static P/D gRPC pool only a single token-id prompt (`list[int]`) is accepted — text prompts are rejected with `400`. Batched prompts and fields the chat shape cannot express (`suffix`, `best_of`, `n > 1`, `json_schema`, `logprobs`, `echo`, `return_hidden_states`, `documents`) are rejected with `400`. |
 | `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/generate`, `/inference/v1/generate` | Not supported | Rejected with `400` before dispatch, so they are client errors and never reach a worker. |
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
@@ -32,11 +32,22 @@ listed under [Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
 
-A gRPC pool also serves `/v1/completions` with token-id prompts only:
+A gRPC pool also serves `/v1/completions` with single prompts:
 `prompt: [int]` skips the chat template (step 2 above) and the client's ids go
-straight to the worker. Text and nested prompts return 400. Routing honors
-`session_params.session_id` like chat; without one, token-id prompts create no
-prefix-cache affinity (cache_aware balances them on load alone).
+straight to the worker, and `prompt: "text"` is tokenized once through the
+same encoding cache chat uses — L0 always applies, while L1 prefix reuse
+applies only when `add_special_tokens` is false (`add_special_tokens` defaults
+to `true`; chat defaults to `false`). Batched prompts (`list[str]`, `list[list[int]]` with
+more than one entry) are rejected with 400 before any tokenization: lowering
+produces one prepared request per prompt sequence, and dispatching more than
+one is Stage 3's fan-out.
+Text lowering lives on the regular-pool path only (`prepare_completions`); the
+token-id lower (`prepare_grpc_completion`) is shared with the gRPC P/D route,
+which reads its `token_ids` directly.
+Routing honors `session_params.session_id` like chat; without one, token-id
+prompts create no prefix-cache affinity (cache_aware balances them on load alone).
+For colocated `kv_aware` routing, the router can score prefix reuse from
+prepared token IDs and worker KV events independently of session affinity.
 
 The reply is shaped for completion clients — `text_completion` chunks and body
 with `choices[].text`, `cmpl-` ids — while reusing the chat pipeline internally.
@@ -49,6 +60,21 @@ vLLM HTTP where that happens only under `echo`.
 `suffix`, `best_of`, `n > 1`, `json_schema`, `logprobs`, `echo`,
 `return_hidden_states`, `documents`, negative prompt ids, and unknown
 passthrough keys return 400 instead of being dropped.
+
+## Worker authentication
+
+The router's `grpc://` transport uses plaintext h2c. To send a bearer token to
+a configured gRPC worker or authentication proxy, set both `--api-key` and
+`--allow-plaintext-grpc-worker-auth`. By default, gRPC worker calls carry no
+shared credential. Use the opt-in on a trusted link or behind transport protection.
+
+With the opt-in, health, inference and control RPCs use the configured key for
+startup-configured gRPC transports and their DP ranks. P/D also uses the
+selected credential for its separate `Control.Abort` cancellation RPC.
+Regular request cancellation drops the inference stream.
+Other registered addresses, including IGW registrations, receive no shared
+credential. An opted-in gRPC pool rejects empty keys, trailing spaces and
+bytes outside printable ASCII before probing workers.
 
 ## Pool Behavior
 
@@ -250,8 +276,11 @@ proto media fields and adding parity tests against vLLM HTTP behavior.
 `--vllm-pd-disaggregation` accepts all-`grpc://` prefill and decode pools.
 The router sends P a unary one-token `Generate` and D a `GenerateStream`, both
 carrying the connector's JSON in `GenerateRequest.kv.kv_transfer_params`.
-P's `FinishInfo.kv_transfer_params` is handed to D. NIXL push mode runs both
-legs concurrently once P's push identity is cached.
+When D needs P's `FinishInfo.kv_transfer_params` or routing can change D
+after prefill, the router waits for P. With a final D placement, NIXL push
+can overlap both stages using P's cached identity. Static Mooncake V1 pools
+can do the same using P's bootstrap metadata and the shared transfer ID.
+Mooncake V2 still requires P's handoff.
 
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
@@ -279,17 +308,19 @@ each prefill's `Control.GetKvEventSources`, or from
 `--pd-kv-events grpc://prefill:50051=tcp://prefill:5557` when the worker does
 not report them.
 
+See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout setup.
+
 ## Backend Modules
 
 | File | Role |
 |---|---|
 | `src/backend/mod.rs` | Shared backend exports and `pb` aliases for `vllm-proto` |
 | `src/backend/detect.rs` | Scheme detection, pool-kind locking, DP rank stripping, tonic URI conversion |
-| `src/backend/frontend.rs` | `EngineFrontend`: `prepare(chat)`, `prepare_token_ids(chat, ids)`, and `dispatch` |
+| `src/backend/frontend.rs` | `EngineFrontend`: `prepare(chat)`, `prepare_completions(completion)`, `prepare_token_ids(chat, ids)` (token-id-only path, used by the gRPC P/D route), and `dispatch` |
 | `src/backend/health.rs` | gRPC health checks for startup and worker probes |
 | `src/backend/preprocess.rs` | Tokenizer/model cache and chat render/encode |
 | `src/backend/vllm_frontend.rs` | Adapter around `vllm-chat`, `vllm-tokenizer`, and `vllm-text` |
-| `src/backend/convert.rs` | OpenAI request fields to `GenerateRequest`; `prepare_grpc_completion` lowers `/v1/completions` onto the chat shape |
+| `src/backend/convert.rs` | OpenAI request fields to `GenerateRequest`; `prepare_grpc_completion` lowers `/v1/completions` onto the chat shape (token ids only, shared with the gRPC P/D route); `prepare_grpc_completion_prompts` is the regular-pool text lower, used only by `EngineFrontend::prepare_completions` |
 | `src/backend/grpc.rs` | Cached tonic `InferenceClient` and `GenerateStream` |
 | `src/backend/openai.rs` | Proto chunks to OpenAI JSON/SSE for clients |
 

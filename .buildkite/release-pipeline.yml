@@ -151,6 +151,7 @@ steps:
         -e TWINE_USERNAME=__token__ \
         -e TWINE_PASSWORD="$$PYPI_TOKEN" \
         python:3.11-slim bash -c '
+          set -euo pipefail
           pip install twine
           echo "📦 Uploading packages to PyPI..."
           twine upload dist/* --verbose
@@ -163,14 +164,15 @@ steps:
       - "test-python-wheel-aarch64"
       - "smoke-test-binary-x86_64"
     if: build.tag =~ /^v.*/
-    soft_fail: false
+    # Scoped to this step only, via a Buildkite cluster secret (not the S3 env file).
+    secrets:
+      PYPI_TOKEN: ROUTER_PYPI_TOKEN
     agents:
-      queue: "cpu_queue_release"
+      queue: "small_cpu_queue_release"
 
   # ============================================================================
   # Nightly Docker Images (only when NIGHTLY=1)
-  # Builds multi-arch Docker images and publishes to DockerHub as
-  # vllm/vllm-router:nightly. Triggered daily via scheduled build.
+  # Build both architectures. Only x86_64 is used for the shared nightly tags.
   # ============================================================================
   - group: ":docker: Build and push nightly Docker images"
     key: "build-nightly-docker-images"
@@ -182,7 +184,7 @@ steps:
         agents:
           queue: cpu_queue_release
         commands:
-          - "DOCKER_BUILDKIT=1 docker build --tag vllm/vllm-router:nightly-x86_64 --progress plain -f docker/Dockerfile.router ."
+          - "docker build --tag vllm/vllm-router:nightly-x86_64 --progress plain -f docker/Dockerfile.router ."
           - "docker push vllm/vllm-router:nightly-x86_64"
         secrets:
           RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
@@ -199,7 +201,7 @@ steps:
         agents:
           queue: arm64_cpu_queue_release
         commands:
-          - "DOCKER_BUILDKIT=1 docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
+          - "docker build --tag vllm/vllm-router:nightly-aarch64 --progress plain -f docker/Dockerfile.router ."
           - "docker push vllm/vllm-router:nightly-aarch64"
         secrets:
           RELEASE_DOCKERHUB_TOKEN: ROUTER_DOCKERHUB_TOKEN
@@ -210,14 +212,13 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
-  - group: ":shipit: Publish nightly multi-arch manifest"
+  - group: ":shipit: Publish nightly x86_64 tags"
     key: "publish-nightly-docker-images"
     if: build.env("NIGHTLY") == "1"
     steps:
-      - label: ":rocket: Create and push multi-arch manifest to DockerHub"
+      - label: ":rocket: Publish nightly x86_64 tags to DockerHub"
         depends_on:
           - build-nightly-docker-x86
-          - build-nightly-docker-arm64
         id: publish-nightly-dockerhub
         agents:
           queue: cpu_queue_release
@@ -237,7 +238,7 @@ steps:
   # ============================================================================
   # Versioned Docker release (when NIGHTLY != 1)
   # Fill "Provide Release version here" (X.Y.Z), then unblock the two gates.
-  # Publishes vllm/vllm-router:vX.Y.Z and :latest (plus per-arch tags).
+  # Publish vX.Y.Z and latest from x86_64 independently of the ARM64 build.
   # ============================================================================
   - input: "Provide Release version here"
     key: input-release-version
@@ -272,7 +273,7 @@ steps:
             exit 1
           fi
           echo "Building vllm/vllm-router:v$${RELEASE_VERSION}-x86_64"
-          DOCKER_BUILDKIT=1 docker build \
+          docker build \
             --tag "vllm/vllm-router:v$${RELEASE_VERSION}-x86_64" \
             --progress plain \
             -f docker/Dockerfile.router .
@@ -299,7 +300,7 @@ steps:
             exit 1
           fi
           echo "Building vllm/vllm-router:v$${RELEASE_VERSION}-aarch64"
-          DOCKER_BUILDKIT=1 docker build \
+          docker build \
             --tag "vllm/vllm-router:v$${RELEASE_VERSION}-aarch64" \
             --progress plain \
             -f docker/Dockerfile.router .
@@ -318,7 +319,6 @@ steps:
     if: build.env("NIGHTLY") != "1"
     depends_on:
       - build-release-docker-x86
-      - build-release-docker-arm64
       - input-release-version
 
   - label: ":rocket: Publish release images to DockerHub"

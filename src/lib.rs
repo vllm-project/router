@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
-pub mod kv_hash;
 pub mod kv_index;
 pub mod metrics;
 pub mod middleware;
@@ -21,26 +20,32 @@ pub mod request_identity;
 pub mod routers;
 pub mod server;
 pub mod service_discovery;
+pub mod session_affinity;
 mod token_estimator;
 pub mod tokenizer;
 pub mod tree;
 pub mod wasm_middleware;
 use crate::metrics::PrometheusConfig;
+use crate::server::PdPrefillBypassConfig;
 
 #[pyclass(eq)]
 #[derive(Clone, PartialEq, Debug)]
+#[cfg_attr(test, derive(Default))]
 pub enum PolicyType {
     Random,
     RoundRobin,
+    #[cfg_attr(test, default)]
     CacheAware,
     KvAware,
     PowerOfTwo,
     ConsistentHash,
     StickyLeastLoaded,
+    LeastLoad,
 }
 
 #[pyclass]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 struct Router {
     host: String,
     port: u16,
@@ -51,12 +56,20 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    session_affinity: config::SessionAffinityMode,
+    session_affinity_ttl_secs: u64,
+    prefix_preparation_timeout_ms: u64,
+    pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
     kv_event_source: Vec<String>,
     kv_event_replay_source: Vec<String>,
     kv_event_block_size: u32,
     kv_event_model: Option<String>,
     kv_event_strict_recovery: bool,
+    kv_hybrid_layout: Option<std::path::PathBuf>,
+    mooncake_store_events: Option<String>,
+    kv_event_topic: Vec<String>,
+    pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -70,6 +83,7 @@ struct Router {
     wasm_middleware_routes: Vec<String>,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    allow_plaintext_grpc_worker_auth: bool,
     api_key_validation_urls: Vec<String>,
     log_dir: Option<String>,
 
@@ -83,7 +97,10 @@ struct Router {
     bootstrap_port_annotation: String,
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
+    worker_metric_label: config::WorkerMetricLabel,
     request_timeout_secs: u64,
+    listen_backlog: u32,
+    sse_forward_stall_timeout_secs: u64,
     request_id_headers: Option<Vec<String>>,
     vllm_pd_disaggregation: bool,
     vllm_discovery_address: Option<String>,
@@ -112,6 +129,7 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
@@ -120,7 +138,7 @@ struct Router {
     // OpenTelemetry tracing
     enable_trace: bool,
     otlp_traces_endpoint: Option<String>,
-    // KV connector for PD disaggregation ("nixl" or "mooncake")
+    // KV connector for P/D disaggregation.
     kv_connector: String,
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
@@ -160,6 +178,7 @@ impl Router {
                     virtual_nodes: 160, // Default value
                 },
                 PolicyType::StickyLeastLoaded => ConfigPolicyConfig::StickyLeastLoaded,
+                PolicyType::LeastLoad => ConfigPolicyConfig::LeastLoad,
             }
         };
 
@@ -185,19 +204,23 @@ impl Router {
 
         // Convert main policy and attach static regular-mode KV event sources.
         let mut policy = convert_policy(&self.policy);
-        let static_sources = config::parse_static_kv_event_sources(
-            &self.kv_event_source,
-            &self.kv_event_replay_source,
-            self.kv_event_block_size,
-            self.kv_event_model.as_deref(),
-        )?;
+        let sources = config::KvSourceOptions {
+            layout: self.kv_hybrid_layout.as_deref(),
+            publishers: &self.kv_event_source,
+            pd_publishers: &self.pd_kv_events,
+            replay: &self.kv_event_replay_source,
+            topics: &self.kv_event_topic,
+            block_size: self.kv_event_block_size,
+            model: self.kv_event_model.as_deref(),
+        }
+        .load(&mode)?;
         if let ConfigPolicyConfig::KvAware {
             static_kv_event_sources,
             ..
         } = &mut policy
         {
-            **static_kv_event_sources = static_sources;
-        } else if !static_sources.is_empty() {
+            **static_kv_event_sources = sources.regular;
+        } else if !sources.regular.is_empty() {
             return Err(config::ConfigError::IncompatibleConfig {
                 reason: "--kv-event-source requires the kv_aware policy".to_string(),
             });
@@ -220,29 +243,34 @@ impl Router {
         };
 
         // Metrics configuration
-        let metrics = match (self.prometheus_port, self.prometheus_host.as_ref()) {
-            (Some(port), Some(host)) => Some(MetricsConfig {
-                port,
-                host: host.clone(),
-            }),
-            _ => None,
-        };
+        let defaults = MetricsConfig::default();
+        let metrics = Some(MetricsConfig {
+            port: self.prometheus_port.unwrap_or(defaults.port),
+            host: self.prometheus_host.clone().unwrap_or(defaults.host),
+            worker_metric_label: self.worker_metric_label,
+        });
 
         Ok(config::RouterConfig {
             epd: None,
             mode,
-            pd_kv_event_sources: config::parse_pd_kv_events(&self.pd_kv_events)?,
+            pd_kv_event_sources: sources.pd,
+            pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
+            mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
+            prefill_policy: self.prefill_policy.as_ref().map(convert_policy),
+            decode_policy: self.decode_policy.as_ref().map(convert_policy),
             host: self.host.clone(),
             port: self.port,
             connection_mode: config::ConnectionMode::Http,
             max_payload_size: self.max_payload_size,
             request_timeout_secs: self.request_timeout_secs,
+            sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
             metrics,
@@ -270,6 +298,9 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            session_affinity: self.session_affinity,
+            session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
                 success_threshold: self.health_success_threshold,
@@ -281,25 +312,32 @@ impl Router {
             history_backend: config::HistoryBackend::Memory,
             enable_profiling: false, // Profiling disabled in Python binding by default
             profile_timeout_secs: 10, // Default profiling timeout
-            kv_connector: match self.kv_connector.to_ascii_lowercase().as_str() {
-                "nixl" => config::KvConnector::Nixl,
-                "mooncake" => config::KvConnector::Mooncake,
-                "moriio" => config::KvConnector::MoriIO,
-                other => {
-                    return Err(config::ConfigError::ValidationFailed {
-                        reason: format!(
-                            "Invalid kv_connector '{}': expected 'nixl', 'mooncake', or 'moriio'",
-                            other
-                        ),
-                    });
-                }
-            },
+            kv_connector: parse_kv_connector(&self.kv_connector)?,
             program_scheduling: config::ProgramSchedulingConfig::resolve(
                 self.enable_program_scheduling,
                 self.program_scheduling_config_json.as_deref(),
             )?,
         })
     }
+}
+
+fn parse_kv_connector(value: &str) -> config::ConfigResult<config::KvConnector> {
+    use clap::ValueEnum;
+    use config::{ConfigError, KvConnector};
+
+    KvConnector::from_str(value, true).map_err(|_| {
+        let choices = KvConnector::value_variants()
+            .iter()
+            .filter_map(KvConnector::to_possible_value)
+            .map(|choice| choice.get_name().to_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        ConfigError::InvalidValue {
+            field: "kv_connector".into(),
+            value: value.into(),
+            reason: format!("expected one of: {choices}"),
+        }
+    })
 }
 
 #[pymethods]
@@ -387,6 +425,23 @@ impl Router {
         kv_event_block_size = 16,
         kv_event_model = None,
         kv_event_strict_recovery = false,
+        kv_hybrid_layout = None,
+        kv_event_topic = vec![],
+        pd_pair = vec![],
+        // Keep the upstream session-affinity options in their positional slots.
+        session_affinity = String::from("off"),
+        session_affinity_ttl_secs = 7200,
+        prefix_preparation_timeout_ms = 1000,
+        listen_backlog = server::DEFAULT_LISTEN_BACKLOG,
+        mooncake_store_events = None,
+        sse_forward_stall_timeout_secs = config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+        worker_canary_interval_secs = 0,
+        pd_bypass_d_max_tokens = 2048,
+        pd_bypass_d_max_ratio = 0.7,
+        pd_bypass_policy = None,
+        pd_bypass_p_busy_ratio = None,
+        worker_metric_label = String::from("slot"),
+        allow_plaintext_grpc_worker_auth = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -465,7 +520,35 @@ impl Router {
         kv_event_block_size: u32,
         kv_event_model: Option<String>,
         kv_event_strict_recovery: bool,
+        kv_hybrid_layout: Option<std::path::PathBuf>,
+        kv_event_topic: Vec<String>,
+        pd_pair: Vec<String>,
+        session_affinity: String,
+        session_affinity_ttl_secs: u64,
+        prefix_preparation_timeout_ms: u64,
+        listen_backlog: u32,
+        mooncake_store_events: Option<String>,
+        sse_forward_stall_timeout_secs: u64,
+        worker_canary_interval_secs: u64,
+        pd_bypass_d_max_tokens: Option<usize>,
+        pd_bypass_d_max_ratio: f64,
+        pd_bypass_policy: Option<&str>,
+        pd_bypass_p_busy_ratio: Option<f64>,
+        worker_metric_label: String,
+        allow_plaintext_grpc_worker_auth: bool,
     ) -> PyResult<Self> {
+        use clap::ValueEnum;
+        let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let session_affinity = match session_affinity.as_str() {
+            "off" => config::SessionAffinityMode::Off,
+            "hard" => config::SessionAffinityMode::Hard,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "session_affinity must be 'off' or 'hard', got {other:?}"
+                )))
+            }
+        };
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -491,12 +574,29 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            session_affinity,
+            session_affinity_ttl_secs,
+            prefix_preparation_timeout_ms,
+            pd_prefill_bypass: PdPrefillBypassConfig {
+                max_tokens: pd_bypass_d_max_tokens
+                    .unwrap_or(PdPrefillBypassConfig::default().max_tokens),
+                max_ratio: pd_bypass_d_max_ratio,
+                policy: pd_bypass_policy
+                    .map(|policy| clap::ValueEnum::from_str(policy, false))
+                    .transpose()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                p_busy_token_ratio: pd_bypass_p_busy_ratio,
+            },
             pd_kv_events,
             kv_event_source,
             kv_event_replay_source,
             kv_event_block_size,
             kv_event_model,
             kv_event_strict_recovery,
+            kv_hybrid_layout,
+            mooncake_store_events,
+            kv_event_topic,
+            pd_pair,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,
@@ -511,6 +611,7 @@ impl Router {
             enable_program_scheduling,
             intra_node_data_parallel_size,
             api_key,
+            allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             log_dir,
             log_level,
@@ -523,7 +624,10 @@ impl Router {
             bootstrap_port_annotation,
             prometheus_port,
             prometheus_host,
+            worker_metric_label,
             request_timeout_secs,
+            listen_backlog,
+            sse_forward_stall_timeout_secs,
             request_id_headers,
             vllm_pd_disaggregation,
             vllm_discovery_address,
@@ -549,6 +653,7 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            worker_canary_interval_secs,
             enable_igw,
             queue_size,
             queue_timeout_secs,
@@ -592,14 +697,13 @@ impl Router {
             None
         };
 
-        // Create Prometheus config if enabled
-        let prometheus_config = Some(PrometheusConfig {
-            port: self.prometheus_port.unwrap_or(29000),
-            host: self
-                .prometheus_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string()),
-        });
+        let prometheus_config = router_config
+            .metrics
+            .as_ref()
+            .map(|metrics| PrometheusConfig {
+                port: metrics.port,
+                host: metrics.host.clone(),
+            });
 
         // Use tokio runtime instead of actix-web System for better compatibility
         let runtime = tokio::runtime::Runtime::new()
@@ -607,7 +711,7 @@ impl Router {
 
         // Block on the async startup function
         runtime.block_on(async move {
-            server::startup(server::ServerConfig {
+            let config = server::ServerConfig {
                 host: self.host.clone(),
                 port: self.port,
                 router_config,
@@ -621,6 +725,7 @@ impl Router {
                 prometheus_config,
                 request_timeout_secs: self.request_timeout_secs,
                 pool_idle_timeout_secs: server::DEFAULT_POOL_IDLE_TIMEOUT_SECS,
+                listen_backlog: self.listen_backlog,
                 request_id_headers: self.request_id_headers.clone(),
                 trace_config: if self.enable_trace {
                     Some(config::TraceConfig {
@@ -630,9 +735,11 @@ impl Router {
                 } else {
                     None
                 },
-            })
-            .await
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            };
+            let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
+            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
+                .await
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }
@@ -642,4 +749,48 @@ fn vllm_router_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PolicyType>()?;
     m.add_class::<Router>()?;
     Ok(())
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use config::{KvConnector, PolicyConfig};
+
+    #[test]
+    fn python_igw_stage_policies_survive_config_conversion() {
+        let router = Router {
+            enable_igw: true,
+            vllm_pd_disaggregation: true,
+            policy: PolicyType::RoundRobin,
+            prefill_policy: Some(PolicyType::CacheAware),
+            decode_policy: Some(PolicyType::ConsistentHash),
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let config = router.to_router_config().unwrap();
+        assert!(matches!(
+            config.prefill_policy,
+            Some(PolicyConfig::CacheAware { .. })
+        ));
+        assert!(matches!(
+            config.decode_policy,
+            Some(PolicyConfig::ConsistentHash { .. })
+        ));
+    }
+
+    #[test]
+    fn python_kv_connector_parsing_reports_valid_values() {
+        assert_eq!(
+            parse_kv_connector("mooncake-v2").unwrap(),
+            KvConnector::MooncakeV2
+        );
+        assert_eq!(parse_kv_connector("NIXL").unwrap(), KvConnector::Nixl);
+        let error = parse_kv_connector("bogus").unwrap_err().to_string();
+        assert!(
+            error.contains("Invalid value for field 'kv_connector': bogus")
+                && error.contains("nixl, mooncake, mooncake-v2, moriio"),
+            "{error}"
+        );
+    }
 }

@@ -16,6 +16,10 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub use crate::core::token_bucket::TokenBucket;
 
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
+
 use crate::metrics::RouterMetrics;
 use crate::server::AppState;
 
@@ -184,9 +188,7 @@ impl<B> MakeSpan<B> for RequestSpan {
         // headers and set it as the parent context on this span. This links the
         // router's span as a child of the upstream caller's trace.
         if !span.is_disabled() {
-            let parent_cx = opentelemetry::global::get_text_map_propagator(|propagator| {
-                propagator.extract(&opentelemetry_http::HeaderExtractor(request.headers()))
-            });
+            let parent_cx = crate::otel_trace::extract_trace_context_http(request.headers());
             span.set_parent(parent_cx);
         }
 
@@ -421,7 +423,10 @@ impl QueueProcessor {
         info!("Starting concurrency queue processor");
 
         // Process requests in a single task to reduce overhead
-        while let Some(queued) = self.queue_rx.recv().await {
+        while let Some(mut queued) = self.queue_rx.recv().await {
+            if queued.permit_tx.is_closed() {
+                continue;
+            }
             // Check timeout immediately
             let elapsed = queued.queued_at.elapsed();
             if elapsed >= self.queue_timeout {
@@ -436,29 +441,41 @@ impl QueueProcessor {
             if self.token_bucket.try_acquire(1.0).await.is_ok() {
                 // Got token immediately
                 debug!("Queue: acquired token immediately for queued request");
-                let _ = queued.permit_tx.send(Ok(()));
+                Self::deliver_permit(&self.token_bucket, queued.permit_tx).await;
             } else {
                 // Need to wait for token
                 let token_bucket = self.token_bucket.clone();
 
                 // Spawn task only when we actually need to wait
                 tokio::spawn(async move {
-                    if token_bucket
-                        .acquire_timeout(1.0, remaining_timeout)
-                        .await
-                        .is_ok()
-                    {
-                        debug!("Queue: acquired token after waiting");
-                        let _ = queued.permit_tx.send(Ok(()));
-                    } else {
-                        warn!("Queue: request timed out waiting for token");
-                        let _ = queued.permit_tx.send(Err(StatusCode::REQUEST_TIMEOUT));
+                    tokio::select! {
+                        biased;
+                        _ = queued.permit_tx.closed() => {}
+                        result = token_bucket.acquire_timeout(1.0, remaining_timeout) => {
+                            if result.is_ok() {
+                                debug!("Queue: acquired token after waiting");
+                                Self::deliver_permit(&token_bucket, queued.permit_tx).await;
+                            } else {
+                                warn!("Queue: request timed out waiting for token");
+                                let _ = queued.permit_tx.send(Err(StatusCode::REQUEST_TIMEOUT));
+                            }
+                        }
                     }
                 });
             }
         }
 
         warn!("Concurrency queue processor shutting down");
+    }
+
+    async fn deliver_permit(
+        token_bucket: &TokenBucket,
+        permit_tx: oneshot::Sender<Result<(), StatusCode>>,
+    ) {
+        // The receiver can disappear after acquisition, on either path.
+        if permit_tx.send(Ok(())).is_err() {
+            token_bucket.return_tokens(1.0).await;
+        }
     }
 }
 

@@ -12,13 +12,16 @@
 mod common;
 #[path = "common/grpc_frontend_fixture.rs"]
 mod fixture;
+#[path = "common/grpc_kv_fixture.rs"]
+mod kv_fixture;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use common::create_test_context;
-use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{AuthorizationCheck, MockVllmRs, MockVllmRsServer};
+use kv_fixture::KvPublisher;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{json, Value};
 use vllm_router_rs::backend::EngineFrontend;
@@ -57,6 +60,15 @@ fn worker_counter(name: &str, worker: &str) -> f64 {
         .unwrap_or(0.0)
 }
 
+fn placement_hits() -> f64 {
+    let prefix = "vllm_router_kv_placement_lookups_total{result=\"hit\"} ";
+    metrics()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix).and_then(|n| n.parse().ok()))
+        .unwrap_or(0.0)
+}
+
 async fn pd_router(prefill: &MockVllmRsServer, decode: &MockVllmRsServer) -> VllmPDRouter {
     pd_router_with_dp(prefill, decode, 1).await
 }
@@ -77,7 +89,16 @@ async fn pd_router_with_pools(
     dp_size: usize,
     prefill_policy: PolicyConfig,
 ) -> VllmPDRouter {
-    pd_router_with_kv_sources(prefills, decode, dp_size, prefill_policy, HashMap::new()).await
+    pd_router_with_kv_sources(
+        prefills,
+        decode,
+        dp_size,
+        prefill_policy,
+        HashMap::new(),
+        RouterConfig::default(),
+        None,
+    )
+    .await
 }
 
 async fn pd_router_with_kv_sources(
@@ -86,11 +107,13 @@ async fn pd_router_with_kv_sources(
     dp_size: usize,
     prefill_policy: PolicyConfig,
     pd_kv_event_sources: HashMap<String, PdKvEventSources>,
+    config: RouterConfig,
+    bootstrap: Option<u16>,
 ) -> VllmPDRouter {
     metrics();
     let prefill_urls: Vec<(String, Option<u16>)> = prefills
         .iter()
-        .map(|prefill| (prefill.grpc_url.clone(), None))
+        .map(|prefill| (prefill.grpc_url.clone(), bootstrap))
         .collect();
     let config = RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
@@ -102,10 +125,10 @@ async fn pd_router_with_kv_sources(
         },
         policy: PolicyConfig::RoundRobin,
         pd_kv_event_sources,
-        kv_connector: KvConnector::Nixl,
+        pd_worker_pairs: Default::default(),
         worker_startup_timeout_secs: 5,
         intra_node_data_parallel_size: dp_size,
-        ..RouterConfig::default()
+        ..config
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let ctx = create_test_context(config);
@@ -273,6 +296,292 @@ async fn grpc_pd_unavailable_pool_rejects_before_request_preparation() {
     }
     assert!(prefill.captured().is_empty());
     assert!(decode.captured().is_empty());
+}
+
+async fn mooncake_router(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) -> (VllmPDRouter, std::net::SocketAddr) {
+    mooncake_router_with_config(prefill, decode, RouterConfig::default()).await
+}
+
+async fn mooncake_router_with_config(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+    config: RouterConfig,
+) -> (VllmPDRouter, std::net::SocketAddr) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/query",
+        axum::routing::get(|| async { axum::Json(json!({"0": {"engine_id": "P"}})) }),
+    );
+    let bootstrap = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let router = pd_router_with_kv_sources(
+        &[prefill],
+        decode,
+        1,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        RouterConfig {
+            kv_connector: KvConnector::Mooncake,
+            ..config
+        },
+        Some(addr.port()),
+    )
+    .await;
+    bootstrap.abort();
+    router.pin_test_token_ids(vec![1, 2, 3]);
+
+    (router, addr)
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_prefill_timeout_keeps_load_until_abort() {
+    check_mooncake_timeout(true).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_decode_timeout_before_headers_keeps_load_until_abort() {
+    check_mooncake_timeout(false).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_decode_deadline_after_headers() {
+    for stream in [false, true] {
+        let prefill = MockVllmRsServer::spawn().await;
+        let decode = MockVllmRsServer::spawn().await;
+        *decode.state.next_generate.lock().unwrap() = Some(Ok(vec![
+            Ok(vllm_router_rs::backend::pb::GenerateResponse {
+                prompt_info: Some(Default::default()),
+                ..Default::default()
+            }),
+            Err(tonic::Status::deadline_exceeded("worker deadline")),
+        ]));
+        let (router, _) = mooncake_router(&prefill, &decode).await;
+        let response = router.route_chat(None, &chat(stream), None).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        if stream {
+            assert_eq!(status, 200);
+            assert!(
+                text.contains(r#""error":"gRPC stream exceeded request timeout""#),
+                "{text}"
+            );
+            assert!(!text.contains("[DONE]"));
+        } else {
+            assert_eq!(status, 504, "{text}");
+            assert_eq!(text, "gRPC stream exceeded request timeout");
+        }
+        wait_for_abort(&decode, &decode.captured()[0].request_id).await;
+    }
+}
+
+async fn check_mooncake_timeout(timeout_prefill: bool) {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let stalled = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(common::mock_vllm_rs::HoldGate::hold_all()),
+        abort_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let peer = MockVllmRsServer::spawn().await;
+    let config = RouterConfig {
+        request_timeout_secs: 2,
+        ..Default::default()
+    };
+    let (router, _) = if timeout_prefill {
+        mooncake_router_with_config(&stalled, &peer, config).await
+    } else {
+        mooncake_router_with_config(&peer, &stalled, config).await
+    };
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
+    let id = stalled.captured()[0].request_id.clone();
+    wait_for_abort(&stalled, &id).await;
+    let registry = router.worker_registry();
+    let worker = registry.get_by_url(&stalled.grpc_url).unwrap();
+    assert_eq!(worker.load(), 1);
+    assert_eq!(registry.get_by_url(&peer.grpc_url).unwrap().load(), 0);
+    gate.add_permits(1);
+    wait_for_aborts(&stalled, &id, 2).await;
+    assert_eq!(worker.load(), 1);
+    gate.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while worker.load() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_decode_rejection_counts_both_workers_in_either_order() {
+    for prefill_first in [false, true] {
+        let delayed = || MockVllmRs {
+            reply_delay: PREFILL_DELAY,
+            ..Default::default()
+        };
+        let prefill = MockVllmRsServer::spawn_with_state(if prefill_first {
+            MockVllmRs::default()
+        } else {
+            delayed()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(delayed()).await;
+        if prefill_first {
+            decode
+                .state
+                .stream_failures_remaining
+                .store(1, Ordering::Relaxed);
+        } else {
+            decode.state.failures_remaining.store(1, Ordering::Relaxed);
+        }
+        let (router, _) = mooncake_router(&prefill, &decode).await;
+        let response = router.route_chat(None, &chat(false), None).await;
+        assert!(!response.status().is_success());
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
+            1.0
+        );
+        assert_eq!(
+            worker_counter("vllm_router_pd_prefill_requests_total", &prefill.grpc_url),
+            1.0
+        );
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_requests_total", &decode.grpc_url),
+            1.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_failure_keeps_each_leg_charged_until_abort_finishes() {
+    for fail_prefill in [true, false] {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let failed_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let failing = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reply_delay: PREFILL_DELAY,
+            abort_gate: Some(failed_gate.clone()),
+            ..Default::default()
+        })
+        .await;
+        failing
+            .state
+            .stream_failures_remaining
+            .store(1, Ordering::Relaxed);
+        let peer = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            reply_delay: std::time::Duration::from_secs(30),
+            abort_gate: Some(gate.clone()),
+            ..Default::default()
+        })
+        .await;
+        let (router, _) = if fail_prefill {
+            mooncake_router(&failing, &peer).await
+        } else {
+            mooncake_router(&peer, &failing).await
+        };
+        let worker = router.worker_registry().get_by_url(&peer.grpc_url).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let response = router.route_chat(None, &chat(true), None).await;
+            if fail_prefill {
+                assert!(!response.status().is_success());
+            } else {
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert!(String::from_utf8_lossy(&body).contains("decode failed"));
+            }
+            let id = peer.captured()[0].request_id.clone();
+            wait_for_abort(&peer, &id).await;
+            assert_eq!(worker.load(), 1);
+            if !fail_prefill {
+                wait_for_abort(&failing, &id).await;
+                let failed = router
+                    .worker_registry()
+                    .get_by_url(&failing.grpc_url)
+                    .unwrap();
+                assert_eq!(failed.load(), 1);
+                failed_gate.add_permits(2);
+                while failed.load() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(worker.load(), 1);
+            }
+            gate.add_permits(2);
+            while worker.load() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failure should return before the peer acknowledges cancellation");
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
+        reply_delay: PREFILL_DELAY,
+        abort_gate: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0))),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
+        reply_delay: PREFILL_DELAY,
+        abort_gate: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0))),
+        ..Default::default()
+    })
+    .await;
+    let config = RouterConfig {
+        api_key: Some("worker-secret".into()),
+        allow_plaintext_grpc_worker_auth: true,
+        ..Default::default()
+    };
+    let (router, addr) = mooncake_router_with_config(&prefill, &decode, config).await;
+    disconnect_with_both_legs_active(&router, &prefill, &decode).await;
+    let (p, d) = (prefill.captured(), decode.captured());
+    assert_eq!((p.len(), d.len()), (1, 1));
+    let pkv = p[0].kv_transfer_params.as_ref().unwrap();
+    let dkv = d[0].kv_transfer_params.as_ref().unwrap();
+    assert!(pkv["transfer_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(pkv["transfer_id"], dkv["transfer_id"]);
+    assert_eq!(dkv["remote_engine_id"], "P");
+    assert_eq!(dkv["remote_bootstrap_addr"], format!("http://{addr}"));
+    send_chat_ok(&router).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_mooncake_v2_rejects_missing_handoff_before_decode() {
+    let prefill = MockVllmRsServer::spawn().await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = pd_router_with_kv_sources(
+        &[&prefill],
+        &decode,
+        1,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        RouterConfig {
+            kv_connector: KvConnector::MooncakeV2,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+
+    let response = router
+        .route_completion(None, &completion(json!([11, 12, 13]), false), None)
+        .await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert_eq!(prefill.captured().len(), 1);
+    assert!(decode.captured().is_empty());
+    assert_eq!(router.worker_registry().get_decode_workers()[0].load(), 0);
 }
 
 #[tokio::test]
@@ -628,7 +937,7 @@ fn push_kv() -> Value {
     })
 }
 
-fn push_decode_kv(request_id: &str) -> Value {
+fn push_decode_kv(request_id: &str, transfer_id: &str) -> Value {
     json!({
         "do_remote_prefill": true,
         "do_remote_decode": false,
@@ -637,6 +946,7 @@ fn push_decode_kv(request_id: &str) -> Value {
         "remote_port": 5600,
         "tp_size": 1,
         "remote_request_id": request_id,
+        "transfer_id": transfer_id,
     })
 }
 
@@ -703,48 +1013,9 @@ async fn grpc_pd_power_of_two_uses_local_prefill_load() {
     drop(held);
 }
 
-/// One prefill's KV event publisher, as `--pd-kv-events` would name it.
-struct KvPublisher {
-    _context: zmq::Context,
-    socket: zmq::Socket,
-    endpoint: String,
-}
-
-impl KvPublisher {
-    fn bind() -> Self {
-        let context = zmq::Context::new();
-        let socket = context.socket(zmq::PUB).unwrap();
-        socket.bind("tcp://127.0.0.1:*").unwrap();
-        let endpoint = socket.get_last_endpoint().unwrap().unwrap();
-        Self {
-            _context: context,
-            socket,
-            endpoint,
-        }
-    }
-
-    /// vLLM's `BlockStored` batch for two 16-token blocks.
-    fn store_blocks(&self, token_ids: &[u32]) {
-        let payload = rmp_serde::to_vec(&(
-            1.0,
-            vec![json!({
-                "type": "BlockStored", "block_hashes": [1, 2], "parent_block_hash": null,
-                "token_ids": token_ids, "block_size": 16,
-                "lora_id": null, "lora_name": null, "medium": "GPU",
-            })],
-            0_u32,
-        ))
-        .unwrap();
-        let seq = 0_u64.to_be_bytes();
-        self.socket
-            .send_multipart([b"".as_slice(), seq.as_slice(), payload.as_slice()], 0)
-            .unwrap();
-    }
-}
-
 /// kv_aware on `grpc://` prefills scores the router's own token ids against
 /// each prefill's KV events, and sends a request to the prefill that already
-/// holds its prefix. The sources carry no model, as with `--pd-kv-events`.
+/// holds its prefix. The sources use the full-attention SHA256/CBOR contract.
 #[tokio::test]
 async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     // Run with each prefill warm so a cold tie-break cannot pass the test.
@@ -771,9 +1042,10 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
                     prefill.grpc_url.clone(),
                     PdKvEventSources {
                         endpoints: vec![publisher.endpoint.clone()],
-                        replay_endpoints: None,
+                        replay_endpoints: Some(vec![publisher.replay_endpoint.clone()]),
                         block_size: 16,
-                        model: None,
+                        model: Some("mock-model".into()),
+                        hybrid: Some(publisher.layout("mock-model", 16)),
                     },
                 )
             })
@@ -785,33 +1057,32 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             kv_penalty_disk: 0.4,
             static_kv_event_sources: Default::default(),
         };
-        let router =
-            pd_router_with_kv_sources(&[&prefills[0], &prefills[1]], &decode, 1, policy, sources)
-                .await;
+        let router = pd_router_with_kv_sources(
+            &[&prefills[0], &prefills[1]],
+            &decode,
+            1,
+            policy,
+            sources,
+            RouterConfig::default(),
+            None,
+        )
+        .await;
         let prompt: Vec<u32> = (0..33).collect();
         router.pin_test_token_ids(prompt.clone());
 
+        publishers[warm_index].restore(&prompt[..32], 16).await;
+        publishers[1 - warm_index].restore(&[], 16).await;
         let warm = &prefills[warm_index];
         let cold = &prefills[1 - warm_index];
-        // The subscriber connects asynchronously; republish until a request
-        // lands on the warm prefill.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                publishers[warm_index].store_blocks(&prompt[..32]);
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                let before = warm.captured().len();
-                send_chat_ok(&router).await;
-                if warm.captured().len() > before {
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("kv_aware never picked the warm prefill");
 
         let (warm_before, cold_before) = (warm.captured().len(), cold.captured().len());
         for _ in 0..8 {
+            let hits_before = placement_hits();
             send_chat_ok(&router).await;
+            assert!(
+                placement_hits() > hits_before,
+                "placement lookup did not hit"
+            );
         }
         assert_eq!(
             warm.captured().len(),
@@ -824,6 +1095,208 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             .iter()
             .all(|request| request.token_ids == prompt));
     }
+}
+
+fn bypass_config(p: &str, d: &str) -> RouterConfig {
+    RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.into(), None)],
+            decode_urls: vec![d.into()],
+            prefill_policy: Some(PolicyConfig::RoundRobin),
+            decode_policy: Some(serde_json::from_value(json!({"type": "kv_aware"})).unwrap()),
+            discovery_address: None,
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn bypass_validates_thresholds_before_startup() {
+    use vllm_router_rs::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy::*};
+    let router = bypass_config("grpc://p", "grpc://d");
+    let mut config = PdPrefillBypassConfig::default();
+    assert!(config.prepare(&router).unwrap().is_none());
+    for policy in [BusyPrefill, ShortSuffixOrBusyPrefill] {
+        config.policy = Some(policy);
+        assert!(config.prepare(&router).is_err());
+    }
+    config.p_busy_token_ratio = Some(0.8);
+    assert!(config.prepare(&router).unwrap().is_some());
+    config.max_tokens = 1;
+    assert!(config.prepare(&router).is_err());
+    config.max_tokens = 2;
+    config.max_ratio = 0.0;
+    assert!(config.prepare(&router).is_err());
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_capacity_probe_respects_plaintext_auth_opt_in() {
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    for allow_plaintext_grpc_worker_auth in [false, true] {
+        let authorization = if allow_plaintext_grpc_worker_auth {
+            AuthorizationCheck::Bearer("worker-secret".into())
+        } else {
+            AuthorizationCheck::Absent
+        };
+        let mut prefill_state = MockVllmRs {
+            authorization: authorization.clone(),
+            ..Default::default()
+        };
+        prefill_state.server_info.max_batched_tokens = 32;
+        let prefill = MockVllmRsServer::spawn_with_state(prefill_state).await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization,
+            ..Default::default()
+        })
+        .await;
+        let config = RouterConfig {
+            api_key: Some("worker-secret".into()),
+            allow_plaintext_grpc_worker_auth,
+            ..bypass_config(&prefill.grpc_url, &decode.grpc_url)
+        };
+        let bypass = pd::PdPrefillBypassConfig {
+            policy: Some(pd::PdPrefillBypassPolicy::BusyPrefill),
+            p_busy_token_ratio: Some(0.8),
+            ..Default::default()
+        };
+        let feature = bypass.prepare(&config).unwrap().unwrap();
+        let router = RouterFactory::create_router(&create_test_context(config))
+            .await
+            .unwrap();
+        prefill.state.control_calls.lock().unwrap().clear();
+        feature.install(router.as_ref()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if prefill
+                    .state
+                    .control_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(method, _)| *method == "GetServerInfo")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Prefill bypass did not query capacity");
+        prefill.assert_control_authorization(&["GetServerInfo"]);
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    metrics();
+    let authorization = AuthorizationCheck::Bearer("worker-secret".into());
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(prefill_kv()),
+        authorization: authorization.clone(),
+        ..Default::default()
+    })
+    .await;
+    let publisher = KvPublisher::bind();
+    let mut capabilities = json!(publisher.layout("test-model", 16));
+    capabilities["nixl_pull_local_prefill"] = json!(true);
+    let sources = KvEventSourcesResponse {
+        sources: vec![pb::KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: kv_fixture::TOPIC.into(),
+            data_parallel_rank: Some(0),
+            ..Default::default()
+        }],
+        kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
+    };
+    let mut decode_state = MockVllmRs {
+        served_model_name: "test-model".into(),
+        authorization,
+        ..Default::default()
+    };
+    decode_state.server_info.kv_block_size = 16;
+    let decode = MockVllmRsServer::spawn_with_control(decode_state, Some(sources)).await;
+    let config = RouterConfig {
+        api_key: Some("worker-secret".into()),
+        allow_plaintext_grpc_worker_auth: true,
+        ..bypass_config(&prefill.grpc_url, &decode.grpc_url)
+    };
+    let bypass = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
+        ..Default::default()
+    };
+    let feature = bypass.prepare(&config).unwrap().unwrap();
+    let router = RouterFactory::create_router(&create_test_context(config))
+        .await
+        .unwrap();
+    feature.install(router.as_ref()).unwrap();
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} 0"#));
+    let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+    let prompt: Vec<u32> = (0..33).collect();
+    publisher.restore(&prompt[..32], 16).await;
+    router.pin_test_token_ids(prompt);
+
+    let mut refusal = tonic::Status::failed_precondition("prefix evicted");
+    refusal.metadata_mut().insert(
+        "x-vllm-error-code",
+        "local_prefill_limit_exceeded".parse().unwrap(),
+    );
+    let prompt_info = pb::GenerateResponse {
+        prompt_info: Some(Default::default()),
+        ..Default::default()
+    };
+    let mut internal = tonic::Status::internal("worker error");
+    *internal.metadata_mut() = refusal.metadata().clone();
+    let untagged = tonic::Status::failed_precondition("untagged");
+    let first_frame = Ok(vec![Err(refusal.clone())]);
+    let after_prompt = Ok(vec![Ok(prompt_info), Err(refusal.clone())]);
+    let worker = &router.worker_registry().get_decode_workers()[0];
+    for (stream, reply, retry) in [
+        (true, None, false),
+        (false, Some(Err(refusal.clone())), true),
+        (true, Some(Err(refusal)), true),
+        (false, Some(first_frame.clone()), true),
+        (false, Some(Err(internal)), false),
+        (false, Some(Ok(vec![Err(untagged)])), false),
+        (false, Some(after_prompt), false),
+        (true, Some(first_frame), false),
+    ] {
+        let (p, d) = (prefill.captured().len(), decode.captured().len());
+        let errors = worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url);
+        let stream_failure = stream && reply.is_some() && !retry;
+        *decode.state.next_generate.lock().unwrap() = reply;
+        let response = router.route_chat(None, &chat(stream), None).await;
+        assert_eq!(response.status().is_success(), stream || retry);
+        assert_eq!(worker.load(), usize::from(stream));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(worker.load(), 0);
+        let calls = decode.captured();
+        assert_eq!(prefill.captured().len(), p + usize::from(retry));
+        assert_eq!(calls.len(), d + 1 + usize::from(retry));
+        let params = calls[d].kv_transfer_params.as_ref().unwrap();
+        assert_eq!(params["max_local_prefill_tokens"], 23);
+        if retry {
+            assert_eq!(calls[d + 1].kv_transfer_params, Some(prefill_kv()));
+            assert_ne!(calls[d + 1].request_id, calls[d].request_id);
+        }
+        if stream_failure {
+            assert!(String::from_utf8_lossy(&body).contains("prefix evicted"));
+            wait_for_decode_errors(&decode, errors + 1.).await;
+        }
+    }
+    assert!(metrics()
+        .render()
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.
@@ -855,9 +1328,13 @@ async fn grpc_pd_nixl_push_dispatches_both_legs_once_identity_is_cached() {
     for (i, (p, d)) in p.iter().zip(&d).enumerate() {
         assert!(p.unary);
         assert_eq!(p.request_id, d.request_id);
+        let transfer_id = p.kv_transfer_params.as_ref().expect("prefill kv params")["transfer_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("prefill transfer_id");
         assert_eq!(
             d.kv_transfer_params.as_ref(),
-            Some(&push_decode_kv(&d.request_id))
+            Some(&push_decode_kv(&d.request_id, transfer_id))
         );
         let gap = d.received_at.unwrap() - p.received_at.unwrap();
         if i == 0 {
@@ -1082,6 +1559,50 @@ async fn wait_for_cancel(server: &MockVllmRsServer, cancelled_before: usize) {
     );
 }
 
+async fn disconnect_with_both_legs_active(
+    router: &VllmPDRouter,
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) {
+    let request = chat(true);
+    let mut pending = Box::pin(router.route_chat(None, &request, None));
+    let both_started = async {
+        while prefill.captured().is_empty() || decode.captured().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut pending => panic!("request finished before both RPCs were active"),
+        result = tokio::time::timeout(PREFILL_DELAY, both_started) => result.unwrap(),
+    }
+    drop(pending);
+    // P is unary. D has already returned its stream, but no output yet.
+    let load = |server: &MockVllmRsServer| {
+        router
+            .worker_registry()
+            .get_by_url(&server.grpc_url)
+            .unwrap()
+            .load()
+    };
+    for server in [prefill, decode] {
+        wait_for_cancel(server, 0).await;
+        wait_for_abort(server, &server.captured()[0].request_id).await;
+        assert_eq!(load(server), 1);
+    }
+    for (server, aborts) in [(decode, 1), (prefill, 2)] {
+        assert_eq!(load(server), 1);
+        server.state.abort_gate.as_ref().unwrap().add_permits(2);
+        wait_for_aborts(server, &server.captured()[0].request_id, aborts).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while load(server) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
 /// Drops the request while P is still prefilling, as a disconnecting client
 /// does, and expects P's RPC to be cancelled and its load released.
 async fn disconnect_during_prefill(router: &VllmPDRouter, prefill: &MockVllmRsServer) {
@@ -1114,28 +1635,45 @@ fn slow_decode() -> MockVllmRs {
 
 #[tokio::test]
 async fn grpc_pd_client_disconnect_cancels_decode_stream() {
-    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        finish_kv_transfer_params: Some(prefill_kv()),
-        ..Default::default()
-    })
-    .await;
-    let decode = MockVllmRsServer::spawn_with_state(slow_decode()).await;
-    let router = pd_router(&prefill, &decode).await;
+    for allow_plaintext in [false, true] {
+        let authorization = if allow_plaintext {
+            AuthorizationCheck::Bearer("worker-secret".into())
+        } else {
+            AuthorizationCheck::Absent
+        };
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            finish_kv_transfer_params: Some(prefill_kv()),
+            authorization: authorization.clone(),
+            ..Default::default()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization,
+            ..slow_decode()
+        })
+        .await;
+        let router =
+            pd_router_with_api_key(&prefill, &decode, "worker-secret", allow_plaintext).await;
 
-    disconnect_before_first_token(&router, &decode, 0).await;
-    let p = router
-        .worker_registry()
-        .get_by_url(&prefill.grpc_url)
-        .unwrap();
-    assert_eq!(p.load(), 0);
-    // D answered before the drop, so vLLM had registered it: one Abort.
-    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-    assert_eq!(decode.aborts().len(), 1, "{:?}", decode.aborts());
-    assert_eq!(
-        worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
-        0.0,
-        "a client disconnect is not a decode error"
-    );
+        for url in [&prefill.grpc_url, &decode.grpc_url] {
+            let worker = router.worker_registry().get_by_url(url).unwrap();
+            worker.check_health_async().await.unwrap();
+        }
+        disconnect_before_first_token(&router, &decode, 0).await;
+        let p = router
+            .worker_registry()
+            .get_by_url(&prefill.grpc_url)
+            .unwrap();
+        assert_eq!(p.load(), 0);
+        // D answered before the drop, so vLLM had registered it: one Abort.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert_eq!(decode.aborts().len(), 1, "{:?}", decode.aborts());
+        assert_eq!(
+            worker_counter("vllm_router_pd_decode_errors_total", &decode.grpc_url),
+            0.0,
+            "a client disconnect is not a decode error"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1174,9 +1712,29 @@ async fn grpc_pd_aborted_decode_stream_records_decode_error() {
 
 #[tokio::test]
 async fn grpc_pd_info_endpoints_use_grpc_control() {
-    let prefill = MockVllmRsServer::spawn().await;
-    let decode = MockVllmRsServer::spawn().await;
-    let router = pd_router(&prefill, &decode).await;
+    let worker = || MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
+        ..MockVllmRs::default()
+    };
+    let prefill = MockVllmRsServer::spawn_with_state(worker()).await;
+    let decode = MockVllmRsServer::spawn_with_state(worker()).await;
+    let router = pd_router_with_kv_sources(
+        &[&prefill],
+        &decode,
+        1,
+        serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
+        HashMap::new(),
+        RouterConfig {
+            api_key: Some("worker-secret".into()),
+            allow_plaintext_grpc_worker_auth: true,
+            ..RouterConfig::default()
+        },
+        None,
+    )
+    .await;
+    prefill.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    // The decode worker only receives the startup engine-version probe.
+    decode.assert_control_authorization(&["GetServerInfo"]);
     let get = |uri: &str| {
         axum::http::Request::builder()
             .uri(uri)
@@ -1237,11 +1795,12 @@ async fn grpc_pd_client_disconnect_during_prefill_cancels_prefill() {
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(prefill_kv()),
         reply_delay: PREFILL_DELAY,
+        authorization: AuthorizationCheck::Bearer("worker-secret".into()),
         ..Default::default()
     })
     .await;
     let decode = MockVllmRsServer::spawn().await;
-    let router = pd_router(&prefill, &decode).await;
+    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret", true).await;
 
     disconnect_during_prefill(&router, &prefill).await;
     assert!(decode.captured().is_empty(), "D is never reached");
@@ -1459,4 +2018,92 @@ async fn send_chat(
         p.last().unwrap().token_ids.clone(),
         d.last().unwrap().token_ids.clone(),
     )
+}
+
+async fn pd_router_with_api_key(
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+    api_key: &str,
+    allow_plaintext_grpc_worker_auth: bool,
+) -> VllmPDRouter {
+    let router = pd_router_with_kv_sources(
+        &[prefill],
+        decode,
+        1,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        RouterConfig {
+            api_key: Some(api_key.to_string()),
+            allow_plaintext_grpc_worker_auth,
+            ..RouterConfig::default()
+        },
+        None,
+    )
+    .await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    router
+}
+
+#[tokio::test]
+async fn grpc_pd_sends_the_api_key_on_both_legs() {
+    let check = AuthorizationCheck::Bearer("worker-secret".to_string());
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(prefill_kv()),
+        authorization: check.clone(),
+        ..MockVllmRs::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: check,
+        ..MockVllmRs::default()
+    })
+    .await;
+    let router = pd_router_with_api_key(&prefill, &decode, "worker-secret", true).await;
+
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert!(response.status().is_success());
+
+    for (leg, captured) in [
+        ("prefill", prefill.captured()),
+        ("decode", decode.captured()),
+    ] {
+        assert_eq!(captured.len(), 1, "{leg} leg");
+        assert_eq!(
+            captured[0].authorization.as_deref(),
+            Some("Bearer worker-secret"),
+            "{leg} leg must send the api key as authorization metadata"
+        );
+    }
+
+    router
+        .remove_prefill_server(&prefill.grpc_url)
+        .await
+        .unwrap();
+    let rank_url = format!("{}@0", prefill.grpc_url);
+    router
+        .add_prefill_server(rank_url.clone(), None)
+        .await
+        .unwrap();
+
+    let discovered = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..slow_decode()
+    })
+    .await;
+    router
+        .add_decode_server(discovered.grpc_url.clone())
+        .await
+        .unwrap();
+
+    // Exercise the same probe the periodic health checker calls on each worker.
+    for url in [&decode.grpc_url, &rank_url, &discovered.grpc_url] {
+        let worker = router.worker_registry().get_by_url(url).unwrap();
+        worker.check_health_async().await.unwrap();
+    }
+
+    router.remove_decode_server(&decode.grpc_url).await.unwrap();
+    disconnect_before_first_token(&router, &discovered, 0).await;
+    let captured = discovered.captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].authorization.is_none());
 }
