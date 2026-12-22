@@ -2,8 +2,10 @@
 //! stream forwarding and settlement never consult the placement policy.
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
-    runtime::{hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt},
-    sse_forward_channel, HandOff, Router, TypedDispatch,
+    runtime::{
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
+    },
+    sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
 use crate::backend::stream_output::output_frame_tracking;
 use crate::core::worker_canary::UserTraffic;
@@ -26,7 +28,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::{sync::Arc, time::Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 pub(super) struct TransparentDispatch<'a> {
     pub headers: Option<&'a HeaderMap>,
@@ -49,6 +51,7 @@ impl Router {
             route,
             worker_url,
             is_stream,
+            worker_key_overrides_auth,
             completion,
             load,
             prepared,
@@ -165,6 +168,14 @@ impl Router {
         // Copy all headers from original request if provided, skipping
         // Content-Type/Content-Length (.json() sets them) and trace headers
         // (propagate_trace_headers below injects fresh context).
+        // sanitize_request_headers drops host and hop-by-hop headers. With
+        // worker_key_overrides_auth a configured worker api_key also wins
+        // over the client's Authorization, matching route_transparent.
+        let worker_key = if worker_key_overrides_auth {
+            self.api_key.as_deref()
+        } else {
+            None
+        };
         if let Some(headers) = headers {
             let forwarded = header_utils::sanitize_request_headers(headers);
             for (name, value) in &forwarded {
@@ -174,10 +185,18 @@ impl Router {
                     && !header_utils::TRACE_HEADER_NAMES
                         .iter()
                         .any(|&th| name.as_str().eq_ignore_ascii_case(th))
+                    && !(worker_key.is_some() && *name == http::header::AUTHORIZATION)
+                    // The router owns X-data-parallel-rank when it picked a
+                    // rank: reqwest appends and vLLM reads the first value,
+                    // so a client copy would override our choice.
+                    && !(extracted_dp_rank.is_some() && name.as_str() == DP_RANK_HEADER)
                 {
                     request_builder = request_builder.header(name, value);
                 }
             }
+        }
+        if let Some(key) = worker_key {
+            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
 
         // Add X-data-parallel-rank header for DP-aware routing
@@ -262,7 +281,12 @@ impl Router {
                 .into_response();
         }
 
-        if !is_stream {
+        // A worker can reject a streaming `/v1/messages` request with a plain
+        // json error before any sse is sent; pass that through with its own
+        // status, body and content type instead of proxying it as an event
+        // stream. Other routes keep streaming errors so completion load
+        // accounting holds until the body is done.
+        if !is_stream || (route == "/v1/messages" && !status.is_success()) {
             // For non-streaming requests, preserve headers
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
@@ -283,6 +307,9 @@ impl Router {
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
+                    response
+                        .extensions_mut()
+                        .insert(crate::routers::WorkerResponse);
                     response
                 }
                 Err(e) => {
@@ -465,7 +492,11 @@ impl Router {
             is_stream,
             start,
         } = dispatch;
-        let WorkerAttempt { worker, load } = attempt;
+        let WorkerAttempt {
+            worker,
+            load,
+            decision_trace,
+        } = attempt;
         let url = worker.endpoint_url(path);
         let kv_attempt = load.kv_attempt();
 
@@ -539,7 +570,7 @@ impl Router {
                     // reqwest derives these from the body and URL it sends.
                     if name == http::header::CONTENT_LENGTH
                         || name == http::header::CONTENT_TYPE
-                        || (worker.dp_rank().is_some() && name == "x-data-parallel-rank")
+                        || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
                         || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
                     {
                         continue;
@@ -565,6 +596,7 @@ impl Router {
                 request_phase: Some("inference"),
             },
         )
+        .instrument(dispatch_span(decision_trace.as_ref()))
         .await
         {
             Ok(response) => {

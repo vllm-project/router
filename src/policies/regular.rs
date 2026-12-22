@@ -29,6 +29,7 @@ pub(crate) struct RegularRequest<'a> {
     pub lora_name: Option<&'a str>,
     pub cache_salt: Option<&'a str>,
     pub affinity_key: Option<&'a AffinityKey>,
+    pub cache_read_fallback: Option<&'static str>,
 }
 
 impl RegularRequest<'_> {
@@ -44,6 +45,7 @@ impl RegularRequest<'_> {
             QualifiedKvInput {
                 tokens: self.tokens,
                 eligibility,
+                cache_read_fallback: self.cache_read_fallback,
             },
             self.lora_name,
             self.cache_salt,
@@ -237,6 +239,7 @@ mod tests {
             lora_name: None,
             cache_salt: None,
             affinity_key: None,
+            cache_read_fallback: None,
         };
         let pin = SessionAffinity::hard(60);
         let pick = |pin, key| {
@@ -281,6 +284,7 @@ mod tests {
             lora_name: None,
             cache_salt: None,
             affinity_key: None,
+            cache_read_fallback: None,
         };
         let pick = |excluded: &[String]| {
             request

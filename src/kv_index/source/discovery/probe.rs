@@ -20,6 +20,7 @@ use crate::backend::control::{control_channel, get_grpc_server_info_with_auth};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
 use crate::core::worker::{worker_get, UNLABELED_WORKER_MODEL_ID};
 use crate::core::Worker;
+use crate::otel_http::send_request;
 
 pub(super) struct RegistrationProbe {
     pub(super) descriptor: WorkerDescriptor,
@@ -400,8 +401,7 @@ pub(super) async fn fetch_kv_event_sources(
         return Ok(grpc_kv_event_source_entries(worker_url, response.sources));
     }
     let url = format!("{}/kv_event_sources", worker_url.trim_end_matches('/'));
-    let response = worker_get(client, &url, api_key)
-        .send()
+    let response = send_request(worker_get(client, &url, api_key))
         .await
         .map_err(|error| SourcesUnavailable {
             probe: SourcesProbe::Failed,
@@ -487,7 +487,12 @@ async fn fetch_http_layout(
         "{}/kv_routing_capabilities",
         worker_url.trim_end_matches('/')
     );
-    let fetch = || tokio::time::timeout(attempt_timeout, worker_get(client, &url, api_key).send());
+    let fetch = || {
+        tokio::time::timeout(
+            attempt_timeout,
+            send_request(worker_get(client, &url, api_key)),
+        )
+    };
     let mut response = fetch().await;
     if !matches!(&response, Ok(Ok(response)) if !response.status().is_server_error()) {
         // Retry a transient probe failure before deciding the worker's cache shape.
@@ -571,8 +576,7 @@ async fn query_worker_text(
     } else {
         client.get(&url)
     };
-    let response = request
-        .send()
+    let response = send_request(request)
         .await
         .map_err(|e| format!("{path} {url}: {e}"))?;
     if !response.status().is_success() {
@@ -871,7 +875,7 @@ pub(crate) async fn served_model_labels(
         if let Some(rank) = dp_rank {
             probe = probe.header("X-data-parallel-rank", rank.to_string());
         }
-        let served = match probe.send().await {
+        let served = match send_request(probe).await {
             Ok(response) if response.status().is_success() => {
                 response.json::<serde_json::Value>().await.ok()
             }

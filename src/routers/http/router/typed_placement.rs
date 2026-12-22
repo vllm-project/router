@@ -34,7 +34,7 @@ pub(super) struct TypedPlacement<'a, T> {
     model_id: Option<&'a str>,
     grpc_tokens: Option<&'a [u32]>,
     keys: PlacementKeys,
-    skip_read: bool,
+    cache_read_fallback: Option<&'static str>,
     routing_text: OnceLock<String>,
     cache_key: OnceLock<String>,
     http_inputs: OnceCell<Option<WorkerTokenInputs>>,
@@ -76,7 +76,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             model_id,
             grpc_tokens,
             keys,
-            skip_read: fallback.is_some(),
+            cache_read_fallback: fallback,
             routing_text: OnceLock::new(),
             cache_key: OnceLock::new(),
             http_inputs: OnceCell::new(),
@@ -84,20 +84,24 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
     }
 
     /// Legacy text is unused for forced targets, native pins and KV policies.
-    fn legacy_text(&self, policy: &dyn LoadBalancingPolicy) -> &str {
+    fn legacy_text(&self, policy: &dyn LoadBalancingPolicy) -> Option<&str> {
         if policy.needs_cache_routing_key() {
-            return self
-                .cache_key
-                .get_or_init(|| self.request.extract_cache_routing_key());
+            return Some(
+                self.cache_key
+                    .get_or_init(|| self.request.extract_cache_routing_key()),
+            );
         }
-        self.routing_text.get_or_init(|| {
+        if !policy.needs_request_text() {
+            return None;
+        }
+        Some(self.routing_text.get_or_init(|| {
             if self.grpc_tokens.is_some() && self.route == "/v1/completions" {
                 if let Some(GrpcRequestRef::Completion(completion)) = self.request.grpc_request() {
                     return completion.extract_text_for_grpc_routing();
                 }
             }
             self.request.extract_text_for_routing()
-        })
+        }))
     }
 
     async fn tokens(
@@ -204,15 +208,16 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 lora_name,
                 cache_salt,
                 affinity_key: self.keys.kv.as_ref(),
+                cache_read_fallback: self.cache_read_fallback,
             },
             destination,
             self.request.get_model(),
-            self.skip_read,
             self.headers,
+            self.request.session_affinity_key(),
             // Typed requests use the same prepared text on both selection paths.
-            |_| Some(Cow::Borrowed(self.legacy_text(policy))),
+            |_| self.legacy_text(policy).map(Cow::Borrowed),
         )?;
-        if let Some((receipt, _)) = &selection.kv_receipt {
+        if let Some((receipt, _, _)) = &selection.kv_receipt {
             let input_tokens = match tokens {
                 KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
                 KvRequestTokens::PerWorker(_) => None,

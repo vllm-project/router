@@ -4,10 +4,9 @@
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
 use crate::core::{Worker, WorkerType};
+use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
-use crate::policies::{
-    regular::SelectedWorker, KvRequestSlot, LoadBalancingPolicy, ObservedKvSelection,
-};
+use crate::policies::{regular::SelectedWorker, KvRequestSlot, LoadBalancingPolicy};
 use crate::routers::http::producer_stream::ProducerStream;
 use crate::routers::http::response_usage::observe_unavailable;
 use axum::{body::Body, http::StatusCode, response::Response};
@@ -23,6 +22,13 @@ use std::{
 pub(super) struct WorkerAttempt {
     pub worker: Arc<dyn Worker>,
     pub load: RequestLoadGuard,
+    pub decision_trace: Option<KvDecisionTrace>,
+}
+
+pub(super) fn dispatch_span(trace: Option<&KvDecisionTrace>) -> tracing::Span {
+    trace.map_or_else(tracing::Span::none, |trace| {
+        trace.dispatch_span(KvDecisionStage::Regular)
+    })
 }
 
 impl WorkerAttempt {
@@ -32,12 +38,19 @@ impl WorkerAttempt {
         program: bool,
     ) -> Self {
         let SelectedWorker { worker, kv_receipt } = selection;
+        let (kv_receipt, decision_trace) = kv_receipt
+            .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
+            .unzip();
         let load = RequestLoadGuard::from_selection(
             worker.clone(),
             kv_receipt,
             program || policy.tracks_request_load(),
         );
-        Self { worker, load }
+        Self {
+            worker,
+            load,
+            decision_trace,
+        }
     }
 }
 
@@ -102,7 +115,10 @@ impl RequestLoadGuard {
 
     pub(super) fn from_selection(
         worker: Arc<dyn Worker>,
-        receipt: Option<ObservedKvSelection>,
+        receipt: Option<(
+            crate::policies::KvSelectionReceipt,
+            Option<crate::kv_index::KvRoutePrediction>,
+        )>,
         tracked: bool,
     ) -> Self {
         if !tracked && receipt.is_none() {
@@ -290,6 +306,7 @@ mod tests {
             lora_name: None,
             cache_salt: None,
             affinity_key: None,
+            cache_read_fallback: None,
         };
         let selection = request.bound(worker.clone(), None);
         let target = selection

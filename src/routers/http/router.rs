@@ -23,8 +23,6 @@ use crate::core::{
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::policies::kv_aware_policy;
 use crate::policies::regular::{LegacyText, RegularRequest};
 use crate::policies::KvRequestTokens;
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, PolicyRegistry};
@@ -32,6 +30,7 @@ use crate::program_core::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
     ProgramTarget, ScheduleError, TokenFacts, VllmMetricsObservationProvider,
 };
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest, GenerationRequest,
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
@@ -68,7 +67,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 /// Number of upstream body chunks the Router is willing to hold on behalf of a
 /// client that is not reading.
@@ -331,6 +330,7 @@ struct TypedDispatch<'a> {
     route: &'a str,
     worker_url: &'a str,
     is_stream: bool,
+    worker_key_overrides_auth: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
     prepared: Option<crate::backend::PreparedRequest>,
@@ -338,6 +338,9 @@ struct TypedDispatch<'a> {
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
 }
+
+/// Lowercase name of the header that carries the router-selected DP rank.
+const DP_RANK_HEADER: &str = "x-data-parallel-rank";
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -1630,7 +1633,7 @@ impl Router {
             self.api_key.as_deref(),
         );
 
-        let response = match request_builder.send().await {
+        let response = match otel_http::send_request(request_builder).await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1689,7 +1692,7 @@ impl Router {
                     // value so the worker sees exactly one rank (ours).
                     if name_lc != "content-type"
                         && name_lc != "content-length"
-                        && !(dp_rank.is_some() && name_lc == "x-data-parallel-rank")
+                        && !(dp_rank.is_some() && name_lc == DP_RANK_HEADER)
                         && !header_utils::TRACE_HEADER_NAMES.contains(&name_lc.as_str())
                     {
                         request_builder = request_builder.header(name, value);
@@ -1748,7 +1751,7 @@ impl Router {
         route: &str,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_prepared_request(headers, typed_req, route, model_id, None)
+        self.route_prepared_request(headers, typed_req, route, model_id, None, false)
             .await
     }
 
@@ -1759,6 +1762,7 @@ impl Router {
         route: &str,
         model_id: Option<&str>,
         raw_body: Option<axum::body::Bytes>,
+        worker_key_overrides_auth: bool,
     ) -> Response {
         if self.kv_index_supervisor.is_some() {
             // Check the bytes actually forwarded by the raw completion path.
@@ -2015,8 +2019,11 @@ impl Router {
                     }
                 };
 
-                let WorkerAttempt { worker, load } =
-                    WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                let WorkerAttempt {
+                    worker,
+                    load,
+                    decision_trace,
+                } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -2025,6 +2032,7 @@ impl Router {
                             route,
                             worker_url: worker.url(),
                             is_stream,
+                            worker_key_overrides_auth,
                             completion,
                             load,
                             prepared: (*prepared).clone(),
@@ -2033,6 +2041,7 @@ impl Router {
                         },
                         program_completion,
                     )
+                    .instrument(runtime::dispatch_span(decision_trace.as_ref()))
                     .await;
 
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
@@ -2235,11 +2244,9 @@ impl Router {
                 .await
             } else {
                 let health_url = format!("{base}/health");
-                match worker_get(&client, &health_url, self.api_key.as_deref())
-                    .timeout(budget.probe(health_timeout))
-                    .send()
-                    .await
-                {
+                let request = worker_get(&client, &health_url, self.api_key.as_deref())
+                    .timeout(budget.probe(health_timeout));
+                match otel_http::send_request(request).await {
                     Ok(res) if res.status().is_success() => Ok(()),
                     Ok(res) => Err(format!("HTTP health status {}", res.status())),
                     Err(error) => Err(error.to_string()),
@@ -2780,7 +2787,7 @@ impl RouterTrait for Router {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_prepared_request(headers, body, "/v1/completions", model_id, None)
+        self.route_prepared_request(headers, body, "/v1/completions", model_id, None, false)
             .await
     }
 
@@ -2804,8 +2811,15 @@ impl RouterTrait for Router {
             drop(raw);
             None
         };
-        self.route_prepared_request(headers, body.as_ref(), "/v1/completions", model_id, raw)
-            .await
+        self.route_prepared_request(
+            headers,
+            body.as_ref(),
+            "/v1/completions",
+            model_id,
+            raw,
+            false,
+        )
+        .await
     }
 
     async fn route_responses(
@@ -2826,6 +2840,16 @@ impl RouterTrait for Router {
     async fn cancel_response(&self, headers: Option<&HeaderMap>, response_id: &str) -> Response {
         let endpoint = format!("v1/responses/{}/cancel", response_id);
         self.route_post_empty_request(headers, &endpoint).await
+    }
+
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        model_id: Option<&str>,
+    ) -> Response {
+        self.route_prepared_request(headers, body, "/v1/messages", model_id, None, true)
+            .await
     }
 
     async fn route_embeddings(
@@ -3102,6 +3126,7 @@ impl RouterTrait for Router {
             lora_name,
             cache_salt,
             affinity_key: keys.kv.as_ref(),
+            cache_read_fallback,
         };
         let destination = match &program_completion {
             Some(completion) => Destination::Program {
@@ -3120,8 +3145,8 @@ impl RouterTrait for Router {
             request,
             destination,
             model_id,
-            cache_read_fallback.is_some(),
             headers,
+            None,
             |text| match text {
                 LegacyText::CacheKey => Some(Cow::Owned(
                     crate::protocols::spec::cache_routing::for_route(&body, path),

@@ -354,9 +354,8 @@ impl Admission {
         self.reserve_head(state, program, target, live);
     }
 
-    /// Only a regular FIFO head can join live attempts. Charge the larger
-    /// prompt and the larger output allowance independently. A tail becomes
-    /// eligible here on promotion, never while queued behind another head.
+    /// Without live attempts the FIFO head owns the placement. With live
+    /// attempts a regular head reserves only the extra prompt and output.
     pub(super) fn reserve_head(
         &self,
         state: &mut ProgramSchedulerState,
@@ -368,19 +367,25 @@ impl Admission {
             live,
             ..Default::default()
         };
-        if !self.config.pd_mode && state.runtime.has_in_flight(program) {
+        if !self.config.pd_mode {
             if let Some(prompt) = state.runtime.front_request_context(program) {
                 let buffer = self.config.progress_ttl.decode_buffer_tokens;
                 let budget = &state.runtime.scheduled(program).budget;
-                let live_output = budget.output_token_reservation.unwrap_or(buffer) as f64;
                 let output = state
                     .runtime
                     .front_request_hints(program)
                     .and_then(|h| h.expected_output_tokens)
-                    .unwrap_or(buffer) as f64;
-                let private_prompt = prompt.saturating_sub(budget.shared_prefix_tokens) as f64;
-                charge.pending_growth = (private_prompt - (live - live_output)).max(0.0)
-                    + (output - live_output).max(0.0);
+                    .unwrap_or(buffer);
+                if state.runtime.has_in_flight(program) {
+                    let live_output = budget.output_token_reservation.unwrap_or(buffer) as f64;
+                    let private_prompt = prompt.saturating_sub(budget.shared_prefix_tokens) as f64;
+                    charge.pending_growth = (private_prompt - (live - live_output)).max(0.0)
+                        + (output as f64 - live_output).max(0.0);
+                } else {
+                    // Cancellation and final completion can both promote a
+                    // compacted turn whose prompt is smaller than history.
+                    charge.live = budget.private_tokens_from_context(prompt, buffer, Some(output));
+                }
             }
         }
         Self::set_charge(state, program, target, charge);

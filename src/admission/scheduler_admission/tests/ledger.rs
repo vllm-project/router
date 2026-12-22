@@ -190,3 +190,189 @@ async fn a_running_backend_sample_cannot_erase_unclaimed_growth() {
     scheduler.complete(&second, true, true, None, None);
     assert_eq!(used(), 0.0);
 }
+
+#[tokio::test]
+async fn compacted_head_replacement_uses_the_successors_own_demand() {
+    for (cancel_before_claim, prompt, output) in [(true, 300, 100), (false, 250, 150)] {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let old = scheduler
+            .acquire(identity("p"), 1_000, &[target()], None)
+            .await
+            .unwrap();
+        scheduler.complete(&old, false, false, None, None);
+        let head = scheduler.register(identity("p"), 100.into(), None).unwrap();
+        assert_eq!(delta(&scheduler), 200.0);
+        let tail = scheduler
+            .register(
+                identity_with_expected_output("p", output),
+                prompt.into(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(delta(&scheduler), 200.0);
+        if cancel_before_claim {
+            drop(head);
+        } else {
+            let dispatch = scheduler.wait_dispatch(head).await.unwrap();
+            scheduler.complete(&dispatch, true, false, Some(100), None);
+        }
+        assert_eq!(delta(&scheduler), 400.0);
+        let next = scheduler.wait_dispatch(tail).await.unwrap();
+        assert_eq!(delta(&scheduler), 400.0);
+        scheduler.complete(&next, true, true, None, None);
+        assert_eq!(delta(&scheduler), 0.0);
+    }
+}
+
+fn retained_identity(name: &str) -> ProgramIdentity {
+    ProgramIdentity::from_request(
+        None,
+        Some(&json!({"vllm_xargs":{"agentic_context":{
+            "program_id":name,"expected_resume":true,"kv_retention_ttl_seconds":10.0
+        }}})),
+        Some("model"),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn queued_successor_cannot_promise_pause_relief_during_repair() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(1_000);
+    let scheduler = ProgramScheduler::new(config);
+    let first = scheduler
+        .acquire(identity("p"), 100, &[target()], None)
+        .await
+        .unwrap();
+    let other = scheduler
+        .acquire(retained_identity("other"), 200, &[target()], None)
+        .await
+        .unwrap();
+    scheduler.complete(&other, true, false, Some(200), None);
+    assert_eq!(delta(&scheduler), 500.0);
+    let ledger = scheduler.test_ledger();
+    ledger
+        .state
+        .lock()
+        .runtime
+        .decision_mut(first.program())
+        .unwrap()
+        .pause_when_idle = true;
+    // P grows to 800. Only the other Program can free its 300 tokens.
+    let queued = scheduler.register(identity("p"), 700.into(), None).unwrap();
+    assert_eq!(
+        ledger
+            .state
+            .lock()
+            .runtime
+            .scheduled(other.program())
+            .last_pause_reason,
+        Some(ProgramPauseReason::CapacityRepair)
+    );
+    assert_eq!(
+        scheduler.diagnostics().ranks[0].future_pause_relief_tokens,
+        0
+    );
+    assert_eq!(delta(&scheduler), 800.0);
+    scheduler.complete(&first, true, false, Some(100), None);
+    let next = scheduler.wait_dispatch(queued).await.unwrap();
+    assert_eq!(delta(&scheduler), 800.0);
+    scheduler.complete(&next, true, true, None, None);
+}
+
+#[tokio::test]
+async fn queued_successor_does_not_suppress_a_segment_yield() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(1_000);
+    config.progress_ttl.max_segment_rounds = 1;
+    let scheduler = ProgramScheduler::new(config);
+    let first = scheduler
+        .acquire(identity("p"), 100, &[target()], None)
+        .await
+        .unwrap();
+    let ending = scheduler
+        .acquire(retained_identity("ending"), 300, &[target()], None)
+        .await
+        .unwrap();
+    let pending = scheduler.register(identity("p"), 400.into(), None).unwrap();
+    let ledger = scheduler.test_ledger();
+    ledger
+        .state
+        .lock()
+        .runtime
+        .decision_mut(first.program())
+        .unwrap()
+        .pause_when_idle = true;
+    let waiter = scheduler
+        .register(identity("waiter"), 200.into(), None)
+        .unwrap();
+    assert!(ledger
+        .state
+        .lock()
+        .runtime
+        .placement(waiter.handle().program())
+        .is_none());
+    scheduler.complete(&ending, true, false, Some(300), None);
+    assert_eq!(
+        ledger
+            .state
+            .lock()
+            .runtime
+            .scheduled(ending.program())
+            .last_pause_reason,
+        Some(ProgramPauseReason::MaxSegmentYield)
+    );
+    assert!(ledger
+        .state
+        .lock()
+        .runtime
+        .placement(waiter.handle().program())
+        .is_some());
+    drop(waiter);
+    drop(pending);
+    scheduler.complete(&first, true, true, None, None);
+}
+
+#[tokio::test]
+async fn claim_during_a_scrape_counts_overlap_growth_once() {
+    // The scrape may see the new dispatch or still report only the first request.
+    for (native, running) in [(0.03, 2), (0.02, 1)] {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let first = scheduler
+            .acquire(identity("p"), 100, &[target()], None)
+            .await
+            .unwrap();
+        let second = scheduler.register(identity("p"), 200.into(), None).unwrap();
+        let rank = target();
+        let epoch = scheduler.begin_observation(std::slice::from_ref(&rank));
+        let second = scheduler.wait_dispatch(second).await.unwrap();
+        let tail =
+            (running == 1).then(|| scheduler.register(identity("p"), 350.into(), None).unwrap());
+        scheduler.apply_observations(
+            epoch,
+            [crate::admission::BackendObservation {
+                target_id: rank.id,
+                base_url: rank.base_url,
+                dp_rank: rank.dp_rank,
+                kv_cache_usage: Some(native),
+                running_requests: Some(running),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        let ledger = scheduler.test_ledger();
+        let used = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
+        // Reconciliation must preserve growth reserved after the checkpoint.
+        if let Some(tail) = tail {
+            assert_eq!(used(), 450.0);
+            drop(tail);
+        }
+        assert_eq!(used(), 300.0);
+        scheduler.complete(&first, true, false, None, None);
+        scheduler.complete(&second, true, true, None, None);
+        assert_eq!(used(), 0.0);
+    }
+}

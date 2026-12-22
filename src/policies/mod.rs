@@ -40,7 +40,8 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, QualifiedKvInput, ValidatedWorkPrices,
+    select_with_kv_observation, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput,
+    ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;

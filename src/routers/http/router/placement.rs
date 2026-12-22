@@ -48,6 +48,24 @@ impl Router {
         })
     }
 
+    /// Add a body level session key (for example Anthropic
+    /// `metadata.user_id`) to the policy view of the headers, only when no
+    /// session header is present. Headers always win, and nothing is added
+    /// to the headers forwarded to the worker.
+    fn apply_session_key(
+        request_headers: Option<crate::policies::RequestHeaders>,
+        session_key: Option<&str>,
+    ) -> Option<crate::policies::RequestHeaders> {
+        let Some(key) = session_key else {
+            return request_headers;
+        };
+        let mut map = request_headers.unwrap_or_default();
+        if crate::routing_key::extract_hash_key_from_headers(&map).is_none() {
+            map.insert("x-user-id".to_string(), key.to_string());
+        }
+        Some(map)
+    }
+
     pub(super) fn policy_for_model(&self, model_id: Option<&str>) -> Arc<dyn LoadBalancingPolicy> {
         match model_id {
             Some(model) => self.policy_registry.get_policy_or_default(model),
@@ -134,13 +152,18 @@ impl Router {
         request: RegularRequest<'_>,
         destination: Destination<'_>,
         declared_model: Option<&str>,
-        skip_read: bool,
         headers: Option<&HeaderMap>,
+        body_session_key: Option<&str>,
         legacy_text: impl FnOnce(LegacyText) -> Option<Cow<'a, str>>,
     ) -> Option<SelectedWorker> {
         let eligibility = |workers: &[Arc<dyn Worker>]| {
             kv_aware_ops(request.policy)?;
-            self.kv_placement_eligibility(workers, declared_model, request.lora_name, skip_read)
+            self.kv_placement_eligibility(
+                workers,
+                declared_model,
+                request.lora_name,
+                request.cache_read_fallback.is_some(),
+            )
         };
         match destination {
             Destination::Program {
@@ -171,7 +194,15 @@ impl Router {
                 excluded,
                 pin,
                 session,
-                |text| (legacy_text(text), Self::headers_to_request_headers(headers)),
+                |text| {
+                    (
+                        legacy_text(text),
+                        Self::apply_session_key(
+                            Self::headers_to_request_headers(headers),
+                            body_session_key,
+                        ),
+                    )
+                },
             ),
         }
     }
