@@ -327,7 +327,11 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
 | `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
 
-The two Mooncake gauges update together when the subscriber accepts a batch with a valid timestamp. Rejected frames and disconnects leave the last values in place. An idle publisher can also leave both values unchanged.
+The Mooncake gauges are process-wide. Each subscriber updates them separately
+after accepting a batch with a valid timestamp. A scrape can span two updates.
+If multiple subscribers share a process, activity on one can mask a stall on
+another. Rejected frames and disconnects leave the previous values in place.
+An idle publisher can also leave both values unchanged.
 
 The recovery gauge uses the same numeric source slot as the age gauge.
 A quiet source can remain `exact`. A fresh frame can arrive during repair.
