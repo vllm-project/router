@@ -1,9 +1,10 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
 use super::super::discovered_workers;
+use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
 use super::{
-    dp_utils, error_chain, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode,
+    dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, Method, PdAttempt, PdEndpoint,
     PdRequestContext, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType, StatusCode,
@@ -245,7 +246,7 @@ impl VllmPDRouter {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
-        otel_http::send_client_request(
+        otel_http::prepare_client_request(
             dp_utils::add_dp_rank_header(builder, rank),
             headers,
             ClientRequestOptions {
@@ -255,6 +256,8 @@ impl VllmPDRouter {
                 request_phase: Some("decode"),
             },
         )
+        .with_error_description(pd_error_description)
+        .send()
         .await
     }
 
@@ -402,24 +405,33 @@ impl VllmPDRouter {
         } else {
             let mut body = request.clone();
             body["kv_transfer_params"] = params;
-            let decode_profile = self.start_profiling(base).await;
+            let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
             let sent = self.send_http_decode(target, &id, (&body, path, headers));
             let response = sent.await;
-            self.stop_profiling(base, decode_profile).await;
-            duration = start.elapsed();
-            match local_http_response(response, request["stream"] == true, attempt, base).await {
+            // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
+            let success = matches!(&response, Ok(r) if r.status().is_success());
+            let local = local_http_response(response, request["stream"] == true, attempt, base);
+            let result = if success {
+                self.profiler.stop_detached(base, profiling);
+                duration = start.elapsed();
+                local.await
+            } else {
+                // Read diagnostics during cleanup, keeping the legacy timing boundary.
+                let cleanup = async {
+                    self.profiler.stop(base, profiling).await;
+                    start.elapsed()
+                };
+                let (result, elapsed) = tokio::join!(local, cleanup);
+                duration = elapsed;
+                result
+            };
+            match result {
                 Ok(response) => response,
                 Err(error) => {
                     attempt.finish_decode();
-                    let status = if error.is_timeout() {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    let msg = format!("Decode request failed to {base}: {}", error_chain(&error));
-                    Some((status, msg).into_response())
+                    Some(PdRequestError::from_reqwest(PdPhase::Decode, error).into_response())
                 }
             }
         };
@@ -470,6 +482,11 @@ async fn local_http_response(
     if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
         return Ok(None);
     }
+    if !status.is_success() {
+        attempt.finish_decode();
+        let error = capture_upstream_error(PdPhase::Decode, response).await;
+        return Ok(Some(error.into_response()));
+    }
     let mut headers = header_utils::preserve_response_headers(response.headers());
     headers.remove(ERROR_HEADER);
     headers.remove(http::header::CONTENT_LENGTH);
@@ -481,12 +498,10 @@ async fn local_http_response(
     let body = match body {
         ResponseBody::Buffered(bytes) => {
             attempt.finish_decode();
-            if status.is_success() {
-                RouterMetrics::pd_bypass("accepted").increment(1);
-            }
+            RouterMetrics::pd_bypass("accepted").increment(1);
             Body::from(bytes)
         }
-        ResponseBody::Passthrough(body) if status.is_success() => {
+        ResponseBody::Passthrough(body) => {
             let state = (body.into_data_stream(), base.to_owned());
             Body::from_stream(stream::try_unfold(state, |(mut source, base)| async move {
                 let Some(chunk) = source.next().await else {
@@ -500,7 +515,6 @@ async fn local_http_response(
                 Ok::<_, axum::Error>(Some((bytes, (source, base))))
             }))
         }
-        ResponseBody::Passthrough(body) => body,
     };
     Ok(Some((status, headers, body).into_response()))
 }

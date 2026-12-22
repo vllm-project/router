@@ -108,7 +108,7 @@ Rules enforced by the Router:
 4. Hand off P→D and finish the Program turn when the full D response is delivered. A successful completion settles usage and decides whether the Program keeps its seat (`Acting` TTL) or is released.
 5. When warm remote reuse is enabled: on completion the Router publishes a candidate describing the exact verified prefix and its source lease. A successor turn claims the candidate exclusively, re-checks the source epoch, and may read the KV instead of recomputing it.
 
-Upstream failures are forwarded unchanged: if a prefill or decode target rejects a request (for example a 400 validation error, or a 429 with `Retry-After`), the client receives that status, body and headers instead of a generic Router 503. Only a failed **warm read** (5xx or transport failure on the reused source) triggers the single bounded cold retry; ordinary upstream errors are never retried. Local guard failures (for example a stream that ends before any output) remain Router 503s.
+For cold HTTP P/D requests, the Router preserves the upstream HTTP status and returns a [normalized JSON error](../pd_error_handling.md). A 429 can include `Retry-After`. Warm reads from a reused source follow a separate path. Only a 5xx or transport failure on that read triggers a single bounded cold retry. Local guard failures (for example a stream that ends before any output) remain Router 503s.
 
 ## Configuration reference
 
@@ -240,7 +240,7 @@ Do **not** enable the automatic TTL when the interactive tail matters more than 
 | `candidate_rejected_prefix` grows | successor prompt does not start with the previous prompt | check that the framework sends the conversation prefix unchanged; rewrites/new branches are rejected by design |
 | 429 admission timeouts | Programs wait longer than `queue_timeout_seconds` for a seat | raise the timeout, lower `max_acting_ttl_seconds`, or raise `max_active_programs_per_target` |
 | Request p99 regresses | seat retention or affinity queueing | lower `max_acting_ttl_seconds`, disable `automatic_ttl`, or reduce affinity pressure |
-| Client receives a backend 4xx/429 | upstream rejection forwarded unchanged (by design) | fix the request or back off using `Retry-After`; check `warm_read_cold_retry` to confirm read failures are still retried |
+| Client receives a backend 4xx/429 | cold HTTP P/D preserves the status and [normalizes the error body](../pd_error_handling.md) | fix the request or back off using `Retry-After`; check `warm_read_cold_retry` to confirm read failures are still retried |
 | `PD response envelope too large` | non-streaming completion exceeded `max_response_bytes` | raise it (bounded) or stream the response |
 
 ## Limitations and roadmap
