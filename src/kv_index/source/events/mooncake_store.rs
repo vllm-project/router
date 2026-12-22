@@ -54,16 +54,20 @@ enum StoreEvent {
     Unknown,
 }
 
-fn decode_batch(payload: &[u8]) -> Result<Vec<StoreEvent>, rmp_serde::decode::Error> {
+fn decode_batch(
+    payload: &[u8],
+) -> Result<(Option<u64>, Vec<StoreEvent>), rmp_serde::decode::Error> {
     let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(payload));
-    let (_, events, _): (IgnoredAny, Vec<StoreEvent>, IgnoredAny) =
+    // The publisher timestamp is diagnostic only. An unfamiliar timestamp
+    // must not cause an otherwise valid batch to invalidate Store coverage.
+    let (timestamp_ms, events, _): (rmpv::Value, Vec<StoreEvent>, IgnoredAny) =
         Deserialize::deserialize(&mut decoder)?;
     if decoder.position() != payload.len() as u64 {
         return Err(rmp_serde::decode::Error::Syntax(
             "trailing bytes after Mooncake event batch".into(),
         ));
     }
-    Ok(events)
+    Ok((timestamp_ms.as_u64(), events))
 }
 
 fn record_event(result: &'static str) {
@@ -350,8 +354,8 @@ impl MooncakeKvEventAdapter {
                 tracing::warn!("Mooncake event sequence gap, discarded prior Store coverage");
             }
             *expected = Some(seq + 1);
-            let events = match decode_batch(payload) {
-                Ok(events) => events,
+            let (timestamp_ms, events) = match decode_batch(payload) {
+                Ok(batch) => batch,
                 Err(error) => {
                     record_event("invalid_batch");
                     if !gap {
@@ -362,6 +366,11 @@ impl MooncakeKvEventAdapter {
                 }
             };
             adapter.apply(seq, events);
+            if let Some(ms) = timestamp_ms {
+                metrics::gauge!("vllm_router_mooncake_last_batch_timestamp_seconds")
+                    .set(ms as f64 / 1000.0);
+                metrics::gauge!("vllm_router_mooncake_last_batch_sequence").set(seq as f64);
+            }
         }
         true
     }
@@ -850,6 +859,56 @@ mod tests {
             ConnectionMonitor::fresh_sub(&context, "tcp://[::1]:5557", "", Some(STORE_RECEIVE_HWM))
                 .unwrap();
         assert!(socket.socket().is_ipv6().unwrap());
+    }
+
+    #[test]
+    fn mooncake_batch_gauges_follow_only_accepted_batches() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
+        let ctx = zmq::Context::new();
+        let sender = ctx.socket(zmq::PAIR).unwrap();
+        let receiver = ctx.socket(zmq::PAIR).unwrap();
+        sender.bind("inproc://mooncake-batch-metrics").unwrap();
+        receiver.connect("inproc://mooncake-batch-metrics").unwrap();
+        let socket = ReadableSocket::Poll(receiver);
+        let mut expected = None;
+        let mut send = |seq: u64, payload: &[u8]| {
+            sender
+                .send_multipart([&b""[..], &seq.to_be_bytes(), payload], 0)
+                .unwrap();
+            assert_eq!(socket.socket().poll(zmq::POLLIN, 1000).unwrap(), 1);
+            MooncakeKvEventAdapter::drain_live(&Arc::downgrade(&adapter), &socket, &mut expected)
+        };
+        let batch = |timestamp_ms: i64| {
+            let clear = serde_json::json!({
+                "event_type": "cleared", "backend_id": "test", "tenant_id": "tenant"
+            });
+            rmp_serde::to_vec_named(&(timestamp_ms, [clear], 0_u32)).unwrap()
+        };
+        let check = |seq: u64, seconds: f64| {
+            let scrape = handle.render();
+            assert!(scrape
+                .lines()
+                .any(|line| line == format!("vllm_router_mooncake_last_batch_sequence {seq}")));
+            assert!(scrape.lines().any(|line| line
+                == format!("vllm_router_mooncake_last_batch_timestamp_seconds {seconds}")));
+        };
+
+        assert!(send(4, &batch(1_730_000_000_125)));
+        check(4, 1_730_000_000.125);
+        let mut invalid = batch(1_730_000_001_000);
+        invalid.push(0xc1);
+        assert!(send(5, &invalid));
+        check(4, 1_730_000_000.125);
+        assert!(send(6, &batch(-1)));
+        check(4, 1_730_000_000.125);
+        // A gap clears coverage but still admits the new batch.
+        assert!(send(8, &batch(1_730_000_002_500)));
+        check(8, 1_730_000_002.5);
+        assert!(!send(7, &batch(1_730_000_003_000)));
+        check(8, 1_730_000_002.5);
     }
 
     #[test]
