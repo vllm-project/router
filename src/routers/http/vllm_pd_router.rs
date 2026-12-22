@@ -1346,7 +1346,7 @@ impl VllmPDRouter {
         let mut cache = self.discovery_workers.workers.lock().unwrap();
         let instances = self
             .service_registry
-            .get_instance_snapshots(service_type.clone());
+            .live_instance_snapshots(service_type.clone());
         let keys = self.discovery_worker_keys(instances, service_type)?;
         let live: std::collections::HashSet<_> = keys.iter().collect();
         cache.retain(|key, _| key.prefill != prefill || live.contains(key));
@@ -2180,7 +2180,7 @@ impl VllmPDRouter {
             let mut candidates = Vec::new();
             for snapshot in self
                 .service_registry
-                .get_instance_snapshots(ServiceType::Prefill)
+                .live_instance_snapshots(ServiceType::Prefill)
             {
                 let id = pd_program_adapter::discovered_target(&snapshot.http_address).id;
                 for worker in
@@ -9148,7 +9148,6 @@ mod tests {
                     .into_iter()
                     .map(|rank| DiscoveredInstance {
                         http_address: format!("worker:8000@{rank}"),
-                        zmq_address: String::new(),
                         dp_size: Some(2),
                         generation: 1,
                     })
