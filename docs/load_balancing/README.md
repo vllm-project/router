@@ -314,7 +314,26 @@ vllm-router \
 
 This allows optimizing each stage independently:
 - **Prefill**: Use `consistent_hash` for cache locality or
-  [`kv_aware`](#kv-aware) for event-based prefix reuse.
+  [`kv_aware`](#kv-aware) for event-based prefix reuse. For long multi-turn
+  sessions without KV events, `sticky_least_loaded` with
+  `VLLM_ROUTER_SLL_PREFILL_LOAD=tokens` keeps each session on its prefill
+  worker and places a new session on the worker with the least in-flight
+  prefill work instead of the fewest sessions. That work is the estimated
+  prompt tokens of the requests in prefill (4 request-body bytes per token,
+  inline media included; a returning session counts only what its prompt grew
+  by) plus 512 per request. While any of those requests has an unknown size,
+  for example a Program-scheduled turn, the stage compares request counts.
+  Add `VLLM_ROUTER_SLL_PARENT_SESSION_HEADER=x-dynamo-parent-session-id` to
+  place a new sub-agent session on its parent session's worker, where the
+  parent's prefix is cached. The header's value must be the parent's session
+  id as the policy reads it (normally the parent's `x-session-id`). The child
+  inherits only while that worker holds at most the fewest sessions of any
+  healthy worker plus one session or 10% of the mean, whichever is larger.
+  Inheritance also applies to regular routing and to the decode stage when
+  they use `sticky_least_loaded`. On the prefill stage, pair it with the token
+  setting above: under the session-count rule, sub-agents' small sessions
+  inflate their parent worker's count, steer later large sessions elsewhere,
+  and make prefill work uneven.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).
 

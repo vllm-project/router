@@ -250,6 +250,17 @@ fn select_stage(
                 .get(&(stage, endpoints[index].clone()))
                 .is_none_or(|load| load.decode_tokens().is_some())
         });
+    // Prefill ranks by in-flight prompt tokens for a policy that sizes its
+    // picks, under the same rule: one request of unknown size on an eligible
+    // candidate puts the whole stage back on request counts.
+    let prefill_tokens_known = stage == Stage::Prefill
+        && !kv_aware
+        && policy.ranks_prefill_by_tokens()
+        && selected_indices.iter().all(|&index| {
+            loads
+                .get(&(stage, endpoints[index].clone()))
+                .is_none_or(|load| load.prefill_token_load().is_some())
+        });
     let projected: Vec<Arc<dyn Worker>> = selected_indices
         .iter()
         .map(|&index| {
@@ -258,6 +269,8 @@ fn select_stage(
             let load = loads.get(&(stage, endpoint)).copied().unwrap_or_default();
             let load = if decode_tokens_known {
                 load.decode_tokens().unwrap_or(0) as usize
+            } else if prefill_tokens_known {
+                usize::try_from(load.prefill_token_load().unwrap_or(0)).unwrap_or(usize::MAX)
             } else {
                 load.occupancy(stage)
             };
@@ -349,6 +362,8 @@ fn select_stage(
         }
     }
     let mut decode_prices_used = false;
+    // Prompt work a sizing prefill policy reported for its pick.
+    let mut prefill_charge = None;
     let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
@@ -415,6 +430,16 @@ fn select_stage(
             },
         )?;
         (picked, None, None)
+    } else if stage == Stage::Prefill {
+        let (picked, charge) = policy.select_prefill(&projected, policy_input, context.headers)?;
+        // A health probe has no request text, so a sizing policy cannot size
+        // it. It must not count as an unknown-size prefill: like the Decode
+        // reservation admission skips for probes, that would put the whole
+        // stage back on request counts while the probe runs. It is booked as an
+        // empty prefill instead, one in-flight request with no prompt tokens.
+        prefill_charge = charge.or((context.probe && policy.ranks_prefill_by_tokens())
+            .then(|| crate::policies::PrefillCharge::whole(0)));
+        (picked, None, None)
     } else {
         let picked =
             policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
@@ -466,6 +491,22 @@ fn select_stage(
     let selected_tokens = selected_input
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
+    // A rendered prompt (a kv_aware decode has every prefill rendered) is the
+    // known size of the request, and the prompt Decode books (new + credited).
+    // A charge with nothing cached (a cold or re-placed session, or one
+    // without a session) is charged the whole rendered prompt. Only a sticky
+    // hit, whose policy knows what the worker already holds, is charged its
+    // estimated growth, capped at the rendered length; the credited prefix
+    // makes up the rest.
+    let (new_prefill_tokens, credited_prefix_tokens) = match (prefill_charge, selected_tokens) {
+        (Some(charge), Some(rendered)) if charge.cached_tokens > 0 => {
+            let new = charge.new_tokens.min(rendered);
+            (Some(new), Some(rendered - new))
+        }
+        (Some(_), Some(rendered)) => (Some(rendered), Some(0)),
+        (Some(charge), None) => (Some(charge.new_tokens), Some(charge.cached_tokens)),
+        (None, rendered) => (rendered, rendered.map(|_| 0)),
+    };
     Some(StageDecision {
         fallback_reason: if stage == Stage::Prefill && kv_aware {
             Some(if unknown_backlog {
@@ -484,7 +525,7 @@ fn select_stage(
         } else {
             None
         },
-        credited_prefix_tokens: selected_tokens.map(|_| 0),
+        credited_prefix_tokens,
         worker_index,
         endpoint: endpoints[worker_index].clone(),
         // Unknown P token work falls back to occupancy; Decode records the
@@ -504,7 +545,7 @@ fn select_stage(
                 (worker.load() as u64).saturating_add(additional) as f64
             }
         }),
-        new_prefill_tokens: selected_tokens,
+        new_prefill_tokens,
         affinity_outcome,
         affinity: affinity_binding,
     })
@@ -4446,6 +4487,323 @@ mod admission_tests {
         manager
             .admit(|loads| select_pd_pair(loads, p, d, &policy, &policy, &context(), true))
             .unwrap()
+    }
+
+    fn token_sticky_policy() -> crate::policies::StickyLeastLoadedPolicy {
+        crate::policies::StickyLeastLoadedPolicy::with_expiration_secs(7200)
+            .with_prefill_load(crate::policies::PrefillLoad::Tokens)
+    }
+
+    fn session_headers(session: &str) -> RequestHeaders {
+        HashMap::from([("x-session-id".to_string(), session.to_string())])
+    }
+
+    /// A sizing prefill policy ranks by in-flight prompt tokens: the charge it
+    /// reports enters the ledger at admission and leaves with the prefill leg,
+    /// and a sticky hit is charged only its prompt growth.
+    #[test]
+    fn sized_prefill_ranks_by_inflight_prompt_tokens() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill = token_sticky_policy();
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let manager = PdLoadManager::default();
+        // 4 bytes of body per estimated token.
+        let admit = |session: &str, tokens: usize| {
+            let body = "x".repeat(tokens * 4);
+            let headers = session_headers(session);
+            let context = PdRequestContext {
+                legacy_policy_input: Some(&body),
+                headers: Some(&headers),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &prefill, &decode, &context, true))
+                .unwrap()
+        };
+        let prefill_tokens = |worker: usize| {
+            manager
+                .snapshot()
+                .get(&(Stage::Prefill, PdEndpoint::for_worker(p[worker].as_ref())))
+                .map_or(0, |load| load.active_prefill_tokens)
+        };
+
+        let (big, big_attempt) = admit("big", 1000);
+        assert_eq!(big.prefill.new_prefill_tokens, Some(1000));
+        assert_eq!(big.prefill.credited_prefix_tokens, Some(0));
+        let busy = big.prefill.worker_index;
+
+        // Both small sessions go to the other worker. Session counts would
+        // send the second one back to the big session's worker.
+        let (small, _small_attempt) = admit("small-1", 10);
+        let (other, _other_attempt) = admit("small-2", 10);
+        assert_ne!(small.prefill.worker_index, busy);
+        assert_eq!(other.prefill.worker_index, small.prefill.worker_index);
+        assert_eq!(prefill_tokens(busy), 1000);
+        assert_eq!(prefill_tokens(1 - busy), 20);
+
+        // The big session's next turn stays and is charged its growth only;
+        // Decode is still charged the whole prompt.
+        let (turn, _turn_attempt) = admit("big", 1100);
+        assert_eq!(turn.prefill.worker_index, busy);
+        assert_eq!(turn.prefill.new_prefill_tokens, Some(100));
+        assert_eq!(turn.prefill.credited_prefix_tokens, Some(1000));
+        let decode_tokens = manager.snapshot()
+            [&(Stage::Decode, PdEndpoint::for_worker(d[0].as_ref()))]
+            .pending_decode_tokens;
+        assert_eq!(decode_tokens, 1000 + 10 + 10 + 1100);
+
+        big_attempt.finish_prefill();
+        assert_eq!(prefill_tokens(busy), 100);
+    }
+
+    /// With a kv_aware decode the router renders every prefill. A sizing
+    /// policy's growth charge still is the prefill work, since the rendered
+    /// count would charge a sticky hit its whole context, but Decode books the
+    /// whole rendered prompt: the credited prefix makes up the difference.
+    #[test]
+    fn sized_prefill_charges_growth_and_decode_books_the_rendered_prompt() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill = token_sticky_policy();
+        let decode = KvAwarePolicy::default();
+        let rendered: HashMap<String, PdPrefillInput> = p
+            .iter()
+            .map(|worker| {
+                let input = PdPrefillInput {
+                    prompts: Some(Arc::from(vec![vec![7u32; 5000]])),
+                    image: None,
+                    allow_credit: false,
+                    fallback_reason: None,
+                };
+                (worker.base_url().to_string(), input)
+            })
+            .collect();
+        let manager = PdLoadManager::default();
+        let admit = |session: &str, tokens: usize| {
+            let body = "x".repeat(tokens * 4);
+            let headers = session_headers(session);
+            let context = PdRequestContext {
+                legacy_policy_input: Some(&body),
+                headers: Some(&headers),
+                prefill_inputs: Some(&rendered),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &prefill, &decode, &context, true))
+                .unwrap()
+        };
+        let ledger = |stage: Stage, worker: &Arc<dyn Worker>| {
+            manager
+                .snapshot()
+                .get(&(stage, PdEndpoint::for_worker(worker.as_ref())))
+                .copied()
+                .unwrap_or_default()
+        };
+
+        // A cold first turn is charged its whole rendered prompt (5000), not
+        // the body estimate (1000); Decode books the same 5000.
+        let (first, _first_attempt) = admit("session", 1000);
+        assert_eq!(first.prefill.new_prefill_tokens, Some(5000));
+        assert_eq!(first.prefill.credited_prefix_tokens, Some(0));
+        let worker = &p[first.prefill.worker_index];
+        assert_eq!(ledger(Stage::Prefill, worker).active_prefill_tokens, 5000);
+        assert_eq!(ledger(Stage::Decode, &d[0]).pending_decode_tokens, 5000);
+
+        // A sticky hit is charged its growth only, and Decode still books the
+        // whole rendered prompt.
+        let (hit, _hit_attempt) = admit("session", 1100);
+        assert_eq!(hit.prefill.worker_index, first.prefill.worker_index);
+        assert_eq!(hit.prefill.new_prefill_tokens, Some(100));
+        assert_eq!(hit.prefill.credited_prefix_tokens, Some(4900));
+        assert_eq!(ledger(Stage::Prefill, worker).active_prefill_tokens, 5100);
+        assert_eq!(ledger(Stage::Decode, &d[0]).pending_decode_tokens, 10_000);
+
+        // A cold session is charged the rendered length whatever its estimate.
+        let (large, _large_attempt) = admit("large", 6000);
+        assert_eq!(large.prefill.new_prefill_tokens, Some(5000));
+        assert_eq!(large.prefill.credited_prefix_tokens, Some(0));
+        assert_eq!(ledger(Stage::Decode, &d[0]).pending_decode_tokens, 15_000);
+    }
+
+    /// With a rendered prompt, a session with no credited prefix is charged the
+    /// whole rendered length: a cold session (1000 estimated, 5000 rendered)
+    /// and a session re-placed after its worker went away.
+    #[test]
+    fn sized_prefill_charges_a_cold_or_replaced_session_its_rendered_prompt() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill = token_sticky_policy();
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let rendered: HashMap<String, PdPrefillInput> = p
+            .iter()
+            .map(|worker| {
+                let input = PdPrefillInput {
+                    prompts: Some(Arc::from(vec![vec![7u32; 5000]])),
+                    image: None,
+                    allow_credit: false,
+                    fallback_reason: None,
+                };
+                (worker.base_url().to_string(), input)
+            })
+            .collect();
+        let manager = PdLoadManager::default();
+        let admit = |tokens: usize| {
+            let body = "x".repeat(tokens * 4);
+            let headers = session_headers("session");
+            let context = PdRequestContext {
+                legacy_policy_input: Some(&body),
+                headers: Some(&headers),
+                prefill_inputs: Some(&rendered),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &prefill, &decode, &context, true))
+                .unwrap()
+        };
+        let prefill_tokens = |worker: usize| {
+            manager
+                .snapshot()
+                .get(&(Stage::Prefill, PdEndpoint::for_worker(p[worker].as_ref())))
+                .map_or(0, |load| load.active_prefill_tokens)
+        };
+
+        let (cold, cold_attempt) = admit(1000);
+        assert_eq!(cold.prefill.new_prefill_tokens, Some(5000));
+        assert_eq!(cold.prefill.credited_prefix_tokens, Some(0));
+        assert_eq!(prefill_tokens(cold.prefill.worker_index), 5000);
+        drop(cold_attempt);
+
+        // The session's worker goes away: it is placed again, with nothing
+        // cached on the new worker, and charged the whole rendered prompt.
+        p[cold.prefill.worker_index].set_healthy(false);
+        let (moved, _moved_attempt) = admit(1100);
+        assert_ne!(moved.prefill.worker_index, cold.prefill.worker_index);
+        assert_eq!(moved.prefill.new_prefill_tokens, Some(5000));
+        assert_eq!(moved.prefill.credited_prefix_tokens, Some(0));
+        assert_eq!(prefill_tokens(moved.prefill.worker_index), 5000);
+    }
+
+    /// A `/health_generate` probe takes the admission path without request
+    /// text. Under a sizing policy it is booked as an empty prefill, so new
+    /// sessions placed while it runs are still ranked by prompt tokens. Before,
+    /// it counted as an unknown-size prefill and flipped the stage to request
+    /// counts, sending the next session to the worker busy with a large prompt.
+    #[test]
+    fn sized_prefill_health_probe_keeps_token_ranking() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill = token_sticky_policy();
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let manager = PdLoadManager::default();
+        let admit = |session: &str, tokens: usize| {
+            let body = "x".repeat(tokens * 4);
+            let headers = session_headers(session);
+            let context = PdRequestContext {
+                legacy_policy_input: Some(&body),
+                headers: Some(&headers),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &prefill, &decode, &context, true))
+                .unwrap()
+        };
+
+        // One worker holds a 1000-token session, the other two 10-token ones.
+        let (big, _big_attempt) = admit("big", 1000);
+        let busy = big.prefill.worker_index;
+        let (_, _small_1) = admit("small-1", 10);
+        let (_, _small_2) = admit("small-2", 10);
+        let (before, before_attempt) = admit("before", 10);
+        assert_eq!(before.prefill.worker_index, 1 - busy);
+        drop(before_attempt);
+
+        // A probe of the busy worker, admitted as `health_generate_for_workers`
+        // does: no request text, no Decode reservation.
+        let probe_context = PdRequestContext {
+            legacy_policy_input: None,
+            route: "/health_generate",
+            probe: true,
+            ..context()
+        };
+        let probed = &p[busy..=busy];
+        let (probe, probe_attempt) = manager
+            .admit_with(
+                |loads| {
+                    select_pd_pair(loads, probed, &d, &prefill, &decode, &probe_context, true)
+                        .map(|selection| (selection, None))
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(probe.prefill.new_prefill_tokens, Some(0));
+        let load = manager.snapshot()[&(Stage::Prefill, PdEndpoint::for_worker(p[busy].as_ref()))];
+        assert_eq!(load.unknown_prefill_requests, 0);
+        assert_eq!(load.prefill_requests, 2);
+
+        // While the probe runs, a new session still avoids the busy worker.
+        let (during, during_attempt) = admit("during", 10);
+        assert_eq!(during.prefill.worker_index, 1 - busy);
+        drop(during_attempt);
+        drop(probe_attempt);
+        let (after, _after_attempt) = admit("after", 10);
+        assert_eq!(after.prefill.worker_index, 1 - busy);
+    }
+
+    /// One prefill request of unknown size puts the stage back on request
+    /// counts, as Decode does for unknown prompt lengths.
+    #[test]
+    fn sized_prefill_compares_request_counts_while_a_size_is_unknown() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let body = "x".repeat(40);
+        let headers = session_headers("new");
+        let context = PdRequestContext {
+            legacy_policy_input: Some(&body),
+            headers: Some(&headers),
+            ..context()
+        };
+        // p0: one 1000-token request. p1: two requests, 10 tokens known.
+        let loads_with = |unknown: usize| {
+            Loads::from([
+                (
+                    (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref())),
+                    PdLoadSample {
+                        prefill_requests: 1,
+                        active_prefill_tokens: 1000,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref())),
+                    PdLoadSample {
+                        prefill_requests: 2,
+                        active_prefill_tokens: 10,
+                        unknown_prefill_requests: unknown,
+                        ..Default::default()
+                    },
+                ),
+            ])
+        };
+        let pick = |unknown: usize| {
+            select_pd_pair(
+                &loads_with(unknown),
+                &p,
+                &d,
+                &token_sticky_policy(),
+                &decode,
+                &context,
+                true,
+            )
+            .unwrap()
+            .prefill
+            .worker_index
+        };
+        // Tokens: 1000 + 512 against 10 + 2 * 512.
+        assert_eq!(pick(0), 1);
+        // Counts: 1 against 2.
+        assert_eq!(pick(1), 0);
     }
 
     /// Deferral is a claim about the policy, not a user switch: only a policy
