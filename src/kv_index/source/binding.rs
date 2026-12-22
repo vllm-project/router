@@ -598,13 +598,19 @@ impl SourceBinding {
         let track_misses = cache.track_misses;
         let (prepared, evidence) =
             cache.pages(tokens, &self.keys, adapter, &self.index, queries.clone());
-        if let Some(matched) = PageEvidence::unchanged_groups(
-            &self.index,
-            &self.target,
-            &self.owner,
-            prepared,
-            queries.clone().map(|query| evidence.get(&query)),
-        ) {
+        let mut groups = queries.clone().map(|query| evidence.get(&query));
+        let matched = if track_misses
+            && self.groups.len() == 1
+            && self.pool_access.is_none()
+            && queries.clone().next().is_some_and(|q| q.stop_at_gap)
+        {
+            groups.next().flatten().and_then(|group| {
+                group.tracked_group(&self.index, &self.target, &self.owner, prepared)
+            })
+        } else {
+            PageEvidence::unchanged_groups(&self.index, &self.target, &self.owner, prepared, groups)
+        };
+        if let Some(matched) = matched {
             match matched {
                 PageMatch::Miss if !track_misses => return (None, false),
                 PageMatch::Miss => {}

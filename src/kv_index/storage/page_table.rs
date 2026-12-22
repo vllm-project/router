@@ -458,6 +458,20 @@ impl PageEvidence {
         Some(SourceVersion { source, generation })
     }
 
+    // With one group the same validated source version covers both hits and misses.
+    pub(in crate::kv_index) fn tracked_group(
+        &self,
+        index: &KvBlockIndexer,
+        target: &RoutableTarget,
+        owner: &ResidencyOwner,
+        keys: &[SequenceHash],
+    ) -> Option<PageMatch<'_>> {
+        let version = self.validate_source(index, target, keys)?;
+        version
+            .is_current()
+            .then(|| PageMatch::Hit(smallvec::smallvec![self.runs_for_owner(owner)], version))
+    }
+
     pub(crate) fn confirms_miss_for(&self, index: &KvBlockIndexer, owner: &ResidencyOwner) -> bool {
         !self.prefix.contains_key(owner)
             && !self.holders.contains_key(owner)

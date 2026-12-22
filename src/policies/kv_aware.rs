@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use foldhash::{HashMap as WorkerMap, HashMapExt};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rand::Rng;
@@ -140,6 +141,17 @@ impl<'a> WorkerPrompts<'a> {
         }
     }
 
+    // Equal text prompts already share a lookup. Price one copy and keep
+    // the original batch length for prediction and reservation semantics.
+    fn pricing_inputs(&self, can_repeat: bool) -> (usize, usize) {
+        if let Self::Batch([first, rest @ ..]) = self {
+            if can_repeat && !rest.is_empty() && rest.iter().all(|ids| ids == first) {
+                return (1, self.len());
+            }
+        }
+        (self.len(), 1)
+    }
+
     fn input_tokens(&self) -> Option<usize> {
         (!self.is_empty()).then(|| self.iter().map(<[u32]>::len).fold(0, usize::saturating_add))
     }
@@ -231,8 +243,8 @@ enum WorkStage {
 
 #[doc(hidden)]
 pub struct PdWorkPrices {
-    workers: HashMap<String, PdWorkPrice>,
-    evidence: HashMap<RoutableTarget, Vec<PlacementEvidence>>,
+    workers: WorkerMap<String, PdWorkPrice>,
+    evidence: WorkerMap<RoutableTarget, smallvec::SmallVec<[PlacementEvidence; 1]>>,
 }
 
 struct ValidatedCandidate<'a> {
@@ -242,15 +254,22 @@ struct ValidatedCandidate<'a> {
 }
 
 pub(crate) struct ValidatedWorkPrices<'a> {
-    candidates: HashMap<&'a str, ValidatedCandidate<'a>>,
-    tokens: HashMap<String, u64>,
+    candidates: WorkerMap<&'a str, ValidatedCandidate<'a>>,
+    tokens: OnceLock<HashMap<String, u64>>,
     decode_pool_credits: HashMap<String, u64>,
     _pins: Vec<SourceReadGuard<'a>>,
 }
 
 impl ValidatedWorkPrices<'_> {
     pub(crate) fn tokens(&self) -> &HashMap<String, u64> {
-        &self.tokens
+        // Prefill consumes the validated candidates directly. Only Decode
+        // needs an owned token map for the scheduler.
+        self.tokens.get_or_init(|| {
+            self.candidates
+                .iter()
+                .map(|(&url, candidate)| (url.to_owned(), candidate.work.new_prefill_tokens))
+                .collect()
+        })
     }
 
     pub(crate) fn decode_pool_credits(&self) -> Option<&HashMap<String, u64>> {
@@ -295,9 +314,8 @@ impl PdWorkPrices {
     /// If a pool plan fails validation, try local credit before full input.
     /// Keep the returned guards until the ledger commit returns.
     pub(crate) fn validate(&self, workers: &[Arc<dyn Worker>]) -> ValidatedWorkPrices<'_> {
-        let mut tokens = HashMap::with_capacity(workers.len());
         let mut decode_pool_credits = HashMap::new();
-        let mut candidates = HashMap::with_capacity(workers.len());
+        let mut candidates = WorkerMap::with_capacity(workers.len());
         let mut pins = Vec::with_capacity(workers.len().min(self.evidence.len()));
         for worker in workers {
             let Some((url, price)) = self.workers.get_key_value(worker.url()) else {
@@ -344,7 +362,6 @@ impl PdWorkPrices {
                     }
                 }
             }
-            tokens.insert(url.clone(), work.new_prefill_tokens);
             candidates.insert(
                 url.as_str(),
                 ValidatedCandidate {
@@ -356,7 +373,7 @@ impl PdWorkPrices {
         }
         ValidatedWorkPrices {
             candidates,
-            tokens,
+            tokens: OnceLock::new(),
             decode_pool_credits,
             _pins: pins,
         }
@@ -1593,7 +1610,12 @@ impl KvAwarePolicy {
             let mut uses_pool = false;
             let mut decode_pool_credit = 0u64;
             let mut predicted_cached_tokens = None;
-            for tokens in prompts {
+            let (count, copies) = WorkerPrompts::Batch(prompts).pricing_inputs(
+                identity_verified
+                    && matches!(stage, WorkStage::Prefill)
+                    && !hashes.hashes.has_images(),
+            );
+            for tokens in &prompts[..count] {
                 let context = u64::try_from(tokens.len()).unwrap_or(u64::MAX);
                 input_tokens = input_tokens.saturating_add(context);
                 if !identity_verified {
@@ -1612,7 +1634,7 @@ impl KvAwarePolicy {
                     None,
                     None,
                     || {
-                        prompts.len() == 1
+                        count == 1
                             && *unique.get_or_insert_with(|| {
                                 all_unique(inputs.iter().map(|(w, _, _)| w.url()))
                             })
@@ -1707,6 +1729,11 @@ impl KvAwarePolicy {
                 }
                 additional_tokens = additional_tokens.saturating_add(additional);
             }
+            if copies > 1 {
+                input_tokens = input_tokens.saturating_mul(copies as u64);
+                additional_tokens = additional_tokens.saturating_mul(copies as u64);
+                local_additional_tokens = local_additional_tokens.saturating_mul(copies as u64);
+            }
             PdWorkPrice {
                 local_available,
                 additional_tokens: if identity_verified {
@@ -1736,7 +1763,7 @@ impl KvAwarePolicy {
             .iter()
             .zip(self.stage_work(inputs, hashes, stage))
             .try_fold(
-                HashMap::with_capacity(inputs.len()),
+                WorkerMap::with_capacity(inputs.len()),
                 |mut workers, ((worker, _, _), price)| {
                     if !price.identity_verified && !matches!(stage, WorkStage::Prefill) {
                         return None;
@@ -1747,8 +1774,8 @@ impl KvAwarePolicy {
             );
         let placement = hashes.hashes.placement.take().unwrap_or_default();
         let workers = workers?;
-        let mut evidence: HashMap<_, Vec<_>> =
-            HashMap::with_capacity(workers.len().min(placement.len()));
+        let mut evidence: WorkerMap<_, smallvec::SmallVec<[_; 1]>> =
+            WorkerMap::with_capacity(workers.len().min(placement.len()));
         for proof in placement {
             evidence
                 .entry(proof.target().clone())
@@ -1941,7 +1968,7 @@ impl KvAwarePolicy {
     }
 
     /// A registered, target-scoped provider needs no memo when this stage has
-    /// one prompt and can visit the registration only once.
+    /// one distinct prompt and can visit the registration only once.
     fn cached_matches<'a, 'tokens>(
         cache: &'a mut PromptHashes<'tokens>,
         lookups: &mut crate::metrics::PlacementLookups,
@@ -2615,7 +2642,8 @@ impl KvAwarePolicy {
             verify_hits,
             ..Default::default()
         };
-        query_cache.hashes.placement = (verify_hits || observe).then(Vec::new);
+        query_cache.hashes.placement =
+            (verify_hits || observe).then(|| Vec::with_capacity(bindings.len()));
         // Store restores require a reservation-capable selection.
         query_cache.hashes.allow_pool = verify_hits && self.slot_manager.is_some();
         query_cache.hashes.stop_at_gap = self.prefix_scoring;
@@ -2725,7 +2753,9 @@ impl KvAwarePolicy {
             let prediction_eligible = receipt_eligible && prompts.len() == 1;
             query_cache.hashes.track_misses = receipt_eligible;
             if has_tokens {
-                for ids in prompts.iter() {
+                let (count, copies) =
+                    prompts.pricing_inputs(receipt_eligible && !query_cache.hashes.has_images());
+                for ids in prompts.iter().take(count) {
                     if !input.allows_credit(worker_index, workers.len()) {
                         available = false;
                         total_input = total_input.saturating_add(ids.len());
@@ -2741,7 +2771,7 @@ impl KvAwarePolicy {
                         lora_name,
                         credit_fallback,
                         || {
-                            prompts.len() == 1
+                            count == 1
                                 && *unique.get_or_insert_with(|| {
                                     all_unique(bindings.iter().map(|b| b.generation))
                                 })
@@ -2804,6 +2834,11 @@ impl KvAwarePolicy {
                     });
                     local_prefill = local_prefill.saturating_add(local);
                     total_prefill = total_prefill.saturating_add(additional);
+                }
+                if copies > 1 {
+                    total_input = total_input.saturating_mul(copies);
+                    total_prefill = total_prefill.saturating_mul(copies as u64);
+                    local_prefill = local_prefill.saturating_mul(copies as u64);
                 }
             }
             if prompts.is_empty() {
@@ -4337,6 +4372,50 @@ mod tests {
         assert!(!work(1).lookup_available);
         assert_eq!(work(1).new_prefill_tokens, 68);
         assert!(work(0).lookup_available);
+    }
+
+    #[test]
+    fn repeated_prompts_preserve_batch_work_and_prediction_shape() {
+        let policy = KvAwarePolicy::default();
+        let workers = decode_pool(&["http://repeat"]);
+        let worker = workers[0].as_ref();
+        let source = register_full(&policy, worker.url(), target("repeat", 0), "model", 16);
+        let prompts: Arc<[Vec<u32>]> = vec![vec![7; 17]; 4].into();
+        warm_full(&source, 0, &prompts[0][..16]);
+        let inputs = WorkerTokenInputs::from([(worker.base_url().into(), prompts.clone())]);
+        for (salt, expected) in [(None, 4), (Some("salt"), 68)] {
+            let (receipt, prediction, _) = observe_selection(
+                &policy,
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                salt,
+                true,
+            )
+            .unwrap();
+            assert_eq!(receipt.new_prefill_tokens, expected);
+            assert!(matches!(
+                prediction,
+                Some(KvRoutePrediction::MultiPrompt { .. })
+            ));
+            release_receipt(&workers, &receipt);
+        }
+        let prices = policy
+            .prepare_prefill_prices(&[(worker, &prompts, true)], &mut PromptHashes::new())
+            .unwrap();
+        {
+            let live = prices.validate(&workers);
+            assert_eq!(
+                live.prefill_work(worker.url()).unwrap().new_prefill_tokens,
+                4
+            );
+            assert!(live.prefill_prediction(worker.url()).is_none());
+        }
+        source.begin_empty(1);
+        let revoked = prices.validate(&workers);
+        let work = revoked.prefill_work(worker.url()).unwrap();
+        assert_eq!(work.new_prefill_tokens, 68);
+        assert!(!work.lookup_available);
+        assert_eq!(revoked.tokens()[worker.url()], 68);
     }
 
     #[test]
