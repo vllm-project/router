@@ -514,14 +514,14 @@ impl PdKvState {
                     allow_credit.get(&base).copied().unwrap_or(false),
                 )
             });
-            let (prompts, image, fallback_reason, source) = match result {
-                Ok(input) => (Some(input.prompts), input.image, fallback, input.source),
+            let (prompts, images, fallback_reason, source) = match result {
+                Ok(input) => (Some(input.prompts), input.images, fallback, input.source),
                 Err(reason) => (None, None, Some(reason), reason),
             };
             crate::metrics::RouterMetrics::record_kv_routing_input("pd", source);
             let input = PdPrefillInput {
                 prompts,
-                image,
+                images,
                 allow_credit: fallback_reason.is_none(),
                 fallback_reason,
             };
@@ -543,8 +543,8 @@ impl PdKvState {
             .filter_map(|worker| {
                 let input = prepared.get(worker.base_url())?;
                 let prompts = input.prompts.as_deref()?;
-                if let ([tokens], Some(image)) = (prompts, input.image.as_ref()) {
-                    hashes.register_image(tokens, image);
+                if let ([tokens], Some(images)) = (prompts, input.images.as_ref()) {
+                    hashes.register_images(tokens, images);
                 }
                 Some((worker.as_ref(), prompts, input.allow_credit))
             })
@@ -694,7 +694,7 @@ mod kv_input_tests {
 
     #[test]
     fn prefill_prices_the_rendered_image() {
-        use crate::kv_index::request_hash::ImagePrefix;
+        use crate::kv_index::request_hash::ImageFeatures;
         use crate::kv_index::source::test_support::{
             full_binding, warm_test_image, TEST_IMAGE_HASH,
         };
@@ -727,7 +727,7 @@ mod kv_input_tests {
             base,
             PdPrefillInput {
                 prompts: Some(Arc::from([(0..129).collect()])),
-                image: ImagePrefix::new(TEST_IMAGE_HASH, 60, 8, 129),
+                images: ImageFeatures::single(TEST_IMAGE_HASH, 60, 8, 129),
                 allow_credit: true,
                 fallback_reason: None,
             },
