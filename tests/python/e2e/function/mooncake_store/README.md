@@ -52,7 +52,7 @@ are fixed from GPU / RAM / disk weights of 1 / 0.6 / 0.3.
 | Isolation | Backend; tenant; model object prefix; real two-rank DP; LoRA namespace | Only rank 0 has the target Store binding. On Store removal, rank 1's shorter GPU prefix wins. Adapter objects must not credit base-model requests. |
 | Invalidation | Object removal; tenant clear; unrelated clear; local fallback | Delete Store coverage through token 64 and preserve the valid 16-token local prefix. Clearing another tenant changes neither. |
 | Recovery | Sequence gap; malformed/trailing bytes; disconnect/reconnect; Router restart; worker idle TTL | After losing event history, old objects get zero credit. New writes restore credit without a tenant clear. A pool survives a brief detach but expires after 60 seconds idle. |
-| P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes the selected Prefill. A cold Decode restoring Store KV still reserves the full logical context on GPU and releases it after completion. |
+| P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes Prefill selection. Cold equal-load Decode choices rotate; after Store writes, two consecutive drained requests select the Store-backed Decode, reserve the full logical context, and release it after completion. |
 
 The request-boundary checks use two classes: **incomplete block** (23 tokens)
 and **full blocks** (32 tokens), with a 16-token chunk size. Both start with
@@ -62,6 +62,12 @@ reuse only the first 16-token chunk; a 32-token request must recompute its
 final token and also credits only the first chunk. Both boundary requests
 therefore earn 9 weighted tokens, without rounding up or counting the final
 block in full.
+
+The Decode Store selection case explicitly uses `--kv-connector mooncake`.
+NIXL pull intentionally gives the Prefill handoff precedence and excludes
+Decode Store credit. The cold control verifies rotating equal-load choices;
+two consecutive Store-backed choices then distinguish Store selection from
+that rotation. The case checks routing and logical GPU reservation only.
 
 ## Synchronization and limits
 

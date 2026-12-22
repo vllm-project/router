@@ -395,27 +395,69 @@ class TestPrefillDecode:
 
     def test_store_restored_decode_kv_still_reserves_gpu_capacity(self, store_case):
         decode = pool(prefix="decode")
-        case = store_case(pd=True, decode_access=decode)
+        # NIXL pull gives the Prefill handoff precedence over Decode Store
+        # reads. Use Mooncake mode so Store evidence participates in Decode.
+        case = store_case(pd=True, decode_access=decode, pd_connector="mooncake")
         prompt = case.new_prompt(65)
-        case.barrier([*case.objects(prompt), *case.objects(prompt, access=decode)])
-        tag = uuid4().hex
-        gate = ResponseGate()
-        case.gateways[2].gates[tag] = gate
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            pending = executor.submit(case.completion, prompt, tag=tag)
-            try:
-                assert gate.entered.wait(15), "Decode Store tie-break did not choose D0"
-                assert (
-                    case.metric(
+        case.barrier(case.objects(prompt))
+
+        def wait_idle():
+            wait_for(
+                lambda: all(
+                    case.metric(metric) == 0
+                    for metric in (
+                        "vllm_router_pd_active_prefill_tokens",
                         "vllm_router_pd_active_decode_tokens",
-                        worker=case.gateways[2].url,
+                        "vllm_router_pd_pending_decode_tokens",
                     )
-                    == 65
-                )
+                ),
+                "all P/D token reservations released",
+            )
+
+        # With no matching Decode Store objects, equal-load Decode choices
+        # rotate. Drain every request so each comparison starts at zero load.
+        cold_choices = []
+        for _ in range(2):
+            wait_idle()
+            result = case.expect(prompt, 38, worker=0)
+            cold_choices.append(result["decode_worker"])
+        assert set(cold_choices) == {2, 3}, cold_choices
+
+        wait_idle()
+        case.barrier(case.objects(prompt, access=decode))
+        # Two consecutive choices must both prefer D0. Ordinary tie rotation
+        # cannot satisfy this, regardless of how many barrier probes ran.
+        for _ in range(2):
+            wait_idle()
+            tag = uuid4().hex
+            gate = ResponseGate()
+            case.gateways[2].gates[tag] = gate
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    pending = executor.submit(case.completion, prompt, tag=tag)
+                    try:
+                        wait_for(
+                            lambda: gate.entered.is_set() or pending.done(),
+                            "Decode selection reached a worker",
+                        )
+                        assert gate.entered.is_set(), pending.result(timeout=15)
+                        assert (
+                            case.metric(
+                                "vllm_router_pd_active_decode_tokens",
+                                worker=case.gateways[2].url,
+                            )
+                            == 65
+                        )
+                        assert (
+                            case.metric(
+                                "vllm_router_pd_active_decode_tokens",
+                                worker=case.gateways[3].url,
+                            )
+                            == 0
+                        )
+                    finally:
+                        gate.release.set()
+                    assert pending.result(timeout=15)["decode_worker"] == 2
             finally:
-                gate.release.set()
-            assert pending.result(timeout=15)["decode_worker"] == 2
-        wait_for(
-            lambda: case.metric("vllm_router_pd_active_decode_tokens") == 0,
-            "Decode reservations released",
-        )
+                case.gateways[2].gates.pop(tag, None)
+            wait_idle()

@@ -150,6 +150,7 @@ class StoreCase(Scenario):
         dp=False,
         adapters=(),
         decode_access=None,
+        pd_connector="nixl",
     ):
         super().__init__(directory)
         directory.mkdir(parents=True)
@@ -164,6 +165,7 @@ class StoreCase(Scenario):
         self.dp = dp
         self.adapters = adapters
         self.decode_access = decode_access
+        self.pd_connector = pd_connector
         self.marker = 1_000_000
         self.router_options = None
 
@@ -221,6 +223,8 @@ class StoreCase(Scenario):
         extra = (
             ["--mooncake-store-events", self.master.endpoint] if self.enabled else []
         )
+        if self.pd_mode:
+            extra += ["--kv-connector", self.pd_connector]
         if self.dp:
             extra += ["--intra-node-data-parallel-size", "2"]
         if self.operator is not None:
@@ -233,6 +237,27 @@ class StoreCase(Scenario):
             path.write_text(json.dumps({self.gateways[0].url: configured}))
             extra += ["--kv-hybrid-layout", str(path)]
         indices = tuple(range(count)) if not self.dp else (0,)
+        if self.pd_mode and self.pd_connector == "mooncake":
+            # Serve the minimal startup bootstrap on each Prefill mock's own
+            # ephemeral port; no fixed port or real Mooncake service is needed.
+            for gateway in self.gateways[:2]:
+                handler = gateway.server.RequestHandlerClass
+                original_get = handler.do_GET
+                engine_id = gateway.worker.instance_id
+
+                def get_with_bootstrap(
+                    request, original=original_get, engine=engine_id
+                ):
+                    if request.path == "/query":
+                        request.send_json({"0": {"engine_id": engine}})
+                    else:
+                        original(request)
+
+                handler.do_GET = get_with_bootstrap
+                extra += ["--prefill", gateway.url, str(gateway.server.server_port)]
+            # Scenario adds the Decode URLs; Prefill URLs above carry the
+            # explicit bootstrap ports required by Mooncake's startup query.
+            indices = (2, 3)
         self.router_options = dict(
             worker_indices=indices,
             cache_workers=tuple(range(count)),
