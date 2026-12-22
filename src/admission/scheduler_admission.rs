@@ -707,9 +707,18 @@ impl AdmissionTransaction<'_> {
         // Convert pending growth to live tokens and reserve the successor
         // in this transaction. No other Program can consume the gap.
         if !self.ledger.config.pd_mode {
-            let live = state.runtime.scheduled(dispatch.program()).charge.total();
-            self.ledger
-                .reserve_head(state, dispatch.program(), &dispatch.target_id, live);
+            let charge = state.runtime.scheduled(dispatch.program()).charge;
+            if charge.pending_growth > 0.0 {
+                if let Some(rank) = state.observations.get_mut(&dispatch.target_id) {
+                    rank.claimed_overlap_growth += charge.pending_growth;
+                }
+            }
+            self.ledger.reserve_head(
+                state,
+                dispatch.program(),
+                &dispatch.target_id,
+                charge.total(),
+            );
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,

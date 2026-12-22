@@ -480,6 +480,8 @@ impl Admission {
                 .filter(|program| {
                     program.state == "active"
                         && program.status == "reasoning"
+                        && program.in_flight_requests > 0
+                        && program.waiting_requests == 0
                         && program.pause_when_idle
                 })
                 .map(|program| program.private_tokens)

@@ -217,14 +217,12 @@ impl Admission {
         let mut checkpoints = targets
             .iter()
             .map(|target| {
-                let ledger_checkpoint = state
-                    .observations
-                    .get(&target.id)
-                    .map_or(0.0, |observation| observation.active_program_token_delta);
+                let rank = state.observations.get(&target.id);
                 (
                     target.id.clone(),
                     ObservationCheckpoint {
-                        ledger_checkpoint,
+                        ledger_checkpoint: rank.map_or(0.0, |r| r.active_program_token_delta),
+                        claimed_overlap_growth: rank.map_or(0.0, |r| r.claimed_overlap_growth),
                         ..ObservationCheckpoint::default()
                     },
                 )
@@ -294,14 +292,24 @@ impl Admission {
                 .kv_cache_usage
                 .zip(self.config.progress_ttl.token_capacity)
                 .map(|(usage, capacity)| usage * capacity as f64);
+            let observation = state.observations.entry(target_id.clone()).or_default();
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
-                    // A head waiting to dispatch at the checkpoint could not
-                    // have contributed to that checkpoint's running requests.
-                    native_used * checkpoint.active_reasoning_programs.max(running) as f64
-                        / running as f64
-                        + checkpoint.pending_growth
+                    let programs = checkpoint.active_reasoning_programs.max(running);
+                    let scaled = native_used * programs as f64 / running as f64;
+                    let claimed =
+                        observation.claimed_overlap_growth - checkpoint.claimed_overlap_growth;
+                    if claimed > 0.0 {
+                        // A running sample may already include claims made during I/O.
+                        // Growth reserved after the checkpoint is in the ledger delta,
+                        // so reconcile those claims too. If the sample preceded the
+                        // claim, preserve the reservation via the checkpoint floor.
+                        (scaled + checkpoint.pending_growth - claimed)
+                            .max(checkpoint.active_reasoning_private_tokens)
+                    } else {
+                        scaled + checkpoint.pending_growth
+                    }
                 } else if checkpoint.active_reasoning_programs > 0 {
                     checkpoint.active_reasoning_private_tokens
                 } else {
@@ -322,7 +330,6 @@ impl Admission {
                 estimated_reasoning_tokens
                     .map(|reasoning| reasoning + checkpoint.active_acting_private_tokens)
             };
-            let observation = state.observations.entry(target_id.clone()).or_default();
             observation.active_program_token_delta -= checkpoint.ledger_checkpoint;
             observation.kv_cache_usage = raw.kv_cache_usage;
             observation.running_requests = raw.running_requests;
@@ -801,6 +808,7 @@ pub struct BackendObservationEpoch {
 #[derive(Debug, Clone, Default)]
 struct ObservationCheckpoint {
     ledger_checkpoint: f64,
+    claimed_overlap_growth: f64,
     pending_growth: f64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,

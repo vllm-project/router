@@ -761,14 +761,19 @@ impl Admission {
                 if let Some(decision) = decision {
                     let private_tokens = decision.charge.total();
                     router_usage += private_tokens;
-                    if program.status == ProgramStatus::Reasoning && decision.pause_when_idle {
+                    // Settlement clears the mark when a queued successor keeps
+                    // this placement. Neither an old nor a new mark frees it.
+                    let can_pause_on_completion = program.status == ProgramStatus::Reasoning
+                        && program.in_flight_requests > 0
+                        && program.waiting_requests == 0;
+                    if can_pause_on_completion && decision.pause_when_idle {
                         marked_reasoning_count += 1;
                         future_private_relief += private_tokens;
                     }
                     let is_victim = match program.status {
                         ProgramStatus::Acting => program.in_flight_requests == 0,
                         ProgramStatus::Reasoning => {
-                            !decision.pause_when_idle && program.in_flight_requests > 0
+                            can_pause_on_completion && !decision.pause_when_idle
                         }
                     };
                     if is_victim {
