@@ -1,0 +1,117 @@
+"""Run the premerge entrypoints without Docker or registry credentials."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def build(tmp_path):
+    pipeline = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    commands = {
+        step["command"].split()[-1]: step["command"]
+        for step in pipeline["steps"][0]["steps"]
+        if "command" in step
+    }
+    for path in (
+        "Cargo.toml",
+        "Cargo.lock",
+        "docker/Dockerfile.ci-rust",
+        ".buildkite/ci_apt_packages.conf",
+        ".buildkite/scripts/install_packages.sh",
+        ".buildkite/scripts/build-premerge.sh",
+    ):
+        dest = tmp_path / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, dest)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, body in {
+        "aws": "echo test-password",
+        "docker": """
+echo "$1" >> calls
+case "$1" in
+  manifest) [[ "$FAIL" == "" ]] ;;
+  pull|build|push) [[ "$1" != "$FAIL" ]] ;;
+  login) grep -q test-password ;;
+  run)
+    while [[ $2 != bash ]]; do shift; done
+    echo "$1" > image
+    [[ "$FAIL" != run ]] || exit 42 ;;
+  *) exit 99 ;;
+esac
+""",
+    }.items():
+        stub = tools / name
+        stub.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
+        stub.chmod(0o755)
+
+    def run(job, *, pr="123", branch="main", fail="", rust_image=None, status=0):
+        (tmp_path / "calls").write_text("")
+        result = subprocess.run(
+            commands[job].split(),
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                "RUST_IMAGE": rust_image or pipeline["env"]["RUST_IMAGE"],
+                "BUILDKITE_PULL_REQUEST": pr,
+                "BUILDKITE_BRANCH": branch,
+                "BUILDKITE_PIPELINE_DEFAULT_BRANCH": "main",
+                "FAIL": fail,
+            },
+        )
+        assert result.returncode == status
+        return (
+            (tmp_path / "calls").read_text().splitlines(),
+            (tmp_path / "image").read_text().strip(),
+        )
+
+    return run
+
+
+def test_pr_jobs_share_only_matching_dependencies(build, tmp_path):
+    calls, cache = build("rust")
+    assert calls == ["pull", "run"]
+    assert ":router-rust-deps-" in cache
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text("// changed source")
+    assert build("wheel") == (calls, cache)
+    assert build("rust", rust_image="rust:next")[1] != cache
+    (tmp_path / "Cargo.lock").write_text("# changed lockfile")
+    assert build("rust")[1] != cache
+
+
+@pytest.mark.parametrize("job", ["rust", "wheel"])
+def test_pr_cache_miss_and_build_failure(build, job):
+    calls, image = build(job, fail="pull")
+    assert calls == ["pull", "run"]
+    assert image.startswith("rust:")
+    assert build(job, fail="run", status=42)[0] == ["pull", "run"]
+
+
+def test_only_default_branch_rust_seeds_missing_image(build):
+    assert build("rust", pr="false", branch="feature")[0] == ["run"]
+    assert build("wheel", pr="false")[0] == ["run"]
+    assert build("rust", pr="false")[0] == ["manifest", "run"]
+    calls, image = build("rust", pr="false", fail="manifest")
+    assert calls == ["manifest", "build", "login", "push", "run"]
+    assert ":router-rust-deps-" in image
+
+
+def test_cache_failures_do_not_block_default_branch(build):
+    calls, image = build("rust", pr="false", fail="build")
+    assert calls == ["manifest", "build", "run"]
+    assert image.startswith("rust:")
+    calls, image = build("rust", pr="false", fail="push")
+    assert calls[-2:] == ["push", "run"]
+    assert ":router-rust-deps-" in image

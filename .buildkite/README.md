@@ -86,7 +86,7 @@ authorizes repositories granted to that account.
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
-CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+CPU steps keep `medium_cpu_queue_premerge` inline. The two premerge builds call Docker through `scripts/build-premerge.sh` to select a dependency image. Nightly builds and CPU tests use the Docker plugin. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
 ### Mock KV reliability acceptance
 
@@ -490,6 +490,21 @@ skip thin LTO and raise `codegen-units` to 16 for faster CI turnaround.
 Nightly builds (triggered by `NIGHTLY=1` or the `nightly-test` label)
 keep the repository release profile so that perf baselines match the
 published binary. Only one variant of each pair runs per build.
+
+Premerge PRs try the public ECR image `router-rust-deps-<key>` in both
+jobs. Its key covers the Rust image tag, Cargo manifest and lockfile,
+dependency Dockerfile, package list and installer. The image contains the
+Cargo registry, Git dependencies and precompiled release dependencies.
+The two jobs get private writable copies of `/opt/router-target`. Cargo
+can rebuild crates with different features for the Python extension.
+Both jobs build the actual checkout and upload the usual artifacts.
+
+Only the default branch's non-PR Rust job seeds a missing image. It builds
+from the dependency inputs locally and attempts to publish to the same ECR
+repository as the NVIDIA image. PRs never publish. A cache miss or pull
+failure uses the ordinary Rust image. A failed application build still
+fails the job. Check the image tag and Cargo's `Compiling` lines in both
+jobs when comparing cold and warm builds.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
 

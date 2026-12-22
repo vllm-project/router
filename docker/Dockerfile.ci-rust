@@ -1,0 +1,19 @@
+# Premerge only. Mount the checkout at /workdir when consuming the image.
+ARG RUST_IMAGE=rust:1.95.0-bookworm
+FROM ${RUST_IMAGE}
+WORKDIR /workdir
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_TARGET_DIR=/opt/router-target
+
+COPY .buildkite/ci_apt_packages.conf .buildkite/
+COPY .buildkite/scripts/install_packages.sh .buildkite/scripts/
+RUN bash -c 'source .buildkite/scripts/install_packages.sh python-wheel'
+
+# Compile the locked dependencies without copying any Router sources. Keep
+# Cargo's target directory outside the checkout (and the wheel's temp tree).
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && touch src/lib.rs \
+    && cargo build --locked --release --lib \
+    && cargo clean --release -p vllm_router_rs
