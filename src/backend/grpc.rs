@@ -676,12 +676,12 @@ async fn stream_openai(
                 match read_generation(&mut stream, request_timeout, deadline).await {
                     Ok(None) => break,
                     Ok(Some(msg)) => {
+                        if progress_only(&msg, on_progress.as_ref()) {
+                            continue;
+                        }
                         if stages.get("first_grpc_msg_ms").is_none() {
                             stages["first_grpc_msg_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
-                        }
-                        if progress_only(&msg, on_progress.as_ref()) {
-                            continue;
                         }
                         if let Some(info) = &msg.prompt_info {
                             prompt_tokens = info.num_prompt_tokens;
@@ -880,18 +880,19 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
-    let mut first_message = true;
+    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                if first_message {
-                    first_message = false;
-                    stages["first_grpc_msg_ms"] =
-                        serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
-                }
+                // Even a progress-only frame rules out retrying a refusal.
+                received_message = true;
                 if progress_only(&msg, on_progress.as_ref()) {
                     continue;
+                }
+                if stages.get("first_grpc_msg_ms").is_none() {
+                    stages["first_grpc_msg_ms"] =
+                        serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
                 if let Some(info) = &msg.prompt_info {
                     prompt_tokens = info.num_prompt_tokens;
@@ -942,7 +943,7 @@ async fn collect_openai(
                 // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    first_message.then_some(axum::Extension(status)),
+                    (!received_message).then_some(axum::Extension(status)),
                     message,
                 )
                     .into_response();

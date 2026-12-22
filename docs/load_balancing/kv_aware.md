@@ -47,7 +47,7 @@ regular refresh resumes while the descriptor remains available.
 | Event hashes | Set `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` to publish the full 32-byte hashes. |
 | KV events | Enable events with `--kv-events-config`. Keep incremental reporting and replay enabled so Router can track cache changes and recover missed events. |
 | HTTP text and chat | KV scoring uses the worker's render endpoint. Add `--enable-scale-out` if required. Simple text completions can use `/tokenize`. Router can score explicit prompt token IDs directly. |
-| Colocated gRPC (optional) | To report remaining prefill tokens, pass `--enable-prefill-progress` to `vllm serve` on supported workers. With `vllm-rs serve`, put the flag after `--`. Without reports, Router keeps its initial estimate. |
+| Colocated gRPC (optional) | Prefill progress requires the Rust frontend. Expected minimum versions are vLLM Router 0.2.0 and vLLM 0.37.0. Add `--enable-prefill-progress` to `vllm serve` or after `--` in `vllm-rs serve`. Without reports, Router keeps its initial estimate. |
 
 Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery with HTTP workers](#automatic-layout-discovery-for-hybrid-attention) or [a layout file with native gRPC workers](#manual-configuration).
 

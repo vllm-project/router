@@ -485,16 +485,6 @@ impl Inference for MockVllmRs {
                     return;
                 }
             }
-            let _ = tx
-                .send(Ok(GenerateResponse {
-                    prefill_progress: None,
-                    prompt_info: Some(PromptInfo {
-                        num_prompt_tokens: n_prompt,
-                        ..Default::default()
-                    }),
-                    outputs: None,
-                }))
-                .await;
             for remaining in progress {
                 let _ = tx
                     .send(Ok(GenerateResponse {
@@ -512,6 +502,16 @@ impl Inference for MockVllmRs {
                     _ = tx.closed() => return,
                 }
             }
+            let _ = tx
+                .send(Ok(GenerateResponse {
+                    prefill_progress: None,
+                    prompt_info: Some(PromptInfo {
+                        num_prompt_tokens: n_prompt,
+                        ..Default::default()
+                    }),
+                    outputs: None,
+                }))
+                .await;
             if fail_stream {
                 let _ = tx.send(Err(Status::internal("decode failed"))).await;
                 return;

@@ -266,9 +266,9 @@ HTTP workers that have not prepared token IDs within the shared deadline are rou
 For colocated and P/D prefill routing, `kv_aware` uses worker KV events to
 track reusable prefixes and scores remaining prefill work alongside worker load.
 
-For colocated gRPC pools, start supported vLLM workers with
-`--enable-prefill-progress` to report remaining prefill tokens. Requests
-without reports keep their admission estimate.
+For colocated gRPC pools, add `--enable-prefill-progress` to workers using
+the vLLM Rust frontend. Expected minimum versions are vLLM Router 0.2.0
+and vLLM 0.37.0. Without reports, Router keeps its initial estimate.
 
 See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes.
 

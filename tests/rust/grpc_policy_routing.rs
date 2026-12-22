@@ -19,6 +19,7 @@ use std::time::Duration;
 use axum::http::{HeaderMap, HeaderValue};
 use common::create_test_context;
 use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
 use vllm_router_rs::policies::{KvAwarePolicy, LoadSample};
@@ -131,6 +132,15 @@ async fn complete_with_headers(
         String::from_utf8_lossy(&payload)
     );
     grew(&before, &hits(servers))
+}
+
+fn chat(stream: bool) -> vllm_router_rs::protocols::spec::ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }))
+    .unwrap()
 }
 
 fn prompt(ids: &[i32], extra: Value) -> Value {
@@ -468,11 +478,12 @@ async fn kv_aware_progress_updates_live_streams_and_collected_requests() {
             .active_prefill_tokens,
         1000
     );
-    let held_a = router
-        .route_completion(None, &request(100, true), None)
-        .await;
+    let held_a = router.route_chat(None, &chat(true), None).await;
     assert!(held_a.status().is_success());
+    let mut held_a = held_a.into_body().into_data_stream();
     reported().await;
+    // The ledger has seen both reports. Prompt info and the role chunk are still gated.
+    assert!(futures_util::poll!(held_a.next()).is_pending());
     assert_eq!(worker_a.load(), 1);
     let probe = router.route_completion(None, &request(1, true), None).await;
     assert!(probe.status().is_success());
@@ -489,6 +500,68 @@ async fn kv_aware_progress_updates_live_streams_and_collected_requests() {
     });
     assert!(response.status().is_success());
     assert_eq!(sample(), LoadSample::default());
+}
+
+#[tokio::test]
+async fn progress_without_a_slot_keeps_chat_and_completion_output() {
+    use vllm_router_rs::backend::pb::{self, GenerateResponse};
+
+    let worker = MockVllmRsServer::spawn().await;
+    let router = start_router(std::slice::from_ref(&worker), PolicyConfig::RoundRobin).await;
+    let progress = GenerateResponse {
+        prefill_progress: Some(pb::PrefillProgress {
+            remaining_prefill_tokens: 3,
+        }),
+        ..Default::default()
+    };
+    let mixed = GenerateResponse {
+        outputs: Some(pb::SequenceOutput {
+            text: "answer".into(),
+            num_tokens: 1,
+            finish_info: Some(pb::FinishInfo {
+                finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..progress.clone()
+    };
+    for stream in [true, false] {
+        for is_chat in [true, false] {
+            *worker.state.next_generate.lock().unwrap() =
+                Some(Ok(vec![Ok(progress.clone()), Ok(mixed.clone())]));
+            let response = if is_chat {
+                router.route_chat(None, &chat(stream), None).await
+            } else {
+                let request =
+                    serde_json::from_value(prompt(&[1], json!({"stream": stream}))).unwrap();
+                router.route_completion(None, &request, None).await
+            };
+            assert!(response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            let data = if stream {
+                assert!(body.contains("data: [DONE]"));
+                body.lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap()
+            } else {
+                body
+            };
+            let value: Value = serde_json::from_str(data).unwrap();
+            let choice = &value["choices"][0];
+            assert_eq!(choice["finish_reason"], "stop");
+            if is_chat {
+                let message = &choice[if stream { "delta" } else { "message" }];
+                assert_eq!(message["role"], "assistant");
+                assert_eq!(message["content"], "answer");
+            } else {
+                assert_eq!(choice["text"], "answer");
+            }
+        }
+    }
 }
 
 #[tokio::test]
