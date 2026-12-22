@@ -302,7 +302,13 @@ vllm-router --policy round_robin --session-affinity hard \
   --worker-urls http://worker1:8000,http://worker2:8000
 ```
 
-Send the same session id on each turn: `X-Session-ID`, `session_params.session_id`, or the other keys `consistent_hash` already reads.
+Send the same session id on each turn. The pin uses the first one it finds:
+
+1. Body `vllm_xargs.agentic_context`, then `agent_hint.session_id`
+2. A session header: `X-Claude-Code-Session-ID`, `Session-ID`, `X-DeepSeek-Harness-Session-ID`, or `X-Session-ID`
+3. Body `session_params.session_id`, then `session_id`
+
+User, tenant, request, correlation, and trace ids do not create a pin, although `consistent_hash` hashes some of them.
 
 | Request | Placement |
 |---------|-----------|
@@ -343,15 +349,18 @@ vllm-router --vllm-pd-disaggregation \
   --policy round_robin --session-affinity hard
 ```
 
-`--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override the idle timeout of one stage. At startup the router logs each stage whose pin is on, with its policy and timeout. It warns about a stage flag that has no effect: a TTL for a stage whose pin is off, or any stage flag outside P/D.
+`--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override the idle timeout of one stage. At startup the router logs each stage whose pin is on, with its policy and timeout. It warns about a stage flag that has no effect: a TTL for a stage whose pin is off, or any stage flag without `--vllm-pd-disaggregation` or `--enable-igw`.
 
+- With `--enable-igw`, the same flags cover both routers: `--session-affinity` pins regular models, and P/D models follow the stage rules above.
+- With [`--pd-pair`](kv_aware.md), decode must be a peer of the chosen prefill worker. Pin both stages to keep a session on one pair; a decode pin alone moves when prefill moves to another pair.
+- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves.
 - Program-scheduled turns stay on Program scheduling and are never pinned.
 - Encoder requests are never pinned.
 - [Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode, which keeps its own decode affinity.
 
 #### Upgrading a P/D deployment
 
-Earlier builds that accept `--session-affinity` log a warning and ignore it in P/D. The flag now pins both stages. If a P/D launch line already passes `--session-affinity hard`, choose one:
+Earlier builds that accept `--session-affinity` ignore it in P/D, with a warning except under `--enable-igw`. The flag now pins both stages. If a P/D or IGW launch line already passes `--session-affinity hard`, choose one:
 
 - Keep it, to pin both stages.
 - Remove it, or add `--prefill-session-affinity off --decode-session-affinity off`, to keep the previous routing.

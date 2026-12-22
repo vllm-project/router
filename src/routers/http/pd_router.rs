@@ -5962,6 +5962,49 @@ mod admission_tests {
         assert_eq!(pins.prefill.active_sessions(p[0].as_ref()), 0);
     }
 
+    /// `--pd-pair` limits decode to the peers of the chosen prefill, so a
+    /// decode pin holds as long as its prefill does.
+    #[test]
+    fn worker_pairs_bound_the_decode_pin() {
+        let p = pool("p", 2);
+        let d = pool("d", 2);
+        let pair = |index: usize| {
+            (
+                PdEndpoint::for_worker(p[index].as_ref()),
+                PdEndpoint::for_worker(d[index].as_ref()),
+            )
+        };
+        let pairs = HashSet::from([pair(0), pair(1)]);
+        let policy = RoundRobinPolicy::new();
+        let turns = |pins: &StagePins| {
+            let mut context = pinned_context("body|s|", pins);
+            context.worker_pairs = Some(&pairs);
+            [(); 2].map(|()| {
+                let selected =
+                    select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &context, true)
+                        .unwrap();
+                assert_eq!(selected.prefill.worker_index, selected.decode.worker_index);
+                selected.decode
+            })
+        };
+
+        let [first, second] = turns(&stage_pins(true, true));
+        assert_eq!(first.worker_index, second.worker_index);
+        assert_eq!(second.affinity_outcome, Some("sticky_hit"));
+
+        // An unpinned prefill moves to the other pair and takes decode along.
+        let decode_only = stage_pins(false, true);
+        let prefill = RoundRobinPolicy::new();
+        let mut context = pinned_context("body|s|", &decode_only);
+        context.worker_pairs = Some(&pairs);
+        let [first, second] = [(); 2].map(|()| {
+            select_pd_pair(&Loads::new(), &p, &d, &prefill, &policy, &context, true).unwrap()
+        });
+        assert_ne!(first.prefill.worker_index, second.prefill.worker_index);
+        assert_ne!(first.decode.worker_index, second.decode.worker_index);
+        assert_eq!(second.decode.affinity_outcome, None);
+    }
+
     #[test]
     fn both_stages_least_load_follow_session_counts_when_pinned() {
         let p = pool("p", 2);

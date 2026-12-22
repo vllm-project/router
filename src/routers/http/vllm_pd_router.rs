@@ -1243,8 +1243,8 @@ impl VllmPDRouter {
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         self.discovery_workers.workers(
-            self.service_registry.generations(service_type.clone()),
-            service_type,
+            || self.service_registry.generations(service_type.clone()),
+            service_type.clone(),
             self.discovery_min_dp(),
         )
     }
@@ -4512,7 +4512,16 @@ mod tests {
                 None,
             )
             .unwrap();
-        router.policy_registry.set_decode_policy(Arc::new(cache));
+        let cache = Arc::new(cache);
+        router.policy_registry.set_decode_policy(cache.clone());
+        // Each turn sends its own prompt, already tokenized for every worker.
+        let tokens = |turn: u32| -> WorkerTokenInputs {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([vec![100 * turn + 1, 100 * turn + 2]]);
+            decode
+                .iter()
+                .map(|worker| (worker.base_url().to_owned(), Arc::clone(&prompts)))
+                .collect()
+        };
 
         let request = json!({"model": "m", "prompt": "hello"});
         let mut session = HeaderMap::new();
@@ -4542,7 +4551,7 @@ mod tests {
                 .sum()
         };
         let mut committed = Vec::new();
-        for turn in 0..6 {
+        for turn in 0..6u32 {
             let (selection, attempt) = router
                 .pd_router
                 .select_and_admit_with(&prefill, &decode, &context, true)
@@ -4553,7 +4562,7 @@ mod tests {
             let input = DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
                 selection.decode.endpoint,
-                None,
+                Some(tokens(turn)),
                 None,
                 &request,
                 "/v1/completions",
@@ -4568,6 +4577,17 @@ mod tests {
         }
         committed.dedup();
         assert_eq!(committed.len(), 1, "{committed:?}");
+
+        // The pinned turns left their prompts on that worker, so a request
+        // without a session follows them there.
+        for turn in 1..6 {
+            let prompt =
+                cache.prepare_cache_selection(&decode, &tokens(turn), Some("m"), None, None);
+            let picked = cache
+                .select_prepared(&decode, prompt.as_ref(), "decode")
+                .unwrap();
+            assert_eq!(decode[picked].url(), committed[0], "turn {turn}");
+        }
     }
 
     /// Program turns look up each prefill registration on its own. That lookup

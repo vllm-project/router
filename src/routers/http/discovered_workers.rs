@@ -108,18 +108,21 @@ pub(super) struct DiscoveredWorkerCache {
 }
 
 impl DiscoveredWorkerCache {
-    /// Workers for `registrations`, which must be the whole live set of this
-    /// role: a cached worker of the role that is absent from it is dropped.
+    /// Workers for `snapshot`, which must be the whole live set of this role: a
+    /// cached worker of the role that is absent from it is dropped.
+    ///
+    /// The snapshot is taken under the cache lock, so a turn with an older one
+    /// cannot drop a worker that a newer turn just cached and pinned.
     pub(super) fn workers(
         &self,
-        registrations: Vec<Snapshot<u64>>,
+        snapshot: impl FnOnce() -> Vec<Snapshot<u64>>,
         service_type: ServiceType,
         min_dp: usize,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
         let mut live = HashSet::new();
         let mut cache = self.workers.lock().unwrap();
-        let workers = expand_with(registrations, service_type, min_dp, |spec, generation| {
+        let workers = expand_with(snapshot(), service_type, min_dp, |spec, generation| {
             let key = (spec, *generation);
             live.insert(key.clone());
             Arc::clone(
@@ -146,10 +149,16 @@ mod tests {
     fn discovery_worker_cache_follows_the_live_snapshot() {
         let cache = DiscoveredWorkerCache::default();
         let len = || cache.workers.lock().unwrap().len();
-        let prefill = |instances| cache.workers(instances, ServiceType::Prefill, 1).unwrap();
+        let prefill = |instances| {
+            let snapshot = || {
+                assert!(cache.workers.try_lock().is_err(), "snapshot outside lock");
+                instances
+            };
+            cache.workers(snapshot, ServiceType::Prefill, 1).unwrap()
+        };
 
         let decode = cache
-            .workers(vec![registration("d:1", 1)], ServiceType::Decode, 1)
+            .workers(|| vec![registration("d:1", 1)], ServiceType::Decode, 1)
             .unwrap();
         let first = prefill(vec![registration("a:1", 2), registration("b:1", 3)]);
         assert_eq!(len(), 3);
@@ -159,7 +168,7 @@ mod tests {
         assert_eq!(len(), 2);
         assert!(Arc::ptr_eq(&first[0], &second[0]));
         let decode_again = cache
-            .workers(vec![registration("d:1", 1)], ServiceType::Decode, 1)
+            .workers(|| vec![registration("d:1", 1)], ServiceType::Decode, 1)
             .unwrap();
         assert!(Arc::ptr_eq(&decode[0], &decode_again[0]));
 
@@ -175,7 +184,7 @@ mod tests {
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let cached = DiscoveredWorkerCache::default()
-            .workers(vec![registration("a:1@1", 1)], ServiceType::Decode, 2)
+            .workers(|| vec![registration("a:1@1", 1)], ServiceType::Decode, 2)
             .unwrap();
         let fresh = expand(
             vec![registration("a:1@1", 1)],

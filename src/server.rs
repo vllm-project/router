@@ -164,19 +164,15 @@ fn stage_session_pins(config: &RouterConfig) -> StagePins {
         prefill: session_pin(stages.prefill),
         decode: session_pin(stages.decode),
     };
+    let (prefill_policy, decode_policy) = config.stage_policies();
     for (stage, setting, pin, policy) in [
         (
             "prefill",
             stages.prefill,
             &pins.prefill,
-            config.mode.get_prefill_policy(&config.policy).name(),
+            prefill_policy.name(),
         ),
-        (
-            "decode",
-            stages.decode,
-            &pins.decode,
-            config.mode.get_decode_policy(&config.policy).name(),
-        ),
+        ("decode", stages.decode, &pins.decode, decode_policy.name()),
     ] {
         if setting.mode == SessionAffinityMode::Off {
             continue;

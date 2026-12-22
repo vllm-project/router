@@ -229,12 +229,12 @@ struct CliArgs {
     session_affinity_ttl_secs: u64,
 
     /// P/D prefill session pin. Unset inherits `--session-affinity`.
-    /// Ignored with a warning without `--vllm-pd-disaggregation`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`.
     #[arg(long, value_parser = ["off", "hard"])]
     prefill_session_affinity: Option<String>,
 
     /// P/D decode session pin. Unset inherits `--session-affinity`.
-    /// Ignored with a warning without `--vllm-pd-disaggregation`.
+    /// Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`.
     #[arg(long, value_parser = ["off", "hard"])]
     decode_session_affinity: Option<String>,
 

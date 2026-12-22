@@ -22,7 +22,10 @@ impl std::fmt::Display for StageFlagWarning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OutsidePd { flag } => {
-                write!(f, "ignoring {flag} without --vllm-pd-disaggregation")
+                write!(
+                    f,
+                    "ignoring {flag} without --vllm-pd-disaggregation or --enable-igw"
+                )
             }
             Self::TtlWhileOff { flag } => {
                 write!(f, "ignoring {flag} while that stage's pin is off")
@@ -59,7 +62,7 @@ impl StageSessionAffinity {
                 config.decode_session_affinity_ttl_secs,
             ),
         ];
-        let pd = config.mode.is_pd_mode();
+        let pd = config.has_pd_stages();
         let mut warnings = Vec::new();
         let [prefill, decode] = stages.map(|(mode_flag, mode, ttl_flag, ttl_secs)| {
             let setting = PinSetting {
@@ -94,7 +97,7 @@ impl StageSessionAffinity {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::config::RoutingMode;
+    use crate::config::{PolicyConfig, RoutingMode};
     use SessionAffinityMode::{Hard, Off};
 
     fn pd_config() -> RouterConfig {
@@ -147,6 +150,30 @@ mod tests {
             [StageFlagWarning::TtlWhileOff {
                 flag: "--prefill-session-affinity-ttl-secs"
             }]
+        );
+    }
+
+    /// IGW serves P/D behind a placeholder regular mode.
+    #[test]
+    fn igw_resolves_stage_pins_and_stage_policies() {
+        let config = RouterConfig {
+            enable_igw: true,
+            session_affinity: Hard,
+            session_affinity_ttl_secs: 900,
+            decode_session_affinity: Some(Off),
+            policy: PolicyConfig::RoundRobin,
+            prefill_policy: Some(PolicyConfig::LeastLoad),
+            ..RouterConfig::default()
+        };
+        assert!(!config.mode.is_pd_mode());
+        let resolved = StageSessionAffinity::resolve(&config);
+        assert_eq!(resolved.prefill, pin(Hard, 900));
+        assert_eq!(resolved.decode.mode, Off);
+        assert!(resolved.warnings.is_empty());
+        let (prefill, decode) = config.stage_policies();
+        assert_eq!(
+            (prefill.name(), decode.name()),
+            ("least_load", "round_robin")
         );
     }
 

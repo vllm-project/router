@@ -321,7 +321,7 @@ class RouterArgs:
                 default=None,
                 choices=["off", "hard"],
                 help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
-                "Ignored with a warning without --vllm-pd-disaggregation.",
+                "Ignored with a warning without --vllm-pd-disaggregation or --enable-igw.",
             )
             parser.add_argument(
                 f"--{prefix}{stage}-session-affinity-ttl-secs",
