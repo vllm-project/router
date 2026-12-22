@@ -1583,7 +1583,10 @@ impl KvAwarePolicy {
     ) -> impl Iterator<Item = PdWorkPrice> + use<'work, 'tokens> {
         let nixl_pull = matches!(stage, WorkStage::Decode { nixl_pull: true });
         hashes.set_stage_targets(inputs, nixl_pull);
-        hashes.hashes.allow_pool = !nixl_pull && hashes.hashes.placement.is_some();
+        let track_placement = hashes.hashes.placement.is_some();
+        hashes.hashes.allow_pool = !nixl_pull && track_placement;
+        hashes.hashes.track_misses = matches!(stage, WorkStage::Prefill) && track_placement;
+        hashes.verify_hits = track_placement;
         let mut lookups = crate::metrics::PlacementLookups::default();
         let mut unique = hashes.hashes.single_target.then_some(true);
         inputs.iter().map(move |&(worker, prompts, credit)| {
@@ -1621,11 +1624,6 @@ impl KvAwarePolicy {
                 if !identity_verified {
                     continue;
                 }
-                let evidence_start = hashes.hashes.placement.as_ref().map(Vec::len);
-                let tracks_prediction = matches!(stage, WorkStage::Prefill) && prompts.len() == 1;
-                hashes.hashes.track_misses =
-                    matches!(stage, WorkStage::Prefill) && evidence_start.is_some();
-                hashes.verify_hits = evidence_start.is_some();
                 let (matches, coverage) = Self::cached_matches(
                     hashes,
                     &mut lookups,
@@ -1660,12 +1658,18 @@ impl KvAwarePolicy {
                             &params,
                             &matches.store_disk_continuations,
                         );
-                        if tracks_prediction {
+                        if prompts.len() == 1 {
                             predicted_cached_tokens = Some(prefix.predicted_cached_tokens);
                         }
                         prefix.remaining_work(tokens.len())
                     }
-                    WorkStage::Prefill => context,
+                    WorkStage::Prefill => {
+                        // A local miss can reuse a proof from an earlier lookup.
+                        if prompts.len() == 1 && track_placement && coverage.local {
+                            predicted_cached_tokens = Some(0);
+                        }
+                        context
+                    }
                     WorkStage::Decode { .. } => {
                         let reused = prefix_estimate(&candidate, &params).credited_tokens as u64;
                         let reused = if nixl_pull {
@@ -1715,18 +1719,6 @@ impl KvAwarePolicy {
                     }
                 });
                 local_additional_tokens = local_additional_tokens.saturating_add(local);
-                if tracks_prediction
-                    && matches.hits.is_empty()
-                    && hashes.hashes.placement.as_deref().is_some_and(|placement| {
-                        placement[evidence_start.unwrap_or_default()..]
-                            .iter()
-                            .any(|proof| {
-                                !proof.is_pool() && proof.target() == &binding.index_target
-                            })
-                    })
-                {
-                    predicted_cached_tokens = Some(0);
-                }
                 additional_tokens = additional_tokens.saturating_add(additional);
             }
             if copies > 1 {
@@ -4345,6 +4337,27 @@ mod tests {
         assert!(work(1).lookup_available);
         // A single miss proof and a single hit proof cover the warm rank.
         assert_eq!(prices.evidence[&target(workers[1].url(), 0)].len(), 2);
+
+        // Worker 0 scans the second prompt. Worker 1 can then reuse its first
+        // miss proof when its registration is priced again for that prompt.
+        let repeated = [
+            (workers[0].as_ref(), &prompts[1..2], true),
+            (workers[1].as_ref(), &prompts[..1], true),
+            (workers[1].as_ref(), &prompts[1..2], true),
+        ];
+        let single = policy
+            .prepare_prefill_prices(&repeated, &mut PromptHashes::new())
+            .unwrap();
+        let url = workers[1].url();
+        assert_eq!(single.evidence[&target(url, 0)].len(), 1);
+        assert!(matches!(
+            single.validate(&workers).prefill_prediction(url),
+            Some(KvRoutePrediction::Single {
+                cached_tokens: 0,
+                ..
+            })
+        ));
+
         let per_worker: WorkerTokenInputs = workers
             .iter()
             .map(|worker| (worker.base_url().into(), Arc::from(prompts.clone())))
@@ -4366,6 +4379,7 @@ mod tests {
         assert_eq!(plan.prefill_tokens, [Some(68), Some(36)]);
 
         sources[1].begin_empty(1);
+        assert!(single.validate(&workers).prefill_prediction(url).is_none());
         plan.discard_revoked_credit();
         assert_eq!(plan.prefill_tokens, [Some(68), None]);
         assert_eq!(plan.lookup_available, [true, false]);
