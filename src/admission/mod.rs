@@ -1,7 +1,7 @@
-//! Program admission owns home bindings, generation fences, logical capacity,
-//! per-Program queues and TTLs. Routers operate on request handles, exact
-//! dispatches and read-only snapshots. Transport and execution permits live
-//! outside this module.
+//! Admission records the accepted home for each Program generation and owns
+//! its request FIFO, logical capacity and TTL. The router asks a separate
+//! policy for binding recommendations and owns transport and execution permits.
+//! Standalone bindings and the scheduler API are available in `program_scheduling`.
 
 mod diagnostics;
 mod lineage;
@@ -21,8 +21,6 @@ mod topology;
 mod transaction;
 mod waiters;
 
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::program_scheduling::TokenFactFallback;
 use crate::program_scheduling::{
     output_length, prediction_profile, resolve_context_tokens, ArrivalTokenFacts,
     BackendObservation, BatchGainInputs, CapacityRepairPolicy, ContextTokens, ContinuitySample,
@@ -31,8 +29,9 @@ use crate::program_scheduling::{
     ProgramUsageObservation, ProgressTtlFactors, ProgressTtlPolicyMath, RequestSample,
     ScheduleError, TokenCountMode, TokenFactSource, TokenizerFingerprint,
 };
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+use crate::program_scheduling::{ProgramScheduler, TokenFactFallback};
 
-pub use crate::program_scheduling::ProgramBindings;
 pub use crate::program_scheduling::{ProgramResumeOrder, ProgramSchedulerConfig};
 pub use diagnostics::{
     ProgramDiagnostic, ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
@@ -42,8 +41,6 @@ pub use runtime::ProgramRuntime;
 pub(crate) use scheduler::Admission;
 pub use scheduler::BackendObservationEpoch;
 pub(crate) use scheduler_admission::WaitingTurn;
-// Preserve the historical public import without exposing the admission ledger.
-pub use crate::program_scheduling::ProgramScheduler;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

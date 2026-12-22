@@ -1152,6 +1152,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_tail_does_not_sample_the_same_idle_interval_twice() {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let first = scheduler
+            .acquire(identity("returning"), 100, &[target()], None)
+            .await
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        // Keep both requests registered, with neither dispatched yet.
+        let register = || {
+            scheduler
+                .register(identity("returning"), 110.into(), None)
+                .unwrap()
+        };
+        let head = register();
+        let tail = register();
+        let state = scheduler.test_ledger().state.lock();
+        assert_eq!(state.runtime.retained_request_count(), 2);
+        assert_eq!(state.rank_factors["rank-0"].continuity_sample_count(), 1);
+        drop(state);
+        drop((head, tail));
+    }
+
+    #[tokio::test]
+    async fn removing_one_pool_retires_its_charge_on_a_shared_rank_once() {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        scheduler.sync_targets("other", &[target()]);
+        let turn = scheduler
+            .acquire(identity("departing"), 100, &[target()], None)
+            .await
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        let delta = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+        assert_eq!(delta(), 200.0);
+        scheduler.sync_targets("model", &[]);
+        assert!(!scheduler.dispatch_is_current(&turn));
+        assert!(ledger.state.lock().rank_factors.contains_key("rank-0"));
+        assert_eq!(delta(), 0.0);
+        scheduler.complete(&turn, true, true, Some(100), None);
+        assert_eq!(
+            delta(),
+            0.0,
+            "late completion must not release the charge twice"
+        );
+    }
+
+    #[test]
+    fn detach_uses_the_enqueued_group_even_after_the_target_is_cleared() {
+        for global_queue in [false, true] {
+            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+                global_queue,
+                ..Default::default()
+            });
+            scheduler.sync_targets("model", &[target()]);
+            let ledger = scheduler.test_ledger();
+            let mut state = ledger.state.lock();
+            let id = identity("waiting");
+            let now = Instant::now();
+            let waiting = state.runtime.retain_request(&id, 100, None, now);
+            let program = waiting.program();
+            ledger.ensure_decision_state(
+                &mut state,
+                &id,
+                program.clone(),
+                100,
+                now,
+                Some("rank-0".into()),
+            );
+            ledger.enqueue_bound(&mut state, program, "rank-0", now);
+            assert_eq!(state.waiters.bound().next(), Some(program));
+            state.runtime.decision_mut(program).unwrap().last_target = None;
+            ledger.detach_waiter(&mut state, program);
+            assert!(state.waiters.bound().next().is_none());
+            assert_eq!(state.runtime.scheduled(program).wait.since, Some(now));
+        }
+    }
+
+    #[tokio::test]
     async fn output_prediction_is_shadow_only() {
         use crate::program_scheduling::prediction_profile::OutputLengthKey;
 
@@ -1234,12 +1312,17 @@ mod tests {
             let budget = &state.runtime.scheduled(&program).budget;
             (budget.context.tokens(), budget.output_token_reservation)
         };
+        let delta = || {
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
+        };
         assert_eq!(budget(), (100, Some(900)), "a queued tail owns no seat");
         scheduler.complete(&owner, true, true, None, None);
         let first = scheduler.wait_dispatch(first).await.unwrap();
         assert_eq!(budget(), (100, Some(900)));
+        assert_eq!(delta(), 1_000.0);
         let second = scheduler.wait_dispatch(second).await.unwrap();
         assert_eq!(budget(), (2000, Some(900)));
+        assert_eq!(delta(), 2_900.0, "charge the larger prompt at dispatch");
         scheduler.complete(&second, true, false, Some(2000), None);
         assert_eq!(
             budget(),
@@ -1351,7 +1434,9 @@ mod tests {
                 now,
                 None,
             );
-            state.waiters.insert("rank-0", &reference);
+            scheduler
+                .test_ledger()
+                .enqueue_bound(&mut state, &reference, "rank-0", now);
             refs.push(reference);
         }
         state
@@ -2156,7 +2241,9 @@ mod tests {
                 now,
                 None,
             );
-            state.waiters.insert("rank-0", handle.program());
+            scheduler
+                .test_ledger()
+                .enqueue_bound(&mut state, handle.program(), "rank-0", now);
             handle
         };
         scheduler.test_ledger().cancel_retained_request(&handle);

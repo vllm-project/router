@@ -408,13 +408,9 @@ mod tests {
             now,
             None,
         );
-        state.waiters.insert("rank-0", handle.program());
-        scheduler.test_ledger().set_force_resume_deadline(
-            &mut state,
-            "rank-0",
-            handle.program(),
-            now,
-        );
+        scheduler
+            .test_ledger()
+            .enqueue_bound(&mut state, handle.program(), "rank-0", now);
         assert_eq!(
             state.runtime.scheduled(handle.program()).wait.force_at,
             Some(now + scheduler.test_ledger().config.force_resume_timeout)

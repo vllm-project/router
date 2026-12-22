@@ -301,8 +301,7 @@ mod tests {
         ledger.ensure_decision_state(state, &id, p.clone(), context, at, Some(rank.into()));
         let decision = state.runtime.decision_mut(&p).unwrap();
         decision.last_pause_reason = Some(ProgramPauseReason::TtlExpired);
-        decision.wait.since = Some(at);
-        state.waiters.insert("model", &p);
+        ledger.enqueue_bound(state, &p, rank, at);
         p
     }
 

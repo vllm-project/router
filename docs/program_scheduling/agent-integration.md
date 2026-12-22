@@ -121,7 +121,10 @@ turn, it sends the same Program identity with:
 ## Fields that do not define return-time behavior
 
 `request_id` is for correlation and never becomes Program identity.
-`priority` and `deadline_seconds` affect RequestPool ordering and wait limits.
+`priority` affects resume ordering. `deadline_seconds` sets the delay from
+the FIFO head's arrival until it receives force-resume priority. Later requests
+do not extend that delay. The Router's `queue_timeout_seconds` sets the hard
+queue timeout for each request.
 `expected_output_length` affects capacity reservation and is also an explicit
 override for output-length prediction. Parent and root IDs describe the agent
 tree; they do not grant scheduling privilege.

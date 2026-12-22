@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 /// deadline and the frozen estimate used in diagnostics.
 #[derive(Debug, Default, Clone)]
 pub(super) struct WaitState {
+    // The index key can outlive a target change during a continuous wait.
+    pub(super) group: Option<String>,
     pub(super) since: Option<Instant>,
     pub(super) force_at: Option<Instant>,
     pub(super) force_after: Option<Duration>,
@@ -32,7 +34,7 @@ impl AdmissionWaiters {
         self.bound.values().flatten()
     }
 
-    pub(super) fn insert(&mut self, group: &str, program: &ProgramRef) {
+    fn insert(&mut self, group: &str, program: &ProgramRef) {
         self.bound
             .entry(group.to_owned())
             .or_default()
@@ -69,29 +71,30 @@ impl Admission {
         target: &str,
         now: Instant,
     ) {
-        state
-            .waiters
-            .insert(self.wait_group(program, target), program);
-        state
+        let group = self.wait_group(program, target);
+        let wait = &mut state
             .runtime
             .decision_mut(program)
             .expect("queued Program has decision state")
-            .wait
-            .since
-            .get_or_insert(now);
+            .wait;
+        if wait.group.as_deref() != Some(group) {
+            if let Some(previous) = wait.group.replace(group.to_owned()) {
+                state.waiters.remove(&previous, program);
+            }
+            state.waiters.insert(group, program);
+        }
+        wait.since.get_or_insert(now);
         self.set_force_resume_deadline(state, target, program, now);
     }
 
     /// Detaching a failed target keeps the age of a continuous wait.
     pub(super) fn detach_waiter(&self, state: &mut ProgramSchedulerState, program: &ProgramRef) {
-        if let Some(target) = state
+        if let Some(group) = state
             .runtime
-            .decision(program)
-            .and_then(|d| d.last_target.as_deref())
+            .decision_mut(program)
+            .and_then(|d| d.wait.group.take())
         {
-            state
-                .waiters
-                .remove(self.wait_group(program, target), program);
+            state.waiters.remove(&group, program);
         }
     }
 
