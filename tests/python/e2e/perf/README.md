@@ -26,13 +26,11 @@ positive value enables comparison for that metric.
 | `l1_encode` | `wave.summary.encode_ms.avg`, `wave.summary.frontend_ms.avg` | ms |
 | `router_policy` | `jct_s.mean`, `latency_s.mean` | s |
 
-The fixed Rust gRPC baselines come from the dashboard's historical **Python HTTP**
-reference means for Qwen3.8-27B. Historical L1 On baselines came from **L1 Off**
-reference means for Qwen3-0.6B; they were cleared when L1 moved to CPU mock
-workers and the shared Qwen3-4B tokenizer, pending CPU calibration.
-The historical dashboard analysis used matching loads from
-the October 30 through November 28, 2026 window. The configured percentages
-compare each candidate with its reference backend or mode for that load.
+Fixed timing gates are defined by active `baseline_metrics` in the selected case.
+References must match its model, hardware, backend and workload; historical
+numbers from another configuration do not apply. Null fixed targets are inactive
+unless the suite explicitly supplies a measured reference, as described in its
+suite documentation.
 
 For example, the following router-policy configuration requires mean JCT below
 `9.5` seconds and mean latency below `0.9` seconds in the same replay.

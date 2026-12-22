@@ -263,6 +263,27 @@ def jobs(tmp_path):
                         return
                     if mode == "interrupt-call":
                         raise KeyboardInterrupt("interrupted measurement")
+                    if mode in ("relative-threshold", "relative-pass"):
+                        import json
+                        from tests.python.e2e.perf.l1_encode.check import reference_comparison
+                        off = float(os.environ["NATIVE_TTFT"])
+                        reference = {"wave": {"summary": {"encode_ms": {"avg": off}}}}
+                        payload = {"wave": {"summary": {"encode_ms": {
+                            "avg": off if mode == "relative-threshold" else off * 0.1
+                        }}}}
+                        config = BaselineConfig.from_case({
+                            "retry": 2, "baseline_metrics": {
+                                "wave.summary.encode_ms.avg": {
+                                    "baseline": 1, "direction": "lower", "improvement_pct": 50
+                                }
+                            }
+                        }, where="relative L1 retry probe")
+                        def measure_relative(attempt):
+                            reference_comparison(attempt, payload, reference).check(payload)
+                        run_with_baseline(config, measure_relative)
+                        payload["reference"] = reference
+                        result_path("relative.json").write_text(json.dumps(payload))
+                        return
                     if mode == "skip":
                         pytest.skip("worker unavailable")
                     if mode == "ordinary":
@@ -844,7 +865,8 @@ def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
     opted = [
         step
         for step in _steps(pipeline["steps"])
-        if "--perf-job-retry-suite" in str(step.get("command", ""))
+        if "--perf-job-retry-suite"
+        in str(step.get("command") or step.get("plugins", []))
     ]
     assert {step["key"] for step in opted} == {
         "grpc-perf-e2e",
@@ -976,6 +998,16 @@ def test_native_grpc_warmup_change_cannot_clear_the_original_regression(jobs):
     assert diagnostic.returncode == 1, diagnostic.stdout + diagnostic.stderr
     assert "original baseline comparison has not passed" in diagnostic.stdout
     assert manifest["outcomes"]["test_probe.py::test_candidate"] == "failed"
+
+
+def test_relative_reference_may_change_between_job_allocations(jobs):
+    run, _, _ = jobs
+    first, failed, _ = run(0, "relative-threshold", native_ttft=10)
+    assert first.returncode == 42, first.stdout + first.stderr
+    assert failed["required_baselines"]
+    second, passed, _ = run(1, "relative-pass", native_ttft=20)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert passed["outcomes"]["test_probe.py::test_candidate"] == "passed"
 
 
 def test_native_cleanup_error_keeps_the_observed_threshold_failure(jobs):

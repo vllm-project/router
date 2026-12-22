@@ -252,6 +252,12 @@ steps:
             - ".:/workdir"
           environment:
             - "CUDA_VISIBLE_DEVICES="
+            - "BUILDKITE"
+            - "BUILDKITE_BUILD_ID"
+            - "BUILDKITE_COMMIT"
+            - "BUILDKITE_STEP_KEY"
+            - "BUILDKITE_JOB_ID"
+            - "BUILDKITE_RETRY_COUNT"
           mount-buildkite-agent: true
           command:
             - bash

@@ -48,7 +48,10 @@ measurement parameters. The mock output count follows `PERF_MAX_TOKENS`.
 ## Checks and results
 
 Each L1 arm starts a fresh mock worker and Router, with L0 disabled and stage
-metrics enabled. Retries start fresh processes. The suite keeps its request
+metrics enabled. A gated L1-on attempt first measures the same wave using a
+fresh L1-off stack, then starts its on stack. Retries repeat both measurements
+with fresh processes. This works when selecting only the on case and when a
+Buildkite retry resumes one failed case. The suite keeps its request
 completion, timing, L1 startup, reuse-band, and bypass checks. Failure to fetch
 L1 metrics fails the on arm. L1 off requires zero encode reuse; high-reuse L1 on
 requires reuse above 0.90. Shape remains `turns`, with eight turns and 16K input.
@@ -56,7 +59,23 @@ requires reuse above 0.90. Shape remains `turns`, with eight turns and 16K input
 Results stay under `tests/python/e2e/results/perf/l1_encode/` and use a distinct
 `cpu_mock` backend label. Attempts and failed measurements remain under
 `tests/python/e2e/run/perf/l1_encode/`. GPU-era absolute timing baselines are
-cleared pending CPU calibration. Alternate models/tokenizers, no-warmup runs,
+replaced by `baseline_reference: "l1_off"` on the on case. For each gated wave,
+`encode_ms.avg` and `frontend_ms.avg` are compared with the off reference from
+the same attempt, using the original percentage requirements:
+
+| Reuse target | Concurrency | Encode improvement | Frontend improvement |
+|---|---:|---:|---:|
+| 0.30 | 4 / 16 | >= -5% | >= -5% |
+| 0.99999 | 4 | > 50% | > 50% |
+| 0.99999 | 16 | > 80% | > 75% |
+
+The fixed `baseline: null` entries select measured references in this mode;
+they do not disable these gates. JSON retains raw on/off timings in `wave` and
+`reference`, and stores on/off ratios under `relative`. Comparisons use a
+dimensionless baseline of one, so a new job allocation can remeasure the
+reference without changing the threshold identity used by job retry.
+
+Alternate models/tokenizers, no-warmup runs,
 and `VLLM_ROUTER_L1_VERIFY=1` are diagnostic and do not publish as the default
 baseline workload.
 
@@ -68,4 +87,5 @@ binaries and executes the same pytest selector in `rust:1.95.0-bookworm` on
 `medium_cpu_queue_premerge`, with CUDA visibility disabled. It has no NVIDIA
 hardware preset, image-build dependency, or ROCm-only exclusion. It installs
 only the Python tokenizer and benchmark dependencies, and uploads the result
-JSON and all attempt artifacts.
+JSON and all attempt artifacts. The CPU job retains the nightly performance
+retry policy and passes its Buildkite job identity into the Docker container.

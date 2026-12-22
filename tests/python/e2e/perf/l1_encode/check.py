@@ -4,7 +4,49 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from dataclasses import replace
 from typing import Any
+
+from tests.python.e2e.perf.baseline import BaselineAttempt, BaselineConfig
+
+
+def reference_comparison(
+    attempt: BaselineAttempt, payload: dict, reference: dict
+) -> BaselineAttempt:
+    """Gate on/off ratios against one, so job retry keeps a stable target identity."""
+    metrics = []
+    relative = payload.setdefault("relative", {})
+    for metric in attempt.metrics:
+        on, off = payload, reference
+        for part in metric.path.split("."):
+            if (
+                not isinstance(on, dict)
+                or not isinstance(off, dict)
+                or part not in on
+                or part not in off
+            ):
+                raise AssertionError(f"missing paired L1 metric {metric.path}")
+            on, off = on[part], off[part]
+        # Reuse baseline validation to reject zero/nonfinite reference timings.
+        BaselineConfig.from_case(
+            {
+                "baseline_metrics": {
+                    metric.path: {
+                        "baseline": off,
+                        "direction": "lower",
+                        "improvement_pct": 0,
+                    }
+                }
+            },
+            where="measured L1-off reference",
+        )
+        target = relative
+        parts = metric.path.split(".")
+        for part in parts[:-1]:
+            target = target.setdefault(part, {})
+        target[parts[-1]] = on / off
+        metrics.append(replace(metric, path="relative." + metric.path, baseline=1.0))
+    return replace(attempt, metrics=tuple(metrics))
 
 
 def hit_tag(hit_rate: float) -> str:

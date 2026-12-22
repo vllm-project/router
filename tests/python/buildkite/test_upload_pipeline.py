@@ -386,6 +386,15 @@ def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
     assert "if" not in step
     plugin = step["plugins"][0]["docker#v5.11.0"]
     assert "CUDA_VISIBLE_DEVICES=" in plugin["environment"]
+    assert {
+        "BUILDKITE",
+        "BUILDKITE_BUILD_ID",
+        "BUILDKITE_COMMIT",
+        "BUILDKITE_STEP_KEY",
+        "BUILDKITE_JOB_ID",
+        "BUILDKITE_RETRY_COUNT",
+    } <= set(plugin["environment"])
+    assert step["retry"]["automatic"][0] == {"exit_status": 42, "limit": 1}
     command = "\n".join(plugin["command"])
     assert 'artifact download "target/release/examples/mock_vllm_rs_serve"' in command
     assert "tests/python/e2e/perf/l1_encode/test_l1_encode.py" in command
