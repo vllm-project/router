@@ -10,6 +10,127 @@ use serde_json::json;
 use vllm_router_rs::backend::EngineFrontend;
 use vllm_router_rs::protocols::spec::CompletionRequest;
 
+// Compute the expected prompt independently of the router's response options.
+async fn expected_prompt(
+    request: &CompletionRequest,
+) -> (vllm_router_rs::backend::PreparedRequest, String) {
+    let mut plain = request.clone();
+    plain.echo = false;
+    plain.logprobs = None;
+    plain.other.remove("prompt_logprobs");
+    plain.other.remove("return_tokens_as_token_ids");
+    let mut prompts = EngineFrontend::new()
+        .prepare_completions(&plain)
+        .await
+        .unwrap();
+    assert_eq!(prompts.len(), 1);
+    let prepared = prompts.pop().unwrap();
+    let text = vllm_router_rs::backend::preprocess::decode_completion_text(
+        &prepared.handle,
+        &prepared.tokenized.token_ids,
+        prepared.request.skip_special_tokens,
+    )
+    .unwrap()
+    .unwrap();
+    (prepared, text)
+}
+
+#[tokio::test]
+async fn legacy_completion_preparation_rejects_response_options() {
+    use vllm_router_rs::backend::{convert::prepare_grpc_completion_prompts, PrepareError};
+    let frontend = EngineFrontend::new();
+    frontend.pin_test_token_ids(vec![1]);
+    let unsupported =
+        |field: &str| format!("{field} is not supported by the gRPC /v1/completions path");
+    for (mut body, expected) in [
+        (json!({"echo": true}), unsupported("echo")),
+        (json!({"logprobs": 0}), unsupported("logprobs")),
+        (
+            json!({"prompt_logprobs": 0}),
+            unsupported("prompt_logprobs"),
+        ),
+        (
+            json!({"prompt_logprobs": 1}),
+            unsupported("prompt_logprobs"),
+        ),
+        (
+            json!({"logprob_token_ids": [7]}),
+            "logprob_token_ids requires logprobs".to_string(),
+        ),
+        (
+            json!({"logprobs": 2, "logprob_token_ids": [7]}),
+            unsupported("logprobs"),
+        ),
+        (
+            json!({"return_tokens_as_token_ids": true}),
+            unsupported("return_tokens_as_token_ids"),
+        ),
+    ] {
+        body["prompt"] = json!([1]);
+        let request = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            prepare_grpc_completion_prompts(&request).unwrap_err(),
+            expected
+        );
+        let Err(PrepareError::Invalid(message)) = frontend.prepare_completions(&request).await
+        else {
+            panic!("expected invalid request: {expected}");
+        };
+        assert_eq!(message, expected);
+    }
+
+    let request = serde_json::from_value(json!({"prompt":[1], "return_token_ids":true})).unwrap();
+    assert!(
+        prepare_grpc_completion_prompts(&request)
+            .unwrap()
+            .emit_token_ids
+    );
+    let prepared = frontend.prepare_completions(&request).await.unwrap();
+    assert_eq!(prepared.len(), 1);
+    assert!(prepared[0].emit_token_ids);
+}
+
+#[test]
+fn public_preparation_structs_keep_their_original_fields() {
+    use vllm_router_rs::backend::{convert::PreparedCompletionPrompts, PreparedRequest};
+    let _ = |p: PreparedRequest| PreparedRequest {
+        request: p.request,
+        tokenized: p.tokenized,
+        handle: p.handle,
+        resolve_ms: p.resolve_ms,
+        t_req: p.t_req,
+        shape: p.shape,
+        emit_token_ids: p.emit_token_ids,
+    };
+    let _ = |p: PreparedCompletionPrompts| PreparedCompletionPrompts {
+        chat: p.chat,
+        prompts: p.prompts,
+        emit_token_ids: p.emit_token_ids,
+    };
+}
+
+#[test]
+fn public_completion_choices_keep_their_original_fields() {
+    use vllm_router_rs::protocols::spec::{CompletionChoice, CompletionStreamChoice};
+    let _ = |c: CompletionChoice| CompletionChoice {
+        text: c.text,
+        index: c.index,
+        logprobs: c.logprobs,
+        finish_reason: c.finish_reason,
+        matched_stop: c.matched_stop,
+        hidden_states: c.hidden_states,
+        prompt_token_ids: c.prompt_token_ids,
+        token_ids: c.token_ids,
+    };
+    let _ = |c: CompletionStreamChoice| CompletionStreamChoice {
+        text: c.text,
+        index: c.index,
+        logprobs: c.logprobs,
+        finish_reason: c.finish_reason,
+        token_ids: c.token_ids,
+    };
+}
+
 #[tokio::test]
 async fn grpc_prefix_selection_uses_the_ids_actually_dispatched() {
     use axum::body::to_bytes;
@@ -1771,15 +1892,8 @@ async fn grpc_completion_echo_with_truncated_text_prompt_stays_aligned() {
     .unwrap();
     // The frontend's echo text is decoded from the truncated ids, not the
     // client's full string.
-    let frontend = EngineFrontend::new();
-    let prepared = frontend.prepare_completions(&request).await.unwrap();
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared[0].tokenized.token_ids.len(), 6);
-    let echo_text = prepared[0]
-        .completion
-        .as_ref()
-        .and_then(|options| options.echo_text.clone())
-        .unwrap();
+    let (prepared, echo_text) = expected_prompt(&request).await;
+    assert_eq!(prepared.tokenized.token_ids.len(), 6);
     assert_ne!(echo_text, "a longer text to truncate");
 
     let response = router
@@ -1861,17 +1975,8 @@ async fn grpc_completion_standalone_prompt_logprobs_without_echo() {
         "prompt_logprobs": 1,
     }))
     .unwrap();
-    let frontend = EngineFrontend::new();
-    let prepared = frontend.prepare_completions(&request).await.unwrap();
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared[0].tokenized.token_ids.len(), 6);
-    // The prompt text is decoded for the merged offsets even without
-    // `echo`.
-    let echo_text = prepared[0]
-        .completion
-        .as_ref()
-        .and_then(|options| options.echo_text.clone())
-        .unwrap();
+    let (prepared, echo_text) = expected_prompt(&request).await;
+    assert_eq!(prepared.tokenized.token_ids.len(), 6);
 
     let response = router
         .route_typed_request(None, &request, "/v1/completions", None)
@@ -1897,7 +2002,7 @@ async fn grpc_completion_standalone_prompt_logprobs_without_echo() {
     assert!(entries[0].is_null());
     // Every other position maps its token id to the sampled logprob
     // (the mock sends no candidates, rank 1 throughout).
-    let prompt_ids = &prepared[0].tokenized.token_ids;
+    let prompt_ids = &prepared.tokenized.token_ids;
     let mut decoded_tail = String::new();
     for (index, entry) in entries.iter().enumerate().skip(1) {
         let map = entry.as_object().unwrap();
@@ -1965,15 +2070,8 @@ async fn grpc_completion_prompt_logprobs_plus_logprobs_without_echo() {
         "logprobs": 2,
     }))
     .unwrap();
-    let frontend = EngineFrontend::new();
-    let prepared = frontend.prepare_completions(&request).await.unwrap();
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared[0].tokenized.token_ids.len(), 6);
-    let echo_text = prepared[0]
-        .completion
-        .as_ref()
-        .and_then(|options| options.echo_text.clone())
-        .unwrap();
+    let (prepared, echo_text) = expected_prompt(&request).await;
+    assert_eq!(prepared.tokenized.token_ids.len(), 6);
 
     let response = router
         .route_typed_request(None, &request, "/v1/completions", None)
@@ -2018,7 +2116,7 @@ async fn grpc_completion_prompt_logprobs_plus_logprobs_without_echo() {
     let entries = prompt_logprobs.as_array().unwrap();
     assert_eq!(entries.len(), 6);
     assert!(entries[0].is_null());
-    let prompt_ids = &prepared[0].tokenized.token_ids;
+    let prompt_ids = &prepared.tokenized.token_ids;
     let mut decoded_tail = String::new();
     for (index, entry) in entries.iter().enumerate().skip(1) {
         let map = entry.as_object().unwrap();
@@ -2087,14 +2185,7 @@ async fn grpc_completion_echo_standalone_prompt_logprobs_without_logprobs() {
         "return_tokens_as_token_ids": true,
     }))
     .unwrap();
-    let frontend = EngineFrontend::new();
-    let prepared = frontend.prepare_completions(&request).await.unwrap();
-    assert_eq!(prepared.len(), 1);
-    let echo_text = prepared[0]
-        .completion
-        .as_ref()
-        .and_then(|options| options.echo_text.clone())
-        .unwrap();
+    let (_, echo_text) = expected_prompt(&request).await;
 
     let response = router
         .route_typed_request(None, &request, "/v1/completions", None)

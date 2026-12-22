@@ -321,7 +321,7 @@ struct TypedDispatch<'a> {
     is_stream: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
-    prepared: Option<crate::backend::PreparedRequest>,
+    prepared: Option<crate::backend::frontend::DispatchRequest>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
 }
@@ -2017,7 +2017,7 @@ impl Router {
                 if route == "/v1/chat/completions" =>
             {
                 match self.frontend.prepare(chat.clone()).await {
-                    Ok(prepared) => Some(prepared),
+                    Ok(prepared) => Some(prepared.into()),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
                     }
@@ -2041,7 +2041,11 @@ impl Router {
                     )
                         .into_response();
                 }
-                match self.frontend.prepare_completions(completion).await {
+                match self
+                    .frontend
+                    .prepare_completions_for_dispatch(completion)
+                    .await
+                {
                     Ok(mut prepared) => {
                         // The count check above guarantees exactly one.
                         Some(prepared.pop().unwrap())
@@ -2067,7 +2071,7 @@ impl Router {
                         RouterMetrics::record_agent_aware_token_prepare(
                             started.elapsed().as_secs_f64(),
                         );
-                        Some(prepared)
+                        Some(prepared.into())
                     }
                     Err(error) => {
                         RouterMetrics::record_agent_aware_token_prepare_failure();
@@ -2089,7 +2093,7 @@ impl Router {
         // failed optional preparation must leave the HTTP stream untouched.
         let prepared_facts = self.prepared_token_facts(
             typed_req.exact_input_token_count(),
-            prepared.as_ref(),
+            prepared.as_ref().map(|item| &item.prepared),
             model_id,
             &model_pool.scheduler_key,
             route,
@@ -2277,7 +2281,7 @@ impl Router {
                         .as_ref()
                 };
                 let request_tokens = if prepared_for_kv {
-                    let Some(prepared) = prepared.as_ref() else {
+                    let Some(dispatch) = prepared.as_ref() else {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "prepared gRPC input missing before dispatch",
@@ -2287,7 +2291,7 @@ impl Router {
                     if kv_ops.is_some() {
                         RouterMetrics::record_kv_routing_input("grpc", "prepared");
                     }
-                    KvRequestTokens::Shared(Some(prepared.tokenized.token_ids.as_ref()))
+                    KvRequestTokens::Shared(Some(dispatch.prepared.tokenized.token_ids.as_ref()))
                 } else {
                     inputs
                         .map(KvRequestTokens::PerWorker)

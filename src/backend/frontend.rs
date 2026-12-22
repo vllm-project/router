@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use axum::response::Response;
 
 use super::convert::{
-    completion_prompt_logprobs, prepare_grpc_completion_prompts, CompletionOptions,
-    CompletionPrompt,
+    completion_prompt_logprobs, lower_completion_prompts, CompletionOptions, CompletionPrompt,
+    CompletionPromptsWithOptions, PreparedCompletionPrompts,
 };
 use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
@@ -61,8 +61,21 @@ pub struct PreparedRequest {
     pub shape: ResponseShape,
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
-    /// `/v1/completions` options (`echo`, `logprobs`, …); `None` for chat.
+}
+
+#[derive(Clone)]
+pub(crate) struct DispatchRequest {
+    pub prepared: PreparedRequest,
     pub completion: Option<CompletionOptions>,
+}
+
+impl From<PreparedRequest> for DispatchRequest {
+    fn from(prepared: PreparedRequest) -> Self {
+        Self {
+            prepared,
+            completion: None,
+        }
+    }
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -177,7 +190,6 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
-            completion: None,
         })
     }
 
@@ -200,11 +212,13 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
-            completion: None,
         })
     }
 
-    /// Wire adapter path for `/v1/completions` on the regular gRPC pool.
+    /// Public preparation for `/v1/completions` rejects Stage 2 response options
+    /// (`logprobs`, `echo`, `prompt_logprobs`, `logprob_token_ids`, and
+    /// `return_tokens_as_token_ids`). The regular router uses
+    /// `prepare_completions_for_dispatch` to carry those options.
     ///
     /// Accepts every prompt form. Text is tokenized once here (outside policy
     /// and retry) through the same `PromptEncoder` chat uses, so L0 applies
@@ -219,12 +233,39 @@ impl EngineFrontend {
         &self,
         request: &CompletionRequest,
     ) -> Result<Vec<PreparedRequest>, PrepareError> {
-        let lowered = prepare_grpc_completion_prompts(request).map_err(PrepareError::Invalid)?;
-        let crate::backend::convert::PreparedCompletionPrompts {
-            mut chat,
-            prompts,
+        let lowered = lower_completion_prompts(request).map_err(PrepareError::Invalid)?;
+        lowered
+            .ensure_legacy_compatible()
+            .map_err(PrepareError::Invalid)?;
+        Ok(self
+            .tokenize_completions(request, lowered)
+            .await?
+            .into_iter()
+            .map(|item| item.prepared)
+            .collect())
+    }
+
+    pub(crate) async fn prepare_completions_for_dispatch(
+        &self,
+        request: &CompletionRequest,
+    ) -> Result<Vec<DispatchRequest>, PrepareError> {
+        let lowered = lower_completion_prompts(request).map_err(PrepareError::Invalid)?;
+        self.tokenize_completions(request, lowered).await
+    }
+
+    async fn tokenize_completions(
+        &self,
+        request: &CompletionRequest,
+        lowered: CompletionPromptsWithOptions,
+    ) -> Result<Vec<DispatchRequest>, PrepareError> {
+        let CompletionPromptsWithOptions {
+            prepared:
+                PreparedCompletionPrompts {
+                    mut chat,
+                    prompts,
+                    emit_token_ids,
+                },
             echo_texts,
-            emit_token_ids,
             options,
         } = lowered;
         let add_special_tokens = match request.other.get("add_special_tokens") {
@@ -293,14 +334,16 @@ impl EngineFrontend {
             } else {
                 None
             };
-            prepared.push(PreparedRequest {
-                request: chat.clone(),
-                tokenized,
-                handle: handle.clone(),
-                resolve_ms,
-                t_req,
-                shape: ResponseShape::Completion,
-                emit_token_ids,
+            prepared.push(DispatchRequest {
+                prepared: PreparedRequest {
+                    request: chat.clone(),
+                    tokenized,
+                    handle: handle.clone(),
+                    resolve_ms,
+                    t_req,
+                    shape: ResponseShape::Completion,
+                    emit_token_ids,
+                },
                 completion: Some(CompletionOptions {
                     echo_text,
                     ..options.clone()
@@ -337,20 +380,19 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Completion,
             emit_token_ids,
-            completion: None,
         })
     }
 
     /// Convert + GenerateStream + detok on the selected worker URL.
     pub async fn dispatch(&self, worker_url: &str, prepared: PreparedRequest) -> Response {
-        self.dispatch_with_first_output(worker_url, prepared, None, None)
+        self.dispatch_with_first_output(worker_url, prepared.into(), None, None)
             .await
     }
 
     pub(crate) async fn dispatch_with_first_output(
         &self,
         worker_url: &str,
-        prepared: PreparedRequest,
+        prepared: DispatchRequest,
         on_first_output: Option<FirstOutputCallback>,
         observer: Option<std::sync::Arc<super::outcome::EngineOutcomeObserver>>,
     ) -> Response {
@@ -397,7 +439,7 @@ impl EngineFrontend {
             kv_transfer_params,
         };
         self.grpc
-            .dispatch_prepared(worker_url, prepared, None, handoff, None)
+            .dispatch_prepared(worker_url, prepared.into(), None, handoff, None)
             .await
     }
 }
@@ -492,6 +534,27 @@ mod tests {
             ])),
             ["VLLM_ROUTER_L0_CACHE", "VLLM_ROUTER_L1_CACHE"]
         );
+    }
+
+    #[tokio::test]
+    async fn prompt_logprobs_keep_per_prompt_text_without_echo() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2]);
+        let request = serde_json::from_value(serde_json::json!({
+            "prompt": ["first", "second"], "prompt_logprobs": 1
+        }))
+        .unwrap();
+        let prepared = frontend
+            .prepare_completions_for_dispatch(&request)
+            .await
+            .unwrap();
+        assert_eq!(prepared.len(), 2);
+        for (item, expected) in prepared.iter().zip(["first", "second"]) {
+            let options = item.completion.as_ref().unwrap();
+            assert!(!options.echo);
+            assert_eq!(options.prompt_logprobs, Some(1));
+            assert_eq!(options.echo_text.as_deref(), Some(expected));
+        }
     }
 
     #[tokio::test]

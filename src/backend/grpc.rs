@@ -25,10 +25,9 @@ use super::convert::{
     CompletionOptions,
 };
 use super::detect::{grpc_connect_uri, parse_dp_rank};
-use super::frontend::{PreparedRequest, ResponseShape};
+use super::frontend::{DispatchRequest, PreparedRequest, ResponseShape};
 use super::openai::{
-    completion_response, final_response, finish_reason_name, now_secs, sse_chunk, sse_usage_chunk,
-    SSE_DONE,
+    final_response, finish_reason_name, now_secs, sse_chunk_with_options, sse_usage_chunk, SSE_DONE,
 };
 use super::outcome::{EngineOutcomeObserver, EngineUsage};
 use super::pb;
@@ -38,7 +37,7 @@ use super::pb::inference_client::InferenceClient;
 use super::pb::AbortRequest;
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
-use crate::protocols::spec::{CompletionChoice, LogProbs, PromptLogprob, PromptLogprobs, Usage};
+use crate::protocols::spec::{LogProbs, PromptLogprob, PromptLogprobs, Usage};
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -339,11 +338,15 @@ impl GrpcEngineBackend {
     pub(crate) async fn dispatch_prepared(
         &self,
         worker_url: &str,
-        prepared: PreparedRequest,
+        prepared: DispatchRequest,
         on_first_output: Option<FirstOutputCallback>,
         handoff: KvHandoff,
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
+        let DispatchRequest {
+            prepared,
+            completion,
+        } = prepared;
         let PreparedRequest {
             request,
             tokenized,
@@ -352,7 +355,6 @@ impl GrpcEngineBackend {
             t_req,
             shape,
             emit_token_ids,
-            completion,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
@@ -1209,7 +1211,7 @@ async fn stream_openai(
                             // It carries no generated output, so the
                             // decode-start frame is not latched.
                             if first && shape == ResponseShape::Chat {
-                                let line = sse_chunk(
+                                let line = sse_chunk_with_options(
                                     shape,
                                     0,
                                     &request_id,
@@ -1481,7 +1483,7 @@ async fn stream_openai(
                         if emits_chunk {
                             let prompt_token_ids_sent_now =
                                 chunk_prompt_token_ids.is_some();
-                            let line = sse_chunk(
+                            let line = sse_chunk_with_options(
                                 shape,
                                 index as u32,
                                 &request_id,
@@ -1616,6 +1618,34 @@ async fn stream_openai(
         .extensions_mut()
         .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
     response
+}
+
+// Preserve JSON field order. Flattening CompletionChoice would put
+// prompt_logprobs after finish_reason. The gRPC path always omits
+// matched_stop, hidden_states and system_fingerprint.
+#[derive(serde::Serialize)]
+struct GrpcCompletionChoice {
+    text: String,
+    index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<LogProbs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_logprobs: Option<PromptLogprobs>,
+    finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_token_ids: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_ids: Option<Vec<u32>>,
+}
+
+#[derive(serde::Serialize)]
+struct GrpcCompletionResponse<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: Vec<GrpcCompletionChoice>,
+    usage: Usage,
 }
 
 async fn collect_openai(
@@ -1944,7 +1974,7 @@ async fn collect_openai(
         ))
         .into_response()
     } else {
-        let mut choices: Vec<CompletionChoice> = Vec::with_capacity(sequences.len());
+        let mut choices = Vec::with_capacity(sequences.len());
         for (index, sequence) in sequences.iter().enumerate() {
             let (text, logprobs, prompt_logprobs, token_ids) = completion_choice_parts(
                 sequence,
@@ -1956,25 +1986,24 @@ async fn collect_openai(
                 prompt_logprobs_array.as_ref(),
                 emit_token_ids,
             );
-            choices.push(CompletionChoice {
+            choices.push(GrpcCompletionChoice {
                 text,
                 index: index as u32,
                 logprobs,
                 prompt_logprobs,
                 finish_reason: sequence.finish.clone(),
-                matched_stop: None,
-                hidden_states: None,
                 prompt_token_ids: emit_token_ids.then(|| prompt_ids.to_vec()),
                 token_ids,
             });
         }
-        axum::Json(completion_response(
-            &request_id,
-            &model,
+        axum::Json(GrpcCompletionResponse {
+            id: &request_id,
+            object: "text_completion",
             created,
+            model: &model,
             choices,
             usage,
-        ))
+        })
         .into_response()
     };
     if crate::backend::stages_enabled() {
@@ -3179,6 +3208,28 @@ mod tests {
         assert_eq!(pos1[&97].rank, Some(3));
         assert_eq!(pos1[&98].logprob, -0.2);
         assert_eq!(pos1[&98].decoded_token.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn completion_choice_preserves_prompt_logprob_order_and_nulls() {
+        let mut choice = GrpcCompletionChoice {
+            text: "hi".into(),
+            index: 0,
+            logprobs: None,
+            prompt_logprobs: None,
+            finish_reason: None,
+            prompt_token_ids: None,
+            token_ids: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&choice).unwrap(),
+            r#"{"text":"hi","index":0,"finish_reason":null}"#
+        );
+        choice.prompt_logprobs = Some(vec![None]);
+        assert_eq!(
+            serde_json::to_string(&choice).unwrap(),
+            r#"{"text":"hi","index":0,"prompt_logprobs":[null],"finish_reason":null}"#
+        );
     }
 
     #[test]

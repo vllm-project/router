@@ -1034,16 +1034,6 @@ pub struct CompletionChoice {
     pub index: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<LogProbs>,
-    /// vLLM extension: logprobs for the prompt tokens, one entry per
-    /// prompt position — `None` for the first position (nothing predicts
-    /// it), then a map from token id to candidate logprob. Populated
-    /// whenever prompt logprobs were requested (explicit
-    /// `prompt_logprobs`, or `echo` + `logprobs`), echo or not. Kept
-    /// separate from `logprobs` so the output entries' `text_offset`
-    /// stays relative to the generated text; prompt entries merge into
-    /// `logprobs` only under `echo`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_logprobs: Option<PromptLogprobs>,
     pub finish_reason: Option<String>, // "stop", "length", "content_filter", etc.
     /// Information about which stop condition was matched
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1085,11 +1075,6 @@ pub struct CompletionStreamChoice {
     /// vLLM extension: emitted for `return_token_ids` requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids: Option<Vec<u32>>,
-    /// vLLM extension: the prompt ids, emitted for `return_token_ids`
-    /// requests on the first emitted chunk; `token_ids` holds
-    /// generated ids only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_token_ids: Option<Vec<u32>>,
 }
 
 // ==================================================================

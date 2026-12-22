@@ -525,10 +525,15 @@ pub struct PreparedCompletion {
 pub struct PreparedCompletionPrompts {
     pub chat: ChatCompletionRequest,
     pub prompts: Vec<CompletionPrompt>,
+    pub emit_token_ids: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct CompletionPromptsWithOptions {
+    pub prepared: PreparedCompletionPrompts,
     /// Echo text per prompt: the client's string, or `None` for ids until the
     /// frontend decodes them with a tokenizer.
     pub echo_texts: Vec<Option<String>>,
-    pub emit_token_ids: bool,
     pub options: CompletionOptions,
 }
 
@@ -541,7 +546,7 @@ fn completion_ids(ids: &[i32]) -> Result<Vec<u32>, String> {
         .collect()
 }
 
-/// Completions → chat shape, prompt ids, and response options for a gRPC pool.
+/// Completions → chat shape and prompts for a gRPC pool.
 ///
 /// The gRPC wire protocol is token_ids-only. Token-id prompts go straight
 /// through; text prompts are lowered to `CompletionPrompt::Text` for the
@@ -549,12 +554,43 @@ fn completion_ids(ids: &[i32]) -> Result<Vec<u32>, String> {
 /// applied. Fields without a chat-shape equivalent are rejected — dropping
 /// them would answer a different request than the client sent.
 ///
-/// Regular-pool path only: the gRPC P/D completions path (`#563`) calls the
-/// token-id-only `prepare_grpc_completion` instead, so text never flows
-/// through a function that path reads.
+/// Public preparation and P/D reject Stage 2 response options. The regular
+/// router uses `lower_completion_prompts` to retain them for dispatch.
 pub fn prepare_grpc_completion_prompts(
     request: &CompletionRequest,
 ) -> Result<PreparedCompletionPrompts, String> {
+    let lowered = lower_completion_prompts(request)?;
+    lowered.ensure_legacy_compatible()?;
+    Ok(lowered.prepared)
+}
+
+impl CompletionPromptsWithOptions {
+    // Public preparation and P/D cannot carry completion response options.
+    pub(crate) fn ensure_legacy_compatible(&self) -> Result<(), String> {
+        let options = &self.options;
+        for (field, present) in [
+            ("logprobs", options.logprobs.is_some()),
+            ("echo", options.echo),
+            ("prompt_logprobs", options.prompt_logprobs.is_some()),
+            ("logprob_token_ids", options.logprob_token_ids.is_some()),
+            (
+                "return_tokens_as_token_ids",
+                options.return_tokens_as_token_ids,
+            ),
+        ] {
+            if present {
+                return Err(format!(
+                    "{field} is not supported by the gRPC /v1/completions path"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn lower_completion_prompts(
+    request: &CompletionRequest,
+) -> Result<CompletionPromptsWithOptions, String> {
     let (prompts, echo_texts) = match &request.prompt {
         PromptInput::String(text) => (
             vec![CompletionPrompt::Text(text.clone())],
@@ -769,11 +805,13 @@ pub fn prepare_grpc_completion_prompts(
         other,
         ..Default::default()
     };
-    Ok(PreparedCompletionPrompts {
-        chat,
-        prompts,
+    Ok(CompletionPromptsWithOptions {
+        prepared: PreparedCompletionPrompts {
+            chat,
+            prompts,
+            emit_token_ids,
+        },
         echo_texts,
-        emit_token_ids,
         options: CompletionOptions {
             echo: request.echo,
             logprobs: request.logprobs,
@@ -787,13 +825,12 @@ pub fn prepare_grpc_completion_prompts(
     })
 }
 
-/// Completions → chat shape, prompt ids, and response options for a gRPC pool.
+/// Completions → chat shape and prompts for a gRPC pool.
 ///
 /// Token ids only: this is the lower the gRPC P/D completions path (`#563`)
 /// shares — it reads `lowered.token_ids` straight off the result. Text and
 /// batched prompts are rejected here; text goes through
-/// `prepare_grpc_completion_prompts` on the regular-pool path, which the P/D
-/// route never calls.
+/// `lower_completion_prompts` on the regular-pool path.
 pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCompletion, String> {
     let PromptInput::IntArray(ids) = &request.prompt else {
         return Err(
@@ -803,35 +840,17 @@ pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCo
     if ids.is_empty() {
         return Err("completion prompt token_ids must not be empty".to_string());
     }
-    let lowered = prepare_grpc_completion_prompts(request)?;
-    let PreparedCompletionPrompts {
-        chat,
-        mut prompts,
-        options,
-        emit_token_ids,
-        ..
-    } = lowered;
     // Stage 2 (logprobs/echo) landed on the regular-pool path only, so
     // anything that needs it stays a 400 here instead of being silently
     // dropped. This is a scope gate, not a missing capability: the P/D
     // decode leg shares the same `stream_openai` / `collect_openai`
     // response path (and its per-choice accumulator) via `dispatch_decode`.
-    for (field, present) in [
-        ("logprobs", options.logprobs.is_some()),
-        ("echo", options.echo),
-        ("prompt_logprobs", options.prompt_logprobs.is_some()),
-        ("logprob_token_ids", options.logprob_token_ids.is_some()),
-        (
-            "return_tokens_as_token_ids",
-            options.return_tokens_as_token_ids,
-        ),
-    ] {
-        if present {
-            return Err(format!(
-                "{field} is not supported by the gRPC /v1/completions path"
-            ));
-        }
-    }
+    let lowered = prepare_grpc_completion_prompts(request)?;
+    let PreparedCompletionPrompts {
+        chat,
+        mut prompts,
+        emit_token_ids,
+    } = lowered;
     let token_ids = match prompts.pop() {
         Some(CompletionPrompt::Ids(ids)) if prompts.is_empty() => ids,
         // An `IntArray` lowers to exactly one `Ids` entry.
@@ -1262,7 +1281,7 @@ mod tests {
     fn completion_options_accept_logprobs_and_echo_on_the_regular_path() {
         // Stage 2: the regular-pool lower carries logprobs/echo through
         // instead of rejecting them; the P/D lower still rejects them (below).
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": "hello", "logprobs": 3, "echo": true
         })))
         .unwrap();
@@ -1271,7 +1290,7 @@ mod tests {
         assert_eq!(lowered.options.logprobs, Some(3));
         assert!(!lowered.options.echo_only);
 
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 3, "echo": true
         })))
         .unwrap();
@@ -1280,7 +1299,7 @@ mod tests {
 
         // `max_tokens: 0` marks the request echo-only; the wire asks for one
         // token and the reply drops it.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "echo": true, "max_tokens": 0
         })))
         .unwrap();
@@ -1289,12 +1308,12 @@ mod tests {
 
     #[test]
     fn completion_logprobs_map_onto_proto_response_options() {
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 3
         })))
         .unwrap();
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1310,12 +1329,12 @@ mod tests {
         assert!(response.prompt_candidates.is_none());
 
         // `echo` + `logprobs` implies prompt logprobs with the same top-N.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 3, "echo": true
         })))
         .unwrap();
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1330,14 +1349,14 @@ mod tests {
 
         // Explicit `prompt_logprobs: -1` asks for every prompt position:
         // all candidates per token. It needs `logprobs` and `echo`.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 2, "echo": true, "prompt_logprobs": -1
         })))
         .unwrap();
         assert_eq!(lowered.options.prompt_logprobs, Some(0));
         assert!(lowered.options.prompt_logprobs_all);
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1352,13 +1371,13 @@ mod tests {
         assert!(response.output_logprobs);
 
         // `logprob_token_ids` selects ids instead of top-N for the output.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 2, "logprob_token_ids": [7, 8]
         })))
         .unwrap();
         assert_eq!(lowered.options.logprob_token_ids, Some(vec![7, 8]));
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1371,12 +1390,12 @@ mod tests {
         ));
 
         // `logprobs: 0` asks for the sampled token only: no candidates.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "logprobs": 0
         })))
         .unwrap();
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1389,17 +1408,16 @@ mod tests {
 
     #[test]
     fn completion_logprobs_options_are_validated() {
-        let too_many = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let too_many = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "logprobs": 21
         })))
         .unwrap_err();
         assert!(too_many.contains("between 0 and 20"), "{too_many}");
 
-        let ids_without_logprobs =
-            prepare_grpc_completion_prompts(&completion(serde_json::json!({
-                "prompt": [1], "logprob_token_ids": [7]
-            })))
-            .unwrap_err();
+        let ids_without_logprobs = lower_completion_prompts(&completion(serde_json::json!({
+            "prompt": [1], "logprob_token_ids": [7]
+        })))
+        .unwrap_err();
         assert!(
             ids_without_logprobs.contains("requires logprobs"),
             "{ids_without_logprobs}"
@@ -1407,7 +1425,7 @@ mod tests {
 
         // vLLM rejects the selection with `echo` + `max_tokens: 0`: no
         // output token is generated, so there is nothing to select for.
-        let echo_only_ids = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let echo_only_ids = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1],
             "logprobs": 1,
             "logprob_token_ids": [7],
@@ -1420,7 +1438,7 @@ mod tests {
             "{echo_only_ids}"
         );
 
-        let bad_prompt_logprobs = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let bad_prompt_logprobs = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "prompt_logprobs": -2
         })))
         .unwrap_err();
@@ -1429,7 +1447,7 @@ mod tests {
             "{bad_prompt_logprobs}"
         );
 
-        let bad_type = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let bad_type = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "logprobs": 2, "logprob_token_ids": "seven"
         })))
         .unwrap_err();
@@ -1439,7 +1457,7 @@ mod tests {
         // matching vLLM: no 400, and no implied requirement fires — a
         // null `logprob_token_ids` without `logprobs` is fine, while a
         // real list still requires `logprobs`.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1],
             "prompt_logprobs": null,
             "logprob_token_ids": null,
@@ -1460,7 +1478,7 @@ mod tests {
             serde_json::json!({"prompt": [1], "prompt_logprobs": 2, "echo": true}),
             serde_json::json!({"prompt": [1], "prompt_logprobs": 2, "logprobs": 2}),
         ] {
-            let lowered = prepare_grpc_completion_prompts(&completion(value)).unwrap();
+            let lowered = lower_completion_prompts(&completion(value)).unwrap();
             assert_eq!(lowered.options.prompt_logprobs, Some(2));
         }
         for (value, message) in [
@@ -1473,14 +1491,14 @@ mod tests {
                 "prompt_logprobs requires echo",
             ),
         ] {
-            let err = prepare_grpc_completion_prompts(&completion(value)).unwrap_err();
+            let err = lower_completion_prompts(&completion(value)).unwrap_err();
             assert!(err.contains(message), "{err}");
         }
 
         // Streaming rejects a positive explicit count (or -1) outright,
         // following vLLM; only 0 is allowed there.
         for value in [-1, 2] {
-            let err = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+            let err = lower_completion_prompts(&completion(serde_json::json!({
                 "prompt": [1], "prompt_logprobs": value, "logprobs": 2, "echo": true, "stream": true
             })))
             .unwrap_err();
@@ -1489,11 +1507,11 @@ mod tests {
 
         // The same count is fine non-streaming, and streaming allows 0
         // (sampled token per prompt position, no extra candidates).
-        prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "prompt_logprobs": 2, "logprobs": 2, "echo": true
         })))
         .unwrap();
-        prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1], "prompt_logprobs": 0, "logprobs": 2, "echo": true, "stream": true
         })))
         .unwrap();
@@ -1501,12 +1519,12 @@ mod tests {
 
     #[test]
     fn echo_only_asks_the_engine_for_one_token() {
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "echo": true, "max_tokens": 0
         })))
         .unwrap();
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
@@ -1516,13 +1534,13 @@ mod tests {
 
         // Without `echo` the same request asks for zero tokens: vLLM only
         // turns `echo` + `max_tokens: 0` into a one-token request.
-        let lowered = prepare_grpc_completion_prompts(&completion(serde_json::json!({
+        let lowered = lower_completion_prompts(&completion(serde_json::json!({
             "prompt": [1, 2], "max_tokens": 0
         })))
         .unwrap();
         assert!(!lowered.options.echo_only);
         let proto = chat_to_generate_request_with_options(
-            &lowered.chat,
+            &lowered.prepared.chat,
             vec![1, 2],
             "r".into(),
             Some(&lowered.options),
