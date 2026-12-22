@@ -437,8 +437,8 @@ impl Router {
             let mut response = Response::new(body);
             *response.status_mut() = status;
             *response.headers_mut() = response_headers;
-            // The producer owns its own guard and releases it on exit. The
-            // body needs only an abort handle to cancel a silent upstream.
+            // For every policy, dropping the body before EOF aborts the producer,
+            // including when a retry discards this response. EOF disarms the handle.
             hold_forwarded_stream(response, load, Some(producer.abort_handle()), output_frame)
         }
     }
