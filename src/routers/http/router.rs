@@ -2908,19 +2908,27 @@ impl Router {
                 )
                     .into_response();
             };
-            let on_first_output = if is_stream {
-                None
-            } else {
-                let load = load.clone();
-                Some(Arc::new(move || load.begin_decode())
-                    as crate::backend::grpc::FirstOutputCallback)
-            };
+            // Dropping a callback must not release the request's load guard.
+            let slot = load.state.kv_slot.as_ref();
+            let on_first_output = slot.filter(|_| !is_stream).cloned().map(|slot| {
+                Arc::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
+            });
+            let on_progress = slot.cloned().map(|slot| {
+                Box::new(move |remaining| slot.apply_prefill_progress(remaining))
+                    as crate::backend::grpc::PrefillProgressCallback
+            });
             let engine_observer = program_completion
                 .as_ref()
                 .map(|completion| completion.engine_observer());
             let mut response = self
                 .frontend
-                .dispatch_with_first_output(worker_url, prepared, on_first_output, engine_observer)
+                .dispatch_with_callbacks(
+                    worker_url,
+                    prepared,
+                    on_first_output,
+                    on_progress,
+                    engine_observer,
+                )
                 .await;
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
