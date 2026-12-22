@@ -695,26 +695,25 @@ async fn power_of_two_routes_grpc_requests_using_scraped_worker_load() {
             })
         };
 
-        let send_until_held = || async {
-            loop {
-                let before = hits(&servers);
-                let response = send();
-                wait_for_hit(&servers, &before).await;
-                if grew(&before, &hits(&servers)) == 0 {
-                    break response;
-                }
+        // Keep the first request held on worker 0. Local-only routing would send
+        // every subsequent attempt to the idle worker 1.
+        let mut held = Vec::with_capacity(2);
+        while held.len() < 2 {
+            let before = hits(&servers);
+            let response = send();
+            wait_for_hit(&servers, &before).await;
+            if grew(&before, &hits(&servers)) == 0 {
+                held.push(response);
+            } else {
                 response.await.unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        };
-        let first = send_until_held().await;
-        // Keep worker 0 locally busier while waiting for the router to use the reports.
-        // Local-only routing would send every attempt to worker 1.
-        let second = send_until_held().await;
+        }
 
         hold.release();
-        first.await.unwrap();
-        second.await.unwrap();
+        for response in held {
+            response.await.unwrap();
+        }
         router.kill().await.unwrap();
         metrics_server.abort();
     })
