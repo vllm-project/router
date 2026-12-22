@@ -245,15 +245,18 @@ impl WorkerLifecycle {
         None
     }
 
+    fn first_trust_check(&self, cache: &mut RequestHashCache<'_>) -> Option<Instant> {
+        self.layout
+            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now))
+    }
+
     pub(super) fn match_rank<'a>(
         &self,
         index: &SourceBinding,
         cache: &mut RequestHashCache<'a>,
         mut query: impl FnMut(&mut RequestHashCache<'a>) -> LocalObservation,
     ) -> ObservedMatches {
-        let first = self
-            .layout
-            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+        let first = self.first_trust_check(cache);
         // Publish evidence only after the lifecycle accepts the read.
         let Some(local) = self.read_rank(index, first, Instant::now, || {
             let local = query(cache);
@@ -479,6 +482,23 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         self.lifecycle.index_rank(local)
     }
 
+    fn confirms_batch_miss<'a>(
+        &self,
+        tokens: &'a [u32],
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        let Some(index) = self.indexes.get(&rank) else {
+            return false;
+        };
+        let first = self.lifecycle.first_trust_check(cache);
+        self.lifecycle
+            .read_rank(index, first, Instant::now, || {
+                index.confirms_batch_miss(tokens, rank, cache).then_some(())
+            })
+            .is_some()
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }
@@ -545,10 +565,7 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
             return crate::kv_index::ObservedMatches::default();
         };
         if cache.allow_pool && index.pool_access.is_some() {
-            let first_trust_check = self
-                .lifecycle
-                .layout
-                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let first_trust_check = self.lifecycle.first_trust_check(cache);
             let result = self.lifecycle.read_rank_inner(
                 index,
                 first_trust_check,

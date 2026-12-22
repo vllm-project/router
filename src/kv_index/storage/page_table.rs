@@ -458,6 +458,12 @@ impl PageEvidence {
         Some(SourceVersion { source, generation })
     }
 
+    pub(crate) fn confirms_miss_for(&self, index: &KvBlockIndexer, owner: &ResidencyOwner) -> bool {
+        !self.prefix.contains_key(owner)
+            && !self.holders.contains_key(owner)
+            && self.scan.confirms_miss(index)
+    }
+
     pub(crate) fn confirms_empty(&self, index: &KvBlockIndexer) -> bool {
         self.prefix.is_empty() && self.holders.is_empty() && self.scan.confirms_miss(index)
     }

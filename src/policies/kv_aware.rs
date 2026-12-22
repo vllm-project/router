@@ -298,7 +298,7 @@ impl PdWorkPrices {
         let mut tokens = HashMap::with_capacity(workers.len());
         let mut decode_pool_credits = HashMap::new();
         let mut candidates = HashMap::with_capacity(workers.len());
-        let mut pins = Vec::new();
+        let mut pins = Vec::with_capacity(workers.len().min(self.evidence.len()));
         for worker in workers {
             let Some((url, price)) = self.workers.get_key_value(worker.url()) else {
                 continue;
@@ -1367,6 +1367,9 @@ type MemoizedLookup = (ObservedMatches, Option<std::ops::Range<usize>>);
 /// Reuse prompt hashes across P/D and scored matches within one policy stage.
 #[derive(Default)]
 pub struct PromptHashes<'a> {
+    // Registration with a verified local miss in this stage. Its proof
+    // remains in placement and must still pass the commit check.
+    miss_source: Option<(u64, std::ops::Range<usize>)>,
     // Receipt observations retain proof even when pure scoring keeps unverified hits.
     verify_hits: bool,
     // Each stage scores a single adapter identity for the entire request.
@@ -1390,6 +1393,7 @@ impl<'a> PromptHashes<'a> {
     ) {
         // Events and target registrations can change between prefill and decode.
         self.matches.clear();
+        self.miss_source = None;
         self.verify_hits = false;
         self.hashes.first_trust_check = None;
         self.hashes.stop_at_gap = true;
@@ -1727,18 +1731,24 @@ impl KvAwarePolicy {
         hashes: &mut PromptHashes<'tokens>,
         stage: WorkStage,
     ) -> Option<PdWorkPrices> {
-        hashes.hashes.placement = Some(Vec::new());
+        hashes.hashes.placement = Some(Vec::with_capacity(inputs.len()));
         let workers = inputs
             .iter()
             .zip(self.stage_work(inputs, hashes, stage))
-            .map(|((worker, _, _), price)| {
-                (price.identity_verified || matches!(stage, WorkStage::Prefill))
-                    .then(|| (worker.url().to_owned(), price))
-            })
-            .collect::<Option<HashMap<_, _>>>();
+            .try_fold(
+                HashMap::with_capacity(inputs.len()),
+                |mut workers, ((worker, _, _), price)| {
+                    if !price.identity_verified && !matches!(stage, WorkStage::Prefill) {
+                        return None;
+                    }
+                    workers.insert(worker.url().to_owned(), price);
+                    Some(workers)
+                },
+            );
         let placement = hashes.hashes.placement.take().unwrap_or_default();
         let workers = workers?;
-        let mut evidence: HashMap<_, Vec<_>> = HashMap::new();
+        let mut evidence: HashMap<_, Vec<_>> =
+            HashMap::with_capacity(workers.len().min(placement.len()));
         for proof in placement {
             evidence
                 .entry(proof.target().clone())
@@ -1952,6 +1962,27 @@ impl KvAwarePolicy {
             if tokens.is_empty() {
                 return (ObservedMatches::default(), None);
             }
+            // The memo deduplicates equal prompts. For distinct prompts reuse
+            // only the source proof, never a previous prompt's page result.
+            if let Some((generation, proof)) = &cache.miss_source {
+                if *generation == binding.generation
+                    && hashes.track_misses
+                    && binding.matches.confirms_batch_miss(
+                        tokens,
+                        binding.index_target.dp_rank,
+                        hashes,
+                    )
+                {
+                    lookups.record("miss");
+                    return (
+                        ObservedMatches {
+                            available: true,
+                            ..Default::default()
+                        },
+                        Some(proof.clone()),
+                    );
+                }
+            }
             let start = binding.cache_key.as_ref().map(|_| Instant::now());
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
             let mut observed = binding.matches.observed_matches_with_cache(
@@ -2060,6 +2091,19 @@ impl KvAwarePolicy {
             .or_insert_with(|| lookup(&mut cache.hashes));
         let hits = &observed.matches;
         let available = coverage(observed, range, &cache.hashes);
+        if available.local
+            && hits.hits.is_empty()
+            && binding.shared_prefix.is_some()
+            && binding.generation != 0
+            && scoped
+            && cache.hashes.track_misses
+            && cache.hashes.stop_at_gap
+            && !cache.hashes.single_target
+            && lora_name.is_none()
+            && !cache.hashes.has_images()
+        {
+            cache.miss_source = range.clone().map(|proof| (binding.generation, proof));
+        }
         let result = if scoped || hits.hits.is_empty() {
             Cow::Borrowed(hits)
         } else {
@@ -4219,6 +4263,80 @@ mod tests {
             }),
             "revoked zero-credit observations: {observations:?}"
         );
+    }
+
+    #[test]
+    fn shared_batch_misses_keep_rank_specific_credit_and_revocation() {
+        let policy = KvAwarePolicy::default();
+        let workers = decode_pool(&["http://cold", "http://warm"]);
+        let domain = Arc::new(crate::kv_index::KvBlockIndexer::new());
+        let sources: Vec<_> = workers
+            .iter()
+            .map(|w| {
+                let id = target(w.url(), 0);
+                let source =
+                    Arc::new(full_binding(id.clone(), 16).with_shared_index(domain.clone()));
+                source.begin_empty(0);
+                policy.register_target_with_cache_identity(
+                    w.url(),
+                    id,
+                    CacheKey {
+                        model: "model".into(),
+                        block_size: 16,
+                    },
+                    source.clone(),
+                );
+                source
+            })
+            .collect();
+        let prompts = [vec![1; 17], vec![2; 17], vec![3; 17], vec![3; 17]];
+        warm_full(&sources[1], 0, &prompts[2][..16]);
+        let batch = workers
+            .iter()
+            .map(|w| (w.as_ref(), prompts.as_slice(), true))
+            .collect::<Vec<_>>();
+        let prices = policy
+            .prepare_prefill_prices(&batch, &mut PromptHashes::new())
+            .unwrap();
+        let work = |i: usize| {
+            prices
+                .validate(&workers)
+                .prefill_work(workers[i].url())
+                .unwrap()
+        };
+        assert_eq!(work(0).new_prefill_tokens, 68);
+        assert_eq!(prices.evidence[&target(workers[0].url(), 0)].len(), 3);
+        assert_eq!(work(1).new_prefill_tokens, 36);
+        assert!(work(1).lookup_available);
+        // A single miss proof and a single hit proof cover the warm rank.
+        assert_eq!(prices.evidence[&target(workers[1].url(), 0)].len(), 2);
+        let per_worker: WorkerTokenInputs = workers
+            .iter()
+            .map(|worker| (worker.base_url().into(), Arc::from(prompts.clone())))
+            .collect();
+        let mut plan = policy
+            .prepare_selection(
+                &workers,
+                QualifiedKvInput {
+                    tokens: KvRequestTokens::PerWorker(&per_worker),
+                    eligibility: None,
+                    cache_read_fallback: None,
+                },
+                None,
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(plan.prefill_tokens, [Some(68), Some(36)]);
+
+        sources[1].begin_empty(1);
+        plan.discard_revoked_credit();
+        assert_eq!(plan.prefill_tokens, [Some(68), None]);
+        assert_eq!(plan.lookup_available, [true, false]);
+        assert!(!work(1).lookup_available);
+        assert_eq!(work(1).new_prefill_tokens, 68);
+        assert!(work(0).lookup_available);
     }
 
     #[test]

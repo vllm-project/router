@@ -114,6 +114,18 @@ pub trait TieredMatchProvider: Send + Sync {
         None
     }
 
+    /// Confirm this prompt's miss before reusing a local proof from the same
+    /// registration. Providers with extra trust checks must still perform them.
+    #[doc(hidden)]
+    fn confirms_batch_miss<'a>(
+        &self,
+        _tokens: &'a [u32],
+        _rank: u32,
+        _cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        false
+    }
+
     fn nixl_decode_credit(&self, _rank: u32, _prompt_len: usize, reused: u64) -> u64 {
         reused
     }
@@ -193,6 +205,14 @@ impl SharedPrefixLookup {
 }
 
 impl SourceBinding {
+    fn supports_shared_prefix(&self, rank: u32) -> bool {
+        rank == self.target.dp_rank
+            && self.pool_access.is_none()
+            && self.plain_attention_match()
+            && self.groups[0].group_idx == 0
+            && self.groups[0].block_size as usize == self.keys.block_size()
+    }
+
     fn plain_attention_match(&self) -> bool {
         self.groups.len() == 1
             && self.groups[0].kind == crate::kv_index::GroupRule::FullAttention
@@ -334,16 +354,33 @@ impl PlacementEvidence {
 }
 
 impl crate::policies::TieredMatchProvider for SourceBinding {
+    fn confirms_batch_miss<'a>(
+        &self,
+        tokens: &'a [u32],
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        if !self.supports_shared_prefix(rank) {
+            return false;
+        }
+        let group = PageQuery {
+            group: 0,
+            stop_at_gap: true,
+        };
+        // Only consume scans populated by a measured index lookup.
+        let (_, domain) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
+        domain
+            .pages
+            .get(&group)
+            .is_some_and(|page| page.confirms_miss_for(&self.index, &self.owner))
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
-        (rank == self.target.dp_rank
-            && self.pool_access.is_none()
-            && self.plain_attention_match()
-            && self.groups[0].group_idx == 0
-            && self.groups[0].block_size as usize == self.keys.block_size())
-        .then(|| SharedPrefixLookup {
-            index: self.index.clone(),
-            keys: self.keys.clone(),
-        })
+        self.supports_shared_prefix(rank)
+            .then(|| SharedPrefixLookup {
+                index: self.index.clone(),
+                keys: self.keys.clone(),
+            })
     }
 
     fn target_scoped(&self) -> bool {
