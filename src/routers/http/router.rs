@@ -2001,7 +2001,7 @@ impl Router {
             return request_headers;
         };
         let mut map = request_headers.unwrap_or_default();
-        if crate::policies::hash_key::extract_hash_key_from_headers(&map).is_none() {
+        if crate::routing_key::extract_hash_key_from_headers(&map).is_none() {
             map.insert("x-user-id".to_string(), key.to_string());
         }
         Some(map)
@@ -10008,6 +10008,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -10051,6 +10052,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -10085,6 +10087,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
         );
@@ -10105,6 +10108,7 @@ mod tests {
                     Some(r#"{"prompt": "test"}"#),
                     None,
                     KvRequestTokens::Shared(None),
+                    None,
                     None,
                     None,
                     None,
@@ -10139,6 +10143,7 @@ mod tests {
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
                 KvRequestTokens::Shared(None),
+                None,
                 None,
                 None,
                 None,
