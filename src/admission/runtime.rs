@@ -615,7 +615,7 @@ struct RuntimeState {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ContextTokens as CT;
+    use crate::program_core::ContextTokens as CT;
     use serde_json::json;
 
     fn identity(program_id: &str) -> ProgramIdentity {

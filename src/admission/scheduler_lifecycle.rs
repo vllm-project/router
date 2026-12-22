@@ -3,10 +3,9 @@
 //! Completion is the only path that records request-derived rolling factors.
 //! Periodic ticks evaluate existing deadlines and never create request facts.
 
-use super::return_time;
 use super::runtime::RuntimeProgramView;
 use super::scheduler::Admission;
-use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
+use super::scheduler_state::{PendingReturnPrediction, ProgramPauseReason, ProgramSchedulerState};
 use super::{
     CapacityRepairPolicy, ProgramDispatch, ProgramRef, ProgramState, ProgramStatus,
     ProgramUsageObservation, RequestSample,
@@ -262,7 +261,7 @@ impl Admission {
                 cache_miss_impact_seconds,
                 self.config.progress_ttl.max_acting_ttl.as_secs_f64(),
             );
-            Some(return_time::PendingReturnPrediction { keys, prediction })
+            Some(PendingReturnPrediction { keys, prediction })
         } else {
             None
         };
@@ -920,8 +919,8 @@ impl Admission {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -948,7 +947,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("p"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -980,7 +979,7 @@ mod tests {
 
     #[tokio::test]
     async fn return_prediction_does_not_replace_baseline_ttl_in_shadow() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.return_time_min_support = 1;
@@ -1038,7 +1037,7 @@ mod tests {
 
     #[tokio::test]
     async fn mature_return_prediction_replaces_baseline_ttl_in_active_mode() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
@@ -1098,7 +1097,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_mode_falls_back_to_fitted_ttl_without_a_mature_prediction() {
-        use crate::program_scheduling::ContinuitySample;
+        use crate::program_core::ContinuitySample;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
@@ -1235,7 +1234,7 @@ mod tests {
 
     #[tokio::test]
     async fn request_retention_ttl_overrides_the_policy_ttl_once() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
@@ -1274,7 +1273,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -1292,7 +1291,7 @@ mod tests {
 
     #[tokio::test]
     async fn zero_prompt_usage_preserves_retained_context_and_capacity() {
-        use crate::program_scheduling::{ArrivalTokenFacts, TokenFacts, TokenizerFingerprint};
+        use crate::program_core::{ArrivalTokenFacts, TokenFacts, TokenizerFingerprint};
 
         let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
             token_count_verification_settlements: 0,
@@ -1357,7 +1356,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("first"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1366,7 +1365,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("second"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -1559,7 +1558,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("segment"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1568,7 +1567,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("segment"),
-                crate::program_scheduling::ContextTokens::estimated(130),
+                crate::program_core::ContextTokens::estimated(130),
                 &[target],
                 None,
             )
@@ -1681,7 +1680,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("missing-cache"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -1720,7 +1719,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("terminal"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )

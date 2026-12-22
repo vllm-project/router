@@ -1,8 +1,8 @@
 //! The router combines an admission ledger and a separate initial placement policy.
 
 use super::ProgramScheduler;
-use crate::program_scheduling::binding::initial_policy;
-use crate::program_scheduling::{ProgramBindingStrategy, ProgramBindings, ProgramSchedulerConfig};
+use crate::program_core::binding::initial_policy;
+use crate::program_core::{ProgramBindingStrategy, ProgramBindings, ProgramSchedulerConfig};
 
 impl ProgramBindings {
     /// Construct a standalone binding table with the requested initial policy.

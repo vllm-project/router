@@ -5,13 +5,12 @@
 mod api;
 mod composition;
 
-use crate::admission::{Admission, WaitingTurn};
-use crate::program_scheduling::binding::BindingSelector;
+use crate::admission::{Admission, ProgramRequestHandle, WaitingTurn};
+use crate::program_core::binding::BindingSelector;
 
-use crate::program_scheduling::{
+use crate::program_core::{
     ContextTokens, ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy,
-    ProgramDispatch, ProgramIdentity, ProgramRequestHandle, ProgramSchedulerConfig, ProgramTarget,
-    ScheduleError,
+    ProgramDispatch, ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
 };
 use std::sync::Arc;
 
