@@ -1,7 +1,7 @@
 """L1 prefix encoding cache perf: Qwen3-4B-Instruct-2507, 16k, shape turns.
 
-Each ``test_name`` in the case JSON is one pytest class. That class starts one
-worker and one router and keeps them for every hit rate and wave.
+Each ``test_name`` in the case JSON is one pytest class. Stacks start lazily;
+gated L1-on attempts measure fresh L1-off and L1-on stacks separately.
 
     cargo build --release --example mock_vllm_rs_serve
     # optional local snapshot; default is Qwen/Qwen3-4B-Instruct-2507
