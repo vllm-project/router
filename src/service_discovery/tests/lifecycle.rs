@@ -56,14 +56,30 @@ async fn zmq_router_rejects_kubernetes_watcher_before_client_setup() {
 }
 
 async fn start_dp_worker() -> u16 {
+    start_worker_with_metrics(2, 2).await
+}
+
+// The first probe is for static registration. Subsequent probes are from discovery.
+async fn start_worker_with_metrics(initial: usize, subsequent: usize) -> u16 {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let engines = Arc::new(AtomicUsize::new(initial));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let app = axum::Router::new()
             .route(
                 "/metrics",
-                axum::routing::get(|| async {
-                    "vllm:requests{engine=\"0\"} 0\nvllm:requests{engine=\"1\"} 0"
+                axum::routing::get(move || {
+                    let count = engines.swap(subsequent, Ordering::Relaxed);
+                    async move {
+                        if count == 0 {
+                            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                        }
+                        Ok((0..count)
+                            .map(|rank| format!("vllm:requests{{engine=\"{rank}\"}} 0\n"))
+                            .collect::<String>())
+                    }
                 }),
             )
             .fallback(|| async { axum::Json(serde_json::json!({})) });
@@ -116,6 +132,54 @@ async fn overlapping_pod_cannot_withdraw_static_prefill_ranks() {
         for worker in &original {
             let registered = ctx.worker_registry.get_by_url(worker.url()).unwrap();
             assert!(Arc::ptr_eq(worker, &registered));
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_cannot_claim_a_static_endpoint_across_roles_or_dp_sizes() {
+    // A failed initial probe uses the default DP=1. The reverse direction also
+    // matters when the only existing registration is a nonzero pinned rank.
+    for (initial, subsequent, suffix) in [(0, 2, ""), (2, 1, ""), (4, 2, "@3")] {
+        let port = start_worker_with_metrics(initial, subsequent).await;
+        let config = pd_config(port);
+        let ctx = test_context();
+        let url = format!("http://127.0.0.1:{port}{suffix}");
+        let router: Arc<dyn RouterTrait> = Arc::new(
+            VllmPDRouter::new(vec![(url, None)], vec![], None, &ctx)
+                .await
+                .unwrap(),
+        );
+        let original = ctx.worker_registry.get_prefill_workers();
+        assert_eq!(
+            original.len(),
+            if suffix.is_empty() { initial.max(1) } else { 1 }
+        );
+        let mut state = PodMembership::default();
+        let tracked = PodTracker::default();
+        let decode = with_decode_label(create_pd_k8s_pod("worker", "127.0.0.1", "decode", None));
+        let mut unready = decode.clone();
+        unready.status.as_mut().unwrap().conditions = None;
+        for event in [
+            Event::Init,
+            Event::InitApply(decode.clone()),
+            Event::InitDone,
+            Event::Apply(unready),
+            Event::Apply(decode.clone()),
+            Event::Delete(decode),
+        ] {
+            process_watch_event(event, &mut state, &config, &tracked, &router).await;
+            assert!(
+                tracked.lock().unwrap().is_empty(),
+                "initial engine metrics {initial}{suffix}, discovered DP {subsequent}"
+            );
+            assert!(ctx.worker_registry.get_decode_workers().is_empty());
+            for worker in &original {
+                assert!(Arc::ptr_eq(
+                    worker,
+                    &ctx.worker_registry.get_by_url(worker.url()).unwrap()
+                ));
+            }
         }
     }
 }

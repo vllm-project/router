@@ -3789,8 +3789,13 @@ impl VllmPDRouter {
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.evict_nixl_info(&url);
-        self.pd_router.add_prefill_server(url, bootstrap_port).await
+        // Preserve the incumbent on conflict. On success, clear the cached
+        // NIXL identity before the first new rank is visible to readers.
+        self.pd_router
+            .add_server(url, WorkerType::Prefill { bootstrap_port }, |base| {
+                self.evict_nixl_info(base)
+            })
+            .await
     }
 
     /// Add a decode server to the router
@@ -4371,6 +4376,71 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn pd_add_rechecks_occupancy_after_metrics_without_evicting_the_winner() {
+        use tokio::sync::Notify;
+
+        let probing = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let app = axum::Router::new()
+            .route(
+                "/metrics",
+                axum::routing::get({
+                    let probing = probing.clone();
+                    let resume = resume.clone();
+                    move || async move {
+                        probing.notify_one();
+                        resume.notified().await;
+                        "vllm:requests{engine=\"0\"} 0\nvllm:requests{engine=\"1\"} 0"
+                    }
+                }),
+            )
+            .fallback(|| async { axum::Json(serde_json::json!({})) });
+        let url = spawn_test_server(app).await;
+        let router = Arc::new(test_vllm_pd_router().await);
+        let add = tokio::spawn({
+            let router = router.clone();
+            let url = url.clone();
+            async move { router.add_prefill_server(url, None).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), probing.notified())
+            .await
+            .unwrap();
+        let incumbent: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let registry = &router.pd_router.worker_registry;
+        registry.register(incumbent.clone());
+        let identity = json!({
+            "transfer_mode": "push", "remote_engine_id": "original",
+            "remote_host": "127.0.0.1", "remote_port": 9000
+        });
+        router.store_nixl_info(&url, None, identity.clone());
+        resume.notify_one();
+        assert!(matches!(
+            add.await.unwrap(),
+            Err(PDRouterError::WorkerAlreadyExists { .. })
+        ));
+        // A later duplicate sees the cached identity from the start.
+        resume.notify_one();
+        assert!(matches!(
+            router.add_prefill_server(url.clone(), None).await,
+            Err(PDRouterError::WorkerAlreadyExists { .. })
+        ));
+        assert_eq!(registry.get_all().len(), 1);
+        assert!(Arc::ptr_eq(&incumbent, &registry.get_by_url(&url).unwrap()));
+        assert_eq!(router.get_nixl_push_identity(&url, None), Some(identity));
+        // Simulate stale identity left at this address before a successful add.
+        registry.remove_by_url(&url).unwrap();
+        resume.notify_one();
+        router.add_prefill_server(url.clone(), None).await.unwrap();
+        assert_eq!(registry.get_prefill_workers().len(), 2);
+        assert!(router.get_nixl_push_identity(&url, None).is_none());
+    }
 
     #[tokio::test]
     async fn program_prefill_least_load_uses_shared_occupancy() {

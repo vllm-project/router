@@ -67,9 +67,11 @@ Pod discovery does not have an encode selector. Give encoder Pods a distinct lab
 | DP rank | In P/D mode, registration reads the DP size from engine metrics (with a configured fallback). Expanded ranks such as `http://10.0.0.8:8000@0` and `@1` share one base endpoint and are removed together. |
 | Prefill annotation | Optional `vllm.ai/bootstrap-port` (`u16`) read at registration time. Updating only this annotation leaves the existing registration in place. Ignored on decode Pods. |
 
-The router tracks Pods by `namespace/name` and uses the UID to identify the current incarnation, storing the role and DP ranks for that registration. Duplicate watch events for the same eligible Pod are a no-op. Note that a Pod UID survives container restarts, so do not assume KV cache state is still valid just because the UID, IP, or rank did not change. When `--service-discovery` is disabled, static URLs and manual registration work without Kubernetes credentials.
+The router tracks Pods by `namespace/name` and uses the UID to identify the current incarnation, storing the role and base URL for that registration. The worker registry indexes the ranks at that URL. Duplicate watch events for the same eligible Pod are a no-op. Note that a Pod UID survives container restarts, so do not assume KV cache state is still valid just because the UID, IP, or rank did not change. When `--service-discovery` is disabled, static URLs and manual registration work without Kubernetes credentials.
 
-**Keep static `--prefill` and `--decode` URLs and manually registered workers separate from Kubernetes-discovered endpoints.** The watcher only removes registrations it owns. If a static or manual registration already exists for a Pod's address, the watcher cannot take it over. That worker can still receive requests after the Pod matches both selectors or becomes unready.
+**Keep each base URL and all of its DP ranks under one registration source.** Static `--prefill` and `--decode` URLs and manually registered workers can use different endpoints alongside Kubernetes discovery. If the base URL or any rank is already registered, Router rejects the Pod registration, even if the role or detected DP size differs. The watcher does not track a failed add for removal. The existing worker can still receive traffic after the Pod becomes unready or matches both selectors.
+
+For example, if a static worker falls back to DP size 1 while `/metrics` is unavailable, a later Pod update reporting two engines cannot add `@0` and `@1` alongside it. This check compares URL strings after stripping the rank suffix. It does not resolve DNS aliases or protect against a later direct replacement in the registry.
 
 ## Lifecycle and rollout
 

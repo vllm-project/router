@@ -115,7 +115,7 @@ impl PodInfo {
                 warn!(
                     namespace = pod.metadata.namespace.as_deref().unwrap_or_default(),
                     pod = pod.metadata.name.as_deref().unwrap_or_default(),
-                    "Pod matches both prefill and decode selectors. Kubernetes discovery excludes it from both roles and only removes registrations it owns"
+                    "Pod matches both prefill and decode selectors. Kubernetes discovery excludes it from both roles. Static or manual registrations may still serve traffic"
                 );
                 return false;
             }

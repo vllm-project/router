@@ -221,8 +221,9 @@ With Kubernetes P/D discovery enabled, identical non-empty selectors prevent
 startup. Other selectors that can overlap trigger a startup warning.
 Kubernetes discovery excludes Pods matching both selectors from both roles.
 Keep static `--prefill` and `--decode` URLs and manually registered endpoints
-separate from discovered Pod addresses. The watcher only removes registrations
-it owns. See the
+separate from discovered Pod addresses, including all ranks of each base URL.
+An existing base URL or rank blocks the P/D Pod registration and can continue
+to serve traffic after Pod exclusion. See the
 [Pod discovery contract and upgrade guide](kubernetes/worker-discovery.md).
 
 ## Retries

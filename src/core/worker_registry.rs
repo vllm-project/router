@@ -4,10 +4,11 @@
 
 use super::worker::WorkerLoadGauge;
 use super::worker_canary::RetiredTraffic;
+use crate::backend::strip_dp_suffix;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
@@ -72,6 +73,21 @@ impl WorkerLoadSlots {
     }
 }
 
+#[derive(Debug, Default)]
+struct RegisteredRanks {
+    ids: HashSet<WorkerId>,
+    // A bare P/D add owns the entire endpoint. Explicit pins can share a base
+    // with other pins, but must not join a group removed by its bare URL.
+    whole_endpoint: bool,
+}
+
+#[derive(Debug, Default)]
+struct RegistryMutations {
+    slots: WorkerLoadSlots,
+    // Bare workers already have an exact entry in url_to_id.
+    ranks: HashMap<String, RegisteredRanks>,
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
@@ -100,12 +116,12 @@ pub struct WorkerRegistry {
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
-    mutation_lock: parking_lot::Mutex<WorkerLoadSlots>,
+    mutation_lock: parking_lot::Mutex<RegistryMutations>,
 }
 
 impl Drop for WorkerRegistry {
     fn drop(&mut self) {
-        let slots = self.mutation_lock.get_mut();
+        let slots = &mut self.mutation_lock.get_mut().slots;
         for gauge in slots.by_url.values() {
             gauge.retire(slots.label);
         }
@@ -131,8 +147,11 @@ impl WorkerRegistry {
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
             canary: parking_lot::Mutex::new(None),
-            mutation_lock: parking_lot::Mutex::new(WorkerLoadSlots {
-                label,
+            mutation_lock: parking_lot::Mutex::new(RegistryMutations {
+                slots: WorkerLoadSlots {
+                    label,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
         }
@@ -140,7 +159,42 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        let mut slots = self.mutation_lock.lock();
+        self.register_locked(worker, &mut self.mutation_lock.lock())
+    }
+
+    /// Admit one dynamic P/D add, after health and DP probes. Serialize the
+    /// conflict check and every rank insertion with other registry writers.
+    /// The synchronous hook runs only on success, before any rank is visible.
+    /// It must not re-enter registry mutation methods.
+    pub(crate) fn try_register_pd(
+        &self,
+        url: &str,
+        workers: &[Arc<dyn Worker>],
+        before_publish: impl FnOnce(&str),
+    ) -> bool {
+        let mut state = self.mutation_lock.lock();
+        let base = strip_dp_suffix(url);
+        let whole_endpoint = base == url;
+        if self.url_to_id.contains_key(base)
+            || (!whole_endpoint && workers.iter().any(|w| self.url_to_id.contains_key(w.url())))
+            || state
+                .ranks
+                .get(base)
+                .is_some_and(|ranks| whole_endpoint || ranks.whole_endpoint)
+        {
+            return false;
+        }
+        before_publish(url);
+        for worker in workers {
+            self.register_locked(worker.clone(), &mut state);
+        }
+        if let Some(ranks) = state.ranks.get_mut(base) {
+            ranks.whole_endpoint = whole_endpoint;
+        }
+        true
+    }
+
+    fn register_locked(&self, worker: Arc<dyn Worker>, state: &mut RegistryMutations) -> WorkerId {
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)
@@ -148,6 +202,15 @@ impl WorkerRegistry {
             (WorkerId::new(), true)
         };
         if is_new {
+            let base = strip_dp_suffix(worker.url());
+            if base != worker.url() {
+                state
+                    .ranks
+                    .entry(base.to_owned())
+                    .or_default()
+                    .ids
+                    .insert(worker_id.clone());
+            }
             self.registration_order
                 .write()
                 .expect("RwLock for registration_order is poisoned")
@@ -164,9 +227,9 @@ impl WorkerRegistry {
         // Initial publication can wait for earlier writes; leave all routing
         // entries visible until that completes.
         if let Some(load) = worker.load_state() {
-            load.register(slots.register(worker.url()), worker.circuit_breaker());
+            load.register(state.slots.register(worker.url()), worker.circuit_breaker());
         } else {
-            slots.remove(worker.url());
+            state.slots.remove(worker.url());
         }
 
         if let Some(previous) = &previous {
@@ -289,7 +352,7 @@ impl WorkerRegistry {
     fn remove_locked(
         &self,
         worker_id: &WorkerId,
-        slots: &mut WorkerLoadSlots,
+        state: &mut RegistryMutations,
     ) -> Option<Arc<dyn Worker>> {
         let worker = self.get(worker_id)?;
         {
@@ -307,7 +370,14 @@ impl WorkerRegistry {
         } else if let Some(state) = worker.canary_state() {
             state.retire();
         }
-        slots.remove(worker.url());
+        state.slots.remove(worker.url());
+        let base = strip_dp_suffix(worker.url());
+        if let Some(ranks) = state.ranks.get_mut(base) {
+            ranks.ids.remove(worker_id);
+            if ranks.ids.is_empty() {
+                state.ranks.remove(base);
+            }
+        }
         self.url_to_id.remove(worker.url());
         self.remove_type_index(worker_id, &worker.worker_type());
         self.remove_connection_index(worker_id, &worker.connection_mode());
@@ -322,12 +392,27 @@ impl WorkerRegistry {
 
     /// Remove a worker by URL
     pub fn remove_by_url(&self, url: &str) -> Option<Arc<dyn Worker>> {
-        let mut slots = self.mutation_lock.lock();
-        if let Some((_, worker_id)) = self.url_to_id.remove(url) {
-            self.remove_locked(&worker_id, &mut slots)
-        } else {
-            None
+        let mut state = self.mutation_lock.lock();
+        let worker_id = self.url_to_id.get(url)?.clone();
+        self.remove_locked(&worker_id, &mut state)
+    }
+
+    /// Remove an exact worker or the ranks indexed for a bare URL. Capture all
+    /// removed workers before releasing the lock for asynchronous policy cleanup.
+    pub(crate) fn remove_pd_endpoint(&self, url: &str) -> Vec<Arc<dyn Worker>> {
+        let mut state = self.mutation_lock.lock();
+        let exact = self.url_to_id.get(url).map(|id| id.clone());
+        if let Some(id) = exact {
+            return self.remove_locked(&id, &mut state).into_iter().collect();
         }
+        let Some(ranks) = state.ranks.remove(url) else {
+            return Vec::new();
+        };
+        ranks
+            .ids
+            .into_iter()
+            .filter_map(|id| self.remove_locked(&id, &mut state))
+            .collect()
     }
 
     /// Snapshot of registered URLs and their metric slots, as in GET /list_workers.
@@ -335,7 +420,8 @@ impl WorkerRegistry {
     /// Slots may be reused as soon as a worker is removed. Do not cache this
     /// mapping for future writes. Prefer the Worker methods for decisions and outcomes.
     pub fn list_with_load_slots(&self) -> (Vec<String>, HashMap<String, usize>) {
-        let slots = self.mutation_lock.lock();
+        let state = self.mutation_lock.lock();
+        let slots = &state.slots;
         let mapping = match slots.label {
             WorkerMetricLabel::Slot => slots
                 .by_url
@@ -671,6 +757,87 @@ mod tests {
         BasicWorker, CircuitBreaker, CircuitBreakerConfig, WorkerFactory, WorkerResult,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn competing_pd_adds_publish_one_complete_registration() {
+        use crate::core::DPAwareWorker;
+        use std::sync::Barrier;
+
+        let base = "http://worker:8000";
+        let registry = WorkerRegistry::new();
+        let rank = |n| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(base.into(), n, 4, WorkerType::Decode))
+        };
+        let bare: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            base.into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let contenders = [
+            (base, vec![bare]),
+            (base, vec![rank(0), rank(1)]),
+            ("http://worker:8000@3", vec![rank(3)]),
+        ];
+        let start = Barrier::new(contenders.len());
+        let winners = std::thread::scope(|scope| {
+            let start = &start;
+            let registry = &registry;
+            let threads: Vec<_> = contenders
+                .iter()
+                .map(|(url, workers)| {
+                    scope.spawn(move || {
+                        start.wait();
+                        registry
+                            .try_register_pd(url, workers, |_| {})
+                            .then_some(workers)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(winners.len(), 1);
+        let removed = registry.remove_pd_endpoint(base);
+        assert_eq!(removed.len(), winners[0].len());
+        for worker in winners[0] {
+            assert!(removed.iter().any(|w| Arc::ptr_eq(w, worker)));
+        }
+        assert!(registry.get_all().is_empty());
+        assert!(registry.try_register_pd(base, &contenders[1].1, |url| {
+            assert_eq!(url, base);
+            assert!(registry.get_by_url("http://worker:8000@0").is_none());
+            assert!(registry.get_by_url("http://worker:8000@1").is_none());
+        }));
+        assert!(
+            !registry.try_register_pd(contenders[2].0, &contenders[2].1, |_| panic!(
+                "rejected add ran the publish hook"
+            ))
+        );
+    }
+
+    #[test]
+    fn sparse_pins_block_bare_add_until_the_last_rank_leaves() {
+        use crate::core::DPAwareWorker;
+
+        let registry = WorkerRegistry::new();
+        let base = "http://worker:8000";
+        let pin = |rank| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(base.into(), rank, 8, WorkerType::Decode))
+        };
+        let id = registry.register(pin(3));
+        assert_eq!(registry.register(pin(3)), id);
+        assert!(!registry.try_register_pd("http://worker:8000@03", &[pin(3)], |_| {}));
+        assert!(registry.try_register_pd("http://worker:8000@5", &[pin(5)], |_| {}));
+        registry.remove(&id).unwrap();
+        assert!(!registry.try_register_pd(base, &[pin(0), pin(1)], |_| {}));
+        assert!(registry.get_by_url("http://worker:8000@0").is_none());
+        registry.remove_by_url("http://worker:8000@5").unwrap();
+        assert!(registry.try_register_pd(base, &[pin(0), pin(1)], |_| {}));
+        assert_eq!(registry.remove_pd_endpoint(base).len(), 2);
+    }
 
     #[test]
     fn replacement_model_lookup_returns_only_the_current_worker() {
