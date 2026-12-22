@@ -8,8 +8,8 @@ use super::{
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
 use crate::metrics::RouterMetrics;
-use crate::program_scheduling::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
-use crate::program_scheduling::{ProgramDispatch, ProgramRef, ProgramTarget, ScheduleError};
+use crate::program_core::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
+use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget, ScheduleError};
 use crate::routers::header_utils;
 use axum::{
     body::Body,
@@ -1083,7 +1083,7 @@ impl PdResponseContext {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramRequestHints;
+    use crate::program_core::ProgramRequestHints;
     #[test]
     fn warm_queue_rejects_same_address_replacements() {
         use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
@@ -1120,7 +1120,7 @@ mod tests {
             epoch,
             Instant::now(),
             Instant::now(),
-            crate::program_scheduling::ContextTokens::estimated(3),
+            crate::program_core::ContextTokens::estimated(3),
             false,
             None,
             ProgramRequestHints::default(),

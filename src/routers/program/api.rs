@@ -2,10 +2,10 @@
 //! attempts, diagnostics and settlement. Admission internals stay private.
 
 use super::ProgramScheduler;
-use crate::program_scheduling::{
-    prediction_profile, ArrivalTokenFacts, BackendObservation, BackendObservationEpoch,
-    ContextTokens, ProgramDispatch, ProgramSchedulerDiagnostic, ProgramSchedulingEnableKey,
-    ProgramTarget, ProgramUsageObservation, TokenCountMode,
+use crate::admission::{BackendObservationEpoch, ProgramSchedulerDiagnostic};
+use crate::program_core::{
+    prediction_profile, ArrivalTokenFacts, BackendObservation, ContextTokens, ProgramDispatch,
+    ProgramSchedulingEnableKey, ProgramTarget, ProgramUsageObservation, TokenCountMode,
 };
 use std::time::Duration;
 

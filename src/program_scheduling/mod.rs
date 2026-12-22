@@ -1,4 +1,4 @@
-//! Protocol-neutral Program values and legacy paths for admission APIs.
+//! Program values, prediction models and binding policies.
 //!
 //! This module is opt-in. Merely linking it into the Router does not alter
 //! request routing, worker selection, or request forwarding.
@@ -16,7 +16,6 @@ mod policy;
 pub(crate) mod prediction_profile;
 mod standalone;
 mod token_facts;
-pub use crate::routers::program::ProgramScheduler;
 pub use standalone::ProgramBindings;
 
 pub use binding::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy};
@@ -36,11 +35,6 @@ pub use observations::{
 pub use policy::{
     BatchGainEstimate, BatchGainInputs, CapacityRepairPolicy, DecodeThroughputModel,
     PrefillCostModel, ProgressTtlConfig, ProgressTtlPolicyMath,
-};
-// Compatibility for existing Rust consumers. Internal state is private to admission.
-pub use crate::admission::{
-    BackendObservationEpoch, ProgramDiagnostic, ProgramRequestHandle, ProgramRuntime,
-    ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
 };
 pub use token_facts::{
     resolve_context_tokens, ArrivalTokenFacts, ContextTokens, TokenCountMode, TokenFactFallback,

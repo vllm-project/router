@@ -491,10 +491,10 @@ impl Admission {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::{
+    use crate::program_core::{
         ProgramSchedulerConfig, ProgramTarget, RequestSample, TokenFactSource, TokenFacts,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -587,7 +587,7 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(121),
                 completion_tokens: Some(3),
                 cached_prompt_tokens: None,
@@ -637,7 +637,7 @@ mod tests {
         assert_eq!(context.tokens(), 5);
         assert_eq!(
             context.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintRevoked)
+            Some(crate::program_core::TokenFactFallback::FingerprintRevoked)
         );
         // Another pool keeps its exact facts: saturation is per model pool.
         let other = scheduler.resolve_arrival_tokens(
@@ -709,13 +709,13 @@ mod tests {
         let handle = state
             .runtime
             .retain_request(&identity("p"), context, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity("p"),
             handle.program().clone(),
             context,
             now,
-            None,
+            Some("rank-0".into()),
         );
         assert_eq!(
             scheduler.test_ledger().shadow_admission_outcome(
@@ -770,13 +770,13 @@ mod tests {
         let handle = state
             .runtime
             .retain_request(&identity("p"), context, None, now);
-        scheduler.ensure_decision_state(
+        scheduler.test_ledger().ensure_decision_state(
             &mut state,
             &identity("p"),
             handle.program().clone(),
             context,
             now,
-            None,
+            Some("rank-0".into()),
         );
         let applied = scheduler
             .test_ledger()
@@ -816,7 +816,7 @@ mod tests {
         assert_eq!(pending.shadow_tokens(), Some(500));
         assert_eq!(
             pending.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintUnverified)
+            Some(crate::program_core::TokenFactFallback::FingerprintUnverified)
         );
 
         let dispatch = scheduler
@@ -832,7 +832,7 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(500),
                 completion_tokens: Some(1),
                 cached_prompt_tokens: None,
@@ -844,7 +844,7 @@ mod tests {
         assert_eq!(verified.tokens(), 500);
         assert_eq!(
             verified.source(),
-            crate::program_scheduling::TokenFactSource::PreparedTokenIds
+            crate::program_core::TokenFactSource::PreparedTokenIds
         );
         assert_eq!(verified.fallback(), None);
     }
@@ -870,7 +870,7 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(400),
                 completion_tokens: Some(1),
                 cached_prompt_tokens: None,
@@ -882,7 +882,7 @@ mod tests {
         assert_eq!(revoked.tokens(), 100);
         assert_eq!(
             revoked.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintRevoked)
+            Some(crate::program_core::TokenFactFallback::FingerprintRevoked)
         );
     }
 
@@ -1061,8 +1061,8 @@ mod tests {
 mod revocation_tests {
     use super::tests::identity;
     use super::*;
-    use crate::program_scheduling::ProgramScheduler;
-    use crate::program_scheduling::*;
+    use crate::program_core::*;
+    use crate::routers::program::ProgramScheduler;
     use std::time::Duration;
 
     #[test]
@@ -1421,13 +1421,13 @@ mod revocation_tests {
                     .runtime
                     .retain_request(&identity("queued"), front, None, now);
                 let reference = handle.program().clone();
-                scheduler.ensure_decision_state(
+                scheduler.test_ledger().ensure_decision_state(
                     &mut state,
                     &identity("queued"),
                     reference.clone(),
                     front,
                     now,
-                    None,
+                    Some("rank-0".into()),
                 );
                 let plan = scheduler
                     .test_ledger()

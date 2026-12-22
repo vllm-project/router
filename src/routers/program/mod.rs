@@ -4,14 +4,14 @@
 
 mod api;
 
-use crate::admission::{Admission, WaitingTurn};
-use crate::program_scheduling::binding::{initial_policy, BindingSelector};
+use crate::admission::{Admission, ProgramRequestHandle, WaitingTurn};
+use crate::program_core::binding::{initial_policy, BindingSelector};
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
-use crate::program_scheduling::ProgramBindingPolicy;
-use crate::program_scheduling::{
+use crate::program_core::ProgramBindingPolicy;
+use crate::program_core::{
     ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy, ProgramDispatch,
-    ProgramIdentity, ProgramRequestHandle, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
+    ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
 };
 use std::sync::Arc;
 

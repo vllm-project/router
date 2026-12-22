@@ -1,6 +1,6 @@
 //! Policy-local state for one scheduler. The policy mutex never crosses the interface.
 
-use crate::program_scheduling::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramIdentity};
+use crate::program_core::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramIdentity};
 use parking_lot::Mutex;
 
 #[derive(Debug)]

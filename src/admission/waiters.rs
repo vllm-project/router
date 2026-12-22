@@ -2,37 +2,16 @@
 //! notification objects stay in RequestPool. All updates use the ledger lock.
 
 use super::scheduler::Admission;
-use super::scheduler_state::ProgramSchedulerState;
+use super::scheduler_state::{AdmissionWaiters, ProgramSchedulerState, WaitState};
 use super::ProgramRef;
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
-
-/// One continuous wait at Program level, with the current head's promotion
-/// deadline and the frozen estimate used in diagnostics.
-#[derive(Debug, Default, Clone)]
-pub(super) struct WaitState {
-    pub(super) since: Option<Instant>,
-    pub(super) force_at: Option<Instant>,
-    pub(super) force_after: Option<Duration>,
-    pub(super) active_remaining_rounds: f64,
-    pub(super) pool_remaining_rounds: f64,
-    pub(super) request_throughput_per_second: f64,
-}
-
-/// The scheduling mode is fixed at construction. Each bound Program belongs
-/// to one group, keyed by rank for local scheduling or by pool for migration.
-/// Fairness, not insertion order, determines the order inside a group.
-#[derive(Debug, Default)]
-pub(super) struct AdmissionWaiters {
-    bound: HashMap<String, HashSet<ProgramRef>>,
-}
+use std::time::Instant;
 
 impl AdmissionWaiters {
     pub(super) fn bound(&self) -> impl Iterator<Item = &ProgramRef> {
         self.bound.values().flatten()
     }
 
-    pub(super) fn insert(&mut self, group: &str, program: &ProgramRef) {
+    fn insert(&mut self, group: &str, program: &ProgramRef) {
         self.bound
             .entry(group.to_owned())
             .or_default()
@@ -69,29 +48,30 @@ impl Admission {
         target: &str,
         now: Instant,
     ) {
-        state
-            .waiters
-            .insert(self.wait_group(program, target), program);
-        state
+        let group = self.wait_group(program, target);
+        let wait = &mut state
             .runtime
             .decision_mut(program)
             .expect("queued Program has decision state")
-            .wait
-            .since
-            .get_or_insert(now);
+            .wait;
+        if wait.group.as_deref() != Some(group) {
+            if let Some(previous) = wait.group.replace(group.to_owned()) {
+                state.waiters.remove(&previous, program);
+            }
+            state.waiters.insert(group, program);
+        }
+        wait.since.get_or_insert(now);
         self.set_force_resume_deadline(state, target, program, now);
     }
 
     /// Detaching a failed target keeps the age of a continuous wait.
     pub(super) fn detach_waiter(&self, state: &mut ProgramSchedulerState, program: &ProgramRef) {
-        if let Some(target) = state
+        if let Some(group) = state
             .runtime
-            .decision(program)
-            .and_then(|d| d.last_target.as_deref())
+            .decision_mut(program)
+            .and_then(|d| d.wait.group.take())
         {
-            state
-                .waiters
-                .remove(self.wait_group(program, target), program);
+            state.waiters.remove(&group, program);
         }
     }
 

@@ -8,7 +8,7 @@ mod finish;
 mod grpc;
 mod native;
 mod program;
-use crate::program_scheduling::ProgramTarget;
+use crate::program_core::ProgramTarget;
 use crate::routers::http::program_adapter::ProgramCompletion;
 
 pub(super) struct AuthorizedTurn<'a> {

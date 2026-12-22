@@ -1,6 +1,6 @@
 //! Long-lived home bindings. Never stores a runtime placement or policy state.
 
-use crate::program_scheduling::ProgramIdentity;
+use crate::program_core::ProgramIdentity;
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
