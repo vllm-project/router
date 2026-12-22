@@ -74,6 +74,18 @@ fn record_event(result: &'static str) {
     metrics::counter!("vllm_router_mooncake_events_total", "result" => result).increment(1);
 }
 
+fn record_batch(timestamp_ms: u64, seq: u64) {
+    let timestamp = metrics::gauge!("vllm_router_mooncake_last_batch_timestamp_seconds");
+    let sequence = metrics::gauge!("vllm_router_mooncake_last_batch_sequence");
+
+    // Colocated and P/D subscribers share these gauges. Serialize just the two
+    // writes so they cannot leave a timestamp and sequence from different batches.
+    static WRITERS: Mutex<()> = Mutex::new(());
+    let _guard = WRITERS.lock();
+    timestamp.set(timestamp_ms as f64 / 1000.0);
+    sequence.set(seq as f64);
+}
+
 struct PoolProjection {
     source: Arc<PoolSource>,
     chunks: ChunkCoverage,
@@ -367,9 +379,7 @@ impl MooncakeKvEventAdapter {
             };
             adapter.apply(seq, events);
             if let Some(ms) = timestamp_ms {
-                metrics::gauge!("vllm_router_mooncake_last_batch_timestamp_seconds")
-                    .set(ms as f64 / 1000.0);
-                metrics::gauge!("vllm_router_mooncake_last_batch_sequence").set(seq as f64);
+                record_batch(ms, seq);
             }
         }
         true
@@ -909,6 +919,70 @@ mod tests {
         check(8, 1_730_000_002.5);
         assert!(!send(7, &batch(1_730_000_003_000)));
         check(8, 1_730_000_002.5);
+    }
+
+    #[test]
+    fn mooncake_batch_gauge_writes_do_not_interleave() {
+        use metrics::{
+            Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString,
+            Unit,
+        };
+
+        // Capture each set in order and give the other writer a chance to run.
+        #[derive(Default)]
+        struct Writes(Mutex<Vec<f64>>);
+        impl GaugeFn for Writes {
+            fn increment(&self, _: f64) {
+                unreachable!()
+            }
+            fn decrement(&self, _: f64) {
+                unreachable!()
+            }
+            fn set(&self, value: f64) {
+                self.0.lock().push(value);
+                std::thread::yield_now();
+            }
+        }
+
+        #[derive(Default)]
+        struct BatchRecorder {
+            writes: Arc<Writes>,
+        }
+        impl Recorder for BatchRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+                Counter::noop()
+            }
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+            fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+                Gauge::from_arc(self.writes.clone())
+            }
+        }
+
+        const BATCHES: usize = 128;
+        let recorder = BatchRecorder::default();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (ms, seq) in [(40_125, 40), (41_500, 41)] {
+                let (recorder, start) = (&recorder, &start);
+                scope.spawn(move || {
+                    let _guard = metrics::set_default_local_recorder(recorder);
+                    start.wait();
+                    for _ in 0..BATCHES {
+                        record_batch(ms, seq);
+                    }
+                });
+            }
+        });
+        let writes = recorder.writes.0.lock();
+        assert_eq!(writes.len(), 2 * BATCHES * 2);
+        for pair in writes.chunks_exact(2) {
+            assert!(pair == [40.125, 40.0] || pair == [41.5, 41.0], "{pair:?}");
+        }
     }
 
     #[test]
