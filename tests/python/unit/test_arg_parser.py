@@ -49,6 +49,7 @@ class TestListenBacklogArg:
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
             names.index("kv_aware_completion_history")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
@@ -207,6 +208,24 @@ def test_worker_canary_launcher_args(use_prefix):
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_plaintext_grpc_worker_auth_launcher_args(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    defaults = RouterArgs.from_cli_args(
+        parser.parse_args([]), use_router_prefix=use_prefix
+    )
+    assert not defaults.allow_plaintext_grpc_worker_auth
+    prefix = "router-" if use_prefix else ""
+    args = RouterArgs.from_cli_args(
+        parser.parse_args([f"--{prefix}allow-plaintext-grpc-worker-auth"]),
+        use_router_prefix=use_prefix,
+    )
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["allow_plaintext_grpc_worker_auth"] is True
+
+
 class TestSessionAffinityArgs:
     def test_defaults_leave_it_off(self):
         args = parse_router_args([])
@@ -255,6 +274,7 @@ class TestSessionAffinityArgs:
         assert names.index("listen_backlog") > events_at
         assert (
             names.index("kv_aware_completion_history")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
@@ -265,6 +285,8 @@ class TestSessionAffinityArgs:
             > names.index("mooncake_store_events")
             > names.index("listen_backlog")
         )
+        assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
+        assert signature.parameters["kv_aware_completion_history"].default is False
 
         from vllm_router_rs import PolicyType
 

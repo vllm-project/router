@@ -7,7 +7,7 @@ use kv_fixture::{KvPublisher, TOPIC};
 /// Startup uses real static source configuration and the normal gRPC health
 /// probe. No fixture-only policy registration stands in for discovery.
 async fn history_app(
-    state: MockVllmRs,
+    mut state: MockVllmRs,
 ) -> (
     Vec<MockVllmRsServer>,
     Arc<vllm_router_rs::server::AppContext>,
@@ -17,10 +17,10 @@ async fn history_app(
     let mut workers = Vec::new();
     let mut publishers = Vec::new();
     let mut sources = serde_json::Map::new();
+    state.server_info.kv_block_size = 16;
     for _ in 0..2 {
         let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
             captured: Default::default(),
-            kv_block_size: 16,
             ..state.clone()
         })
         .await;

@@ -56,6 +56,8 @@ class Router:
             policies. Default: False
         api_key: API key for authorization with workers. Required when using data parallel routing (intra_node_data_parallel_size > 1).
             Default: None
+        allow_plaintext_grpc_worker_auth: Allow the worker API key on configured plaintext
+            gRPC transports. Default: False
         log_dir: Directory to store log files. If None, logs are only output to console. Default: None
         log_level: Logging level. Options: 'debug', 'info', 'warning', 'error', 'critical'.
         service_discovery: Enable Kubernetes service discovery. When enabled, the router will
