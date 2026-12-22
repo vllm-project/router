@@ -35,7 +35,7 @@ The latest measured run and every testcase duration are recorded in
 There is intentionally no CI pipeline edit or `ready` mark in this PR.
 Measure the scenarios first, then decide their CI placement. To measure the
 shorter cases separately, use `-m "not timing_sensitive"`; the two idle-lifetime
-cases use `timing_sensitive` and intentionally wait 4 and 65 seconds.
+cases use `timing_sensitive` and a debug-only 5-second test TTL.
 
 ## Scenarios and examples
 
@@ -69,16 +69,18 @@ Decode Store credit. The cold control verifies rotating equal-load choices;
 two consecutive Store-backed choices then distinguish Store selection from
 that rotation. The case checks routing and logical GPU reservation only.
 
-## Planned real-worker coverage
+## Real-worker coverage
 
-[REAL_SCENARIOS.md](REAL_SCENARIOS.md) records five requested follow-up groups:
-full/full with the same or different models, hybrid/full in both directions,
-and hybrid/hybrid with the same or different models. The resource target is
-one job with two L4 GPUs, one GPU per worker.
+[REAL_SCENARIOS.md](REAL_SCENARIOS.md) maps the five requested groups to the
+[separate real-worker suite](../mooncake_store_real/README.md). It has ten
+parametrized cases: full/full with the same or different checkpoints,
+hybrid/full, and hybrid/hybrid with the same or different checkpoints, each
+with a full-block and an incomplete-block request.
 
-This is an unimplemented real-worker design, separate from the 64 mock
-cases and their recorded timings. Model compatibility, actual transfers,
-L4 memory usage and scenario durations still require real execution.
+One job allocates two L4 GPUs: worker A on the first allocated device, B on
+the second, TP=1 each. These real tests start their own Mooncake Master
+and genuine vLLM engines. Their results and resource measurements remain
+separate from the 64 CPU mock cases.
 
 ## Synchronization and limits
 
@@ -119,14 +121,21 @@ and topology.
 
 ## Idle-lifetime measurement
 
-The `timing_sensitive` cases deliberately exercise the production 60-second
-idle TTL. The expired-detach case first waits 65 seconds with one shared
-binding still attached, then waits another 65 seconds after the last binding
-leaves. Reattachment uses a fresh worker identity, publisher topic and URL.
+The `timing_sensitive` cases set
+`VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS=5` on the child Router.
+Only debug binaries read this bounded test override (1 through 60 seconds).
+An unset override preserves 60 seconds; release binaries never read it.
 
-The Rust regression
-[`idle_pool_retirement_fences_only_the_expired_projection`](../../../../../src/kv_index/source/events/mooncake_store.rs)
-advances the supplied instant directly, without wall-clock waits. Keep that
-fast unit check separate from these process-level acceptance measurements.
-CI placement and any future controllable-clock integration remain deferred;
-`-m "not timing_sensitive"` excludes both real-time boundary cases.
+The brief-detach case waits 0.5 seconds. The expired case waits 7 seconds
+while another worker still binds the pool, proving that retention outlives
+the configured test TTL while active. After the last detach, it polls the
+public visible-pool gauge for retirement within 10 seconds.
+A replacement worker is prepared before the last detach, so process startup
+does not consume the brief-retention window. It gets a fresh identity,
+publisher topic and URL.
+
+The supplied-instant Rust tests
+`configured_idle_ttl_controls_retirement_boundary` and
+`idle_pool_retirement_fences_only_the_expired_projection` verify the short
+boundary and the unchanged 60-second default without wall-clock waits.
+`-m "not timing_sensitive"` still excludes both process-level idle cases.
