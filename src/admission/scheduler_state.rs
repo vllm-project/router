@@ -144,7 +144,7 @@ impl TurnMetadata {
 
 #[derive(Debug, Clone)]
 pub(super) struct TokenBudget {
-    /// Input-token demand currently reserved in the rank ledger and its provenance.
+    /// Conservative input-token estimate and its provenance across placements.
     pub(super) context: ContextTokens,
     pub(super) output_token_reservation: Option<usize>,
     pub(super) context_shrink_observations: u8,
@@ -152,6 +152,20 @@ pub(super) struct TokenBudget {
     pub(super) shared_prefix_observed: bool,
     pub(super) shared_prefix_freshness_anchor_at: Instant,
     pub(super) shared_prefix_fresh_until: Option<Instant>,
+}
+
+/// Absolute private tokens held by one placement. A running backend sample
+/// cannot include growth reserved for a head that has yet to dispatch.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PlacementCharge {
+    pub(super) live: f64,
+    pub(super) pending_growth: f64,
+}
+
+impl PlacementCharge {
+    pub(super) fn total(self) -> f64 {
+        self.live + self.pending_growth
+    }
 }
 
 /// Scheduling facts associated with one exact live Program generation.
@@ -163,6 +177,7 @@ pub(crate) struct ProgramDecisionState {
     pub(super) home: HomeBinding,
     pub(crate) last_target: Option<String>,
     pub(super) budget: TokenBudget,
+    pub(super) charge: PlacementCharge,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
     pub(crate) rounds_since_activation: usize,
@@ -206,6 +221,7 @@ impl ProgramDecisionState {
                 identity.request_hints().expected_output_tokens,
                 now,
             ),
+            charge: PlacementCharge::default(),
             completed_requests: 0,
             segment_served_rounds: 0,
             rounds_since_activation: 0,

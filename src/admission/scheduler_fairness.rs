@@ -355,11 +355,7 @@ impl Admission {
                     .decision(runtime.reference)
                     .filter(|decision| decision.pause_when_idle)
             })
-            .map(|decision| {
-                decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-            })
+            .map(|decision| decision.charge.total())
             .sum::<f64>();
         waiter_required > future_relief
             && self.pause_idle(state, program, ProgramPauseReason::MaxSegmentYield, now)
