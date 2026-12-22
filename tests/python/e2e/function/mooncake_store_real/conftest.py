@@ -13,11 +13,11 @@ if str(ROOT) not in sys.path:
 @pytest.fixture(
     scope="module",
     params=[
-        "full-full-same",
-        "full-full-different",
         "hybrid-full",
         "hybrid-hybrid-same",
         "hybrid-hybrid-different",
+        "full-full-same",
+        "full-full-different",
     ],
 )
 def real_store_pair(request, tmp_path_factory):
