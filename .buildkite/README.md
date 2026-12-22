@@ -270,26 +270,6 @@ Both pipelines include forks.
 
 ### Shared hardware retry
 
-Temporary verification on PR #732: the `perf-job-retry-probe` ready step runs
-only on branch `ci/failed-scenario-retry`, including Buildkite's fork-qualified
-`zhumingjue138:ci/failed-scenario-retry` form. It uses a CPU Python container and
-the real retry plugin/artifact transport, with one passing scenario and one
-synthetic latency measurement that always misses its baseline. The first
-attempt should report one pass and one regression, exit 42, and retry once.
-The retry should log `Retained 1; running 1 scenarios.`, fail with exit 42
-again, and stop. The passing scenario uploads an isolated probe JSON; the retry
-checks its attempt-0 payload and original job ID after real artifact restoration.
-The ready build is intentionally red. The JSON is a transport probe, not a
-benchmark measurement, and is excluded from ordinary Python test discovery.
-After verification and before merge, remove the temporary ready step and
-`.buildkite/probes/test_perf_job_retry.py` together with the probe-dependent
-`test_ready_probe_is_branch_scoped_and_uses_real_artifacts` and
-`test_ready_probe_remains_a_threshold_failure_after_resume` tests, plus the
-`ready_probe` fixture option that copies the file. Keep the persistent-regression
-coverage in `test_retry_must_really_pass_the_failed_scenario`, which uses the
-permanent `threshold` fixture mode on both attempts. The probe is still present
-until the requested ready-lane verification is complete.
-
 The four NVIDIA performance jobs in `test-nightly.yml` additionally retry pure
 performance-threshold failures once (exit 42). Their explicitly loaded
 `tests.python.helpers.perf_job_retry` plugin makes one measurement per pytest
@@ -379,7 +359,7 @@ allocations. Passing the existing suite or obtaining a review score alone does
 not establish these invariants:
 
 - Recorded report ownership, outcomes and unresolved baselines survive later
-  result-tree failures. Report-free diagnostics and the ready probe remain valid.
+  result-tree failures. Report-free diagnostics remain valid.
 - Missing retained artifacts force complete selection without losing compatible
   failure history. A diagnostic or skipped retry cannot clear that history.
 - Genuine recovery produces the expected report inventory without stale copies.

@@ -104,47 +104,6 @@ steps:
         agents:
           queue: "medium_cpu_queue_premerge"
 
-  # Temporary verification for PR #732. Remove this step and probe before merge.
-  # One scenario is retained; the other deliberately fails both job attempts.
-  - label: ":test_tube: TEMP · Persistent performance retry probe (expected failure)"
-    key: "perf-job-retry-probe"
-    if: |
-      build.branch == "ci/failed-scenario-retry" ||
-      build.branch == "zhumingjue138:ci/failed-scenario-retry"
-    depends_on: "upload-ready-pipeline"
-    timeout_in_minutes: 10
-    artifact_paths:
-      - "tests/python/e2e/results/perf/grpc/retry-probe/passed.json"
-    retry:
-      automatic:
-        - exit_status: 42
-          limit: 1
-    agents:
-      queue: "medium_cpu_queue_premerge"
-    plugins:
-      - docker#v5.11.0:
-          image: "python:3.12-slim"
-          workdir: /workdir
-          mount-buildkite-agent: true
-          tty: false
-          environment:
-            - BUILDKITE
-            - BUILDKITE_COMMIT
-            - BUILDKITE_STEP_KEY
-            - BUILDKITE_RETRY_COUNT
-            - BUILDKITE_AGENT_ENDPOINT
-          command:
-            - sh
-            - -ec
-            - |
-              python -m pip install --disable-pip-version-check pytest==9.1.1
-              buildkite-agent --version
-              PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest \
-                -c pytest.ini --noconftest -p no:cacheprovider \
-                -p tests.python.helpers.perf_job_retry \
-                --perf-job-retry-suite=grpc-python-http -sv \
-                .buildkite/probes/test_perf_job_retry.py
-
   # ============================================================================
   # L1 P/D smoke — one /v1/completions on EKS l4-k8s (2x L4, DP1 per role).
   # /health and /v1/models run inside test_pd_accuracy.py.
