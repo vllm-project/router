@@ -352,8 +352,8 @@ vllm-router --vllm-pd-disaggregation \
 `--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override the idle timeout of one stage. At startup the router logs each stage whose pin is on, with its policy and timeout. It warns about a stage flag that has no effect: a TTL for a stage whose pin is off, or any stage flag without `--vllm-pd-disaggregation` or `--enable-igw`.
 
 - With `--enable-igw`, the same flags cover both routers: `--session-affinity` pins regular models, and P/D models follow the stage rules above.
-- [`--pd-pair`](kv_aware.md) requires `kv_aware` prefill, which does not take the pin. A decode pin holds while prefill stays in the same pair, and moves when prefill moves to another pair.
-- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves. A worker found through `--vllm-discovery-address` is not health-checked by the router, so its pins stay until it leaves discovery.
+- [`--pd-pair`](kv_aware.md) requires `kv_aware` prefill, which does not take the pin. A decode pin moves when the pinned worker is not a peer of the chosen prefill worker.
+- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves. A worker found through `--vllm-discovery-address` is not health-checked by the router, so its pins stay until they expire or it leaves discovery.
 - A turn that Program scheduling takes is never pinned.
 - Encoder requests are never pinned.
 - [Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode, which keeps its own decode affinity.
