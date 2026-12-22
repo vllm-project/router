@@ -502,9 +502,11 @@ The two jobs get private writable copies of `/opt/router-target`. Cargo
 can rebuild crates with different features for the Python extension.
 Both jobs build the actual checkout and upload the usual artifacts.
 
-Only the default branch's non-PR Rust job seeds a missing image. It builds
-from the dependency inputs locally and attempts to publish to the same ECR
-repository as the NVIDIA image. PRs never publish. A cache miss or pull
+Only the default branch's non-PR Rust job seeds the cache. It builds and
+publishes to the NVIDIA image's ECR repository only when Buildx reports
+the exact image reference as missing. If the lookup exceeds 30 seconds or
+fails for another reason, the job warns and builds with the ordinary Rust
+image without publishing. PRs never publish. A cache miss or pull
 failure uses the ordinary Rust image. A failed application build still
 fails the job. Check the image tag and Cargo's `Compiling` lines in both
 jobs when comparing cold and warm builds.

@@ -41,7 +41,15 @@ def build(tmp_path):
         "docker": """
 echo "$1" >> calls
 case "$1" in
-  manifest) [[ "$FAIL" == "" ]] ;;
+  buildx)
+    [[ $2 == imagetools && $3 == inspect && $4 == --raw ]] || exit 99
+    case "$PROBE" in
+      hit) exit 0 ;;
+      missing) echo "ERROR: $5: not found" >&2 ;;
+      timeout) exit 124 ;;
+      *) echo "$PROBE" >&2 ;;
+    esac
+    exit 1 ;;
   pull|build|push) [[ "$1" != "$FAIL" ]] ;;
   login) grep -q test-password ;;
   run)
@@ -56,7 +64,9 @@ esac
         stub.write_text("#!/usr/bin/env bash\nset -eu\n" + body)
         stub.chmod(0o755)
 
-    def run(job, *, pr="123", branch="main", fail="", rust_image=None, status=0):
+    def run(
+        job, *, pr="123", branch="main", probe="hit", fail="", rust_image=None, status=0
+    ):
         (tmp_path / "calls").write_text("")
         result = subprocess.run(
             commands[job].split(),
@@ -68,6 +78,7 @@ esac
                 "BUILDKITE_PULL_REQUEST": pr,
                 "BUILDKITE_BRANCH": branch,
                 "BUILDKITE_PIPELINE_DEFAULT_BRANCH": "main",
+                "PROBE": probe,
                 "FAIL": fail,
             },
         )
@@ -110,16 +121,37 @@ def test_pr_cache_miss_and_build_failure(build, job):
 def test_only_default_branch_rust_seeds_missing_image(build):
     assert build("rust", pr="false", branch="feature")[0] == ["run"]
     assert build("wheel", pr="false")[0] == ["run"]
-    assert build("rust", pr="false")[0] == ["manifest", "run"]
-    calls, image = build("rust", pr="false", fail="manifest")
-    assert calls == ["manifest", "build", "login", "push", "run"]
-    assert ":router-rust-deps-" in image
+    assert build("rust", pr="false")[0] == ["buildx", "run"]
+    calls, image = build("rust", pr="false", probe="missing")
+    assert calls == ["buildx", "build", "login", "push", "run"]
+    assert image == build("rust")[1]
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "timeout",
+        "ERROR: TLS handshake timeout",
+        "ERROR: 401 Unauthorized",
+        "ERROR: 403 Forbidden",
+        "ERROR: 429 Too Many Requests",
+        "ERROR: 503 Service Unavailable",
+        "ERROR: unrelated-image: not found",
+    ],
+)
+def test_lookup_errors_skip_cache_creation(build, capfd, probe):
+    calls, image = build("rust", pr="false", probe=probe)
+    assert calls == ["buildx", "run"]
+    assert image.startswith("rust:")
+    warning = capfd.readouterr().err
+    assert "skipping cache creation" in warning
+    assert ("timed out" if probe == "timeout" else probe) in warning
 
 
 def test_cache_failures_do_not_block_default_branch(build):
-    calls, image = build("rust", pr="false", fail="build")
-    assert calls == ["manifest", "build", "run"]
+    calls, image = build("rust", pr="false", probe="missing", fail="build")
+    assert calls == ["buildx", "build", "run"]
     assert image.startswith("rust:")
-    calls, image = build("rust", pr="false", fail="push")
+    calls, image = build("rust", pr="false", probe="missing", fail="push")
     assert calls[-2:] == ["push", "run"]
     assert ":router-rust-deps-" in image

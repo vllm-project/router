@@ -19,6 +19,22 @@ key=$(
 cache="$registry:router-rust-deps-$key"
 echo "Premerge dependency image: $cache"
 
+cache_is_missing() {
+  # docker manifest inspect can report "no such manifest" on HTTP 401.
+  # Only accept Buildx's not-found response for this exact image.
+  local error status=0
+  error=$(timeout 30s docker buildx imagetools inspect --raw "$cache" 2>&1 >/dev/null) || status=$?
+  if [[ $status == 1 && $error == "ERROR: $cache: not found" ]]; then
+    return 0
+  fi
+  if (( status == 124 )); then
+    echo "Warning: skipping cache creation because the lookup timed out after 30s" >&2
+  elif (( status != 0 )); then
+    echo "Warning: skipping cache creation after a failed lookup (exit $status) $error" >&2
+  fi
+  return 1
+}
+
 publish_cache() (
   # Keep ECR credentials out of the checkout and the build containers.
   DOCKER_CONFIG=$(mktemp -d) || return 1
@@ -37,7 +53,7 @@ if [[ ${BUILDKITE_PULL_REQUEST:-} =~ ^[0-9]+$ ]]; then
   fi
 elif [[ $job == rust && ${BUILDKITE_PULL_REQUEST:-} == false &&
         ${BUILDKITE_BRANCH:-} == "${BUILDKITE_PIPELINE_DEFAULT_BRANCH:?}" ]] &&
-     ! docker manifest inspect "$cache" >/dev/null; then
+     cache_is_missing; then
   # Seed once on the default branch, using only local inputs for that build.
   if docker build --build-arg "RUST_IMAGE=$RUST_IMAGE" -f "$dockerfile" -t "$cache" .; then
     image=$cache
