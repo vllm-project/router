@@ -5,7 +5,7 @@ use super::Router;
 use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
 use crate::policies::{
     kv_aware_ops,
-    regular::{RegularRequest, SelectedWorker},
+    regular::{LegacyText, RegularRequest, SelectedWorker},
     AffinityKey, LoadBalancingPolicy,
 };
 use crate::request_identity::{resolve_affinity_identity, IdentityFields};
@@ -26,6 +26,7 @@ pub(super) enum Destination<'a> {
     Native {
         workers: &'a [Arc<dyn Worker>],
         excluded: &'a [String],
+        pin: Option<&'a SessionAffinity>,
         session: Option<&'a str>,
     },
 }
@@ -87,9 +88,12 @@ impl Router {
         supervisor.cache_eligible_workers(workers, model)
     }
 
-    pub(super) fn session_pin_enabled(&self, policy: &dyn LoadBalancingPolicy) -> bool {
-        self.policy_registry.session_affinity().is_enabled()
-            && SessionAffinity::applies(policy.name())
+    pub(super) fn session_pin(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+    ) -> Option<Arc<SessionAffinity>> {
+        let pin = self.policy_registry.session_affinity();
+        (pin.is_enabled() && SessionAffinity::applies(policy.name())).then_some(pin)
     }
 
     /// Only parse the identity when needed. Native pins use the registered
@@ -97,6 +101,7 @@ impl Router {
     pub(super) fn placement_keys<'a>(
         &self,
         policy: &dyn LoadBalancingPolicy,
+        use_pin: bool,
         headers: Option<&HeaderMap>,
         identity: impl FnOnce() -> IdentityFields<'a>,
         routing_model: Option<&str>,
@@ -104,7 +109,6 @@ impl Router {
     ) -> PlacementKeys {
         let use_kv =
             self.kv_aware_session_affinity_ttl_secs.is_some() && kv_aware_ops(policy).is_some();
-        let use_pin = self.session_pin_enabled(policy);
         let identity = (use_kv || use_pin)
             .then(|| {
                 resolve_affinity_identity(headers, identity())
@@ -132,7 +136,7 @@ impl Router {
         declared_model: Option<&str>,
         skip_read: bool,
         headers: Option<&HeaderMap>,
-        legacy_text: impl FnOnce() -> Option<Cow<'a, str>>,
+        legacy_text: impl FnOnce(LegacyText) -> Option<Cow<'a, str>>,
     ) -> Option<SelectedWorker> {
         let eligibility = |workers: &[Arc<dyn Worker>]| {
             kv_aware_ops(request.policy)?;
@@ -159,14 +163,15 @@ impl Router {
             Destination::Native {
                 workers,
                 excluded,
+                pin,
                 session,
             } => request.select(
                 workers,
                 eligibility(workers).as_deref(),
                 excluded,
-                &self.policy_registry.session_affinity(),
+                pin,
                 session,
-                || (legacy_text(), Self::headers_to_request_headers(headers)),
+                |text| (legacy_text(text), Self::headers_to_request_headers(headers)),
             ),
         }
     }

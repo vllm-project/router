@@ -15,6 +15,13 @@ pub(crate) struct SelectedWorker {
     pub kv_receipt: Option<ObservedKvSelection>,
 }
 
+/// The transparent proxy can defer building the cache key until a plain pick.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LegacyText {
+    Request,
+    CacheKey,
+}
+
 pub(crate) struct RegularRequest<'a> {
     pub policy: &'a dyn LoadBalancingPolicy,
     pub model_id: Option<&'a str>,
@@ -58,21 +65,25 @@ impl RegularRequest<'_> {
         available: &[Arc<dyn Worker>],
         eligibility: Option<&[bool]>,
         excluded: &[String],
-        affinity: &SessionAffinity,
+        pin: Option<&SessionAffinity>,
         session_key: Option<&str>,
-        legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
+        legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
         }
 
-        let index = if affinity.is_enabled() && SessionAffinity::applies(self.policy.name()) {
+        let index = if let Some(affinity) = pin {
             let (index, outcome) = affinity.route(
                 session_key,
                 available,
                 excluded,
                 self.policy.ranks_by_load(),
-                |counts| self.first_pick(available, excluded, counts, legacy_input),
+                |counts| {
+                    self.first_pick(available, excluded, counts, || {
+                        legacy_input(LegacyText::Request)
+                    })
+                },
             )?;
             if outcome == AffinityOutcome::StickyHit {
                 let worker = available.get(index)?;
@@ -98,7 +109,13 @@ impl RegularRequest<'_> {
                 kv_receipt: Some(receipt),
             });
         } else {
-            self.pick(available, legacy_input)?
+            self.pick(available, || {
+                legacy_input(if self.policy.needs_cache_routing_key() {
+                    LegacyText::CacheKey
+                } else {
+                    LegacyText::Request
+                })
+            })?
         };
         Some(SelectedWorker {
             worker: available.get(index)?.clone(),
@@ -178,6 +195,74 @@ mod tests {
     use crate::policies::RoundRobinPolicy;
 
     #[test]
+    fn plain_and_session_picks_request_only_their_own_legacy_text() {
+        // The built-in cache-aware policy consumes tokens and bypasses legacy text.
+        #[derive(Debug)]
+        struct TextPolicy;
+        impl LoadBalancingPolicy for TextPolicy {
+            fn name(&self) -> &'static str {
+                "text"
+            }
+            fn needs_cache_routing_key(&self) -> bool {
+                true
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn select_worker_with_headers(
+                &self,
+                _: &[Arc<dyn Worker>],
+                text: Option<&str>,
+                _: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                match text? {
+                    "cache" => Some(0),
+                    "request" => Some(1),
+                    _ => None,
+                }
+            }
+        }
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let request = RegularRequest {
+            policy: &TextPolicy,
+            model_id: None,
+            tokens: KvRequestTokens::Shared(None),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+        };
+        let pin = SessionAffinity::hard(60);
+        let pick = |pin, key| {
+            request
+                .select(&workers, None, &[], pin, key, |kind| {
+                    let text = match kind {
+                        LegacyText::CacheKey => "cache",
+                        LegacyText::Request => "request",
+                    };
+                    (Some(Cow::Borrowed(text)), None)
+                })
+                .unwrap()
+                .worker
+        };
+        assert_eq!(pick(None, None).url(), workers[0].url());
+        assert_eq!(pick(Some(&pin), None).url(), workers[1].url());
+        assert_eq!(pick(Some(&pin), Some("turn")).url(), workers[1].url());
+        let hit = request
+            .select(&workers, None, &[], Some(&pin), Some("turn"), |_| {
+                panic!("a sticky hit must not materialize either text")
+            })
+            .unwrap();
+        assert_eq!(hit.worker.url(), workers[1].url());
+    }
+
+    #[test]
     fn bound_worker_and_retry_leave_the_session_pin_intact() {
         let workers: Vec<Arc<dyn Worker>> = (0..2)
             .map(|i| {
@@ -199,9 +284,14 @@ mod tests {
         };
         let pick = |excluded: &[String]| {
             request
-                .select(&workers, None, excluded, &affinity, Some("turn"), || {
-                    (None, None)
-                })
+                .select(
+                    &workers,
+                    None,
+                    excluded,
+                    Some(&affinity),
+                    Some("turn"),
+                    |_| (None, None),
+                )
                 .unwrap()
                 .worker
         };
