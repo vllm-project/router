@@ -3787,6 +3787,50 @@ async fn cancelled_transparent_backend_header_wait_releases_worker_load() {
 }
 
 #[tokio::test]
+async fn retry_discards_a_silent_untracked_stream_before_returning_the_replacement() {
+    let mut fixture = completion_response_fixture().await;
+    let router = Arc::get_mut(&mut fixture.router).unwrap();
+    router.policy_registry = Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
+    router.retry_config = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        jitter_factor: 0.0,
+        ..Default::default()
+    };
+    let (upstream, rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+    let mut first = Response::new(Body::from_stream(UnboundedReceiverStream::new(rx)));
+    *first.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    fixture.responses.send(first).unwrap();
+    fixture
+        .responses
+        .send(Response::new(Body::from("data: [DONE]\n\n")))
+        .unwrap();
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": [1], "stream": true
+    }))
+    .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .router
+            .route_typed_request(None, &request, "/v1/completions", None),
+    )
+    .await
+    .expect("retry waited for the discarded stream");
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), upstream.closed())
+        .await
+        .expect("retry left the first upstream response open");
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap(),
+        "data: [DONE]\n\n"
+    );
+    assert_eq!(fixture.worker.load(), 0);
+}
+
+#[tokio::test]
 async fn untracked_stream_disconnect_cancels_a_silent_http_producer() {
     let mut fixture = completion_response_fixture().await;
     Arc::get_mut(&mut fixture.router).unwrap().policy_registry =
@@ -5062,12 +5106,13 @@ fn select_for_test(
         Destination::Native {
             workers: &router.available_workers(None),
             excluded,
+            pin: router.session_pin(policy.as_ref()).as_deref(),
             session: None,
         },
         None,
         false,
         headers,
-        || Some(Cow::Borrowed(r#"{"prompt": "test"}"#)),
+        |_| Some(Cow::Borrowed(r#"{"prompt": "test"}"#)),
     )
 }
 
@@ -5092,7 +5137,7 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
             None,
             false,
             None,
-            || panic!("forced target must not consult native policy"),
+            |_| panic!("forced target must not consult native policy"),
         )
     };
     let target = router.available_workers(None).pop().unwrap();
@@ -5501,7 +5546,7 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
             cache_salt: None,
             affinity_key: None,
         }
-        .select(&workers, None, &[], &affinity, Some(key), || {
+        .select(&workers, None, &[], Some(&affinity), Some(key), |_| {
             panic!("cache-aware does not use legacy inputs")
         })
         .unwrap()

@@ -17,6 +17,7 @@ use crate::policies::{
 };
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
 use crate::routers::http::completion_route::CompletionRoute;
+use crate::session_affinity::SessionAffinity;
 use axum::http::HeaderMap;
 use std::{
     borrow::Cow,
@@ -61,6 +62,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         }
         let keys = router.placement_keys(
             policy.as_ref(),
+            router.session_pin(policy.as_ref()).is_some(),
             headers,
             || request.affinity_identity(),
             model_id,
@@ -166,6 +168,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
     pub(super) async fn select(
         &self,
         policy: &dyn LoadBalancingPolicy,
+        pin: Option<&SessionAffinity>,
         target: Option<&str>,
         excluded: &[String],
         attempt: u32,
@@ -189,6 +192,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             None => Destination::Native {
                 workers: &workers,
                 excluded,
+                pin,
                 session: self.keys.session.as_deref(),
             },
         };
@@ -205,7 +209,8 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             self.request.get_model(),
             self.skip_read,
             self.headers,
-            || Some(Cow::Borrowed(self.legacy_text(policy))),
+            // Typed requests use the same prepared text on both selection paths.
+            |_| Some(Cow::Borrowed(self.legacy_text(policy))),
         )?;
         if let Some((receipt, _)) = &selection.kv_receipt {
             let input_tokens = match tokens {
