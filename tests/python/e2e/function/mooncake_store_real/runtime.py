@@ -163,7 +163,7 @@ class RealStorePair:
         import vllm
         from mooncake.store import MooncakeDistributedStore
 
-        assert vllm.__version__.split("+")[0] == "0.34.0", vllm.__version__
+        assert vllm.__version__.split("+")[0] == "0.30.0", vllm.__version__
         self.stack = {
             "vllm": vllm.__version__,
             "torch": torch.__version__,
@@ -296,6 +296,8 @@ class RealStorePair:
                 self.manifest[model]["revision"],
                 "--tokenizer-revision",
                 self.manifest[model]["revision"],
+                "--worker-extension-cls",
+                "tests.python.e2e.function.mooncake_store_real.worker_probe.StoreLayoutProbe",
                 "--tensor-parallel-size",
                 "1",
                 "--max-model-len",
@@ -343,6 +345,7 @@ class RealStorePair:
                     "VLLM_SERVER_DEV_MODE": "1",
                     "VLLM_BATCH_INVARIANT": self.batch_invariant[index],
                     "VLLM_PLUGINS": "vllm-router-kv-aware",
+                    "PYTHONPATH": str(Path(__file__).resolve().parents[5]),
                     "VLLM_HOST_IP": address,
                     "OMP_NUM_THREADS": "2",
                     "HF_HUB_CACHE": str(Path(self.manifest[model]["path"]).parents[2]),
@@ -361,15 +364,23 @@ class RealStorePair:
             def capabilities():
                 report = self.get(f"{url}/kv_routing_capabilities").json()
                 ranks = report.get("ranks", [])
-                return (
-                    ranks[0]
-                    if len(ranks) == 1 and "mooncake_store" in ranks[0]
-                    else None
-                )
+                return ranks[0] if len(ranks) == 1 else None
 
             rank = wait(capabilities, f"{model} actual Store capabilities", timeout=120)
             assert rank["model"] == self.manifest[model]["path"], rank
-            access = rank["mooncake_store"]
+            reports = self.post(
+                f"{url}/collective_rpc",
+                json={"method": "mooncake_store_layout", "timeout": 30},
+            ).json()["results"]
+            assert len(reports) == 1, reports
+            store_report = reports[0]
+            assert store_report["partial_hash_hits"] == rank["partial_hash_hits"]
+            access = store_report["access"]
+            expected_groups = {
+                g["group_idx"] for g in rank["groups"] if g["prefix_cacheable"]
+            }
+            assert {g["group_idx"] for g in access["groups"]} == expected_groups
+            rank["mooncake_store"] = access
             assert (
                 access["backend_id"] == self.master_address
                 and access["tenant_id"] == "default"
@@ -431,6 +442,25 @@ class RealStorePair:
             "--log-level",
             "debug",
         ]
+        # 0.30 uses the documented operator binding path. Read declarations
+        # from the actual connector, independently of expected hit counts.
+        configured = {}
+        for url, rank in zip(self.urls, self.layouts, strict=True):
+            declared = {
+                key: value
+                for key, value in rank.items()
+                if key not in ("mooncake_store", "publisher_topic", "instance_topic")
+            }
+            configured[url] = {
+                "schema_version": 1,
+                "ranks": [declared],
+                "mooncake_pools": [
+                    {"namespace": None, "access": rank["mooncake_store"]}
+                ],
+            }
+        layout_path = self.directory / "operator-layout.json"
+        layout_path.write_text(json.dumps(configured, indent=2))
+        command += ["--kv-hybrid-layout", str(layout_path)]
         self.router = subprocess.Popen(
             command,
             stdout=log,
@@ -863,6 +893,7 @@ class RealStorePair:
             },
             "models": self.models,
             "worker_batch_invariant": self.batch_invariant,
+            "store_binding": "operator-layout-from-native-worker-rpc",
             "checkpoints": {model: self.manifest[model] for model in set(self.models)},
             "gpus": self.gpus,
             "hardware": self.hardware,
