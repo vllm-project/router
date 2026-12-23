@@ -270,13 +270,13 @@ class RouterArgs:
             f"--{prefix}pd-bypass-d-max-tokens",
             type=int,
             default=RouterArgs.pd_bypass_d_max_tokens,
-            help="Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.",
+            help="Exclusive threshold for estimated uncached tokens on D (minimum 2). Requires a cached prefix.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-d-max-ratio",
             type=float,
             default=RouterArgs.pd_bypass_d_max_ratio,
-            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
+            help="Exclusive threshold for the estimated uncached prompt fraction on D in short-suffix checks.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-policy",
