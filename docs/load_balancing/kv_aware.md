@@ -214,7 +214,23 @@ The thresholds apply to Router's estimate. If cached blocks are evicted before
 execution, D may recompute the entire prompt. Once Router dispatches to D,
 it returns D's result without retrying through P.
 
-Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+Use automatic D event discovery on gRPC from vLLM 0.30.0 and HTTP from 0.31.0.
+On **HTTP vLLM 0.30.0**, D has no `/kv_event_sources` endpoint. For single-group
+full attention, add these Router flags using D's URL, reachable event ports,
+current topic, served model ID and block size.
+
+```bash
+--pd-kv-events "$D_URL=tcp://127.0.0.1:5557" \
+--kv-event-replay-source "$D_URL=tcp://127.0.0.1:5558" \
+--kv-event-topic "$D_URL=$KV_TOPIC" \
+--kv-event-model "$SERVED_MODEL" --kv-event-block-size 16
+```
+
+Use a fresh topic for each D start and restart Router with the updated topic.
+HTTP 0.30.0 cannot report a change of publisher. A live address alone does
+not enable bypass. Static gRPC sources, static hybrid layouts, EPD and IGW
+are unsupported for bypass.
+
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
 workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
 Use static URLs if probes require authentication.

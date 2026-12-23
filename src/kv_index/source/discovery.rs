@@ -397,12 +397,18 @@ impl KvIndexSupervisor {
     }
 
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
+        if self
+            .static_pd_sources
+            .get(base)
+            .is_some_and(|source| !source.supports_prefill_bypass(base))
+        {
+            return None;
+        }
         let lifecycles = self.lifecycles.lock();
         let lifecycle = lifecycles.get(base)?;
         let rank = lifecycle.index_rank(rank)?;
         let state = lifecycle.state.lock();
-        (!self.static_pd_sources.contains_key(base)
-            && state.descriptor.is_some()
+        (state.descriptor.is_some()
             && lifecycle.trusted_at(&state, std::time::Instant::now)
             && state.info.as_ref()?.ranks.contains(&rank))
         .then_some(state.revision)

@@ -70,8 +70,11 @@ impl PdPrefillBypassConfig {
         }
         let sources = &router.pd_kv_event_sources;
         for url in decode_urls {
-            if sources.contains_key(split_worker_rank(url).0) {
-                tracing::warn!(worker = %url, "Static KV sources disable prefill bypass for this Decode");
+            if sources
+                .get(split_worker_rank(url).0)
+                .is_some_and(|source| !source.supports_prefill_bypass(url))
+            {
+                tracing::warn!(worker = %url, "Static KV sources for bypass require HTTP and a full-attention layout with per-rank publishers and replay");
             }
         }
         Ok(Some(PrefillBypass {

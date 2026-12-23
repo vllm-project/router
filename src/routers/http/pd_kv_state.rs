@@ -1064,6 +1064,22 @@ mod kv_input_tests {
         }
     }
 
+    #[test]
+    fn static_bypass_requires_http_and_plain_full_attention_publishers() {
+        let url = "http://decode:8000";
+        let mut source = TestPublisher::new("kv/boot").static_source("m");
+        assert!(source.supports_prefill_bypass(url));
+        assert!(!source.supports_prefill_bypass("grpc://decode:50051"));
+        let mut layout_only = source.clone();
+        layout_only.endpoints.clear();
+        layout_only.replay_endpoints = None;
+        assert!(!layout_only.supports_prefill_bypass(url));
+        source.hybrid.as_mut().unwrap().ranks[0].speculative_tokens = 1;
+        assert!(!source.supports_prefill_bypass(url));
+        source.hybrid = None;
+        assert!(!source.supports_prefill_bypass(url));
+    }
+
     #[tokio::test]
     async fn discovered_and_static_sources_enable_real_prefix_credit() {
         use crate::kv_index::source::test_support::full_store;
@@ -1208,7 +1224,7 @@ mod kv_input_tests {
             assert!(work.placement_verified);
             drop(validated);
             let revision = state.local_prefill_revision(workers[0].as_ref());
-            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(revision.is_some(), "publisher rank {rank}");
             assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();

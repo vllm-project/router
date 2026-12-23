@@ -97,7 +97,11 @@ mod test_pd_routing {
 
     type PdFixture = (Arc<AppContext>, JoinHandle<()>, String);
 
-    async fn start_pd(app: Router, case: Option<&Case>) -> (Box<dyn RouterTrait>, PdFixture) {
+    async fn start_pd(
+        app: Router,
+        bypass: Option<(&Case, &KvPublisher)>,
+    ) -> (Box<dyn RouterTrait>, PdFixture) {
+        let case = bypass.map(|(case, _)| case);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -110,7 +114,7 @@ mod test_pd_routing {
             Some(Case::Affinity) => (vec![p], vec![d, format!("{base}/bound")], None),
             _ => (vec![p], vec![d], None),
         };
-        let config = RouterConfig {
+        let mut config = RouterConfig {
             api_key: case.map(|_| "probe-key".into()),
             mode: RoutingMode::VllmPrefillDecode {
                 prefill_urls,
@@ -128,6 +132,21 @@ mod test_pd_routing {
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
         };
+        if let Some((Case::Static, publisher)) = bypass {
+            let d = format!("{base}/d");
+            config.pd_kv_event_sources = vllm_router_rs::config::KvSourceOptions {
+                layout: None,
+                publishers: &[],
+                pd_publishers: &[format!("{d}={}", publisher.endpoint)],
+                replay: &[format!("{d}={}", publisher.replay_endpoint)],
+                topics: &[format!("{d}={TOPIC}")],
+                model: Some("mock-model"),
+                block_size: 16,
+            }
+            .load(&config.mode)
+            .unwrap()
+            .pd;
+        }
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(5))
@@ -199,6 +218,7 @@ mod test_pd_routing {
 
     enum Case {
         Stock,
+        Static,
         Affinity,
         Errors,
         LiveBody,
@@ -207,7 +227,7 @@ mod test_pd_routing {
     }
 
     async fn check_bypass(policy: Policy, case: Case) {
-        let stock = matches!(case, Case::Stock);
+        let stock = matches!(case, Case::Stock | Case::Static);
         let publisher = if stock {
             KvPublisher::bind_with_seed("vllm-none-hash")
         } else {
@@ -241,8 +261,13 @@ mod test_pd_routing {
         let app = pd_app(post(bypass_decode), false)
             .route("/bound/v1/completions", post(bypass_decode))
             .route("/bound/health", get("ok"))
-            .route("/d/kv_event_sources", get(describe))
             .route("/d/v1/models", get(models));
+        // vLLM 0.30 has no HTTP event discovery endpoint.
+        let app = if matches!(case, Case::Static) {
+            app
+        } else {
+            app.route("/d/kv_event_sources", get(describe))
+        };
         let app = if stock {
             // A stock worker exposes cache geometry through metrics, without dev endpoints.
             let metrics = r#"vllm:cache_config_info{block_size="16",prefix_caching_hash_algo="sha256_cbor",engine="0"} 1"#;
@@ -254,7 +279,7 @@ mod test_pd_routing {
                 .route("/d/server_info", get(info))
         }
         .layer(Extension(calls.clone()));
-        let (router, (context, server, base)) = start_pd(app, Some(&case)).await;
+        let (router, (context, server, base)) = start_pd(app, Some((&case, &publisher))).await;
         let config = PdPrefillBypassConfig {
             policy: Some(policy),
             p_busy_token_ratio: Some(0.8),
@@ -399,6 +424,11 @@ mod test_pd_routing {
     #[tokio::test]
     async fn http_pd_bypass_uses_verified_stock_decode_without_transfer_params() {
         check_bypass(Policy::ShortSuffix, Case::Stock).await;
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_uses_declared_events_without_worker_discovery() {
+        check_bypass(Policy::ShortSuffix, Case::Static).await;
     }
 
     #[tokio::test]
