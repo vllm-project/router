@@ -18,6 +18,19 @@ use std::time::Instant;
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
 
+/// Lookup availability is independent of source identity and recovery state.
+#[derive(Clone, Default)]
+pub struct ObservedMatches {
+    pub matches: MatchLookup,
+    /// A usable view covers every target in this query's domain, including
+    /// targets with no matching prefix. When placement collection is active,
+    /// `true` requires forwarding this query's source evidence for hits and
+    /// misses of every covered target. Dense (`target_scoped() == false`)
+    /// results can be memoized across bindings, so incomplete target or
+    /// evidence coverage must report `false`.
+    pub available: bool,
+}
+
 /// Read-only placement provider for the routing policy.
 ///
 /// Hashes prompts using the verified source contract and reports the prefix
@@ -27,8 +40,43 @@ use smallvec::SmallVec;
 /// for hits with evidence from that lookup. Hits from custom providers
 /// without evidence are scored as misses, and their workers remain eligible.
 /// To retain credit, forward `matches_with_cache` and its cache to the
-/// source provider that produced the hit.
+/// source provider that produced the hit. Forward `observed_matches_with_cache`
+/// instead to certify misses as well.
 pub trait TieredMatchProvider: Send + Sync {
+    /// Forwarding providers retain credited hits with their source evidence.
+    /// Empty results need an explicit observation to certify a miss.
+    /// Overrides that report availability must uphold the complete-domain
+    /// evidence contract on [ObservedMatches].
+    fn observed_matches_with_cache<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora_name: Option<&str>,
+        dp_rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> ObservedMatches {
+        let start = cache.placement.as_ref().map_or(0, Vec::len);
+        let matches = self.matches_with_fallback(tokens, block_size, lora_name, dp_rank, cache);
+        // Legacy forwarding does not establish coverage of empty results.
+        let available = !matches.hits.is_empty()
+            && cache.placement.as_ref().is_some_and(|proofs| {
+                let proofs = &proofs[start..];
+                proofs.iter().all(|proof| {
+                    proof.has_hit
+                        && !proof.is_pool()
+                        && matches.hits.iter().any(|hit| &hit.target == proof.target())
+                }) && matches
+                    .hits
+                    .iter()
+                    .all(|hit| proofs.iter().any(|proof| proof.target() == &hit.target))
+            });
+        ObservedMatches { available, matches }
+    }
+    /// Resolve the index rank without changing the rank forwarded to the worker.
+    fn index_rank(&self, local: u32) -> Option<u32> {
+        Some(local)
+    }
+
     /// Match the prompt using the provider's complete restore rules.
     fn matches(
         &self,
@@ -78,11 +126,25 @@ pub trait TieredMatchProvider: Send + Sync {
         None
     }
 
+    /// Confirm this prompt's miss before reusing a local proof from the same
+    /// registration. Providers with extra trust checks must still perform them.
+    #[doc(hidden)]
+    fn confirms_batch_miss<'a>(
+        &self,
+        _tokens: &'a [u32],
+        _rank: u32,
+        _cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        false
+    }
+
     fn nixl_decode_credit(&self, _rank: u32, _prompt_len: usize, reused: u64) -> u64 {
         reused
     }
 }
 
+/// Matches for one lookup. Use `MatchLookup::from(hits)` for a vector of
+/// local [TierMatch] values. Placement evidence stays in the request cache.
 #[derive(Clone, Default)]
 pub struct MatchLookup {
     pub(crate) hits: Vec<TierMatch>,
@@ -92,6 +154,11 @@ pub struct MatchLookup {
 }
 
 impl MatchLookup {
+    /// All matches in provider order, with local hits before Store hits.
+    pub fn hits(&self) -> &[TierMatch] {
+        &self.hits
+    }
+
     pub(crate) fn local_hits(&self) -> Option<&[TierMatch]> {
         self.local_hit_count.map(|count| &self.hits[..count])
     }
@@ -143,6 +210,13 @@ impl SharedPrefixLookup {
             group: 0,
             stop_at_gap: true,
         };
+        // A missing first page rules out the entire plain prefix. Leave the
+        // full chain to rank lookup on a hit, including its trust checks.
+        if tokens.len() / self.keys.block_size() > 1 {
+            if let Some(first) = self.keys.plain_root_block(tokens) {
+                return self.index.prefix_missing(group, first);
+            }
+        }
         let (keys, domain) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
         let evidence = &mut domain.pages;
         if let Some(page) = evidence.get(&group) {
@@ -157,6 +231,14 @@ impl SharedPrefixLookup {
 }
 
 impl SourceBinding {
+    fn supports_shared_prefix(&self, rank: u32) -> bool {
+        rank == self.target.dp_rank
+            && self.pool_access.is_none()
+            && self.plain_attention_match()
+            && self.groups[0].group_idx == 0
+            && self.groups[0].block_size as usize == self.keys.block_size()
+    }
+
     fn plain_attention_match(&self) -> bool {
         self.groups.len() == 1
             && self.groups[0].kind == crate::kv_index::GroupRule::FullAttention
@@ -183,6 +265,7 @@ impl PlacementMatch {
                 self.snapshot,
                 binding.control.clone(),
                 binding.binding.clone(),
+                !self.hits.is_empty(),
             ));
         }
         self.hits
@@ -191,6 +274,8 @@ impl PlacementMatch {
 
 /// Trust evidence for a placement lookup, carried to the routing commit boundary.
 pub(crate) struct PlacementEvidence {
+    /// Misses can certify observations but never contribute routing credit.
+    pub(crate) has_hit: bool,
     snapshot: PlacementSnapshot,
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
@@ -226,8 +311,10 @@ impl PlacementEvidence {
         snapshot: PlacementSnapshot,
         control: Arc<StreamControl>,
         lease: Option<SourceLease>,
+        has_hit: bool,
     ) -> Self {
         Self {
+            has_hit,
             snapshot,
             control,
             lease,
@@ -298,16 +385,33 @@ impl PlacementEvidence {
 }
 
 impl crate::policies::TieredMatchProvider for SourceBinding {
+    fn confirms_batch_miss<'a>(
+        &self,
+        tokens: &'a [u32],
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        if !self.supports_shared_prefix(rank) {
+            return false;
+        }
+        let group = PageQuery {
+            group: 0,
+            stop_at_gap: true,
+        };
+        // Only consume scans populated by a measured index lookup.
+        let (_, domain) = cache.prepared_pages(tokens, &self.keys, None, &self.index);
+        domain
+            .pages
+            .get(&group)
+            .is_some_and(|page| page.confirms_miss_for(&self.index, &self.owner))
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {
-        (rank == self.target.dp_rank
-            && self.pool_access.is_none()
-            && self.plain_attention_match()
-            && self.groups[0].group_idx == 0
-            && self.groups[0].block_size as usize == self.keys.block_size())
-        .then(|| SharedPrefixLookup {
-            index: self.index.clone(),
-            keys: self.keys.clone(),
-        })
+        self.supports_shared_prefix(rank)
+            .then(|| SharedPrefixLookup {
+                index: self.index.clone(),
+                keys: self.keys.clone(),
+            })
     }
 
     fn target_scoped(&self) -> bool {
@@ -342,6 +446,40 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
             .map_or_else(Vec::new, |hit| hit.publish(self, cache))
     }
+
+    fn observed_matches_with_cache<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora_name: Option<&str>,
+        dp_rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> ObservedMatches {
+        self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache)
+            .publish_local(self, cache)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::kv_index) struct LocalObservation {
+    pub hit: Option<PlacementMatch>,
+    pub available: bool,
+}
+
+impl LocalObservation {
+    pub(in crate::kv_index) fn publish_local(
+        self,
+        index: &SourceBinding,
+        cache: &mut RequestHashCache<'_>,
+    ) -> ObservedMatches {
+        ObservedMatches {
+            matches: self
+                .hit
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+                .into(),
+            available: self.available && index.pool_access.is_none(),
+        }
+    }
 }
 
 impl SourceBinding {
@@ -353,29 +491,51 @@ impl SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Option<PlacementMatch> {
+        self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache)
+            .hit
+    }
+
+    pub(in crate::kv_index) fn lookup_observed_placement<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora_name: Option<&str>,
+        dp_rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> LocalObservation {
         // Events, ownership and history are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
         if block_size == 0 || dp_rank != self.target.dp_rank {
-            return None;
+            return LocalObservation::default();
         }
         let track_misses = cache.track_misses;
         if prompt_cap < block_size as usize {
-            return if track_misses {
-                let (_, snapshot) =
-                    self.page_snapshot(lora_name, tokens, cache.stop_at_gap, cache)?;
-                Some(PlacementMatch {
+            if !track_misses {
+                return LocalObservation::default();
+            }
+            let (view, available) =
+                self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
+            return LocalObservation {
+                hit: view.map(|(_, snapshot)| PlacementMatch {
                     hits: Vec::new(),
                     snapshot,
-                })
-            } else {
-                None
+                }),
+                available,
             };
         }
         if self.plain_attention_match() {
-            let (mut claims, snapshot) =
-                self.page_snapshot(lora_name, tokens, cache.stop_at_gap, cache)?;
-            let group_claims = claims.pop()?;
+            let (view, available) =
+                self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
+            let Some((mut claims, snapshot)) = view else {
+                return LocalObservation {
+                    hit: None,
+                    available,
+                };
+            };
+            let Some(group_claims) = claims.pop() else {
+                return LocalObservation::default();
+            };
             let hits = crate::kv_index::layout::full_attention_matches(
                 &self.target,
                 &self.groups[0],
@@ -384,34 +544,51 @@ impl SourceBinding {
                 block_size,
                 prompt_cap as u64,
             );
-            if (hits.is_empty() && !track_misses) || !self.snapshot_is_current(&snapshot) {
-                return None;
+            if !self.snapshot_is_current(&snapshot) {
+                return LocalObservation::default();
             }
-            return Some(PlacementMatch { hits, snapshot });
+            return LocalObservation {
+                hit: (track_misses || !hits.is_empty())
+                    .then_some(PlacementMatch { hits, snapshot }),
+                available: true,
+            };
         }
         // The policy's page size can be coarser than the hash granularity: the
         // engine restores the aligned prefix, so round down instead of dropping
         // a recoverable hit.
-        let (tokens, tier, snapshot) =
-            self.lookup_credit_parts(lora_name, tokens, usize::MAX, cache)?;
+        let (credit, available) = self.observed_credit_parts(lora_name, tokens, usize::MAX, cache);
+        let Some((tokens, tier, snapshot)) = credit else {
+            return LocalObservation {
+                hit: None,
+                available,
+            };
+        };
         let tokens = align_down(tokens, block_size);
-        if tokens == 0 {
-            return track_misses.then(|| PlacementMatch {
-                hits: Vec::new(),
-                snapshot,
-            });
-        }
-        let blocks = u32::try_from(tokens / u64::from(block_size)).ok()?;
+        let Some(tier) = tier.filter(|_| tokens != 0) else {
+            return LocalObservation {
+                hit: track_misses.then_some(PlacementMatch {
+                    hits: Vec::new(),
+                    snapshot,
+                }),
+                available: true,
+            };
+        };
+        let Ok(blocks) = u32::try_from(tokens / u64::from(block_size)) else {
+            return LocalObservation::default();
+        };
         // The engine restores at the tier that completes the boundary; the policy
         // weighs that tier by its transfer credit.
-        Some(PlacementMatch {
-            hits: vec![TierMatch {
-                target: self.target.clone(),
-                tier: tier?,
-                segments: vec![(0, blocks)],
-            }],
-            snapshot,
-        })
+        LocalObservation {
+            hit: Some(PlacementMatch {
+                hits: vec![TierMatch {
+                    target: self.target.clone(),
+                    tier,
+                    segments: vec![(0, blocks)],
+                }],
+                snapshot,
+            }),
+            available: true,
+        }
     }
 }
 
@@ -641,7 +818,16 @@ impl<'a> RequestHashCache<'a> {
             let (image, chains) = self.images.get_mut(&prompt).unwrap();
             (tokens, Some(*image), chains)
         } else {
-            let slot = self.prompt_slot(tokens);
+            // Text prompts can differ in an unhashed tail. Reuse the first
+            // chain without merging their provider lookups or placement proofs.
+            let mut slot = self.prompt_slot(tokens);
+            if slot != 0 && generator.lookahead_tokens() == 0 {
+                let first = self.prepared[0].0;
+                let end = tokens.len() - tokens.len() % generator.block_size();
+                if first.len() == tokens.len() && first[..end] == tokens[..end] {
+                    slot = 0;
+                }
+            }
             let (tokens, chains) = &mut self.prepared[slot];
             (*tokens, None, chains)
         };
@@ -778,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn request_chains_share_only_identical_tokens_and_contracts() {
+    fn request_chains_share_only_identical_hash_inputs_and_contracts() {
         let tokens: Vec<_> = (0..65).collect();
         assert!(PromptKey(&tokens[..64]) != PromptKey(&tokens));
         let copy = tokens.clone();
@@ -810,21 +996,24 @@ mod tests {
             first
         );
         let lookahead = generator.clone().with_lookahead(1);
-        assert_ne!(
+        let mut tail = tokens.clone();
+        tail[64] += 1;
+        // The last token is outside the complete blocks, but contributes
+        // to the final key when the engine uses lookahead.
+        assert!(std::ptr::eq(cache.canonical_prompt(&tail), tail.as_slice()));
+        let mut chain = |ids, generator| {
             cache
-                .pages(
-                    &tokens,
-                    &lookahead,
-                    None,
-                    &hybrid_domain,
-                    [0u32].into_iter()
-                )
+                .prepared_pages(ids, generator, None, &hybrid_domain)
                 .0
-                .as_ptr(),
-            first
-        );
+                .as_ptr()
+        };
+        assert_eq!(chain(&tail, &generator), first);
+        let future = chain(&tokens, &lookahead);
+        assert_ne!(future, first);
+        assert_ne!(chain(&tail, &lookahead), future);
         let mut changed = tokens.clone();
         changed[32] += 1;
+        assert_ne!(chain(&changed, &generator), first);
         let changed_copy = changed.clone();
         assert!(std::ptr::eq(
             cache.canonical_prompt(&changed),
