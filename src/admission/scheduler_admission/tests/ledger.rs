@@ -263,6 +263,97 @@ async fn compacted_regular_return_retires_its_actual_charge_on_a_shared_rank() {
 }
 
 #[tokio::test]
+async fn scrape_claim_cannot_consume_another_programs_pending_growth() {
+    for cancel_pending in [false, true] {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let rank = target();
+        let a_first = scheduler
+            .acquire(identity("a"), 100, std::slice::from_ref(&rank), None)
+            .await
+            .unwrap();
+        let a_next = scheduler.register(identity("a"), 600.into(), None).unwrap();
+        let b_first = scheduler
+            .acquire(identity("b"), 100, std::slice::from_ref(&rank), None)
+            .await
+            .unwrap();
+        let epoch = scheduler.begin_observation(std::slice::from_ref(&rank));
+        let b_next = scheduler
+            .acquire(identity("b"), 600, std::slice::from_ref(&rank), None)
+            .await
+            .unwrap();
+        let a_next = if cancel_pending {
+            drop(a_next);
+            None
+        } else {
+            Some(a_next)
+        };
+        scheduler.apply_observations(
+            epoch,
+            [crate::admission::BackendObservation {
+                target_id: rank.id,
+                base_url: rank.base_url,
+                dp_rank: rank.dp_rank,
+                kv_cache_usage: Some(0.34),
+                running_requests: Some(2),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        let ledger = scheduler.test_ledger();
+        let used = ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
+        let expected = if cancel_pending { 3_900.0 } else { 4_400.0 };
+        assert!(
+            (used - expected).abs() < 1e-6,
+            "expected {expected}, got {used}"
+        );
+        drop(a_next);
+        scheduler.complete(&a_first, true, true, None, None);
+        scheduler.complete(&b_first, true, false, None, None);
+        scheduler.complete(&b_next, true, true, None, None);
+    }
+}
+
+#[tokio::test]
+async fn scrape_claim_cannot_consume_cancelled_pending_growth_of_same_program() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let rank = target();
+    let first = scheduler
+        .acquire(identity("p"), 100, std::slice::from_ref(&rank), None)
+        .await
+        .unwrap();
+    let pending = scheduler.register(identity("p"), 600.into(), None).unwrap();
+    let epoch = scheduler.begin_observation(std::slice::from_ref(&rank));
+    drop(pending);
+    let replacement = scheduler
+        .acquire(identity("p"), 600, std::slice::from_ref(&rank), None)
+        .await
+        .unwrap();
+    scheduler.apply_observations(
+        epoch,
+        [crate::admission::BackendObservation {
+            target_id: rank.id,
+            base_url: rank.base_url,
+            dp_rank: rank.dp_rank,
+            kv_cache_usage: Some(0.32),
+            running_requests: Some(1),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    let ledger = scheduler.test_ledger();
+    assert_eq!(
+        ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+        3_700.0
+    );
+    scheduler.complete(&first, true, false, None, None);
+    scheduler.complete(&replacement, true, true, None, None);
+}
+
+#[tokio::test]
 async fn cancelling_a_runnable_overlap_reprices_only_the_next_head() {
     let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
     let first = scheduler

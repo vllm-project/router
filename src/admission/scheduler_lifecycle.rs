@@ -717,7 +717,7 @@ impl Admission {
             .is_some_and(|v| v.in_flight_requests == 0 && v.waiting_requests == 0)
         {
             if let Some(target) = state.runtime.placement(program).map(str::to_owned) {
-                Self::set_charge(state, program, &target, Default::default());
+                Self::set_charge(state, program, &target, Default::default(), 0.0);
             }
             self.detach_waiter(state, program);
             state.runtime.release_idle(program, now);

@@ -14,6 +14,7 @@ use super::{
 use crate::config::types::PredictionMode;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -213,7 +214,7 @@ impl Admission {
 
     /// Capture the Router ledger before a non-blocking metrics scrape begins.
     pub fn begin_observation(&self, targets: &[ProgramTarget]) -> BackendObservationEpoch {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         let mut checkpoints = targets
             .iter()
             .map(|target| {
@@ -230,6 +231,7 @@ impl Admission {
                 )
             })
             .collect::<HashMap<_, _>>();
+        let mut pending_observations = Vec::new();
         for program in state.runtime.views_in(ProgramState::Active) {
             let Some(target_id) = program.placement else {
                 continue;
@@ -249,11 +251,23 @@ impl Admission {
                     checkpoint.active_reasoning_private_tokens += charge.total();
                     checkpoint.pending_growth +=
                         charge.pending_growth + charge.unclaimed_head_growth;
+                    if charge.pending_growth > 0.0 || charge.unclaimed_head_growth > 0.0 {
+                        pending_observations
+                            .push((program.reference.clone(), target_id.to_owned()));
+                    }
                 }
                 ProgramStatus::Acting => {
                     checkpoint.active_acting_private_tokens += charge.total();
                 }
             }
+        }
+        for (program, target_id) in pending_observations {
+            let claimed = &checkpoints[&target_id].claimed_growth;
+            state
+                .runtime
+                .decision_mut(&program)
+                .expect("observed Program has decision state")
+                .observe_growth(claimed);
         }
         BackendObservationEpoch {
             target_snapshot_revision: state.target_snapshot_revision,
@@ -309,7 +323,7 @@ impl Admission {
                         // Reconcile only growth already reserved at the checkpoint.
                         // Later growth belongs to the ledger delta, and an aggregate
                         // sample during I/O cannot prove that it is visible yet.
-                        let consumed = claimed.min(checkpoint.pending_growth);
+                        let consumed = *checkpoint.claimed_growth.lock();
                         (scaled + checkpoint.pending_growth - consumed)
                             .max(checkpoint.active_reasoning_private_tokens)
                     } else {
@@ -782,12 +796,14 @@ impl Admission {
         program: &ProgramRef,
         target: &str,
         charge: PlacementCharge,
+        promoted_growth: f64,
     ) {
         let decision = state
             .runtime
             .decision_mut(program)
             .expect("placed Program has decision state");
         let previous = std::mem::replace(&mut decision.charge, charge);
+        decision.reprice_observed_growth(previous, charge, promoted_growth);
         let delta = charge.total() - previous.total();
         // A topology change can already have removed the last pool's rank.
         if let Some(rank) = state.observations.get_mut(target) {
@@ -829,6 +845,7 @@ struct ObservationCheckpoint {
     claimed_overlap_growth: f64,
     live_charge_decrease_revision: u64,
     pending_growth: f64,
+    claimed_growth: Arc<Mutex<f64>>,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,
     active_reasoning_private_tokens: f64,
@@ -948,6 +965,60 @@ mod tests {
                 .test_ledger()
                 .target_usage(&state, "rank-0", Instant::now()),
             550.0
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_observation_epochs_keep_independent_claim_totals_after_release() {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let rank = ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://worker".into(),
+            dp_rank: Some(0),
+        };
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{"program_id":"p"}}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        let first = scheduler
+            .acquire(identity.clone(), 100, std::slice::from_ref(&rank), None)
+            .await
+            .unwrap();
+        let second = scheduler
+            .register(identity.clone(), 600.into(), None)
+            .unwrap();
+        let older = scheduler.begin_observation(std::slice::from_ref(&rank));
+        let second = scheduler.wait_dispatch(second).await.unwrap();
+        let third = scheduler.register(identity, 900.into(), None).unwrap();
+        let newer = scheduler.begin_observation(std::slice::from_ref(&rank));
+        let third = scheduler.wait_dispatch(third).await.unwrap();
+        scheduler.complete(&first, true, false, None, None);
+        scheduler.complete(&second, true, false, None, None);
+        scheduler.complete(&third, true, true, None, None);
+
+        assert_eq!(*older.checkpoints[&rank.id].claimed_growth.lock(), 500.0);
+        assert_eq!(*newer.checkpoints[&rank.id].claimed_growth.lock(), 300.0);
+        scheduler.apply_observations(
+            newer,
+            [BackendObservation {
+                target_id: rank.id.clone(),
+                base_url: rank.base_url,
+                dp_rank: rank.dp_rank,
+                kv_cache_usage: Some(0.4),
+                running_requests: Some(3),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        let ledger = scheduler.test_ledger();
+        assert_eq!(
+            ledger.target_usage(&ledger.state.lock(), &rank.id, Instant::now()),
+            3_000.0
         );
     }
 

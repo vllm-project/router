@@ -469,13 +469,14 @@ impl ProgramRuntime {
     pub(super) fn overlapping_request(
         &self,
         program: &ProgramRef,
-    ) -> Option<(usize, Option<usize>)> {
+    ) -> Option<(u64, usize, Option<usize>)> {
         let request = if self.has_in_flight(program) {
             self.request_pool.head(program)?
         } else {
             self.request_pool.successor(program)?
         };
         Some((
+            request.id,
             request.context.tokens(),
             request.hints.expected_output_tokens,
         ))

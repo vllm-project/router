@@ -10,8 +10,9 @@ use super::{
     ContextTokens, ProgramIdentity, ProgramRef, ProgramRuntime, ProgramSchedulerConfig,
     ProgramTarget, ProgressTtlFactors, TokenizerFingerprint,
 };
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,8 @@ pub(super) struct TokenBudget {
 pub(super) struct PlacementCharge {
     pub(super) live: f64,
     pub(super) pending_growth: f64,
+    /// Exact retained request owning the pending growth.
+    pub(super) pending_request_id: Option<u64>,
     /// Portion of `live` transferred from a pending reservation when a new
     /// FIFO head was promoted. It stays invisible to native metrics until
     /// the promoted head claims its dispatch.
@@ -172,6 +175,15 @@ impl PlacementCharge {
     }
 }
 
+/// The portion of a Program's outstanding growth owned by one observation
+/// checkpoint. The epoch owns the claim total, so it survives Program release.
+#[derive(Debug, Clone)]
+struct ObservedGrowth {
+    pending: f64,
+    unclaimed_head: f64,
+    claimed: Weak<Mutex<f64>>,
+}
+
 /// Scheduling facts associated with one exact live Program generation.
 #[derive(Debug, Clone)]
 pub(crate) struct ProgramDecisionState {
@@ -182,6 +194,7 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) last_target: Option<String>,
     pub(super) budget: TokenBudget,
     pub(super) charge: PlacementCharge,
+    growth_observations: Vec<ObservedGrowth>,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
     pub(crate) rounds_since_activation: usize,
@@ -226,6 +239,7 @@ impl ProgramDecisionState {
                 now,
             ),
             charge: PlacementCharge::default(),
+            growth_observations: Vec::new(),
             completed_requests: 0,
             segment_served_rounds: 0,
             rounds_since_activation: 0,
@@ -253,6 +267,67 @@ impl ProgramDecisionState {
             last_return_actual_seconds: None,
             last_output_actual_tokens: None,
         }
+    }
+
+    pub(super) fn observe_growth(&mut self, claimed: &Arc<Mutex<f64>>) {
+        self.growth_observations
+            .retain(|observation| observation.claimed.strong_count() > 0);
+        self.growth_observations.push(ObservedGrowth {
+            pending: self.charge.pending_growth,
+            unclaimed_head: self.charge.unclaimed_head_growth,
+            claimed: Arc::downgrade(claimed),
+        });
+    }
+
+    /// Follow only growth held at each checkpoint. A reduction retires its
+    /// credit, and a replacement request cannot inherit the old pending credit.
+    pub(super) fn reprice_observed_growth(
+        &mut self,
+        previous: PlacementCharge,
+        charge: PlacementCharge,
+        promoted_growth: f64,
+    ) {
+        self.growth_observations.retain_mut(|observation| {
+            if observation.claimed.strong_count() == 0 {
+                return false;
+            }
+            let retained_head = (charge.unclaimed_head_growth - promoted_growth).max(0.0);
+            observation.unclaimed_head = (observation.unclaimed_head
+                - (previous.unclaimed_head_growth - retained_head).max(0.0))
+            .max(0.0);
+            if promoted_growth > 0.0 {
+                // Only the checkpoint-owned part of the old pending growth can
+                // follow its promoted head. Growth added later remains in the delta.
+                let later_growth = (previous.pending_growth - observation.pending).max(0.0);
+                observation.unclaimed_head +=
+                    (promoted_growth - later_growth).clamp(0.0, observation.pending);
+                observation.pending = 0.0;
+            } else if previous.pending_request_id != charge.pending_request_id {
+                observation.pending = 0.0;
+            } else {
+                observation.pending = (observation.pending
+                    - (previous.pending_growth - charge.pending_growth).max(0.0))
+                .max(0.0);
+            }
+            observation.pending > 0.0 || observation.unclaimed_head > 0.0
+        });
+    }
+
+    pub(super) fn claim_observed_growth(&mut self, overlapping: bool) {
+        self.growth_observations.retain_mut(|observation| {
+            let Some(claimed) = observation.claimed.upgrade() else {
+                return false;
+            };
+            let converted = if overlapping {
+                std::mem::take(&mut observation.pending)
+            } else {
+                std::mem::take(&mut observation.unclaimed_head)
+            };
+            if converted > 0.0 {
+                *claimed.lock() += converted;
+            }
+            observation.pending > 0.0 || observation.unclaimed_head > 0.0
+        });
     }
 }
 

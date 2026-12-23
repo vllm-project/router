@@ -397,3 +397,80 @@ async fn main_trace_overlap_promoted_then_cancelled_after_checkpoint() {
     ));
     assert!(futures::poll!(&mut competitor).is_pending());
 }
+
+#[tokio::test]
+async fn main_trace_another_program_cannot_consume_cancelled_overlap() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut a_first = Box::pin(scheduler.acquire(
+        legacy_identity("a", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut a_first).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let mut a_next = Box::pin(scheduler.acquire(
+        legacy_identity("a", false),
+        ContextTokens::estimated(600),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut a_next).is_pending());
+    let a_first = a_first.await.unwrap();
+    let b_first = scheduler
+        .acquire(
+            legacy_identity("b", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch = scheduler.begin_observation(&ranks);
+    let sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.34), // A1 + B1 (400) and ordinary traffic (3,000).
+        running_requests: Some(2),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    let b_next = scheduler
+        .acquire(
+            legacy_identity("b", false),
+            ContextTokens::estimated(600),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    drop(a_next);
+    scheduler.apply_observations(epoch, [sample]);
+    assert_eq!(usage(&scheduler), 3_900);
+
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(6_100),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    drop(competitor);
+    scheduler.complete(&a_first, true, true, Some(100), None);
+    scheduler.complete(&b_first, true, false, Some(100), None);
+    scheduler.complete(&b_next, true, true, Some(600), None);
+}
