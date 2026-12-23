@@ -1234,8 +1234,10 @@ async fn grpc_pd_bypass_capacity_probe_respects_plaintext_auth_opt_in() {
     }
 }
 
-#[tokio::test]
-async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
+async fn grpc_bypass_pair(
+    publisher: &KvPublisher,
+    local_prefill: Option<bool>,
+) -> (MockVllmRsServer, MockVllmRsServer, Box<dyn RouterTrait>) {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
     use vllm_router_rs::{routers::RouterFactory, server as pd};
 
@@ -1247,9 +1249,11 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         ..Default::default()
     })
     .await;
-    let publisher = KvPublisher::bind();
-    let mut capabilities = json!(publisher.layout("test-model", 16));
-    capabilities["nixl_pull_local_prefill"] = json!(true);
+    let kv_routing_capabilities = local_prefill.map(|enabled| {
+        let mut capabilities = json!(publisher.layout("test-model", 16));
+        capabilities["nixl_pull_local_prefill"] = json!(enabled);
+        serde_json::to_vec(&capabilities).unwrap()
+    });
     let sources = KvEventSourcesResponse {
         sources: vec![pb::KvEventSource {
             transport: "zmq".into(),
@@ -1259,7 +1263,7 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
             data_parallel_rank: Some(0),
             ..Default::default()
         }],
-        kv_routing_capabilities: Some(serde_json::to_vec(&capabilities).unwrap()),
+        kv_routing_capabilities,
     };
     let mut decode_state = MockVllmRs {
         served_model_name: "test-model".into(),
@@ -1282,9 +1286,47 @@ async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() 
         .await
         .unwrap();
     feature.install(router.as_ref()).unwrap();
+    (prefill, decode, router)
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_distinguishes_stock_decode_from_explicit_opt_out() {
+    for local_prefill in [None, Some(false)] {
+        // Stock GetKvEventSources has no layout. Its events must prove the default hash.
+        let publisher = KvPublisher::bind_with_seed("vllm-none-hash");
+        let (prefill, decode, router) = grpc_bypass_pair(&publisher, local_prefill).await;
+        let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+        router.pin_test_token_ids(vec![1, 2, 3]);
+        let prompt: Vec<u32> = (0..33).collect();
+        publisher.restore(&prompt[..32], 16).await;
+
+        let response = router
+            .route_completion(None, &completion(json!(prompt), false), None)
+            .await;
+        assert!(response.status().is_success());
+        let calls = decode.captured();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].token_ids, prompt);
+        assert_eq!(calls[0].max_new_tokens, 8);
+        if local_prefill == Some(false) {
+            assert_eq!(prefill.captured().len(), 1);
+            assert_eq!(calls[0].kv_transfer_params, Some(prefill_kv()));
+        } else {
+            assert!(prefill.captured().is_empty());
+            assert_eq!(calls[0].kv_transfer_params, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn grpc_pd_bypass_enforces_local_limits_and_only_retries_early_refusals() {
+    use vllm_router_rs::backend::pb;
+
+    let publisher = KvPublisher::bind();
+    let (prefill, decode, router) = grpc_bypass_pair(&publisher, Some(true)).await;
     assert!(metrics()
         .render()
-        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} 0"#));
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="refused"} 0"#));
     let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;

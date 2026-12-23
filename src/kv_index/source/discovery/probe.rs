@@ -426,8 +426,8 @@ pub(super) async fn fetch_kv_event_sources(
     })
 }
 
-/// The native report pairs the public cache layout with the worker's local prefill opt-in.
-pub(super) type NativeLayout = (CacheCapabilities, bool);
+/// A cache layout and the worker's optional local prefill capability.
+pub(super) type NativeLayout = (CacheCapabilities, Option<bool>);
 
 /// Read the source list and its automatically published cache contract.
 pub(super) async fn fetch_native_sources(
@@ -531,7 +531,10 @@ fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> 
     let reports_partial_hits = ranks
         .iter()
         .all(|rank| rank.get("partial_hash_hits").is_some());
-    let local_prefill = body["nixl_pull_local_prefill"].as_bool().unwrap_or(false);
+    // Only an absent field selects stock behavior. Malformed values opt out.
+    let local_prefill = body
+        .get("nixl_pull_local_prefill")
+        .map(|flag| flag.as_bool().unwrap_or(false));
     let mut capability: CacheCapabilities =
         serde_json::from_value(body).map_err(|e| format!("kv_routing_capabilities parse: {e}"))?;
     if !capability.is_plain_full_attention() && !reports_partial_hits {

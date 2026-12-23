@@ -204,10 +204,19 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 | `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
 | `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
 
-- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
-- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+- **D** must be idle and have a verified cached prefix for a single text request (`n=1`). All policies require an estimate below `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. If unavailable, `busy_prefill` uses P→D and the combined policy uses only the short-suffix check.
 
-Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
+For stock vLLM with single-group full attention, enable [KV events](#set-the-event-ports)
+on D with its own ports and topic. No worker patch or middleware is required.
+Router sends the full request directly to D without `kv_transfer_params`.
+The thresholds apply to Router's estimate. If cached blocks are evicted before
+execution, D may recompute the entire prompt.
+
+Workers that advertise `nixl_pull_local_prefill: true` still receive
+`max_local_prefill_tokens` and can reject the request before execution for one
+P→D retry. An explicit `false` disables bypass for that worker.
+
 Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
 workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).

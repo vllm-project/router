@@ -157,12 +157,22 @@ mod test_pd_routing {
         }
         assert_eq!(uri.path(), "/d/v1/completions");
         let user = body["user"].as_str().unwrap();
-        // 0.56 * 50 rounds above 28. Strictly less than 56% means at most 27.
-        assert_eq!(params["do_remote_prefill"], false);
-        assert_eq!(params["do_remote_decode"], false);
-        let limit = params["max_local_prefill_tokens"].as_u64().unwrap();
-        assert!(matches!(limit, 27 | 49));
-        let stage = if limit == 49 { "busy" } else { "local" };
+        let stage = if body.get("kv_transfer_params").is_none() {
+            assert_eq!(body["prompt"], completion(user)["prompt"]);
+            assert!(body.get("max_local_prefill_tokens").is_none());
+            "stock"
+        } else {
+            // 0.56 * 50 rounds above 28. Strictly less than 56% means at most 27.
+            assert_eq!(params["do_remote_prefill"], false);
+            assert_eq!(params["do_remote_decode"], false);
+            let limit = params["max_local_prefill_tokens"].as_u64().unwrap();
+            assert!(matches!(limit, 27 | 49));
+            if limit == 49 {
+                "busy"
+            } else {
+                "local"
+            }
+        };
         calls.stages.lock().push(stage);
         match user {
             "tagged" => (
@@ -206,6 +216,7 @@ mod test_pd_routing {
     }
 
     enum Case {
+        Stock,
         Affinity,
         Refusal,
         LiveBody,
@@ -214,7 +225,12 @@ mod test_pd_routing {
     }
 
     async fn check_bypass(policy: Policy, case: Case) {
-        let publisher = KvPublisher::bind();
+        let stock = matches!(case, Case::Stock);
+        let publisher = if stock {
+            KvPublisher::bind_with_seed("vllm-none-hash")
+        } else {
+            KvPublisher::bind()
+        };
         let sources = json!({"0": {
             "publisher":"zmq", "endpoint":publisher.endpoint, "replay_endpoint":publisher.replay_endpoint,
             "topic":TOPIC, "enable_kv_cache_events":true,
@@ -249,11 +265,17 @@ mod test_pd_routing {
             .route("/bound/v1/completions", post(bypass_decode))
             .route("/bound/health", get("ok"))
             .route("/d/kv_event_sources", get(describe))
-            .route("/d/v1/models", get(models))
-            .route("/d/kv_routing_capabilities", get(capabilities))
-            .route("/p/server_info", get(info))
-            .route("/d/server_info", get(info))
-            .layer(Extension(calls.clone()));
+            .route("/d/v1/models", get(models));
+        let app = if stock {
+            // A stock worker exposes cache geometry through metrics, without dev endpoints.
+            let metrics = r#"vllm:cache_config_info{block_size="16",prefix_caching_hash_algo="sha256_cbor",engine="0"} 1"#;
+            app.route("/d/metrics", get(metrics))
+        } else {
+            app.route("/d/kv_routing_capabilities", get(capabilities))
+                .route("/p/server_info", get(info))
+                .route("/d/server_info", get(info))
+        }
+        .layer(Extension(calls.clone()));
         let (router, (context, server, base)) = start_pd(app, Some(&case)).await;
         let config = PdPrefillBypassConfig {
             policy: Some(policy),
@@ -297,6 +319,21 @@ mod test_pd_routing {
             wait_for("probe", &["P(new)", "D"]).await;
             assert_eq!(send(completion("warm")).await.status(), StatusCode::OK);
             assert_eq!(take(), ["P(new)", "D"], "new D inherited old KV");
+        } else if stock {
+            // Without a verified root, even an eligible short prompt must go through P.
+            assert_eq!(send(completion("warm")).await.status(), StatusCode::OK);
+            assert_eq!(take(), ["P", "D"]);
+            warm().await;
+            wait_for("warm", &["stock"]).await;
+            let mut cold = completion("warm");
+            cold["prompt"][0] = json!(1234);
+            assert_eq!(send(cold).await.status(), StatusCode::OK);
+            assert_eq!(take(), ["P", "D"]);
+            for user in ["tagged", "untagged"] {
+                let refused = send(completion(user)).await;
+                assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(take(), ["stock"]);
+            }
         } else if let Case::Load(after) = case {
             warm().await;
             // Hold a 50-token request on P against its 32-token budget.
@@ -354,6 +391,11 @@ mod test_pd_routing {
                 assert_eq!(take(), ["local", "P", "D"]);
                 caps.lock()["nixl_pull_local_prefill"] = json!(false);
                 wait_for("warm", &["P", "D"]).await;
+                caps.lock()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("nixl_pull_local_prefill");
+                wait_for("warm", &["stock"]).await;
                 caps.lock()["nixl_pull_local_prefill"] = json!(true);
                 wait_for("warm", &["local"]).await;
             } else {
@@ -382,6 +424,11 @@ mod test_pd_routing {
             }
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_uses_verified_stock_decode_without_transfer_params() {
+        check_bypass(Policy::ShortSuffix, Case::Stock).await;
     }
 
     #[tokio::test]

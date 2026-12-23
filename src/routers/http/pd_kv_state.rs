@@ -8,7 +8,7 @@ use crate::backend::preprocess::{
 use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
+use crate::kv_index::discovery::{split_worker_rank, LocalPrefill, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
     kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
@@ -595,17 +595,17 @@ impl PdKvState {
         kv.prepare_decode_prices(&inputs, hashes, self.nixl_decode_replay)
     }
 
-    pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
+    pub(super) fn local_prefill(&self, worker: &dyn Worker) -> Option<LocalPrefill> {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
         let base = worker.base_url();
-        let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        let prefill = self.supervisor.local_prefill(base, rank)?;
         if self.discovered_decodes.get().is_none() {
-            return Some(revision);
+            return Some(prefill);
         }
         let targets = self.targets.try_lock().ok()?;
         let target = targets.get(worker.url())?;
         let live = target.discovery.as_ref()?.strong_count() > 0;
-        (live && target.revision == revision).then_some(revision)
+        (live && target.revision == prefill.revision).then_some(prefill)
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.
@@ -1208,9 +1208,13 @@ mod kv_input_tests {
             assert_eq!(work.new_prefill_tokens, 1);
             assert!(work.placement_verified);
             drop(validated);
-            let revision = state.local_prefill_revision(workers[0].as_ref());
-            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
-            assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
+            let local = state.local_prefill(workers[0].as_ref());
+            assert_eq!(
+                local.map(|p| p.guarded),
+                (!static_source).then_some(true),
+                "publisher rank {rank}"
+            );
+            assert!(state.supervisor.local_prefill(&base, 3).is_none());
             drop(state);
             task.abort();
         }

@@ -82,7 +82,7 @@ impl PdPrefillBypassConfig {
         }))
     }
 
-    // The worker enforces an inclusive limit. Keep the ratio strict even for 0.017 * 3000.
+    // Convert the strict thresholds to an inclusive limit for guarded workers.
     fn limit(&self, prompt: usize, remaining: usize, load: Option<f64>) -> Option<usize> {
         use PdPrefillBypassPolicy::*;
         let busy = matches!(load.zip(self.p_busy_token_ratio), Some((p, limit)) if p > limit);
@@ -313,11 +313,11 @@ impl VllmPDRouter {
         }
         let policy = self.policy_registry.get_decode_policy();
         let base = decode.base_url();
-        let revision = state.local_prefill_revision(decode.as_ref());
+        let Some(binding) = state.local_prefill(decode.as_ref()) else {
+            return skip_bypass("unverified_kv");
+        };
         let bases = vec![base.to_owned()];
-        if revision.is_none()
-            || state.credit_by_base(&bases, request).await.get(base) != Some(&true)
-        {
+        if state.credit_by_base(&bases, request).await.get(base) != Some(&true) {
             return skip_bypass("unverified_kv");
         }
         let auth = (None, self.pd_router.probe_key(base));
@@ -343,7 +343,7 @@ impl VllmPDRouter {
         let own = attempt.prefill_token_charge();
         let mut limit = None;
         let mut allows = |loads: &Loads| {
-            if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
+            if !idle(loads) || state.local_prefill(decode.as_ref()) != Some(binding) {
                 return false;
             }
             let ratio = capacity().and_then(|budget| {
@@ -377,9 +377,11 @@ impl VllmPDRouter {
         }
 
         let start = Instant::now();
-        let params = json!({
-            "do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": limit?,
-        });
+        // Stock NIXL runs local prefill when the request has no KV handoff.
+        let limit = limit?;
+        let params = binding.guarded.then(|| json!({
+            "do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": limit,
+        }));
         if let Some(obs) = attempt.kv_observation() {
             obs.record_once(Err(UnavailableReason::PdUsageNotComparable));
         }
@@ -392,23 +394,27 @@ impl VllmPDRouter {
         let response = if let Some((prepared, _)) = grpc {
             let response = self
                 .grpc_frontend
-                .dispatch_decode(decode.url(), prepared.clone(), id, Some(params))
+                .dispatch_decode(decode.url(), prepared.clone(), id, params)
                 .instrument(dispatch)
                 .await;
             duration = start.elapsed();
             RouterMetrics::record_pd_decode_request(base);
             let status = response.extensions().get::<tonic::Status>();
-            let refusal = status.is_some_and(|s| {
-                let code = s.metadata().get(ERROR_HEADER);
-                s.code() == tonic::Code::FailedPrecondition && code.is_some_and(|v| v == ERROR_CODE)
-            });
+            let refusal = binding.guarded
+                && status.is_some_and(|s| {
+                    let code = s.metadata().get(ERROR_HEADER);
+                    s.code() == tonic::Code::FailedPrecondition
+                        && code.is_some_and(|v| v == ERROR_CODE)
+                });
             (!refusal).then(|| {
                 grpc_outcome = grpc_decode_outcome(&response);
                 own_grpc_decode(response, attempt)
             })
         } else {
-            let mut body = request.clone();
-            body["kv_transfer_params"] = params;
+            let mut body = std::borrow::Cow::Borrowed(request);
+            if let Some(params) = params {
+                body.to_mut()["kv_transfer_params"] = params;
+            }
             let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
@@ -416,7 +422,13 @@ impl VllmPDRouter {
             let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
-            let local = local_http_response(response, request["stream"] == true, attempt, base);
+            let local = local_http_response(
+                response,
+                request["stream"] == true,
+                attempt,
+                base,
+                binding.guarded,
+            );
             let result = if success {
                 self.profiler.stop_detached(base, profiling);
                 duration = start.elapsed();
@@ -478,12 +490,16 @@ async fn local_http_response(
     streaming: bool,
     attempt: &PdAttempt,
     base: &str,
+    guarded: bool,
 ) -> reqwest::Result<Option<Response>> {
     let response = result?;
     RouterMetrics::record_pd_decode_request(base);
     let status = response.status();
     let code = response.headers().get(ERROR_HEADER);
-    if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
+    if guarded
+        && status == StatusCode::UNPROCESSABLE_ENTITY
+        && code.is_some_and(|v| v == ERROR_CODE)
+    {
         return Ok(None);
     }
     if !status.is_success() {

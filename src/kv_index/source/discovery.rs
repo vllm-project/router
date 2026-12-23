@@ -79,9 +79,9 @@ pub struct ServerInfo {
     /// Engine revision used to interpret versioned cache lookup rules.
     #[serde(skip)]
     pub(crate) vllm_version: Option<(u32, u32)>,
-    /// Only a native KV capability report can opt a worker into local prefill.
+    /// Stock workers omit this flag. An explicit false opts out of bypass.
     #[serde(skip)]
-    nixl_pull_local_prefill: bool,
+    nixl_pull_local_prefill: Option<bool>,
     /// `--served-model-name` aliases, so the router can tell a base-model alias
     /// from a LoRA adapter selected through the request's `model`.
     #[serde(default)]
@@ -89,6 +89,14 @@ pub struct ServerInfo {
 }
 
 const NATIVE_HASH_ALGORITHM: &str = "sha256_cbor";
+
+/// Recheck both fields at admission. A capability refresh can change the
+/// worker's enforcement mode without replacing its KV subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalPrefill {
+    pub(crate) revision: u64,
+    pub(crate) guarded: bool,
+}
 
 #[derive(Clone, Debug)]
 struct StartupHashReport {
@@ -399,17 +407,24 @@ impl KvIndexSupervisor {
         self
     }
 
-    pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
+    pub(crate) fn local_prefill(&self, base: &str, rank: u32) -> Option<LocalPrefill> {
         let lifecycles = self.lifecycles.lock();
         let lifecycle = lifecycles.get(base)?;
         let rank = lifecycle.index_rank(rank)?;
         let state = lifecycle.state.lock();
-        let descriptor = state.descriptor.as_ref()?;
+        let capability = state
+            .descriptor
+            .as_ref()?
+            .server_info
+            .nixl_pull_local_prefill;
         (!self.static_pd_sources.contains_key(base)
             && lifecycle.trusted_at(&state, std::time::Instant::now)
-            && descriptor.server_info.nixl_pull_local_prefill
+            && capability != Some(false)
             && state.info.as_ref()?.ranks.contains(&rank))
-        .then_some(state.revision)
+        .then_some(LocalPrefill {
+            revision: state.revision,
+            guarded: capability == Some(true),
+        })
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations
