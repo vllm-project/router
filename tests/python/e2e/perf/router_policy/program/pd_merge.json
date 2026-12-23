@@ -1,0 +1,49 @@
+{
+  "id": "pd_merge_agentx",
+  "runtime": {
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-program.jsonl",
+    "trace_type": "agentX",
+    "trace_sha256": "5d27fa3e91abf4749e56f91198c29c29c231e089a4ae70a5c87df561e06f1038",
+    "sample_seed": 4773,
+    "endpoint": "/v1/completions"
+  },
+  "benchmark_params": {
+    "task-num": 16,
+    "max-concurrency": 16,
+    "gap_scale": 0.01,
+    "kv_retention_ttl_seconds": 0.5,
+    "max_inflight": 1,
+    "task_waves": true
+  },
+  "workers": {
+    "count": 4,
+    "prefill_count": 0,
+    "protocol": "http",
+    "per_worker": {
+      "tensor_parallel_size": 1,
+      "block_size": 16,
+      "max_model_len": 40960,
+      "max_num_seqs": 8,
+      "max_num_batched_tokens": 8192,
+      "kv_cache_memory_bytes": 12884901888,
+      "dtype": "bfloat16",
+      "enable_prefix_caching": true,
+      "enforce_eager": true
+    }
+  },
+  "router_params": {
+    "protocol": "http",
+    "policy": "cache_aware",
+    "balance_abs_threshold": 5,
+    "enable_program_scheduling": true,
+    "program_scheduling_config_json": {
+      "binding_strategy": "least_program_count",
+      "token_capacity_per_dp_rank": 83007,
+      "max_active_programs_per_target": 2,
+      "metrics_interval_seconds": 0.1,
+      "enable_batch_gain_admission": false,
+      "max_acting_ttl_seconds": 0.5
+    }
+  }
+}

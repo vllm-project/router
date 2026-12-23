@@ -20,7 +20,7 @@ The script checks the compressed source SHA-256 and the extracted file SHA-256.
 
 ## AgentX (PD disaggregated)
 
-The three disaggregated scenarios share `agentx-l4-pd-decode-c8.jsonl`, with 16
+The two gRPC disaggregated scenarios share `agentx-l4-pd-decode-c8.jsonl`, with 16
 distinct source sessions and 34 source requests. The slice retains the original
 requests, source model names, token counts, hash IDs, and timing fields.
 
@@ -71,3 +71,25 @@ replay plan. Nightly uses the committed subset.
 
 `TRACELAB_JSONL_URL` overrides only the merged TraceLab workload. It cannot
 replace the pinned AgentX fixture or relax the PD session/request counts.
+
+## Serial AgentX windows for Program scheduling
+
+`agentx-l4-program.jsonl` uses the [same AgentX 256k source](#agentx-pd-disaggregated)
+at revision `8fecd2fc56694469f758f0afbbb6335ad3043740`. Regenerate it from
+the downloaded `agentx-source.jsonl` with the following command.
+
+```bash
+python tests/python/e2e/perf/router_policy/data/extract_agentx_program.py agentx-source.jsonl
+```
+
+The [extractor](extract_agentx_program.py) pins the source SHA-256 and the
+output digest `5d27fa3e91abf4749e56f91198c29c29c231e089a4ae70a5c87df561e06f1038`.
+It keeps one contiguous eight-call subagent window per session, preserving
+source timestamps, model names, token counts and local hash IDs. Each call
+strictly extends its predecessor's prefix. Gaps are at most two seconds.
+Eligible windows have mean inputs of 30,000–38,000 tokens and fit a
+40,960-token context. Among those windows, shorter total outputs limit
+CI runtime. Selection uses trace properties only.
+
+The 16 windows contain 4,331,584 input and 15,422 output tokens. AgentInfer
+uses seed `4773` and `max_inflight=1`. No dataset download is needed in CI.

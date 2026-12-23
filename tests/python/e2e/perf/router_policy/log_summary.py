@@ -35,9 +35,12 @@ METRIC = re.compile(r"^([a-zA-Z0-9_:]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$")
 PROM_SAMPLE = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+\S+)?")
 PROM_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 PREFILL_COUNTERS = {
-    "vllm:prefix_cache_hits_total": "prefix_cache_hits",
-    "vllm:prefix_cache_queries_total": "prefix_cache_queries",
-    "vllm:prompt_tokens_by_source_total": "new_prompt_tokens",
+    "prefix_cache_hits": ("vllm:prefix_cache_hits_total", {}),
+    "prefix_cache_queries": ("vllm:prefix_cache_queries_total", {}),
+    "new_prompt_tokens": (
+        "vllm:prompt_tokens_by_source_total",
+        {"source": "local_compute"},
+    ),
 }
 
 
@@ -57,7 +60,7 @@ def print_artifacts(
         print(f"  {name}: {path.resolve()}", flush=True)
 
 
-def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]:
+def publish_calibration(out: Path) -> list[tuple[str, Path]]:
     """Copy calibration.json to the results dir only when its ``ok`` field is true."""
 
     cal = out / "calibration.json"
@@ -103,7 +106,9 @@ def emit_run_summary(
 
     out = run.out
     workers = run.case.worker_count
-    summary_extra = _write_results_summary_from_calibration(out)
+    # The paired test publishes both arms together after checking their gains.
+    paired = getattr(run.case, "program_arm", None) is not None
+    summary_extra = [] if paired else publish_calibration(out)
     failed = False
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -168,57 +173,76 @@ def sum_metric(path, name):
     return total
 
 
-def _prefill_counters(path: Path) -> dict[str, float | None]:
-    """Read token counters, preserving missing or invalid samples as unknown."""
+def _counters(
+    path: Path,
+    selectors: dict[str, tuple[str, dict[str, str]]],
+    *,
+    missing: float | None = None,
+) -> dict[str, float | None]:
+    """Sum matching series. Never interpret invalid counters as zero."""
 
-    counters: dict[str, float | None] = dict.fromkeys(PREFILL_COUNTERS.values())
+    counters: dict[str, float | None] = dict.fromkeys(selectors, missing)
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return counters
+        return dict.fromkeys(selectors)
     invalid: set[str] = set()
     for line in lines:
         match = PROM_SAMPLE.fullmatch(line.strip())
-        if not match or match[1] not in PREFILL_COUNTERS:
+        if not match:
             continue
-        field = PREFILL_COUNTERS[match[1]]
-        if field == "new_prompt_tokens":
-            labels = dict(PROM_LABEL.findall(match[2] or ""))
-            if labels.get("source") != "local_compute":
+        for field, (name, required) in selectors.items():
+            if match[1] != name:
                 continue
-        try:
-            value = float(match[3])
-        except ValueError:
-            invalid.add(field)
-            continue
-        total = (counters[field] or 0.0) + value
-        if not math.isfinite(value) or value < 0 or not math.isfinite(total):
-            invalid.add(field)
-            continue
-        counters[field] = total
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if any(labels.get(k) != v for k, v in required.items()):
+                continue
+            try:
+                value = float(match[3])
+            except ValueError:
+                value = math.nan
+            total = (counters[field] or 0.0) + value
+            if value < 0 or not math.isfinite(total):
+                invalid.add(field)
+            else:
+                counters[field] = total
     for field in invalid:
         counters[field] = None
     return counters
 
 
-def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
+def _worker_deltas(
+    run: RouterPolicyStack,
+    i: int,
+    selectors: dict[str, tuple[str, dict[str, str]]],
+) -> dict[str, float | None]:
+    before = _counters(run.out / "before" / f"engine{i}.prom", selectors)
+    after = _counters(run.out / "after" / f"engine{i}.prom", selectors)
+    deltas = {}
+    for field, start in before.items():
+        end = after[field]
+        deltas[field] = (
+            end - start
+            if start is not None and end is not None and end >= start
+            else None
+        )
+    return deltas
+
+
+def _prefill_metrics(run: RouterPolicyStack, *, program_pair: bool) -> dict[str, Any]:
     """Summarize interval counters for Prefill workers (all workers when merged)."""
 
     worker_count = run.case.prefill_count or run.case.worker_count
+    selectors = PREFILL_COUNTERS.copy()
+    if program_pair:
+        selectors["prompt_tokens"] = ("vllm:prompt_tokens_total", {})
+        selectors["prompt_tokens_cached"] = ("vllm:prompt_tokens_cached_total", {})
     workers: list[dict[str, Any]] = []
     unavailable: list[str] = []
     for i in range(worker_count):
-        before = _prefill_counters(run.out / "before" / f"engine{i}.prom")
-        after = _prefill_counters(run.out / "after" / f"engine{i}.prom")
-        worker: dict[str, Any] = {"worker_index": i}
-        for field in PREFILL_COUNTERS.values():
-            start, end = before[field], after[field]
-            if start is None or end is None or end < start:
-                worker[field] = None
-                unavailable.append(f"engine{i}.{field}")
-            else:
-                worker[field] = end - start
-        workers.append(worker)
+        deltas = _worker_deltas(run, i, selectors)
+        unavailable.extend(f"engine{i}.{k}" for k, v in deltas.items() if v is None)
+        workers.append({"worker_index": i, **deltas})
 
     def total(field: str) -> float | None:
         values = [worker[field] for worker in workers]
@@ -244,13 +268,25 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
         skew = max(worker["new_prompt_tokens"] for worker in workers) / (
             new_tokens / len(workers)
         )
-    return {
+    metrics = {
         "prefix_cache_hit_rate": hit_rate,
         "new_prompt_tokens": new_tokens,
         "new_prompt_tokens_max_mean": skew,
         "workers": workers,
         "unavailable_metrics": unavailable,
     }
+    if program_pair:
+        prompt, cached = total("prompt_tokens"), total("prompt_tokens_cached")
+        metrics.update(
+            prompt_tokens=prompt,
+            prompt_tokens_cached=cached,
+            prompt_token_hit_rate=(
+                cached / prompt
+                if prompt and cached is not None and cached <= prompt
+                else None
+            ),
+        )
+    return metrics
 
 
 def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
@@ -275,32 +311,8 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             }
         )
 
-    counters: dict[str, float | None] = dict.fromkeys(selectors, 0.0)
     snapshot = run.out / "after/router.prom"
-    try:
-        lines = snapshot.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
-        match = PROM_SAMPLE.fullmatch(line.strip())
-        if not match:
-            continue
-        labels = dict(PROM_LABEL.findall(match[2] or ""))
-        for field, (name, required) in selectors.items():
-            if match[1] != name or any(labels.get(k) != v for k, v in required.items()):
-                continue
-            if counters[field] is None:
-                continue
-            try:
-                value = float(match[3])
-            except ValueError:
-                value = math.nan
-            total = counters[field] + value
-            counters[field] = (
-                total
-                if value >= 0 and math.isfinite(value) and math.isfinite(total)
-                else None
-            )
+    counters = _counters(snapshot, selectors, missing=0.0)
 
     def active(fields):
         values = [counters[field] for field in fields]
@@ -331,6 +343,62 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
     return checks
 
 
+def _check_program_pair(run: RouterPolicyStack, stats: dict[str, Any]) -> None:
+    """Verify dispatch, retention and actual P→D transfers before publication."""
+
+    checks = stats["router_policy_checks"]
+    errors = checks["errors"]
+    if stats["makespan_seconds"] is None:
+        errors.append("missing or invalid request timestamps for paired makespan")
+    if stats["jct_s"]["n"] not in (None, run.case.task_num):
+        errors.append("session duration count differs from the planned task count")
+    # A fresh router records one queue-wait sample per Program dispatch.
+    # No such series exists on a request-level baseline.
+    checks.update(
+        _counters(
+            run.out / "after/router.prom",
+            {
+                "program_dispatches": (
+                    "vllm_router_agent_aware_queue_wait_seconds_count",
+                    {},
+                ),
+                "armed_ttl_seconds_sum": (
+                    "vllm_router_agent_aware_armed_ttl_seconds_sum",
+                    {},
+                ),
+            },
+            missing=0.0,
+        )
+    )
+    enabled = run.case.program_arm == "program_scheduling"
+    expected = stats["success"] if enabled else 0
+    if checks["program_dispatches"] != expected:
+        errors.append(
+            f"expected {expected} Program dispatches, got {checks['program_dispatches']}"
+        )
+    if enabled and not checks["armed_ttl_seconds_sum"]:
+        errors.append("Program scheduling did not arm a positive retention TTL")
+    if stats["prefill"]["prompt_token_hit_rate"] is None:
+        errors.append("missing or invalid Prefill prompt token counters")
+    if run.case.prefill_count:
+        selectors = {
+            "external_kv_transfer_tokens": (
+                "vllm:prompt_tokens_by_source_total",
+                {"source": "external_kv_transfer"},
+            )
+        }
+        transfers = [
+            _worker_deltas(run, i, selectors)["external_kv_transfer_tokens"]
+            for i in range(run.case.prefill_count, run.case.worker_count)
+        ]
+        transferred = sum(transfers) if None not in transfers else None
+        if transferred is not None and not math.isfinite(transferred):
+            transferred = None
+        checks["external_kv_transfer_tokens"] = transferred
+        if not transferred:
+            errors.append("missing, invalid or zero Decode external_kv_transfer tokens")
+
+
 def pct(values, p):
     ordered = sorted(values)
     if not ordered:
@@ -341,24 +409,31 @@ def pct(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
-def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
+def _makespan_seconds(
+    ok_rows: list[dict[str, Any]], *, require_all: bool = False
+) -> float | None:
     """Replay window: max(finished_at) - min(started_at) over successful requests."""
 
     starts: list[datetime] = []
     ends: list[datetime] = []
     for row in ok_rows:
-        started = row.get("started_at")
-        finished = row.get("finished_at")
-        if not started or not finished:
-            continue
         try:
-            starts.append(datetime.fromisoformat(str(started)))
-            ends.append(datetime.fromisoformat(str(finished)))
-        except ValueError:
+            started = datetime.fromisoformat(row["started_at"])
+            finished = datetime.fromisoformat(row["finished_at"])
+            if require_all and finished < started:
+                return None
+        except (KeyError, TypeError, ValueError):
+            if require_all:
+                return None
             continue
+        starts.append(started)
+        ends.append(finished)
     if not starts:
         return None
-    span = (max(ends) - min(starts)).total_seconds()
+    try:
+        span = (max(ends) - min(starts)).total_seconds()
+    except TypeError:  # Mixed offset-aware and naive timestamps.
+        return None
     if span <= 0:
         return None
     return span
@@ -517,7 +592,9 @@ def write_calibration(
             if math.isfinite(sample):
                 tpot_ms.append(sample)
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
-    makespan = _makespan_seconds(ok)
+    program_arm = getattr(case, "program_arm", None)
+    program_pair = program_arm is not None
+    makespan = _makespan_seconds(ok, require_all=program_pair)
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
@@ -537,7 +614,7 @@ def write_calibration(
         queries = sum(cache_queries)
         cache_hit_rate = sum(cache_hits) / queries if queries else None
     stats = {
-        "arm": case.policy,
+        "arm": program_arm or case.policy,
         "returncode": replay_rc,
         "wall_seconds": wall_seconds,
         "makespan_seconds": makespan,
@@ -561,7 +638,9 @@ def write_calibration(
             "ttft_s": {"expected": len(ok), "actual": len(ttft)},
             "tpot_ms": {"expected": expected_tpot, "actual": len(tpot_ms)},
         },
-        "jct_s": _jct_quantiles(result_dir, ok, require_session=case.prefill_count > 0),
+        "jct_s": _jct_quantiles(
+            result_dir, ok, require_session=program_pair or case.prefill_count > 0
+        ),
         "latency_s": {
             "mean": statistics.mean(lat) if lat else None,
             "p50": pct(lat, 50),
@@ -571,10 +650,20 @@ def write_calibration(
         "worker_requests": worker_requests,
         "cache_hit_rate": cache_hit_rate,
         "snapshot_errors": list(snapshot_errors or []),
-        "prefill": _prefill_metrics(run),
+        "prefill": _prefill_metrics(run, program_pair=program_pair),
         "router_policy_checks": _router_policy_checks(run),
         "replay_validation": replay_validator(result_dir, rows, task_num=case.task_num),
     }
+    if program_pair:
+        failures = [row for row in rows if row.get("status") != "success"]
+        stats["failed"] = len(failures)
+        # AgentInfer records HTTP client exceptions as "ReadTimeout: ...", etc.
+        stats["timeouts"] = sum(
+            str(row.get("error")).partition(":")[0].endswith("Timeout")
+            or row.get("status") == "timeout"
+            for row in failures
+        )
+        _check_program_pair(run, stats)
     missing_metrics = [
         metric
         for metric in ("ttft_s", "tpot_ms", "jct_s")
@@ -606,7 +695,7 @@ def write_calibration(
     stats = add_missing_metadata(
         stats,
         {
-            "router_policy": case.policy,
+            "router_policy": program_arm or case.policy,
             "scenario": case.scenario,
             "topology": "pd_disaggregated" if case.prefill_count else "pd_merged",
             "concurrency": case.concurrency,

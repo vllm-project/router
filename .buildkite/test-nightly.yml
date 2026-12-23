@@ -236,6 +236,20 @@ steps:
           - "tests/python/e2e/results/perf/router_policy/**/*"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
 
+      # Each HTTP case starts fresh workers for cache_aware and Program scheduling.
+      - label: ":bar_chart: Perf · AgentX Program Scheduling (merged and 2P2D)"
+        key: "router-program-scheduling-perf-e2e"
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 150
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        command: python -m pytest -sv tests/python/e2e/perf/router_policy/test_program_scheduling.py
+        artifact_paths:
+          - "tests/python/e2e/results/perf/router_policy/**/*"
+          - "tests/python/e2e/run/perf/router_policy/c*-*/pair-*/**/*"
+
       # ============================================================================
       # L3 L1 prefix-encoding perf — hit 0.30 and 0.99999 at c4 and c16, 1× L4.
       # Same router CI image as the other NVIDIA jobs (vLLM + vllm-router on PATH).
