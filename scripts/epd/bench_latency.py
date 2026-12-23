@@ -212,8 +212,7 @@ def main():
     # with two serial requests, then a concurrency-8 burst and a concurrency-16
     # burst. The engine admits 8 sequences, so the second burst queues.
     # Measured indexes stay disjoint across c=1, c=4, c=8, and c=16.
-    # Starts stay fixed so a count of 24 uses the same images as the PR run.
-    # A larger count continues past 24 instead of clipping back to it.
+    # Starts stay fixed so runs with the same count use the same images.
     starts = {1: 100, 4: 200, 8: 300, 16: 400}
     measured = {}
     for width in levels:
