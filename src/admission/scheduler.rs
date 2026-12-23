@@ -319,11 +319,11 @@ impl Admission {
                     let scaled = native_used * programs as f64 / running as f64;
                     let claimed =
                         observation.claimed_overlap_growth - checkpoint.claimed_overlap_growth;
-                    if claimed > 0.0 || (!self.config.pd_mode && seat_shrank) {
+                    let consumed = *checkpoint.claimed_growth.lock();
+                    if claimed > 0.0 || consumed > 0.0 || (!self.config.pd_mode && seat_shrank) {
                         // Reconcile only growth already reserved at the checkpoint.
                         // Later growth belongs to the ledger delta, and an aggregate
                         // sample during I/O cannot prove that it is visible yet.
-                        let consumed = *checkpoint.claimed_growth.lock();
                         (scaled + checkpoint.pending_growth - consumed)
                             .max(checkpoint.active_reasoning_private_tokens)
                     } else {
@@ -796,7 +796,7 @@ impl Admission {
         program: &ProgramRef,
         target: &str,
         charge: PlacementCharge,
-        promoted_growth: f64,
+        promoted_growth: Option<f64>,
     ) {
         let decision = state
             .runtime

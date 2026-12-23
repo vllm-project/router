@@ -412,7 +412,7 @@ impl Admission {
             (previous.unclaimed_head_growth - (previous.live - live).max(0.0)).max(0.0)
         };
         let charge = self.head_charge(state, program, live, unclaimed_head_growth);
-        Self::set_charge(state, program, target, charge, 0.0);
+        Self::set_charge(state, program, target, charge, None);
     }
 
     fn head_charge(
@@ -456,7 +456,7 @@ impl Admission {
             (previous.unclaimed_head_growth - (previous.live - live).max(0.0)).max(0.0);
         let promoted_growth = previous.pending_growth.min((live - previous.live).max(0.0));
         let charge = self.head_charge(state, program, live, retained_head + promoted_growth);
-        Self::set_charge(state, program, target, charge, promoted_growth);
+        Self::set_charge(state, program, target, charge, Some(promoted_growth));
     }
 
     fn waits_for_completion(&self, state: &ProgramSchedulerState, program: &ProgramRef) -> bool {
@@ -500,7 +500,7 @@ impl Admission {
                     handle.program(),
                     &target_id,
                     Default::default(),
-                    0.0,
+                    None,
                 );
                 if let Some(decision) = state.runtime.decision_mut(handle.program()) {
                     let now = Instant::now();
@@ -686,7 +686,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::set_charge(state, program, &target_id, Default::default(), 0.0);
+        Self::set_charge(state, program, &target_id, Default::default(), None);
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -805,12 +805,14 @@ impl AdmissionTransaction<'_> {
             } else {
                 (charge.live, charge.unclaimed_head_growth)
             };
+            // A pending reservation can already be fully reclassified into
+            // live before its claim, so the physical conversion may be zero.
+            state
+                .runtime
+                .decision_mut(dispatch.program())
+                .expect("claimed Program has decision state")
+                .claim_observed_growth(overlapping);
             if converted > 0.0 {
-                state
-                    .runtime
-                    .decision_mut(dispatch.program())
-                    .expect("claimed Program has decision state")
-                    .claim_observed_growth(overlapping);
                 if let Some(rank) = state.observations.get_mut(&dispatch.target_id) {
                     rank.claimed_overlap_growth += converted;
                 }

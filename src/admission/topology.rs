@@ -138,7 +138,7 @@ impl AdmissionTransaction<'_> {
             // A rank still served by another model keeps its last observation.
             // Invalidation fences the old completion, so retire this charge here.
             if let Some(target) = previous {
-                Admission::set_charge(state, program, &target, Default::default(), 0.0);
+                Admission::set_charge(state, program, &target, Default::default(), None);
             }
         }
         if item.target_disappeared {

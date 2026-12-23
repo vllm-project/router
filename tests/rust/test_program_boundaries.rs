@@ -561,3 +561,198 @@ async fn checkpoint_pending_growth_survives_repricing() {
     scheduler.complete(&c, true, false, Some(100), None);
     scheduler.complete(&next, true, true, Some(2_000), None);
 }
+
+#[tokio::test]
+async fn checkpoint_promoted_growth_survives_later_head_repricing() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(100_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let acquire = |prompt| {
+        scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(prompt),
+            &ranks,
+            None,
+        )
+    };
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(99_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(acquire(100));
+    let mut head = Box::pin(acquire(600));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut head).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    drop(first);
+
+    // Keep main's historical demand stable during the scrape by cancelling
+    // a larger tail before the checkpoint. R2 keeps the promoted head at 700.
+    let mut history = Box::pin(acquire(1_000));
+    assert!(futures::poll!(&mut history).is_pending());
+    drop(history);
+    let epoch = scheduler.begin_observation(&ranks);
+
+    // Promote later growth, then release it again before the actual claim.
+    let mut larger = Box::pin(acquire(1_000));
+    assert!(futures::poll!(&mut larger).is_pending());
+    drop(head);
+    let mut replacement = Box::pin(acquire(600));
+    assert!(futures::poll!(&mut replacement).is_pending());
+    drop(larger);
+    let replacement = replacement.await.unwrap();
+    scheduler.apply_observations(
+        epoch,
+        [BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.1),
+            running_requests: Some(2),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    assert_eq!(usage(&scheduler), 10_000);
+    scheduler.complete(&replacement, true, true, Some(600), None);
+}
+
+#[tokio::test]
+async fn checkpoint_pending_growth_returns_from_live_repricing() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(100_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let acquire = |prompt| {
+        scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(prompt),
+            &ranks,
+            None,
+        )
+    };
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(99_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut a = Box::pin(acquire(100));
+    let mut b = Box::pin(acquire(100));
+    let mut c = Box::pin(acquire(100));
+    let mut d = Box::pin(acquire(100));
+    let mut next = Box::pin(acquire(600));
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    assert!(futures::poll!(&mut c).is_pending());
+    assert!(futures::poll!(&mut d).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+    let c = c.await.unwrap();
+    let d = d.await.unwrap();
+    let epoch = scheduler.begin_observation(&ranks);
+
+    // Live grows by 200 and then shrinks after two smaller observations.
+    // The same pending request's charge moves 500 -> 300 -> 500 while the
+    // total logical reservation remains 700 throughout the scrape.
+    scheduler.complete(&a, true, false, Some(300), None);
+    scheduler.complete(&b, true, false, Some(100), None);
+    scheduler.complete(&c, true, false, Some(100), None);
+    let next = next.await.unwrap();
+    scheduler.apply_observations(
+        epoch,
+        [BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.1),
+            running_requests: Some(2),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    assert_eq!(usage(&scheduler), 10_000);
+    scheduler.complete(&d, true, false, Some(100), None);
+    scheduler.complete(&next, true, true, Some(600), None);
+}
+
+#[tokio::test]
+async fn checkpoint_pending_credit_remains_claimable_after_live_repricing() {
+    let mut estimates = Vec::new();
+    for (observed_prompt, finish_predecessor) in
+        [(300, false), (600, false), (300, true), (600, true)]
+    {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(100_000);
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let acquire = |prompt| {
+            scheduler.acquire(
+                legacy_identity("p", false),
+                ContextTokens::estimated(prompt),
+                &ranks,
+                None,
+            )
+        };
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker", false),
+                ContextTokens::estimated(99_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut a = Box::pin(acquire(100));
+        let mut b = Box::pin(acquire(100));
+        let mut next = Box::pin(acquire(600));
+        assert!(futures::poll!(&mut a).is_pending());
+        assert!(futures::poll!(&mut b).is_pending());
+        assert!(futures::poll!(&mut next).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        let a = a.await.unwrap();
+        let b = b.await.unwrap();
+        let epoch = scheduler.begin_observation(&ranks);
+
+        // Part or all of R's 500 checkpoint tokens are reclassified into
+        // live when A settles. Its charge is unchanged and the later native
+        // sample includes R after it has actually claimed its dispatch.
+        scheduler.complete(&a, true, false, Some(observed_prompt), None);
+        if finish_predecessor {
+            scheduler.complete(&b, true, false, Some(100), None);
+        }
+        let next = next.await.unwrap();
+        scheduler.apply_observations(
+            epoch,
+            [BackendObservation {
+                target_id: ranks[0].id.clone(),
+                base_url: ranks[0].base_url.clone(),
+                dp_rank: ranks[0].dp_rank,
+                kv_cache_usage: Some(0.1),
+                running_requests: Some(2),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        estimates.push(usage(&scheduler));
+        if !finish_predecessor {
+            scheduler.complete(&b, true, false, Some(100), None);
+        }
+        scheduler.complete(&next, true, true, Some(600), None);
+    }
+    assert_eq!(estimates, [10_000; 4]);
+}
