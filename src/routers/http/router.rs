@@ -2950,7 +2950,7 @@ impl Router {
             // Dropping a callback must not release the request's load guard.
             let slot = load.state.kv_slot.as_ref();
             let on_first_output = slot.filter(|_| !is_stream).cloned().map(|slot| {
-                Arc::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
+                Box::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
             });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
