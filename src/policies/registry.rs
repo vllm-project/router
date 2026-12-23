@@ -86,7 +86,12 @@ impl PolicyRegistry {
         self
     }
 
-    pub fn session_affinity(&self) -> &SessionAffinity {
+    pub fn session_affinity(&self) -> Arc<SessionAffinity> {
+        Arc::clone(&self.session_affinity)
+    }
+
+    /// Borrowed form of [`Self::session_affinity`] for the request path.
+    pub fn session_affinity_ref(&self) -> &SessionAffinity {
         &self.session_affinity
     }
 
@@ -473,6 +478,17 @@ mod tests {
         assert_eq!(decode.active_sessions(workers[0].as_ref()), 0);
     }
 
+    /// Released callers hold the pin past the registry, for example in a task.
+    #[tokio::test]
+    async fn session_affinity_getter_hands_out_an_owned_pin() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin)
+            .with_session_affinity(Arc::new(SessionAffinity::hard(60)));
+        let pin: Arc<SessionAffinity> = registry.session_affinity();
+        drop(registry);
+        let enabled = tokio::spawn(async move { pin.is_enabled() }).await.unwrap();
+        assert!(enabled);
+    }
+
     #[test]
     fn kv_default_keeps_the_pin_for_a_round_robin_model() {
         let affinity = Arc::new(SessionAffinity::hard(60));
@@ -485,7 +501,11 @@ mod tests {
         })
         .with_session_affinity(Arc::clone(&affinity));
         assert!(registry.session_affinity().is_enabled());
-        assert!(std::ptr::eq(registry.session_affinity(), affinity.as_ref()));
+        assert!(Arc::ptr_eq(&registry.session_affinity(), &affinity));
+        assert!(std::ptr::eq(
+            registry.session_affinity_ref(),
+            affinity.as_ref()
+        ));
         let policy = registry.on_worker_added("llama", Some("round_robin"));
         assert_eq!(policy.name(), "round_robin");
         assert!(affinity.for_policy(policy.name()).is_some());

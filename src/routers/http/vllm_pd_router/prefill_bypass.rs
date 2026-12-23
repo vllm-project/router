@@ -14,6 +14,7 @@ use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::worker::worker_get;
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::policies::{KvAwareOps, KvAwarePolicy, PromptHashes};
 use crate::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
@@ -22,6 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 const REFRESH: Duration = Duration::from_secs(5);
 const ERROR_CODE: &str = "local_prefill_limit_exceeded";
@@ -338,6 +340,8 @@ impl VllmPDRouter {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
+        // No prefill has been sent yet. Read the charge before the reservation locks.
+        let own = attempt.prefill_token_charge();
         let mut limit = None;
         let mut allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
@@ -345,7 +349,6 @@ impl VllmPDRouter {
             }
             let ratio = capacity().and_then(|budget| {
                 let load = loads.get(&p_key)?;
-                let own = attempt.prefill_token_charge();
                 if load.unknown_prefill_requests != usize::from(own.is_none()) {
                     return None;
                 }
@@ -386,10 +389,12 @@ impl VllmPDRouter {
         let id = uuid::Uuid::new_v4().to_string();
         let mut grpc_outcome = None;
         let duration;
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
         let response = if let Some((prepared, _)) = grpc {
             let response = self
                 .grpc_frontend
                 .dispatch_decode(decode.url(), prepared.clone(), id, Some(params))
+                .instrument(dispatch)
                 .await;
             duration = start.elapsed();
             RouterMetrics::record_pd_decode_request(base);
@@ -409,7 +414,7 @@ impl VllmPDRouter {
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
             let sent = self.send_http_decode(target, &id, (&body, path, headers));
-            let response = sent.await;
+            let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
             let local = local_http_response(response, request["stream"] == true, attempt, base);
