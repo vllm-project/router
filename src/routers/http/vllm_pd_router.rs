@@ -3,6 +3,7 @@
 use super::completion_route::reject_full_report;
 use super::dp_utils;
 use super::logprobs_merge;
+use super::pd_handoff::Outcome as HandoffOutcome;
 use super::pd_profiling::PdProfiler;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_request_error::{
@@ -2337,6 +2338,9 @@ impl VllmPDRouter {
             profiling,
             request,
         } = context;
+        request_metrics
+            .handoff
+            .finish(HandoffOutcome::status(decode_response.status()));
         request_metrics.record();
         RouterMetrics::record_pd_prefill_request(prefill_http);
         RouterMetrics::record_pd_decode_request(decode_http);
@@ -2638,6 +2642,13 @@ impl VllmPDRouter {
                 &mut profiling,
             )
             .await;
+        // Early returns before Decode may carry an upstream status or a
+        // classified transport error. The normal path closes at headers.
+        let status = match &result {
+            Ok(response) => response.status(),
+            Err(error) => error.status(),
+        };
+        metrics.handoff.finish(HandoffOutcome::status(status));
         if let Some(observer) = attempt.kv_observation() {
             match &result {
                 Err(PdDispatchError::Http { response, .. }) => observe_unavailable(
@@ -2884,6 +2895,7 @@ impl VllmPDRouter {
             )
             .header("X-Request-Id", &request_id);
 
+        request_metrics.handoff.start();
         // Add X-data-parallel-rank header using shared utilities
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
@@ -2918,6 +2930,9 @@ impl VllmPDRouter {
         let prefill_bytes = finished_prefill?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
+        request_metrics
+            .handoff
+            .prefill(path, &prefill_response_json);
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
@@ -3554,6 +3569,7 @@ impl VllmPDRouter {
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
+        request_metrics.handoff.start();
         let prefill = prepare_stage(
             KvDecisionStage::Prefill,
             &prefill_url,
@@ -3609,6 +3625,7 @@ impl VllmPDRouter {
         }
         let (prefill_response_json, decode_response) = result?;
         if let Some(json) = prefill_response_json.as_ref() {
+            request_metrics.handoff.prefill(path, json);
             self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
 

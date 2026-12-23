@@ -454,6 +454,13 @@ impl From<PdRequestError> for PdDispatchError {
     }
 }
 impl PdDispatchError {
+    pub(super) fn status(&self) -> StatusCode {
+        match self {
+            Self::Classified(error) => error.status(),
+            Self::Http { response, .. } => response.status(),
+        }
+    }
+
     pub(super) fn http(phase: PdPhase, response: reqwest::Response) -> Self {
         Self::Http {
             phase,
@@ -517,6 +524,7 @@ pub(super) struct RequestMetrics<'a> {
     route: &'a str,
     start: std::time::Instant,
     recorded: bool,
+    pub(super) handoff: super::pd_handoff::Handoff,
 }
 impl<'a> RequestMetrics<'a> {
     pub(super) fn new(route: &'a str) -> Self {
@@ -524,6 +532,7 @@ impl<'a> RequestMetrics<'a> {
             route,
             start: std::time::Instant::now(),
             recorded: false,
+            handoff: Default::default(),
         }
     }
     /// Returns true only for the first observation. Response-body failures

@@ -6,6 +6,7 @@ pub mod dp_utils;
 mod epd;
 pub mod logprobs_merge;
 pub mod openai_router;
+mod pd_handoff;
 mod pd_kv_state;
 mod pd_profiling;
 mod pd_program_adapter;

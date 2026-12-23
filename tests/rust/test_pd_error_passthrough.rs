@@ -154,6 +154,8 @@ async fn error_body_sizes_do_not_change_safety_or_status() {
 #[tokio::test]
 async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_required() {
     for discovery in [false, true] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let f = Fixture::new(Duration::from_secs(2), discovery).await;
         let response = f
             .request("/v1/chat/completions", "p-invalid-json", false)
@@ -173,6 +175,21 @@ async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_requ
             "cached push identity needs no new P JSON"
         );
         response.bytes().await.unwrap();
+        let scrape = recorder.handle().render();
+        // Only the first attempt required a parsable Prefill response.
+        // Warmup and the cached push both reached Decode successfully.
+        assert!(
+            scrape
+                .lines()
+                .any(|l| l == r#"vllm_router_pd_handoff_total{result="failed"} 1"#),
+            "{scrape}"
+        );
+        assert!(
+            scrape
+                .lines()
+                .any(|l| l == r#"vllm_router_pd_handoff_total{result="ok"} 2"#),
+            "{scrape}"
+        );
         f.assert_no_load();
     }
 }

@@ -8,6 +8,7 @@ use crate::metrics::RouterMetrics;
 use crate::program_core::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
 use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget};
 use crate::routers::header_utils;
+use crate::routers::http::pd_handoff::{Handoff, Outcome as HandoffOutcome};
 use crate::routers::program::ProgramScheduler;
 use axum::{
     body::Body,
@@ -513,15 +514,20 @@ fn forward_backend_response(response: reqwest::Response) -> Response {
 async fn read_bounded(
     response: reqwest::Response,
     max: usize,
-    stage: Option<&'static str>,
+    mut prefill: Option<&mut Handoff>,
 ) -> Result<Vec<u8>, String> {
     let mut body = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| "PD body transport failure")?;
+        let chunk = chunk.map_err(|error| {
+            if let Some(attempt) = prefill.as_mut() {
+                attempt.finish(HandoffOutcome::transport(&error));
+            }
+            "PD body transport failure"
+        })?;
         if bytes.len().saturating_add(chunk.len()) > max {
-            if let Some(stage) = stage {
-                RouterMetrics::record_pd_body_over_limit(stage);
+            if prefill.is_some() {
+                RouterMetrics::record_pd_body_over_limit("prefill");
             }
             return Err("PD response exceeded bounded metadata envelope".into());
         }
@@ -529,7 +535,9 @@ async fn read_bounded(
     }
     Ok(bytes)
 }
+#[allow(clippy::too_many_arguments)]
 async fn prefill(
+    handoff: &mut Handoff,
     client: &reqwest::Client,
     p: &ProgramTarget,
     request: &Value,
@@ -549,17 +557,22 @@ async fn prefill(
     // Prevent EOS/stop sampling on the only prefill output token; an
     // immediate stop would produce no KV handoff metadata.
     r["min_tokens"] = json!(1);
+    handoff.start();
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
     let response =
         crate::otel_http::send_request(builder(client, p, "/v1/completions", headers).json(&r))
             .await
-            .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
+            .map_err(|error| {
+                handoff.finish(HandoffOutcome::transport(&error));
+                PrefillError::Failed("PD prefill transport failure".into())
+            })?;
     if !response.status().is_success() {
+        handoff.finish(HandoffOutcome::status(response.status()));
         return Err(PrefillError::Upstream(response));
     }
-    let bytes = read_bounded(response, max_response, Some("prefill"))
+    let bytes = read_bounded(response, max_response, Some(handoff))
         .await
         .map_err(PrefillError::Failed)?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -573,6 +586,7 @@ async fn prefill(
             "Missing verified P transfer metadata".into(),
         ));
     }
+    handoff.prefill("/v1/completions", &value);
     Ok(value)
 }
 
@@ -837,6 +851,7 @@ pub(super) async fn execute(
                 )
             })
     };
+    let mut handoff = Handoff::default();
     let mut attempt_span = trace_attempt(&dispatch);
     let result = async {
         let d_params = if route == PdPath::LocalAppend {
@@ -874,6 +889,7 @@ pub(super) async fn execute(
             }
             RouterMetrics::record_pd_prefill_request(p_metric);
             let mut value = prefill(
+                &mut handoff,
                 client,
                 p,
                 request,
@@ -893,6 +909,7 @@ pub(super) async fn execute(
                     Ok(_) => false,
                 };
             if retry_cold {
+                handoff.finish(HandoffOutcome::Failed);
                 dispatch = completion
                     .restart_pd_attempt()
                     .ok_or("Cold retry resource recheck failed")?;
@@ -903,6 +920,7 @@ pub(super) async fn execute(
                 predicted = None;
                 // New transport ID, one bounded retry; no source metadata is reinserted.
                 value = prefill(
+                    &mut handoff,
                     client,
                     p,
                     request,
@@ -970,6 +988,8 @@ pub(super) async fn execute(
         attempt.begin_decode();
         let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
             .await
+            .inspect(|response| handoff.finish(HandoffOutcome::status(response.status())))
+            .inspect_err(|error| handoff.finish(HandoffOutcome::transport(error)))
             .map_err(|_| "PD decode transport failure")?;
         let streaming = request.get("stream") == Some(&Value::Bool(true));
         match gate_response(
@@ -988,6 +1008,8 @@ pub(super) async fn execute(
         }
     }
     .await;
+    // A metadata or epoch check can stop an attempt before sending to Decode.
+    handoff.finish(HandoffOutcome::Failed);
     match result {
         Ok(TurnResult::Dispatch(response, d_started)) => {
             drop(local_permit.take());
@@ -1052,6 +1074,7 @@ pub(super) async fn execute(
             }
             RouterMetrics::record_pd_prefill_request(p_metric);
             let value = prefill(
+                &mut handoff,
                 client,
                 p,
                 request,
@@ -1103,6 +1126,10 @@ pub(super) async fn execute(
                 let response =
                     crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
                         .await
+                        .inspect(|response| {
+                            handoff.finish(HandoffOutcome::status(response.status()))
+                        })
+                        .inspect_err(|error| handoff.finish(HandoffOutcome::transport(error)))
                         .map_err(|_| "Cold fallback transport failure")?;
                 let gate = gate_response(
                     response,
@@ -1120,6 +1147,7 @@ pub(super) async fn execute(
                 }
             }
             .await;
+            handoff.finish(HandoffOutcome::Failed);
             Some(fallback.map(|turn| match turn {
                 TurnResult::Dispatch(response, d_started) => (
                     attempt.track_response(response),
