@@ -1,100 +1,105 @@
-//! Local resume of bound Programs and optional cross-rank migration.
+//! Optional model-wide RequestPool scheduling and cross-rank resume placement.
 //!
 //! Every cycle exhausts feasible cache-affine local resumes before considering
 //! relocation. Initial Program binding is never rerun by this module.
 
 use super::scheduler::Admission;
-use super::scheduler_capacity::RankAdmissionPlan;
+use super::scheduler_admission::RankAdmissionPlan;
 use super::scheduler_state::ProgramSchedulerState;
-use super::{ProgramRef, ProgramState};
-use std::collections::{HashMap, VecDeque};
+use super::{ProgramRef, ProgramState, ProgramStatus};
 use std::time::Instant;
 
 impl Admission {
-    /// Sort heads once across all pools sharing each physical rank. A new
-    /// running request can make an earlier, reserve-limited head affordable
-    /// through batch gain. Recheck that rank before advancing or migrating.
-    pub(super) fn schedule_bound(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
+    pub(super) fn schedule_global_waiting(
+        &self,
+        state: &mut ProgramSchedulerState,
+        now: Instant,
+    ) -> bool {
+        let model_pools = state.global_queues.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
-        let mut skipped: HashMap<String, Vec<ProgramRef>> = HashMap::new();
-        for program in self.local_resume_order(state, now) {
-            let Some(target) = state.runtime.scheduled(&program).last_target.as_deref() else {
-                continue;
-            };
-            let Some(plan) = self.rank_admission_plan(state, &program, target, now) else {
-                if self.batch_gain_possible(state, target) {
-                    skipped.entry(target.to_owned()).or_default().push(program);
-                }
-                continue;
-            };
-            let target = target.to_owned();
-            if self.commit_admission(state, &program, &target, plan, now) {
+        for model_pool in model_pools {
+            loop {
+                let queued = self.global_local_resume_order(state, &model_pool, now);
+                let Some((program, target_id, plan)) = queued.into_iter().find_map(|program| {
+                    let target_id = state.decisions.get(&program)?.last_target.clone()?;
+                    self.rank_admission_plan(state, &program, &target_id, now)
+                        .map(|plan| (program, target_id, plan))
+                }) else {
+                    break;
+                };
+                self.commit_admission(state, &program, &target_id, plan, now);
                 changed = true;
-                self.retry_local_heads(state, &target, &mut skipped, now);
             }
-        }
-        if !self.config.global_queue {
-            return changed;
-        }
 
-        // Each move can change the headroom comparison for an earlier
-        // waiter. Keep the original priority order and remove only the
-        // chosen head. No new sort or notification is needed on a miss.
-        let mut queued = VecDeque::from(self.cross_rank_order(state, now));
-        while let Some((index, (target, plan))) =
-            queued.iter().enumerate().find_map(|(i, program)| {
-                self.select_cross_rank_admission(state, program, now)
-                    .map(|plan| (i, plan))
-            })
-        {
-            if self.commit_admission(state, &queued[index], &target, plan, now) {
+            loop {
+                let queued = self.global_cross_rank_order(state, &model_pool, now);
+                let Some((program, target_id, plan)) = queued.into_iter().find_map(|program| {
+                    self.select_cross_rank_admission(state, &program, now)
+                        .map(|(target, plan)| (program, target, plan))
+                }) else {
+                    break;
+                };
+                self.commit_admission(state, &program, &target_id, plan, now);
                 changed = true;
-                // A migrant changes the destination batch just like a local
-                // resume. Restore local precedence before the next move.
-                self.retry_local_heads(state, &target, &mut skipped, now);
             }
-            queued.remove(index);
         }
         changed
     }
 
-    fn retry_local_heads(
+    fn global_local_resume_order(
         &self,
-        state: &mut ProgramSchedulerState,
-        target: &str,
-        skipped: &mut HashMap<String, Vec<ProgramRef>>,
+        state: &ProgramSchedulerState,
+        model_pool: &str,
         now: Instant,
-    ) {
-        let Some(earlier) = skipped.get_mut(target) else {
-            return;
-        };
-        // The plan checks the live queue head and Paused state, so a head
-        // already migrated or admitted in this cycle cannot run twice.
-        while let Some((index, plan)) = earlier.iter().enumerate().find_map(|(index, head)| {
-            self.rank_admission_plan(state, head, target, now)
-                .map(|plan| (index, plan))
-        }) {
-            self.commit_admission(state, &earlier.remove(index), target, plan, now);
-        }
-    }
-
-    fn local_resume_order(&self, state: &ProgramSchedulerState, now: Instant) -> Vec<ProgramRef> {
-        let mut queued: Vec<_> = state.waiters.bound().cloned().collect();
+    ) -> Vec<ProgramRef> {
+        let mut queued = self.global_reasoning_waiters(state, model_pool, now);
         self.order_resume_candidates(state, &mut queued, now);
         queued
     }
 
-    /// Cross-rank escape preserves force, priority and one-shot yield tiers,
+    /// Cross-rank escape preserves force, priority, and one-shot yield tiers,
     /// then uses FCFS independently of the configured local resume order.
-    fn cross_rank_order(&self, state: &ProgramSchedulerState, now: Instant) -> Vec<ProgramRef> {
-        let mut queued: Vec<_> = state
-            .waiters
-            .bound()
-            .filter(|p| state.runtime.scheduled(p).last_pause_reason.is_some())
-            .cloned()
-            .collect();
+    fn global_cross_rank_order(
+        &self,
+        state: &ProgramSchedulerState,
+        model_pool: &str,
+        now: Instant,
+    ) -> Vec<ProgramRef> {
+        let mut queued = self
+            .global_reasoning_waiters(state, model_pool, now)
+            .into_iter()
+            .filter(|program| {
+                state
+                    .decisions
+                    .get(program)
+                    .is_some_and(|decision| decision.last_pause_reason.is_some())
+            })
+            .collect::<Vec<_>>();
         self.order_cross_rank_candidates(state, &mut queued, now);
         queued
+    }
+
+    fn global_reasoning_waiters(
+        &self,
+        state: &ProgramSchedulerState,
+        model_pool: &str,
+        now: Instant,
+    ) -> Vec<ProgramRef> {
+        state
+            .global_queues
+            .get(model_pool)
+            .into_iter()
+            .flatten()
+            .filter(|program| {
+                self.head_within_timeout(state, program, now)
+                    && state.runtime.view(program).is_some_and(|runtime| {
+                        runtime.state == ProgramState::Paused
+                            && runtime.status == ProgramStatus::Reasoning
+                            && runtime.waiting_requests > 0
+                    })
+            })
+            .cloned()
+            .collect()
     }
 
     fn select_cross_rank_admission(
@@ -103,24 +108,24 @@ impl Admission {
         program: &ProgramRef,
         now: Instant,
     ) -> Option<(String, RankAdmissionPlan)> {
-        let decision = state.runtime.decision(program)?;
+        let decision = state.decisions.get(program)?;
         decision.last_pause_reason?;
         let source_target = decision.last_target.as_deref()?;
-        if !self.head_within_timeout(state, program, now)
-            || !self.source_has_resume_pressure(state, program, now)
-        {
-            return None;
-        }
         let targets = state.model_targets.get(program.model_pool())?;
-        targets
+        let candidates = targets
             .iter()
             .filter(|target| target.as_str() != source_target)
+            .filter(|target| !self.destination_has_local_waiter(state, program, target, now))
             .filter(|target| self.cross_rank_candidate_is_mature(state, program, target, now))
+            .filter(|_| self.source_has_resume_pressure(state, program, now))
             .filter(|target| self.destination_has_context_headroom(state, program, target, now))
             .filter_map(|target| {
                 self.rank_admission_plan(state, program, target, now)
-                    .map(|plan| (target, plan))
+                    .map(|plan| (target.clone(), plan))
             })
+            .collect::<Vec<_>>();
+        candidates
+            .into_iter()
             .min_by(|(left_id, left), (right_id, right)| {
                 let waiting = |target_id: &str| {
                     state
@@ -151,7 +156,34 @@ impl Admission {
                     })
                     .then_with(|| left_id.cmp(right_id))
             })
-            .map(|(target, plan)| (target.clone(), plan))
+    }
+
+    fn destination_has_local_waiter(
+        &self,
+        state: &ProgramSchedulerState,
+        candidate: &ProgramRef,
+        destination: &str,
+        now: Instant,
+    ) -> bool {
+        state
+            .global_queues
+            .get(candidate.model_pool())
+            .into_iter()
+            .flatten()
+            .any(|program| {
+                program != candidate
+                    && self.head_within_timeout(state, program, now)
+                    && state.runtime.view(program).is_some_and(|runtime| {
+                        runtime.state == ProgramState::Paused
+                            && runtime.status == ProgramStatus::Reasoning
+                            && runtime.waiting_requests > 0
+                    })
+                    && state
+                        .decisions
+                        .get(program)
+                        .and_then(|decision| decision.last_target.as_deref())
+                        == Some(destination)
+            })
     }
 
     fn cross_rank_candidate_is_mature(
@@ -161,7 +193,7 @@ impl Admission {
         destination: &str,
         now: Instant,
     ) -> bool {
-        let decision = state.runtime.scheduled(program);
+        let decision = &state.decisions[program];
         let Some(source) = decision.last_target.as_deref() else {
             return false;
         };
@@ -174,7 +206,7 @@ impl Admission {
             .rank_factors
             .get(destination)
             .is_some_and(|factors| factors.request_window_complete(limit));
-        let waited_for_observation = decision.wait.since.is_some_and(|queued_at| {
+        let waited_for_observation = decision.queued_at.is_some_and(|queued_at| {
             now.saturating_duration_since(queued_at) >= self.config.metrics_interval
         });
         source_complete && destination_complete && waited_for_observation
@@ -190,27 +222,40 @@ impl Admission {
         if threshold == 0 {
             return true;
         }
-        let Some(source) = state.runtime.scheduled(program).last_target.as_deref() else {
-            return false;
-        };
-        let backend_waiting = state
-            .observations
-            .get(source)
+        let source = state.decisions[program].last_target.as_deref();
+        let backend_waiting = source
+            .and_then(|target| state.observations.get(target))
             .filter(|observation| self.observation_is_fresh(observation, now))
             .and_then(|observation| observation.waiting_requests)
             .is_some_and(|waiting| waiting >= threshold);
-        backend_waiting
-            || state.waiters.group(program.model_pool()).any(|other| {
-                if other == program || !self.head_within_timeout(state, other, now) {
-                    return false;
-                }
-                let decision = state.runtime.scheduled(other);
-                decision.last_target.as_deref() == Some(source)
-                    && decision.wait.since.is_some_and(|queued_at| {
-                        now.saturating_duration_since(queued_at) >= self.config.metrics_interval
-                    })
-                    && self.local_resume_cmp(state, other, program, now).is_lt()
+        backend_waiting || self.higher_priority_source_waiters(state, program, now) >= 1
+    }
+
+    fn higher_priority_source_waiters(
+        &self,
+        state: &ProgramSchedulerState,
+        candidate: &ProgramRef,
+        now: Instant,
+    ) -> usize {
+        let Some(source) = state.decisions[candidate].last_target.as_deref() else {
+            return 0;
+        };
+        self.global_reasoning_waiters(state, candidate.model_pool(), now)
+            .into_iter()
+            .filter(|program| program != candidate)
+            .filter(|program| {
+                state.decisions.get(program).is_some_and(|decision| {
+                    decision.last_target.as_deref() == Some(source)
+                        && decision.queued_at.is_some_and(|queued_at| {
+                            now.saturating_duration_since(queued_at) >= self.config.metrics_interval
+                        })
+                })
             })
+            .filter(|program| {
+                self.local_resume_cmp(state, program, candidate, now)
+                    .is_lt()
+            })
+            .count()
     }
 
     fn destination_has_context_headroom(
@@ -223,7 +268,7 @@ impl Admission {
         let Some(capacity) = self.config.progress_ttl.token_capacity else {
             return true;
         };
-        let decision = state.runtime.scheduled(program);
+        let decision = &state.decisions[program];
         let Some(source) = decision.last_target.as_deref() else {
             return false;
         };
@@ -232,14 +277,16 @@ impl Admission {
         let source_headroom = (limit - self.target_usage(state, source, now)).max(0.0);
         destination_headroom
             >= source_headroom
-                + self.config.cross_rank_headroom_ratio * decision.budget.context.tokens() as f64
+                + self.config.cross_rank_headroom_ratio * decision.context.tokens() as f64
     }
 
     fn active_program_count(&self, state: &ProgramSchedulerState, target_id: &str) -> usize {
         state
             .runtime
-            .views_in(ProgramState::Active)
-            .filter(|program| program.placement == Some(target_id))
+            .iter_views()
+            .filter(|program| {
+                program.state == ProgramState::Active && program.placement == Some(target_id)
+            })
             .count()
     }
 }
@@ -268,202 +315,176 @@ mod tests {
         .unwrap()
     }
 
-    fn global(config: ProgramSchedulerConfig) -> ProgramScheduler {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            global_queue: true,
-            metrics_interval: Duration::from_secs(1),
-            queue_timeout: Duration::from_secs(10),
-            ..config
-        });
-        scheduler.sync_targets(
-            "model",
-            &["src", "dst"].map(|id| ProgramTarget {
-                id: id.to_owned(),
-                base_url: id.to_owned(),
-                dp_rank: None,
-            }),
-        );
-        scheduler
-    }
-
-    fn queue(
-        ledger: &Admission,
-        state: &mut ProgramSchedulerState,
-        name: &str,
-        rank: &str,
-        tokens: usize,
-        at: Instant,
-    ) -> ProgramRef {
-        let id = identity(name);
-        let context = crate::program_core::ContextTokens::estimated(tokens);
-        let h = state.runtime.retain_request(&id, context, None, at);
-        let p = h.program().clone();
-        ledger.ensure_decision_state(state, &id, p.clone(), context, at, Some(rank.into()));
-        let decision = state.runtime.decision_mut(&p).unwrap();
-        decision.last_pause_reason = Some(ProgramPauseReason::TtlExpired);
-        ledger.enqueue_bound(state, &p, rank, at);
-        p
-    }
-
-    fn local_or_migrated(local_tokens: usize, expired: bool) -> String {
-        let mut config = ProgramSchedulerConfig {
-            max_active_programs_per_target: 1,
-            admission_waiting_request_threshold: 0,
-            ..Default::default()
-        };
-        config.progress_ttl.stats_window_size = 1;
-        config.progress_ttl.token_capacity = Some(1000);
-        config.progress_ttl.decode_buffer_tokens = 10;
-        config.progress_ttl.low_watermark_ratio = 0.9;
-        let scheduler = global(config);
-        let ledger = scheduler.test_ledger();
-        let mut state = ledger.state.lock();
-        let start = Instant::now();
-        let now = start + Duration::from_secs(10);
-        let arrived = now - Duration::from_secs(2);
-        for factors in state.rank_factors.values_mut() {
-            factors.push_request(
-                crate::program_core::RequestSample {
-                    prompt_tokens: 100,
-                    completion_tokens: 10,
-                    cached_prompt_tokens: 0,
-                    context_growth_tokens: Some(0),
-                    e2e_seconds: 1.0,
-                    decode_seconds: None,
-                    queue_seconds: 0.0,
-                    rounds_since_ttl_pause: 1,
-                    finished_at: start,
-                },
-                1,
-            );
-        }
-        let busy = queue(ledger, &mut state, "busy", "src", 600, arrived);
-        assert!(ledger.schedule_waiting(&mut state, arrived));
-        assert_eq!(state.runtime.placement(&busy), Some("src"));
-        let other = queue(ledger, &mut state, "other", "src", 100, arrived);
-        let local = queue(
-            ledger,
-            &mut state,
-            "local",
-            "dst",
-            local_tokens,
-            if expired { start } else { arrived },
-        );
-        assert!(ledger.schedule_waiting(&mut state, now));
-        let winners: Vec<_> = [other, local]
-            .into_iter()
-            .filter(|p| state.runtime.placement(p) == Some("dst"))
-            .collect();
-        assert_eq!(winners.len(), 1);
-        winners[0].program_id().to_string()
-    }
-
-    #[test]
-    fn feasible_local_head_precedes_a_migration() {
-        assert_eq!(local_or_migrated(100, false), "local");
-    }
-
-    #[test]
-    fn expired_local_head_does_not_block_a_migration() {
-        assert_eq!(local_or_migrated(100, true), "other");
-    }
-
-    #[test]
-    fn oversized_local_head_does_not_block_a_migration() {
-        assert_eq!(local_or_migrated(1000, false), "other");
-    }
-
-    #[test]
-    fn expired_head_stops_counting_as_migration_pressure() {
-        let scheduler = global(ProgramSchedulerConfig {
-            admission_waiting_request_threshold: 1,
-            ..Default::default()
-        });
-        let ledger = scheduler.test_ledger();
-        let mut state = ledger.state.lock();
-        let start = Instant::now();
-        queue(ledger, &mut state, "first", "src", 100, start);
-        let next = queue(
-            ledger,
-            &mut state,
-            "next",
-            "src",
-            100,
-            start + Duration::from_secs(1),
-        );
-        assert!(ledger.source_has_resume_pressure(&state, &next, start + Duration::from_secs(9)));
-        assert!(!ledger.source_has_resume_pressure(&state, &next, start + Duration::from_secs(10)));
-    }
-
     #[test]
     fn new_program_remains_on_initial_binding_in_global_mode() {
-        let scheduler = global(ProgramSchedulerConfig::default());
-        let ledger = scheduler.test_ledger();
-        let mut state = ledger.state.lock();
+        let config = ProgramSchedulerConfig {
+            global_queue: true,
+            ..ProgramSchedulerConfig::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let targets = [
+            ProgramTarget {
+                id: "rank-0".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(0),
+            },
+            ProgramTarget {
+                id: "rank-1".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(1),
+            },
+        ];
+        scheduler.sync_targets("model", &targets);
         let now = Instant::now();
-        let p = queue(ledger, &mut state, "first", "src", 100, now);
-        state.runtime.decision_mut(&p).unwrap().last_pause_reason = None;
-        assert!(ledger.cross_rank_order(&state, now).is_empty());
-        assert!(ledger
-            .select_cross_rank_admission(&state, &p, now)
+        let mut state = scheduler.test_ledger().state.lock();
+        let identity = identity("p");
+        let handle = state.runtime.retain_request(
+            &identity,
+            crate::program_core::ContextTokens::estimated(100),
+            None,
+            now,
+        );
+        scheduler.ensure_decision_state(
+            &mut state,
+            &identity,
+            handle.program().clone(),
+            crate::program_core::ContextTokens::estimated(100),
+            now,
+            None,
+        );
+        state
+            .global_queues
+            .entry("model".into())
+            .or_default()
+            .push_back(handle.program().clone());
+        assert!(scheduler
+            .test_ledger()
+            .select_cross_rank_admission(&state, handle.program(), now)
             .is_none());
-        assert!(ledger.schedule_waiting(&mut state, now));
-        assert_eq!(state.runtime.placement(&p), Some("src"));
-    }
-
-    fn check_resume_order(order: ProgramResumeOrder) {
-        let scheduler = global(ProgramSchedulerConfig {
-            resume_order: order,
-            ..Default::default()
-        });
-        let ledger = scheduler.test_ledger();
-        let mut state = ledger.state.lock();
-        let start = Instant::now();
-        let now = start + Duration::from_secs(10);
-        let old = queue(
-            ledger,
-            &mut state,
-            "old",
-            "src",
-            100,
-            now - Duration::from_secs(2),
-        );
-        let recent = queue(
-            ledger,
-            &mut state,
-            "recent",
-            "src",
-            100,
-            now - Duration::from_secs(1),
-        );
-        state
-            .runtime
-            .decision_mut(&old)
-            .unwrap()
-            .last_request_finished_at = Some(start);
-        state
-            .runtime
-            .decision_mut(&recent)
-            .unwrap()
-            .last_request_finished_at = Some(start + Duration::from_secs(5));
-        let local = ledger.local_resume_order(&state, now);
-        let cross = ledger.cross_rank_order(&state, now);
-        assert_eq!(cross, [old, recent]);
-        match order {
-            ProgramResumeOrder::Mru => {
-                assert_eq!(local, cross.into_iter().rev().collect::<Vec<_>>())
-            }
-            ProgramResumeOrder::Fcfs => assert_eq!(local, cross),
-        }
     }
 
     #[test]
     fn cross_rank_order_is_fcfs_when_local_order_is_mru() {
-        check_resume_order(ProgramResumeOrder::Mru);
+        let config = ProgramSchedulerConfig {
+            global_queue: true,
+            resume_order: ProgramResumeOrder::Mru,
+            ..ProgramSchedulerConfig::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let targets = [
+            ProgramTarget {
+                id: "rank-0".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(0),
+            },
+            ProgramTarget {
+                id: "rank-1".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(1),
+            },
+        ];
+        scheduler.sync_targets("model", &targets);
+        let now = Instant::now();
+        let mut state = scheduler.test_ledger().state.lock();
+        let mut programs = Vec::new();
+        for (name, finished_at, queued_at) in [
+            ("recent", now, now + Duration::from_secs(1)),
+            ("old", now - Duration::from_secs(10), now),
+        ] {
+            let identity = identity(name);
+            let handle = state.runtime.retain_request(
+                &identity,
+                crate::program_core::ContextTokens::estimated(100),
+                None,
+                now,
+            );
+            scheduler.ensure_decision_state(
+                &mut state,
+                &identity,
+                handle.program().clone(),
+                crate::program_core::ContextTokens::estimated(100),
+                now,
+                None,
+            );
+            let decision = state.decisions.get_mut(handle.program()).unwrap();
+            decision.last_target = Some("rank-0".into());
+            decision.last_pause_reason = Some(ProgramPauseReason::TtlExpired);
+            decision.last_request_finished_at = Some(finished_at);
+            decision.queued_at = Some(queued_at);
+            state
+                .global_queues
+                .entry("model".into())
+                .or_default()
+                .push_back(handle.program().clone());
+            programs.push(handle.program().clone());
+        }
+        let local = scheduler
+            .test_ledger()
+            .global_local_resume_order(&state, "model", now);
+        let cross = scheduler
+            .test_ledger()
+            .global_cross_rank_order(&state, "model", now);
+        assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
+        assert_eq!(cross, vec![programs[1].clone(), programs[0].clone()]);
     }
 
     #[test]
     fn cross_rank_order_remains_fcfs_when_local_order_is_fcfs() {
-        check_resume_order(ProgramResumeOrder::Fcfs);
+        let config = ProgramSchedulerConfig {
+            global_queue: true,
+            ..ProgramSchedulerConfig::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let targets = [
+            ProgramTarget {
+                id: "rank-0".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(0),
+            },
+            ProgramTarget {
+                id: "rank-1".into(),
+                base_url: "http://worker".into(),
+                dp_rank: Some(1),
+            },
+        ];
+        scheduler.sync_targets("model", &targets);
+        let now = Instant::now();
+        let mut state = scheduler.test_ledger().state.lock();
+        let mut programs = Vec::new();
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            let identity = identity(name);
+            let handle = state.runtime.retain_request(
+                &identity,
+                crate::program_core::ContextTokens::estimated(100),
+                None,
+                now,
+            );
+            scheduler.ensure_decision_state(
+                &mut state,
+                &identity,
+                handle.program().clone(),
+                crate::program_core::ContextTokens::estimated(100),
+                now,
+                None,
+            );
+            let decision = state.decisions.get_mut(handle.program()).unwrap();
+            decision.last_target = Some("rank-0".into());
+            decision.last_pause_reason = Some(ProgramPauseReason::TtlExpired);
+            decision.queued_at = Some(now + Duration::from_secs(index as u64));
+            state
+                .global_queues
+                .entry("model".into())
+                .or_default()
+                .push_back(handle.program().clone());
+            programs.push(handle.program().clone());
+        }
+        let local = scheduler
+            .test_ledger()
+            .global_local_resume_order(&state, "model", now);
+        let cross = scheduler
+            .test_ledger()
+            .global_cross_rank_order(&state, "model", now);
+        assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
+        assert_eq!(cross, vec![programs[0].clone(), programs[1].clone()]);
     }
 }

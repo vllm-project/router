@@ -1,7 +1,8 @@
 //! Target discovery and recovery of invalidated generations.
 //! One topology update may invalidate homes in multiple model pools.
 use super::{
-    transaction::AdmissionTransaction, Admission, ProgramIdentity, ProgramRef, ProgramTarget,
+    scheduler_state::RankObservationState, transaction::AdmissionTransaction, Admission,
+    ProgramIdentity, ProgramRef, ProgramTarget,
 };
 use crate::metrics::RouterMetrics;
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,7 +66,12 @@ impl AdmissionTransaction<'_> {
             .insert(model_pool.to_string(), current_ids.clone())
             .unwrap_or_default();
         state.targets.extend(incoming);
+        state
+            .global_queues
+            .entry(model_pool.to_string())
+            .or_default();
         for target_id in &current_ids {
+            state.rank_queues.entry(target_id.clone()).or_default();
             state.rank_factors.entry(target_id.clone()).or_default();
             state.observations.entry(target_id.clone()).or_default();
         }
@@ -74,22 +80,22 @@ impl AdmissionTransaction<'_> {
             .difference(&current_ids)
             .cloned()
             .collect::<Vec<_>>();
-        if !removed.is_empty() {
-            for (program, decision) in state.runtime.decisions_mut() {
-                if program.model_pool() == model_pool {
-                    decision.home.invalidate_removed(&current_ids);
-                }
-            }
-        }
         for target_id in &removed {
-            // Other models can still share this rank's queue and observations.
+            state.bindings.remove_from_pool(model_pool, target_id);
+            // Preserve the shared rank's queue and factors, but reset its
+            // capacity sample and ledger baseline. Aggregate native occupancy
+            // cannot identify a removed model's Program reservations.
             if state
                 .model_targets
                 .values()
                 .any(|pool| pool.contains(target_id))
             {
+                state
+                    .observations
+                    .insert(target_id.clone(), RankObservationState::default());
                 continue;
             }
+            state.rank_queues.remove(target_id);
             state.rank_factors.remove(target_id);
             state.observations.remove(target_id);
         }
@@ -98,7 +104,7 @@ impl AdmissionTransaction<'_> {
             .iter_views()
             .filter(|program| program.reference.model_pool() == model_pool)
             .filter_map(|program| {
-                let decision = state.runtime.decision(program.reference)?;
+                let decision = state.decisions.get(program.reference)?;
                 let needs_rebinding = decision
                     .last_target
                     .as_ref()
@@ -109,7 +115,7 @@ impl AdmissionTransaction<'_> {
                         program.reference,
                         decision.placement_hash_key.clone(),
                         decision.placement_key.clone(),
-                        decision.latest.expected_resume,
+                        program.expected_resume,
                     ),
                     waiting_requests: program.waiting_requests,
                     target_disappeared: decision
@@ -132,28 +138,26 @@ impl AdmissionTransaction<'_> {
     pub(crate) fn detach(&mut self, item: &Rebinding, removed: &[String]) {
         let state = &mut *self.state;
         let program = &item.program;
-        let previous = state.runtime.placement(program).map(str::to_owned);
         let placement_invalidated = state.runtime.invalidate_placement(program, removed);
-        if placement_invalidated {
-            // A rank still served by another model keeps its last observation.
-            // Invalidation fences the old completion, so retire this charge here.
-            if let Some(target) = previous {
-                Admission::set_charge(state, program, &target, Default::default());
-            }
-        }
         if item.target_disappeared {
             if let Some(target) = state
-                .runtime
-                .decision(program)
+                .decisions
+                .get(program)
                 .and_then(|decision| decision.last_target.as_deref())
             {
                 RouterMetrics::record_agent_aware_transition(target, "health_failover");
             }
         }
-        self.ledger.detach_waiter(state, program);
+        state.bindings.release_program(program);
+        for queue in state.rank_queues.values_mut() {
+            queue.retain(|queued| queued != program);
+        }
+        for queue in state.global_queues.values_mut() {
+            queue.retain(|queued| queued != program);
+        }
 
         if placement_invalidated || item.target_disappeared {
-            if let Some(decision) = state.runtime.decision_mut(program) {
+            if let Some(decision) = state.decisions.get_mut(program) {
                 let now = Instant::now();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
@@ -167,18 +171,28 @@ impl AdmissionTransaction<'_> {
     pub(crate) fn requeue(&mut self, item: Rebinding, replacement: Option<String>) {
         let state = &mut *self.state;
         let program = item.program;
-        if let Some(decision) = state.runtime.decision_mut(&program) {
-            decision.home = replacement.clone().into();
+        if let Some(target) = replacement.as_deref() {
+            state.bindings.commit(&item.identity, target);
+        }
+        if let Some(decision) = state.decisions.get_mut(&program) {
+            decision.home_target = replacement.clone();
             decision.last_target = replacement.clone();
         }
         if item.waiting_requests > 0 {
-            if let Some(target) = replacement {
-                self.ledger
-                    .enqueue_bound(state, &program, &target, Instant::now());
-                // Rebinding fences the old attempt. Its completion can no
-                // longer wake a serial successor, so rearm just the head.
-                state.runtime.notify_front(&program);
+            if self.ledger.config.global_queue {
+                state
+                    .global_queues
+                    .entry(program.model_pool().to_string())
+                    .or_default()
+                    .push_back(program.clone());
+            } else if let Some(target) = replacement {
+                state
+                    .rank_queues
+                    .entry(target)
+                    .or_default()
+                    .push_back(program.clone());
             }
+            state.runtime.notify_front(&program);
         }
     }
 }

@@ -232,7 +232,7 @@ impl ProgramScheduler {
 
     /// HTTP metrics endpoint overrides configured for Program targets.
     pub fn metrics_base_urls(&self) -> std::collections::BTreeMap<String, String> {
-        self.metrics_base_urls.clone()
+        self.admission.metrics_base_urls()
     }
 
     /// Lifetime count of fingerprint revocations, for diagnostics.

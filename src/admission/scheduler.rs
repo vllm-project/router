@@ -4,8 +4,8 @@
 //! file owns atomic state access, target discovery, and observation rebasing.
 
 use super::scheduler_state::{
-    CapacityAccountingSource, PlacementCharge, PrefillPressure, ProgramDecisionState,
-    ProgramSchedulerState, RankObservationState,
+    CapacityAccountingSource, PrefillPressure, ProgramDecisionState, ProgramSchedulerState,
+    RankObservationState,
 };
 use super::{
     BackendObservation, ContextTokens, ProgramBindingCandidate, ProgramIdentity, ProgramRef,
@@ -217,38 +217,44 @@ impl Admission {
         let mut checkpoints = targets
             .iter()
             .map(|target| {
-                let rank = state.observations.get(&target.id);
+                let ledger_checkpoint = state
+                    .observations
+                    .get(&target.id)
+                    .map_or(0.0, |observation| observation.active_program_token_delta);
                 (
                     target.id.clone(),
                     ObservationCheckpoint {
-                        ledger_checkpoint: rank.map_or(0.0, |r| r.active_program_token_delta),
-                        claimed_overlap_growth: rank.map_or(0.0, |r| r.claimed_overlap_growth),
+                        ledger_checkpoint,
                         ..ObservationCheckpoint::default()
                     },
                 )
             })
             .collect::<HashMap<_, _>>();
-        for program in state.runtime.views_in(ProgramState::Active) {
+        for program in state.runtime.iter_views() {
+            if program.state != ProgramState::Active {
+                continue;
+            }
             let Some(target_id) = program.placement else {
                 continue;
             };
             let Some(checkpoint) = checkpoints.get_mut(target_id) else {
                 continue;
             };
-            let charge = state
-                .runtime
-                .decision(program.reference)
-                .map(|decision| decision.charge)
-                .unwrap_or_default();
+            let private_tokens = state.decisions.get(program.reference).map(|decision| {
+                decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
+            });
             match program.status {
                 ProgramStatus::Reasoning => {
                     checkpoint.active_reasoning_programs += 1;
                     checkpoint.active_reasoning_requests += program.in_flight_requests;
-                    checkpoint.active_reasoning_private_tokens += charge.total();
-                    checkpoint.pending_growth += charge.pending_growth;
+                    if let Some(private_tokens) = private_tokens {
+                        checkpoint.active_reasoning_private_tokens += private_tokens;
+                    }
                 }
                 ProgramStatus::Acting => {
-                    checkpoint.active_acting_private_tokens += charge.total();
+                    if let Some(private_tokens) = private_tokens {
+                        checkpoint.active_acting_private_tokens += private_tokens;
+                    }
                 }
             }
         }
@@ -292,24 +298,11 @@ impl Admission {
                 .kv_cache_usage
                 .zip(self.config.progress_ttl.token_capacity)
                 .map(|(usage, capacity)| usage * capacity as f64);
-            let observation = state.observations.entry(target_id.clone()).or_default();
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
-                    let programs = checkpoint.active_reasoning_programs.max(running);
-                    let scaled = native_used * programs as f64 / running as f64;
-                    let claimed =
-                        observation.claimed_overlap_growth - checkpoint.claimed_overlap_growth;
-                    if claimed > 0.0 {
-                        // A running sample may already include claims made during I/O.
-                        // Growth reserved after the checkpoint is in the ledger delta,
-                        // so reconcile those claims too. If the sample preceded the
-                        // claim, preserve the reservation via the checkpoint floor.
-                        (scaled + checkpoint.pending_growth - claimed)
-                            .max(checkpoint.active_reasoning_private_tokens)
-                    } else {
-                        scaled + checkpoint.pending_growth
-                    }
+                    native_used * checkpoint.active_reasoning_programs.max(running) as f64
+                        / running as f64
                 } else if checkpoint.active_reasoning_programs > 0 {
                     checkpoint.active_reasoning_private_tokens
                 } else {
@@ -330,6 +323,7 @@ impl Admission {
                 estimated_reasoning_tokens
                     .map(|reasoning| reasoning + checkpoint.active_acting_private_tokens)
             };
+            let observation = state.observations.entry(target_id.clone()).or_default();
             observation.active_program_token_delta -= checkpoint.ledger_checkpoint;
             observation.kv_cache_usage = raw.kv_cache_usage;
             observation.running_requests = raw.running_requests;
@@ -401,12 +395,13 @@ impl Admission {
                     .and_then(|target_id| summaries.get_mut(target_id))
                 {
                     summary.active_programs += 1;
-                    if let Some(decision) = state.runtime.decision(program.reference) {
-                        summary.router_usage += decision.charge.total();
+                    if let Some(decision) = state.decisions.get(program.reference) {
+                        summary.router_usage +=
+                            decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                     }
                 }
             }
-            let Some(decision) = state.runtime.decision(program.reference) else {
+            let Some(decision) = state.decisions.get(program.reference) else {
                 continue;
             };
             let Some(target_id) = decision.last_target.as_deref() else {
@@ -415,13 +410,8 @@ impl Admission {
             let Some(summary) = summaries.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens = if program.state == ProgramState::Active {
-                decision.charge.total()
-            } else {
-                decision
-                    .budget
-                    .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-            };
+            let private_tokens =
+                decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
             if program.state == ProgramState::Active || program.status == ProgramStatus::Reasoning {
                 summary.accounted_programs += 1;
                 summary.accounted_tokens += private_tokens;
@@ -487,23 +477,72 @@ impl Admission {
             identity.parent_program_id(),
             identity.root_program_id(),
         );
-        let preserve_front = state
-            .runtime
-            .view(&reference)
-            .is_some_and(|p| p.in_flight_requests > 0 || p.waiting_requests > 1);
-        if let Some(decision) = state.runtime.decision_mut(&reference) {
+        let preserve_front = self.config.pd_mode
+            && state.runtime.view(&reference).is_some_and(|p| {
+                // A newly retained tail request must not change the current
+                // front or in-flight turn's budget or context scope in either
+                // direction.
+                p.in_flight_requests > 0 || p.waiting_requests > 1
+            });
+        if let Some(decision) = state.decisions.get_mut(&reference) {
             if !preserve_front {
-                decision.budget.arrive(
-                    context,
-                    identity.request_hints().expected_output_tokens,
-                    self.config.pd_mode,
-                );
+                if self.config.pd_mode {
+                    // A new PD front turn uses its own context even when it is
+                    // smaller than the previous turn.
+                    decision.context = context;
+                    decision.context_shrink_observations = 0;
+                } else {
+                    let current_tokens = decision.context.tokens();
+                    decision.context = decision.context.max_with(context);
+                    // A shrink confirmation must survive arrivals that demand
+                    // *less* context: only growth (or an equal arrival) proves
+                    // the Program is still at the larger size.
+                    if context.tokens() >= current_tokens {
+                        decision.context_shrink_observations = 0;
+                    }
+                }
             }
-            decision.latest.update(identity);
+            decision.task_id = identity.task_id().map(str::to_string);
+            decision.session_id = identity.session_id().map(str::to_string);
+            decision.agent_id = identity.agent_id().map(str::to_string);
+            decision.parent_program_id = identity.parent_program_id().map(str::to_string);
+            decision.blocks_parent = identity.blocks_parent();
+            decision.expected_resume = identity.expected_resume();
+            decision.agent_role = identity.agent_role().map(str::to_string);
+            decision.spawn_reason = identity.spawn_reason().map(str::to_string);
+            decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
+            decision.profile_version = identity.profile_version().map(str::to_string);
+            if !preserve_front {
+                decision.output_token_reservation = identity.request_hints().expected_output_tokens;
+            }
+            decision.step_id = identity
+                .step_id()
+                .unwrap_or_else(|| decision.step_id.saturating_add(1));
             return;
         }
-        let decision = ProgramDecisionState::new(identity, home_target, context, now);
-        state.runtime.attach_decision(&reference, decision);
+        if let Some(target) = home_target.as_deref() {
+            state.bindings.commit(identity, target);
+        }
+        let mut decision = ProgramDecisionState::new(
+            identity.placement_key().to_string(),
+            identity.placement_hash_key().to_string(),
+            home_target,
+            context,
+            now,
+        );
+        decision.task_id = identity.task_id().map(str::to_string);
+        decision.session_id = identity.session_id().map(str::to_string);
+        decision.agent_id = identity.agent_id().map(str::to_string);
+        decision.parent_program_id = identity.parent_program_id().map(str::to_string);
+        decision.blocks_parent = identity.blocks_parent();
+        decision.expected_resume = identity.expected_resume();
+        decision.agent_role = identity.agent_role().map(str::to_string);
+        decision.spawn_reason = identity.spawn_reason().map(str::to_string);
+        decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
+        decision.profile_version = identity.profile_version().map(str::to_string);
+        decision.output_token_reservation = identity.request_hints().expected_output_tokens;
+        decision.step_id = identity.step_id().unwrap_or(0);
+        state.decisions.insert(reference, decision);
     }
 
     pub(crate) fn observation_is_fresh(
@@ -593,10 +632,12 @@ impl Admission {
     fn logical_target_usage(&self, state: &ProgramSchedulerState, target_id: &str) -> f64 {
         state
             .runtime
-            .views_in(ProgramState::Active)
-            .filter(|program| program.placement == Some(target_id))
-            .filter_map(|program| state.runtime.decision(program.reference))
-            .map(|decision| decision.charge.total())
+            .iter_views()
+            .filter(|program| {
+                program.state == ProgramState::Active && program.placement == Some(target_id)
+            })
+            .filter_map(|program| state.decisions.get(program.reference))
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
             .sum()
     }
 
@@ -759,26 +800,16 @@ impl Admission {
         self.config.max_active_programs_per_target
     }
 
-    /// Replace one placement's charge. The rank observation can have been
-    /// rebased since admission, so only the difference belongs in its delta.
-    pub(super) fn set_charge(
+    pub(super) fn adjust_usage(
         state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
-        target: &str,
-        charge: PlacementCharge,
+        target_id: &str,
+        delta_tokens: f64,
     ) {
-        let decision = state
-            .runtime
-            .decision_mut(program)
-            .expect("placed Program has decision state");
-        let previous = std::mem::replace(&mut decision.charge, charge);
-        let delta = charge.total() - previous.total();
-        if delta != 0.0 {
-            // A topology change can already have removed the last pool's rank.
-            if let Some(rank) = state.observations.get_mut(target) {
-                rank.active_program_token_delta += delta;
-            }
-        }
+        state
+            .observations
+            .entry(target_id.to_string())
+            .or_default()
+            .active_program_token_delta += delta_tokens;
     }
 }
 
@@ -808,8 +839,6 @@ pub struct BackendObservationEpoch {
 #[derive(Debug, Clone, Default)]
 struct ObservationCheckpoint {
     ledger_checkpoint: f64,
-    claimed_overlap_growth: f64,
-    pending_growth: f64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,
     active_reasoning_private_tokens: f64,
@@ -824,20 +853,6 @@ mod tests {
     use crate::program_core::{ProgramBindingStrategy, ProgramIdentity};
     use crate::routers::program::ProgramScheduler;
     use serde_json::json;
-
-    #[test]
-    fn metrics_endpoints_stay_out_of_admission() {
-        let urls = std::collections::BTreeMap::from([(
-            "grpc://worker:1".to_owned(),
-            "http://worker:2".to_owned(),
-        )]);
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            metrics_base_urls: urls.clone(),
-            ..Default::default()
-        });
-        assert_eq!(scheduler.metrics_base_urls(), urls);
-        assert!(scheduler.test_ledger().config.metrics_base_urls.is_empty());
-    }
 
     #[tokio::test]
     async fn shrink_confirmation_survives_smaller_arrivals() {
@@ -869,11 +884,8 @@ mod tests {
             .unwrap();
         {
             let mut state = scheduler.test_ledger().state.lock();
-            let decision = state
-                .runtime
-                .decision_mut(first.program())
-                .expect("decision");
-            decision.budget.context_shrink_observations = 2;
+            let decision = state.decisions.get_mut(first.program()).expect("decision");
+            decision.context_shrink_observations = 2;
         }
         // A smaller arrival is exactly what compaction looks like; it must not
         // erase the confirmations that are still being collected.
@@ -886,9 +898,9 @@ mod tests {
             .await
             .unwrap();
         let state = scheduler.test_ledger().state.lock();
-        let decision = state.runtime.decision(first.program()).expect("decision");
-        assert_eq!(decision.budget.context.tokens(), 100_000);
-        assert_eq!(decision.budget.context_shrink_observations, 2);
+        let decision = state.decisions.get(first.program()).expect("decision");
+        assert_eq!(decision.context.tokens(), 100_000);
+        assert_eq!(decision.context_shrink_observations, 2);
     }
 
     #[test]
@@ -905,11 +917,7 @@ mod tests {
         let epoch = scheduler.begin_observation(std::slice::from_ref(&target));
         {
             let mut state = scheduler.test_ledger().state.lock();
-            state
-                .observations
-                .get_mut("rank-0")
-                .unwrap()
-                .active_program_token_delta += 50.0;
+            Admission::adjust_usage(&mut state, "rank-0", 50.0);
         }
         scheduler.apply_observations(
             epoch,
@@ -1029,28 +1037,50 @@ mod tests {
             .unwrap()
             .unwrap()
         };
-        // Neither prompt fits with its output reserve. The second selection
-        // still sees the first Program's pending demand on its home rank.
-        let register = |name, text: &str| {
-            scheduler
-                .register(
-                    identity(name),
-                    ContextTokens::estimated(1_000),
-                    Some(text.to_owned()),
-                )
-                .unwrap()
-        };
-        let first = register("first", "cold-a");
-        let second = register("second", "cold-b");
-        let state = scheduler.test_ledger().state.lock();
-        for (turn, rank) in [(&first, "rank-0"), (&second, "rank-1")] {
-            let program = turn.handle().program();
-            assert!(state.runtime.placement(program).is_none());
-            assert_eq!(
-                state.runtime.scheduled(program).last_target.as_deref(),
-                Some(rank)
-            );
-        }
+        let now = Instant::now();
+        let mut state = scheduler.test_ledger().state.lock();
+        let first = identity("first");
+        let first_handle = state.runtime.retain_request(
+            &first,
+            crate::program_core::ContextTokens::estimated(100),
+            Some("cold-a"),
+            now,
+        );
+        scheduler.ensure_decision_state(
+            &mut state,
+            &first,
+            first_handle.program().clone(),
+            crate::program_core::ContextTokens::estimated(100),
+            now,
+            Some("cold-a"),
+        );
+        let second = identity("second");
+        let second_handle = state.runtime.retain_request(
+            &second,
+            crate::program_core::ContextTokens::estimated(100),
+            Some("cold-b"),
+            now,
+        );
+        scheduler.ensure_decision_state(
+            &mut state,
+            &second,
+            second_handle.program().clone(),
+            crate::program_core::ContextTokens::estimated(100),
+            now,
+            Some("cold-b"),
+        );
+        assert_eq!(
+            state.decisions[first_handle.program()]
+                .last_target
+                .as_deref(),
+            Some("rank-0")
+        );
+        assert_eq!(
+            state.decisions[second_handle.program()]
+                .last_target
+                .as_deref(),
+            Some("rank-1")
+        );
     }
 
     #[test]
@@ -1085,13 +1115,13 @@ mod tests {
             None,
             now,
         );
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &explicit,
             handle.program().clone(),
             crate::program_core::ContextTokens::estimated(100),
             now,
-            Some("rank-0".into()),
+            None,
         );
         let inferred = identity(None);
         state.runtime.retain_request(
@@ -1100,15 +1130,15 @@ mod tests {
             None,
             now,
         );
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &inferred,
             handle.program().clone(),
             crate::program_core::ContextTokens::estimated(110),
             now,
-            Some("rank-0".into()),
+            None,
         );
-        assert_eq!(state.runtime.scheduled(handle.program()).latest.step_id, 8);
+        assert_eq!(state.decisions[handle.program()].step_id, 8);
     }
 
     #[tokio::test]
@@ -1150,11 +1180,7 @@ mod tests {
             Some((ProgramState::Paused, ProgramStatus::Reasoning))
         );
         assert_eq!(
-            state
-                .runtime
-                .scheduled(dispatch.program())
-                .last_target
-                .as_deref(),
+            state.decisions[dispatch.program()].last_target.as_deref(),
             Some("rank-1")
         );
     }

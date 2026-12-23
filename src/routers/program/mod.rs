@@ -5,7 +5,7 @@
 mod api;
 
 use crate::admission::{Admission, ProgramRequestHandle, WaitingTurn};
-use crate::program_core::binding::{initial_policy, BindingSelector};
+use crate::program_core::binding::BindingSelector;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::program_core::ProgramBindingPolicy;
@@ -21,17 +21,17 @@ pub struct ProgramScheduler {
     admission: Admission,
     strategy: ProgramBindingStrategy,
     selector: BindingSelector,
-    // Retained for the public accessor. Admission only consumes observations.
-    metrics_base_urls: std::collections::BTreeMap<String, String>,
 }
 
 impl ProgramScheduler {
     /// Construct an opt-in scheduler without changing native Router policy.
-    pub fn new(mut config: ProgramSchedulerConfig) -> Self {
-        let selector = initial_policy(config.binding_strategy, config.hash_virtual_nodes);
+    pub fn new(config: ProgramSchedulerConfig) -> Self {
+        let selector = crate::program_core::binding::initial_policy(
+            config.binding_strategy,
+            config.hash_virtual_nodes,
+        );
         Self {
             strategy: config.binding_strategy,
-            metrics_base_urls: std::mem::take(&mut config.metrics_base_urls),
             admission: Admission::new(config),
             selector: BindingSelector::new(selector),
         }

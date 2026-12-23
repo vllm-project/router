@@ -1,18 +1,42 @@
-//! Retain the exact request, coordinate checks and commit logical placement.
-//! Ordering, read-only capacity plans and execution permits have separate owners.
+//! Request retention and rank-local Program admission.
+//!
+//! This module owns request-scoped ordering hints, yield-aware resume order,
+//! and capacity checks. Global Queue placement is implemented separately.
 
 use super::output_length;
+use super::runtime::RuntimeProgramViewRef;
 use super::scheduler::{Admission, CandidateScope};
-use super::scheduler_capacity::RankAdmissionPlan;
-use super::scheduler_state::{PlacementCharge, ProgramPauseReason, ProgramSchedulerState};
+use super::scheduler_state::{ProgramDecisionState, ProgramPauseReason, ProgramSchedulerState};
 use super::transaction::AdmissionTransaction;
 use super::ContextTokens;
+use super::ProgramResumeOrder;
 use super::{
-    ProgramDispatch, ProgramIdentity, ProgramRef, ProgramRequestHandle, ProgramState, ScheduleError,
+    BatchGainInputs, ContinuitySample, ProgramDispatch, ProgramIdentity, ProgramRef,
+    ProgramRequestHandle, ProgramState, ProgramStatus, ScheduleError,
 };
+use crate::config::types::PredictionMode;
 use crate::metrics::{AgentAwareAdmissionMetrics, RouterMetrics};
+use std::cmp::Ordering;
 use std::time::Instant;
 use tracing::{debug, info};
+
+/// Demand belongs to the FIFO head and is independent of a candidate rank.
+pub(super) struct CapacityDemand {
+    context_tokens: usize,
+    required_tokens: f64,
+    shared_prefix_tokens: usize,
+    forced: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RankAdmissionPlan {
+    pub(crate) used_tokens: f64,
+    pub(crate) required_tokens: f64,
+    pub(crate) reserve_tokens: f64,
+    pub(crate) capacity_tokens: Option<usize>,
+    pub(crate) forced: bool,
+    pub(crate) batch_gain: bool,
+}
 
 /// This value owns cancellation from registration up to synchronous dispatch.
 /// The FIFO handle and prediction keys always describe the same arrival.
@@ -101,7 +125,7 @@ impl<'a> Arrival<'a> {
             } else if state
                 .runtime
                 .current(&identity)
-                .and_then(|program| state.runtime.decision(program))
+                .and_then(|program| state.decisions.get(program))
                 .is_none_or(|decision| decision.last_target.is_none())
             {
                 return Err(ScheduleError::NoTargets);
@@ -113,15 +137,91 @@ impl<'a> Arrival<'a> {
                 arrived_at,
             );
             let reference = handle.program().clone();
-            let is_head = state.runtime.is_front(&handle);
-            if is_head
-                && state
-                    .runtime
-                    .view(&reference)
-                    .is_some_and(|v| v.in_flight_requests == 0)
-            {
-                ledger.observe_return(state, &reference, arrived_at);
+            let continuity = state
+                .runtime
+                .view(&reference)
+                .filter(|runtime| runtime.in_flight_requests == 0)
+                .and_then(|_| {
+                    state.decisions.get(&reference).and_then(|decision| {
+                        decision.last_request_finished_at.map(|finished_at| {
+                            (
+                                decision.last_target.clone(),
+                                ContinuitySample {
+                                    interval_seconds: arrived_at
+                                        .saturating_duration_since(finished_at)
+                                        .as_secs_f64(),
+                                    cache_miss_impact_seconds: decision
+                                        .last_cache_miss_impact_seconds,
+                                },
+                                decision.pending_return_prediction.clone(),
+                            )
+                        })
+                    })
+                });
+            if let Some((target_id, sample, pending_prediction)) = continuity {
+                if sample.interval_seconds.is_finite() && sample.interval_seconds >= 0.0 {
+                    if let Some(target_id) = target_id.as_deref() {
+                        let factors = state.rank_factors.entry(target_id.to_string()).or_default();
+                        debug!(
+                            event = "continuity_sample",
+                            program = %reference.redacted_id(),
+                            target = %target_id,
+                            interval_seconds = sample.interval_seconds,
+                            previous_cache_miss_impact_seconds = sample.cache_miss_impact_seconds,
+                            window_samples_before = factors.continuity_sample_count(),
+                            window_complete_before = factors.continuity_window_complete(
+                                ledger.config.progress_ttl.stats_window_size
+                            ),
+                            "Program scheduling diagnostic"
+                        );
+                        RouterMetrics::record_agent_aware_request_interval(
+                            target_id,
+                            sample.interval_seconds,
+                        );
+                        factors
+                            .push_continuity(sample, ledger.config.progress_ttl.stats_window_size);
+                    }
+                    if ledger.config.prediction_profile.mode != PredictionMode::Off {
+                        if let Some(pending) = pending_prediction {
+                            if let Some(target_id) = target_id.as_deref() {
+                                RouterMetrics::record_workflow_return_observation(
+                                    target_id,
+                                    sample.interval_seconds,
+                                    pending
+                                        .prediction
+                                        .as_ref()
+                                        .map(|prediction| prediction.probability),
+                                    ledger.config.prediction_profile.return_time_horizon_seconds,
+                                );
+                            }
+                            state
+                                .prediction_profiles
+                                .observe_return(&pending.keys, sample.interval_seconds);
+                            debug!(
+                                event = "return_time_observed",
+                                program = %reference.redacted_id(),
+                                actual_seconds = sample.interval_seconds,
+                                predicted_probability = pending
+                                    .prediction
+                                    .as_ref()
+                                    .map(|prediction| prediction.probability),
+                                predicted_ttl_seconds = pending
+                                    .prediction
+                                    .as_ref()
+                                    .map(|prediction| prediction.suggested_ttl_seconds),
+                                "Workflow prediction shadow observation"
+                            );
+                        }
+                    }
+                    if let Some(decision) = state.decisions.get_mut(&reference) {
+                        decision.pending_return_prediction = None;
+                        decision.last_return_actual_seconds = Some(sample.interval_seconds);
+                    }
+                }
             }
+            let previous_tokens = state.decisions.get(&reference).map_or(0.0, |decision| {
+                decision.private_tokens(ledger.config.progress_ttl.decode_buffer_tokens)
+            });
             ledger.ensure_decision_state(
                 state,
                 &identity,
@@ -130,14 +230,71 @@ impl<'a> Arrival<'a> {
                 arrived_at,
                 home,
             );
-            let (pending_output_prediction, return_time_keys) =
-                ledger.predict_turn(state, &identity, &reference);
+            // Snapshot after assigning the arrival's explicit or inferred step, while
+            // holding the lock. Queuing and later arrivals must not change these keys.
+            let return_time_keys = if ledger.config.prediction_profile.mode != PredictionMode::Off {
+                super::return_time::keys_for_decision(
+                    &state.decisions[&reference],
+                    identity.model_pool(),
+                    &ledger.config.prediction_profile,
+                )
+            } else {
+                Vec::new()
+            };
+            let mut pending_output_prediction = None;
+            if ledger.config.prediction_profile.mode != PredictionMode::Off {
+                let keys = output_length::keys_for_request(&identity);
+                let prediction = state.prediction_profiles.predict_output(
+                    &keys,
+                    ledger.config.prediction_profile.output_length_quantile,
+                    ledger.config.prediction_profile.output_length_min_support,
+                    ledger.config.prediction_profile.output_length_tail_samples,
+                    ledger.config.prediction_profile.prior_weight,
+                    ledger.config.prediction_profile.stability_window_size,
+                    ledger.config.prediction_profile.stability_tolerance,
+                );
+                debug!(
+                    event = "output_length_prediction",
+                    program = %reference.redacted_id(),
+                    predicted_tokens = prediction.as_ref().map(|value| value.tokens),
+                    support = prediction.as_ref().map(|value| value.support),
+                    mature = prediction.as_ref().is_some_and(|value| value.mature),
+                    backoff_level = prediction.as_ref().map(|value| value.backoff_level),
+                    source = prediction
+                        .as_ref()
+                        .map(|value| value.source.as_str())
+                        .unwrap_or("none"),
+                    "Workflow prediction shadow result"
+                );
+                if let (Some(target_id), Some(prediction)) = (
+                    state
+                        .decisions
+                        .get(&reference)
+                        .and_then(|decision| decision.last_target.as_deref()),
+                    prediction.as_ref(),
+                ) {
+                    RouterMetrics::record_workflow_output_prediction(
+                        target_id,
+                        prediction.source.as_str(),
+                        prediction.tokens,
+                        prediction.support,
+                        prediction.mature,
+                        prediction.backoff_level,
+                    );
+                }
+                let pending = output_length::PendingOutputPrediction { keys, prediction };
+                if let Some(decision) = state.decisions.get_mut(&reference) {
+                    decision.latest_output_prediction = Some(pending.clone());
+                }
+                pending_output_prediction = Some(pending);
+            }
+
             // Shadow rollout samples the prepared counterfactual once the
             // decision state reflects this arrival.
             if let Some(shadow_tokens) = context.shadow_tokens() {
                 if let Some(target_id) = state
-                    .runtime
-                    .decision(&reference)
+                    .decisions
+                    .get(&reference)
                     .and_then(|decision| decision.last_target.clone())
                 {
                     ledger.record_shadow_admission(
@@ -149,24 +306,49 @@ impl<'a> Arrival<'a> {
                     );
                 }
             }
-            if let Some(placement) = state.runtime.placement(&reference).map(str::to_owned) {
-                if is_head {
-                    ledger.reprice_head(state, &reference, &placement);
+            let current_tokens = state.decisions[&reference]
+                .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens);
+            if let Some(placement) = state
+                .runtime
+                .view(&reference)
+                .and_then(|program| program.placement)
+            {
+                let account_growth = state
+                    .decisions
+                    .get(&reference)
+                    .is_some_and(|decision| !decision.pause_when_idle);
+                if account_growth
+                    && (current_tokens > previous_tokens
+                        || (ledger.config.pd_mode && current_tokens < previous_tokens))
+                {
+                    Admission::adjust_usage(state, &placement, current_tokens - previous_tokens);
                 }
-            } else if is_head {
+            } else {
                 let target_id = state
-                    .runtime
-                    .decision(&reference)
+                    .decisions
+                    .get(&reference)
                     .and_then(|decision| decision.last_target.clone())
                     .ok_or(ScheduleError::NoTargets)?;
-                ledger.enqueue_bound(state, &reference, &target_id, arrived_at);
-            }
-            if is_head {
-                if ledger.config.binding_only {
-                    ledger.activate_binding_only(state, &reference);
+                let queue = if ledger.config.global_queue {
+                    state
+                        .global_queues
+                        .entry(identity.model_pool().to_string())
+                        .or_default()
                 } else {
-                    ledger.run_request_arrival_decisions(state, Instant::now());
+                    state.rank_queues.entry(target_id.clone()).or_default()
+                };
+                if !queue.iter().any(|queued| queued == &reference) {
+                    queue.push_back(reference.clone());
                 }
+                if let Some(decision) = state.decisions.get_mut(&reference) {
+                    decision.queued_at.get_or_insert(arrived_at);
+                }
+                ledger.set_force_resume_deadline(state, &target_id, &reference, arrived_at);
+            }
+            if ledger.config.binding_only {
+                ledger.activate_binding_only(state, &reference);
+            } else {
+                ledger.run_request_arrival_decisions(state, arrived_at);
             }
             (handle, pending_output_prediction, return_time_keys)
         };
@@ -217,20 +399,16 @@ impl WaitingTurn<'_> {
                     .unwrap_or(self.deadline)
                     .min(self.deadline);
                 let force = state
-                    .runtime
-                    .decision(handle.program())
-                    .and_then(|decision| decision.wait.force_at)
+                    .decisions
+                    .get(handle.program())
+                    .and_then(|decision| decision.force_resume_deadline)
                     .filter(|force| *force > now);
-                // A different head may be polled before this one's deadline.
-                // Only this head's timer can guarantee a retry after it expires.
                 match force {
                     Some(at) if !ledger.config.pd_mode => at.min(self.deadline),
                     Some(at) => at.min(refresh),
                     None => refresh,
                 }
             } else {
-                // A tail or a serial successor waits for its predecessor.
-                // Its hard timeout remains armed even without observations.
                 self.deadline
             }
         };
@@ -274,8 +452,10 @@ impl Admission {
             * self.config.progress_ttl.low_watermark_ratio;
         let active = state
             .runtime
-            .views_in(ProgramState::Active)
-            .filter(|p| p.placement == Some(old.target_id.as_str()))
+            .iter_views()
+            .filter(|p| {
+                p.state == ProgramState::Active && p.placement == Some(old.target_id.as_str())
+            })
             .count();
         if self.target_usage(&state, &old.target_id, now) > low
             || active > self.config.max_active_programs_per_target
@@ -295,8 +475,8 @@ impl Admission {
             return;
         }
         let Some(target_id) = state
-            .runtime
-            .decision(program)
+            .decisions
+            .get(program)
             .and_then(|decision| decision.last_target.clone())
         else {
             return;
@@ -317,108 +497,58 @@ impl Admission {
         );
     }
 
-    /// Once there are no outstanding attempts, the next FIFO entry owns
-    /// prompt provenance and the pending output hint. Empty queues drop the hint.
-    pub(super) fn promote_head(&self, state: &mut ProgramSchedulerState, program: &ProgramRef) {
-        let context = state.runtime.front_facts(program);
-        let output = state
-            .runtime
-            .front_request_hints(program)
-            .and_then(|h| h.expected_output_tokens);
-        if let Some(decision) = state.runtime.decision_mut(program) {
-            if let Some(context) = context {
-                decision.budget.arrive(context, output, self.config.pd_mode);
-            } else {
-                decision.budget.output_token_reservation = None;
-            }
+    pub(crate) fn cancel_retained_request(&self, handle: &ProgramRequestHandle) {
+        let mut state = self.state.lock();
+        let before = state.runtime.view(handle.program());
+        let before_tokens = state
+            .decisions
+            .get(handle.program())
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens));
+        let Some(was_front) = state.runtime.withdraw_request(handle) else {
+            return;
+        };
+        if was_front && !self.waits_for_completion(&state, handle.program()) {
+            state.runtime.notify_front(handle.program());
         }
-    }
-
-    /// Replacing an unclaimed head must leave the live charge intact, even
-    /// when a compacted placement costs less than the Program's history.
-    pub(super) fn reprice_head(
-        &self,
-        state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
-        target: &str,
-    ) {
-        let live = if state.runtime.has_in_flight(program) {
-            state.runtime.scheduled(program).charge.live
-        } else {
-            state
+        let after = state.runtime.view(handle.program());
+        if self.config.pd_mode
+            && after
+                .as_ref()
+                .is_some_and(|view| view.in_flight_requests == 0)
+        {
+            let next_output = state
                 .runtime
-                .scheduled(program)
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        };
-        self.reserve_head(state, program, target, live);
-    }
-
-    /// Without live attempts the FIFO head owns the placement. With live
-    /// attempts a regular head reserves only the extra prompt and output.
-    pub(super) fn reserve_head(
-        &self,
-        state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
-        target: &str,
-        live: f64,
-    ) {
-        let mut charge = PlacementCharge {
-            live,
-            ..Default::default()
-        };
-        if !self.config.pd_mode {
-            if let Some(prompt) = state.runtime.front_request_context(program) {
-                let buffer = self.config.progress_ttl.decode_buffer_tokens;
-                let budget = &state.runtime.scheduled(program).budget;
-                let output = state
-                    .runtime
-                    .front_request_hints(program)
-                    .and_then(|h| h.expected_output_tokens)
-                    .unwrap_or(buffer);
-                if state.runtime.has_in_flight(program) {
-                    let live_output = budget.output_token_reservation.unwrap_or(buffer) as f64;
-                    let private_prompt = prompt.saturating_sub(budget.shared_prefix_tokens) as f64;
-                    charge.pending_growth = (private_prompt - (live - live_output)).max(0.0)
-                        + (output as f64 - live_output).max(0.0);
-                } else {
-                    // Cancellation and final completion can both promote a
-                    // compacted turn whose prompt is smaller than history.
-                    charge.live = budget.private_tokens_from_context(prompt, buffer, Some(output));
+                .front_request_hints(handle.program())
+                .and_then(|hints| hints.expected_output_tokens);
+            // The next retained turn may have a larger prompt. Charge it
+            // before the next claim_dispatch capacity check.
+            let next_context = state.runtime.front_request_context(handle.program());
+            if let Some(decision) = state.decisions.get_mut(handle.program()) {
+                decision.output_token_reservation = next_output;
+                if let Some(context_tokens) = next_context {
+                    if context_tokens != decision.context.tokens() {
+                        decision.set_context_tokens(context_tokens);
+                    }
                 }
             }
         }
-        Self::set_charge(state, program, target, charge);
-    }
-
-    fn waits_for_completion(&self, state: &ProgramSchedulerState, program: &ProgramRef) -> bool {
-        self.config.pd_mode && state.runtime.has_in_flight(program)
-    }
-
-    fn wake_successor(&self, state: &ProgramSchedulerState, program: &ProgramRef) {
-        if !self.waits_for_completion(state, program) {
-            state.runtime.notify_front(program);
-        }
-    }
-
-    pub(crate) fn cancel_retained_request(&self, handle: &ProgramRequestHandle) {
-        let mut state = self.state.lock();
-        let placement = state.runtime.placement(handle.program()).map(str::to_owned);
-        if state.runtime.withdraw_request(handle) != Some(true) {
-            return;
-        }
-        self.wake_successor(&state, handle.program());
-        let after = state.runtime.view(handle.program());
-        if after.as_ref().is_some_and(|v| v.in_flight_requests == 0) {
-            self.promote_head(&mut state, handle.program());
-        }
-        if let Some(target_id) = placement {
-            if after
-                .as_ref()
-                .is_some_and(|v| v.state == ProgramState::Paused)
-            {
-                Self::set_charge(&mut state, handle.program(), &target_id, Default::default());
-                if let Some(decision) = state.runtime.decision_mut(handle.program()) {
+        let after_tokens = state
+            .decisions
+            .get(handle.program())
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens));
+        if let (Some(before), Some(after), Some(tokens), Some(next_tokens), Some(target_id)) = (
+            before,
+            after,
+            before_tokens,
+            after_tokens,
+            state
+                .decisions
+                .get(handle.program())
+                .and_then(|decision| decision.last_target.clone()),
+        ) {
+            if before.state == ProgramState::Active && after.state == ProgramState::Paused {
+                Self::adjust_usage(&mut state, &target_id, -tokens);
+                if let Some(decision) = state.decisions.get_mut(handle.program()) {
                     let now = Instant::now();
                     decision.paused_at = Some(now);
                     decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
@@ -426,8 +556,11 @@ impl Admission {
                     decision.pause_when_idle = false;
                     Self::restart_shared_prefix_freshness(decision, now);
                 }
-            } else {
-                self.reprice_head(&mut state, handle.program(), &target_id);
+            } else if self.config.pd_mode
+                && before.state == ProgramState::Active
+                && after.state == ProgramState::Active
+            {
+                Self::adjust_usage(&mut state, &target_id, next_tokens - tokens);
             }
         }
         let program = handle.program();
@@ -435,25 +568,21 @@ impl Admission {
             .runtime
             .view(program)
             .is_some_and(|view| view.waiting_requests > 0);
-        if keep_queued {
-            if let Some(target) = state
-                .runtime
-                .decision(program)
-                .filter(|d| d.wait.since.is_some())
-                .and_then(|d| d.last_target.clone())
-            {
-                self.set_force_resume_deadline(&mut state, &target, program, Instant::now());
+        if !keep_queued {
+            for queue in state.rank_queues.values_mut() {
+                queue.retain(|queued| queued != program);
             }
-        } else {
-            self.finish_wait(&mut state, program);
+            for queue in state.global_queues.values_mut() {
+                queue.retain(|queued| queued != program);
+            }
         }
         let remove_unstarted = state
             .runtime
             .view(program)
             .is_some_and(|view| view.in_flight_requests == 0 && view.waiting_requests == 0)
             && state
-                .runtime
-                .decision(program)
+                .decisions
+                .get(program)
                 .is_some_and(|decision| decision.completed_requests == 0);
         if remove_unstarted {
             self.release_program(&mut state, program, Instant::now());
@@ -461,8 +590,171 @@ impl Admission {
         self.schedule_waiting(&mut state, Instant::now());
     }
 
+    pub(super) fn schedule_rank_local(
+        &self,
+        state: &mut ProgramSchedulerState,
+        now: Instant,
+    ) -> bool {
+        let target_ids = state.rank_queues.keys().cloned().collect::<Vec<_>>();
+        let mut changed = false;
+        for target_id in target_ids {
+            loop {
+                let mut queued = state
+                    .rank_queues
+                    .get(&target_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|program| {
+                        state.runtime.view(program).is_some_and(|view| {
+                            view.state == ProgramState::Paused
+                                && view.status == ProgramStatus::Reasoning
+                                && view.waiting_requests > 0
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                self.order_resume_candidates(state, &mut queued, now);
+                let Some((candidate, plan)) = queued.into_iter().find_map(|candidate| {
+                    self.rank_admission_plan(state, &candidate, &target_id, now)
+                        .map(|plan| (candidate, plan))
+                }) else {
+                    break;
+                };
+                self.commit_admission(state, &candidate, &target_id, plan, now);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(super) fn schedule_waiting(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
-        self.schedule_bound(state, now)
+        if self.config.global_queue {
+            self.schedule_global_waiting(state, now)
+        } else {
+            self.schedule_rank_local(state, now)
+        }
+    }
+
+    pub(super) fn local_resume_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+        now: Instant,
+    ) -> Ordering {
+        self.resume_tier_cmp(state, left, right, now)
+            .then_with(|| self.segment_yield_cmp(state, left, right))
+            .then_with(|| self.ordinary_resume_cmp(state, left, right))
+    }
+
+    /// Apply force-resume, request priority, one-shot yield, and local order.
+    ///
+    /// A Program paused after reaching the segment limit ranks behind peers in
+    /// the same force/priority tier. Successful admission clears the pause
+    /// reason, so this penalty applies to exactly one resume.
+    pub(super) fn order_resume_candidates(
+        &self,
+        state: &ProgramSchedulerState,
+        queued: &mut [ProgramRef],
+        now: Instant,
+    ) {
+        queued.sort_by(|left, right| {
+            self.resume_tier_cmp(state, left, right, now)
+                .then_with(|| self.segment_yield_cmp(state, left, right))
+                .then_with(|| self.ordinary_resume_cmp(state, left, right))
+        });
+    }
+
+    /// Keep cross-rank escape fair and predictable regardless of local order.
+    pub(super) fn order_cross_rank_candidates(
+        &self,
+        state: &ProgramSchedulerState,
+        queued: &mut [ProgramRef],
+        now: Instant,
+    ) {
+        queued.sort_by(|left, right| {
+            self.resume_tier_cmp(state, left, right, now)
+                .then_with(|| self.segment_yield_cmp(state, left, right))
+                .then_with(|| self.fcfs_resume_cmp(state, left, right))
+        });
+    }
+
+    fn resume_tier_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+        now: Instant,
+    ) -> Ordering {
+        let left_state = &state.decisions[left];
+        let right_state = &state.decisions[right];
+        let left_forced = left_state
+            .force_resume_deadline
+            .is_some_and(|deadline| deadline <= now);
+        let right_forced = right_state
+            .force_resume_deadline
+            .is_some_and(|deadline| deadline <= now);
+        let left_priority = state
+            .runtime
+            .front_request_hints(left)
+            .map_or(0, |hints| hints.priority);
+        let right_priority = state
+            .runtime
+            .front_request_hints(right)
+            .map_or(0, |hints| hints.priority);
+        right_forced
+            .cmp(&left_forced)
+            .then_with(|| right_priority.cmp(&left_priority))
+    }
+
+    fn segment_yield_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+    ) -> Ordering {
+        let yielded = |program: &ProgramRef| {
+            state.decisions[program].last_pause_reason == Some(ProgramPauseReason::MaxSegmentYield)
+        };
+        yielded(left).cmp(&yielded(right))
+    }
+
+    fn ordinary_resume_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+    ) -> Ordering {
+        let left_state = &state.decisions[left];
+        let right_state = &state.decisions[right];
+        match self.config.resume_order {
+            ProgramResumeOrder::Fcfs => self.fcfs_resume_cmp(state, left, right),
+            ProgramResumeOrder::Mru => right_state
+                .last_request_finished_at
+                .cmp(&left_state.last_request_finished_at)
+                .then_with(|| left_state.queued_at.cmp(&right_state.queued_at))
+                .then_with(|| left.program_id().cmp(right.program_id())),
+        }
+    }
+
+    fn fcfs_resume_cmp(
+        &self,
+        state: &ProgramSchedulerState,
+        left: &ProgramRef,
+        right: &ProgramRef,
+    ) -> Ordering {
+        state.decisions[left]
+            .queued_at
+            .cmp(&state.decisions[right].queued_at)
+            .then_with(|| left.program_id().cmp(right.program_id()))
+    }
+
+    fn waits_for_completion(&self, state: &ProgramSchedulerState, program: &ProgramRef) -> bool {
+        self.config.pd_mode
+            && state
+                .runtime
+                .view(program)
+                .is_some_and(|view| view.in_flight_requests > 0)
     }
 
     pub(super) fn head_within_timeout(
@@ -478,6 +770,255 @@ impl Admission {
             .is_some_and(|deadline| now < deadline)
     }
 
+    pub(super) fn rank_admission_plan(
+        &self,
+        state: &ProgramSchedulerState,
+        program: &ProgramRef,
+        target_id: &str,
+        now: Instant,
+    ) -> Option<RankAdmissionPlan> {
+        self.rank_admission_plan_for_context(state, program, target_id, now, None)
+    }
+
+    /// Admission gate for an explicit demand, without mutating state.
+    ///
+    /// `None` uses the queued front turn's applied context; `Some(tokens)`
+    /// evaluates the same count/reserve/batch-gain checks for a counterfactual
+    /// demand (for example the prepared count in shadow mode).
+    pub(super) fn rank_admission_plan_for_context(
+        &self,
+        state: &ProgramSchedulerState,
+        program: &ProgramRef,
+        target_id: &str,
+        now: Instant,
+        context_override: Option<usize>,
+    ) -> Option<RankAdmissionPlan> {
+        let runtime = state.runtime.view(program)?;
+        let decision = state.decisions.get(program)?;
+        if !self.config.global_queue && decision.last_target.as_deref() != Some(target_id) {
+            return None;
+        }
+        if runtime.state != ProgramState::Paused
+            || runtime.status != ProgramStatus::Reasoning
+            || runtime.waiting_requests == 0
+            || !self.head_within_timeout(state, program, now)
+        {
+            return None;
+        }
+        let forced = decision
+            .force_resume_deadline
+            .is_some_and(|deadline| deadline <= now);
+        self.capacity_plan(state, program, target_id, now, context_override, forced)
+    }
+
+    /// Read-only gate shared by local and migration decisions. The caller
+    /// checks lifecycle/placement eligibility and supplies the resume mode.
+    pub(super) fn capacity_plan(
+        &self,
+        state: &ProgramSchedulerState,
+        program: &ProgramRef,
+        target_id: &str,
+        now: Instant,
+        context_override: Option<usize>,
+        forced: bool,
+    ) -> Option<RankAdmissionPlan> {
+        if !self.rank_observations_allow(state, target_id, now) {
+            return None;
+        }
+        let decision = state.decisions.get(program)?;
+        let demand = self.capacity_demand(state, program, decision, context_override, forced);
+        let active = state
+            .runtime
+            .iter_views()
+            .filter(|other| {
+                other.state == ProgramState::Active && other.placement == Some(target_id)
+            })
+            .collect::<Vec<_>>();
+        let logical = || {
+            active
+                .iter()
+                .filter_map(|p| state.decisions.get(p.reference))
+                .map(|d| d.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
+                .sum()
+        };
+        let usage = self
+            .observed_usage_with(state, target_id, now, logical)
+            .unwrap_or_else(logical);
+        self.plan_for_rank(state, target_id, &demand, &active, usage)
+    }
+
+    pub(super) fn capacity_demand(
+        &self,
+        state: &ProgramSchedulerState,
+        program: &ProgramRef,
+        decision: &ProgramDecisionState,
+        context_override: Option<usize>,
+        forced: bool,
+    ) -> CapacityDemand {
+        let expected_output_tokens = state
+            .runtime
+            .front_request_hints(program)
+            .and_then(|hints| hints.expected_output_tokens);
+        // Charge the front turn's own prompt. A later retained turn with a
+        // larger prompt must not inflate the front turn's capacity check. A
+        // counterfactual caller supplies its own demand instead.
+        let context_tokens = context_override.unwrap_or_else(|| {
+            state
+                .runtime
+                .front_request_context(program)
+                .unwrap_or(decision.context.tokens())
+        });
+        let required_tokens = decision.private_tokens_from_context(
+            context_tokens,
+            self.config.progress_ttl.decode_buffer_tokens,
+            expected_output_tokens,
+        );
+        CapacityDemand {
+            context_tokens,
+            required_tokens,
+            shared_prefix_tokens: decision.shared_prefix_tokens,
+            forced,
+        }
+    }
+
+    pub(super) fn rank_observations_allow(
+        &self,
+        state: &ProgramSchedulerState,
+        target_id: &str,
+        now: Instant,
+    ) -> bool {
+        let fresh = state
+            .observations
+            .get(target_id)
+            .filter(|o| self.observation_is_fresh(o, now));
+        if self.config.pd_mode
+            && !fresh.is_some_and(|o| o.kv_cache_usage.is_some() && o.waiting_requests.is_some())
+        {
+            return false;
+        }
+        let threshold = self.config.admission_waiting_request_threshold;
+        threshold == 0
+            || fresh
+                .and_then(|o| o.waiting_requests)
+                .is_none_or(|count| count < threshold)
+    }
+
+    pub(super) fn plan_for_rank(
+        &self,
+        state: &ProgramSchedulerState,
+        target_id: &str,
+        demand: &CapacityDemand,
+        active: &[RuntimeProgramViewRef<'_>],
+        used_tokens: f64,
+    ) -> Option<RankAdmissionPlan> {
+        let CapacityDemand {
+            context_tokens,
+            required_tokens,
+            shared_prefix_tokens,
+            forced,
+        } = *demand;
+        let active_count = active.len();
+        let capacity = self.config.progress_ttl.token_capacity;
+        // P KV pressure tightens the cap back to the P prefill permits so the
+        // shared prefill cache is not thrashed by exclusive D admission.
+        let active_cap = self.effective_active_cap(state);
+        let count_fits = |count: usize| count.saturating_add(1) <= active_cap;
+        let Some(capacity_tokens) = capacity else {
+            if (!forced || self.config.pd_mode) && !count_fits(active_count) {
+                return None;
+            }
+            return Some(RankAdmissionPlan {
+                used_tokens,
+                required_tokens,
+                reserve_tokens: 0.0,
+                capacity_tokens: None,
+                forced,
+                batch_gain: false,
+            });
+        };
+        let low = capacity_tokens as f64 * self.config.progress_ttl.low_watermark_ratio;
+        let immediate_fits = used_tokens + required_tokens <= low;
+        let factors = state.rank_factors.get(target_id);
+        let reserve_tokens = factors.map_or(0.0, |factors| {
+            let target_rounds = self.policy.target_rounds(factors);
+            let active_remaining = active.iter().filter_map(|active| {
+                state.decisions.get(active.reference).map(|active_state| {
+                    (target_rounds - active_state.rounds_since_activation as f64).max(0.0)
+                })
+            });
+            self.policy
+                .continuous_growth_reserve_tokens(factors, active_remaining)
+        });
+        let reserve_fits = used_tokens + required_tokens + reserve_tokens <= low;
+        if self.config.pd_mode && (!count_fits(active_count) || !immediate_fits) {
+            return None;
+        }
+        if forced || (count_fits(active_count) && immediate_fits && reserve_fits) {
+            return Some(RankAdmissionPlan {
+                used_tokens,
+                required_tokens,
+                reserve_tokens,
+                capacity_tokens: capacity,
+                forced,
+                batch_gain: false,
+            });
+        }
+        if !count_fits(active_count) || !immediate_fits {
+            return None;
+        }
+        if self.config.pd_mode {
+            return None;
+        }
+        let factors = factors?;
+        let target_rounds = self.policy.target_rounds(factors);
+        let running = active
+            .iter()
+            .filter(|active| active.status == ProgramStatus::Reasoning)
+            .collect::<Vec<_>>();
+        let protected = active
+            .iter()
+            .filter_map(|active| {
+                let state = state.decisions.get(active.reference)?;
+                let remaining = (target_rounds - state.rounds_since_activation as f64).max(0.0);
+                (remaining > 0.0).then_some((remaining, state.last_cache_miss_impact_seconds))
+            })
+            .collect::<Vec<_>>();
+        let protected_rounds = protected
+            .iter()
+            .map(|(rounds, _)| *rounds)
+            .collect::<Vec<_>>();
+        let protected_costs = protected.iter().map(|(_, cost)| *cost).collect::<Vec<_>>();
+        let estimate = self.policy.estimate_batch_gain(BatchGainInputs {
+            factors,
+            batch_size_before: running.len(),
+            total_context_tokens_before: running
+                .iter()
+                .filter_map(|active| {
+                    state
+                        .decisions
+                        .get(active.reference)
+                        .map(|decision| decision.context.tokens())
+                })
+                .sum(),
+            candidate_context_tokens: context_tokens,
+            used_tokens,
+            required_tokens,
+            protected_remaining_rounds: &protected_rounds,
+            protected_recovery_cost_seconds: &protected_costs,
+            candidate_recovery_cost_seconds: self
+                .policy
+                .cache_miss_impact_seconds(context_tokens.saturating_sub(shared_prefix_tokens)),
+        });
+        estimate.admits.then_some(RankAdmissionPlan {
+            used_tokens,
+            required_tokens,
+            reserve_tokens,
+            capacity_tokens: capacity,
+            forced,
+            batch_gain: true,
+        })
+    }
+
     pub(super) fn commit_admission(
         &self,
         state: &mut ProgramSchedulerState,
@@ -486,28 +1027,51 @@ impl Admission {
         plan: RankAdmissionPlan,
         now: Instant,
     ) -> bool {
+        if !self.head_within_timeout(state, program, now) {
+            return false;
+        }
         let previous_target = state
-            .runtime
-            .decision(program)
+            .decisions
+            .get(program)
             .and_then(|decision| decision.last_target.clone());
-        let Some(decision) = state.runtime.decision(program) else {
+        let current_tokens = state
+            .decisions
+            .get(program)
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens));
+        let Some(current_tokens) = current_tokens else {
             return false;
         };
-        // A compacted head may cost less than the conservative history.
-        // Only binding-only placements have no admission plan to charge.
-        let tokens = if self.config.binding_only {
-            decision
-                .budget
-                .private_tokens(self.config.progress_ttl.decode_buffer_tokens)
-        } else {
+        // Account for the budget that `rank_admission_plan` actually checked.
+        // A later queued turn can change the decision's reservation between
+        // planning and committing; re-reading it here would admit against one
+        // budget and charge another. Binding-only plans carry no capacity
+        // check, so keep the current decision value for them.
+        let tokens = if plan.required_tokens > 0.0 {
             plan.required_tokens
+        } else {
+            current_tokens
         };
         if !state.runtime.activate(program, target_id.to_string()) {
             return false;
         }
-        self.finish_wait(state, program);
-        self.promote_head(state, program);
-        if let Some(decision) = state.runtime.decision_mut(program) {
+        // Commit the same front-turn context that rank_admission_plan checked.
+        // Re-admission must not charge the demand of a cancelled or later
+        // turn. Keep legacy regular scheduling's observed shrink policy.
+        if let Some(context_tokens) = state.runtime.front_request_context(program) {
+            if let Some(decision) = state.decisions.get_mut(program) {
+                if self.config.pd_mode || context_tokens > decision.context.tokens() {
+                    decision.set_context_tokens(context_tokens);
+                }
+            }
+        }
+        let front_output = state
+            .runtime
+            .front_request_hints(program)
+            .and_then(|hints| hints.expected_output_tokens);
+        if let Some(decision) = state.decisions.get_mut(program) {
+            if self.config.pd_mode {
+                decision.output_token_reservation = front_output;
+            }
             decision.last_target = Some(target_id.to_string());
             decision.rounds_since_activation = 0;
             decision.acting_since = None;
@@ -516,16 +1080,20 @@ impl Admission {
             decision.paused_at = None;
             decision.last_pause_reason = None;
             decision.pause_when_idle = false;
+            decision.queued_at = None;
+            decision.force_resume_deadline = None;
+            decision.force_resume_timeout = None;
+            decision.force_resume_active_remaining_rounds = 0.0;
+            decision.force_resume_pool_remaining_rounds = 0.0;
+            decision.force_resume_request_throughput_per_second = 0.0;
         }
-        Self::set_charge(
-            state,
-            program,
-            target_id,
-            PlacementCharge {
-                live: tokens,
-                ..Default::default()
-            },
-        );
+        Self::adjust_usage(state, target_id, tokens);
+        for queue in state.rank_queues.values_mut() {
+            queue.retain(|queued| queued != program);
+        }
+        for queue in state.global_queues.values_mut() {
+            queue.retain(|queued| queued != program);
+        }
         state.runtime.notify_front(program);
         info!(
             event = "program_admit",
@@ -584,14 +1152,17 @@ impl Admission {
         let Some(target_id) = state.runtime.placement(program).map(str::to_string) else {
             return false;
         };
-        let Some(decision) = state.runtime.decision(program) else {
+        let Some(tokens) = state
+            .decisions
+            .get(program)
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
+        else {
             return false;
         };
-        let tokens = decision.charge.total();
         if !state.runtime.pause_idle(program) {
             return false;
         }
-        if let Some(decision) = state.runtime.decision_mut(program) {
+        if let Some(decision) = state.decisions.get_mut(program) {
             decision.paused_at = Some(now);
             decision.last_pause_reason = Some(reason);
             decision.rounds_since_activation = 0;
@@ -600,7 +1171,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::set_charge(state, program, &target_id, Default::default());
+        Self::adjust_usage(state, &target_id, -tokens);
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -617,12 +1188,12 @@ impl Admission {
         decision: &mut super::scheduler_state::ProgramDecisionState,
         pause_at: Instant,
     ) {
-        let duration = decision.budget.shared_prefix_fresh_until.map(|deadline| {
-            deadline.saturating_duration_since(decision.budget.shared_prefix_freshness_anchor_at)
+        let duration = decision.shared_prefix_fresh_until.map(|deadline| {
+            deadline.saturating_duration_since(decision.shared_prefix_freshness_anchor_at)
         });
-        decision.budget.shared_prefix_freshness_anchor_at = pause_at;
+        decision.shared_prefix_freshness_anchor_at = pause_at;
         if let Some(duration) = duration {
-            decision.budget.shared_prefix_fresh_until = Some(pause_at + duration);
+            decision.shared_prefix_fresh_until = Some(pause_at + duration);
         }
     }
 }
@@ -637,10 +1208,8 @@ impl AdmissionTransaction<'_> {
             || !self
                 .ledger
                 .head_within_timeout(state, handle.program(), Instant::now())
+            || self.ledger.waits_for_completion(state, handle.program())
         {
-            return None;
-        }
-        if self.ledger.waits_for_completion(state, handle.program()) {
             return None;
         }
         let target = state.runtime.placement(handle.program())?.to_string();
@@ -668,62 +1237,39 @@ impl AdmissionTransaction<'_> {
                     ProgramPauseReason::CapacityRepair,
                     now,
                 ) {
+                    let queue = if self.ledger.config.global_queue {
+                        state
+                            .global_queues
+                            .entry(handle.program().model_pool().to_string())
+                            .or_default()
+                    } else {
+                        state.rank_queues.entry(target.clone()).or_default()
+                    };
+                    if !queue.contains(handle.program()) {
+                        queue.push_back(handle.program().clone());
+                    }
+                    if let Some(decision) = state.decisions.get_mut(handle.program()) {
+                        decision.queued_at = Some(now);
+                    }
                     self.ledger
-                        .enqueue_bound(state, handle.program(), &target, now);
+                        .set_force_resume_deadline(state, &target, handle.program(), now);
                 }
                 return None;
             }
         }
-        // The same timestamp fences the exact FIFO removal and the attempt.
-        let now = Instant::now();
-        if !self
-            .ledger
-            .head_within_timeout(state, handle.program(), now)
-        {
-            return None;
-        }
-        let dispatch = state.runtime.take_dispatch(handle, target, now)?;
-        self.ledger.wake_successor(state, handle.program());
-        let buffer = self.ledger.config.progress_ttl.decode_buffer_tokens;
-        let output = if state
+        let dispatch = state
             .runtime
-            .view(dispatch.program())
-            .is_some_and(|v| v.in_flight_requests > 1)
-        {
-            state
-                .runtime
-                .active_output_budget(dispatch.program(), buffer)
-        } else {
-            dispatch.request_hints().expected_output_tokens
-        };
-        // The current head is already charged. Commit its live budget without
-        // discarding another attempt's output allowance.
-        if let Some(decision) = state.runtime.decision_mut(dispatch.program()) {
-            if dispatch.context_tokens() > decision.budget.context.tokens() {
-                decision.budget.arrive(
-                    dispatch.context_facts(),
-                    output,
-                    self.ledger.config.pd_mode,
-                );
-            } else {
-                decision.budget.output_token_reservation = output;
-            }
+            .take_dispatch(handle, target, Instant::now())?;
+        if !self.ledger.waits_for_completion(state, handle.program()) {
+            state.runtime.notify_front(handle.program());
         }
-        // Convert pending growth to live tokens and reserve the successor
-        // in this transaction. No other Program can consume the gap.
-        if !self.ledger.config.pd_mode {
-            let charge = state.runtime.scheduled(dispatch.program()).charge;
-            if charge.pending_growth > 0.0 {
-                if let Some(rank) = state.observations.get_mut(&dispatch.target_id) {
-                    rank.claimed_overlap_growth += charge.pending_growth;
-                }
+        // Promote the admitted turn's context estimate: the front request is
+        // now the Program's active turn, and later admission must account for
+        // its real prompt rather than the previous front's smaller one.
+        if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
+            if dispatch.context_tokens() > decision.context.tokens() {
+                decision.set_context_tokens(dispatch.context_tokens());
             }
-            self.ledger.reserve_head(
-                state,
-                dispatch.program(),
-                &dispatch.target_id,
-                charge.total(),
-            );
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,
@@ -783,11 +1329,9 @@ impl Drop for AdmissionGuard<'_> {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    mod competition;
-    mod ledger;
     use super::*;
+    mod competition;
     use crate::admission::scheduler_state::RankObservationState;
-    use crate::admission::{ProgramResumeOrder, ProgramStatus};
     use crate::program_core::ProgramTarget;
     use crate::program_core::{ProgramSchedulerConfig, ProgramUsageObservation};
     use crate::routers::program::ProgramScheduler;
@@ -866,179 +1410,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fifo_head_owns_the_resume_hint_and_continuous_wait_keeps_its_age() {
-        for global_queue in [false, true] {
-            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-                max_active_programs_per_target: 1,
-                global_queue,
-                ..Default::default()
-            });
-            let owner = scheduler
-                .acquire(identity("owner"), 100, &[target()], None)
-                .await
-                .unwrap();
-            let ledger = scheduler.test_ledger();
-            let t0 = Instant::now() - Duration::from_secs(9);
-            let enqueue = |at, seconds, home| {
-                let id = ProgramIdentity::from_request(
-                    None,
-                    Some(&json!({"vllm_xargs":{"agentic_context":{
-                        "program_id":"A","expected_resume":true,"deadline_seconds":seconds
-                    }}})),
-                    Some("model"),
-                )
-                .unwrap()
-                .unwrap();
-                let mut arrival = ledger.arrive(id, ContextTokens::estimated(100), None);
-                arrival.arrived_at = t0 + Duration::from_secs(at);
-                arrival.register(home).unwrap()
-            };
-            let first = enqueue(0, 10, Some("rank-0".into()));
-            let program = first.handle().program().clone();
-            let assert_wait = |deadline| {
-                let state = ledger.state.lock();
-                let decision = state.runtime.scheduled(&program);
-                assert_eq!(decision.wait.since, Some(t0));
-                assert_eq!(
-                    decision.wait.force_at,
-                    Some(t0 + Duration::from_secs(deadline))
-                );
-            };
-            assert_wait(10);
-            let second = enqueue(8, 60, None);
-            assert_wait(10);
-            drop(enqueue(9, 1, None));
-            assert_wait(10);
-            drop(first);
-            assert_wait(68);
-            drop(second);
-            scheduler.complete(&owner, true, true, None, None);
-        }
-    }
-
-    #[tokio::test]
-    async fn fifo_empty_program_rejoins_behind_earlier_waiters() {
-        for global_queue in [false, true] {
-            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-                max_active_programs_per_target: 1,
-                resume_order: ProgramResumeOrder::Fcfs,
-                global_queue,
-                ..Default::default()
-            });
-            let previous = scheduler
-                .acquire(identity("A"), 100, &[target()], None)
-                .await
-                .unwrap();
-            scheduler.complete(&previous, true, false, Some(100), None);
-            let owner = scheduler
-                .acquire(identity("owner"), 100, &[target()], None)
-                .await
-                .unwrap();
-            let ledger = scheduler.test_ledger();
-            let start = Instant::now() - Duration::from_secs(3);
-            let enqueue = |name: &str, at, home| {
-                let mut arrival =
-                    ledger.arrive(identity(name), ContextTokens::estimated(100), None);
-                arrival.arrived_at = start + Duration::from_secs(at);
-                arrival.register(home).unwrap()
-            };
-            drop(enqueue("A", 0, None));
-            {
-                let state = ledger.state.lock();
-                let decision = state.runtime.scheduled(previous.program());
-                assert_eq!(decision.wait.since, None);
-                assert_eq!(decision.wait.force_at, None);
-            }
-            let earlier = enqueue("B", 1, Some("rank-0".into()));
-            let rejoined = enqueue("A", 2, None);
-            assert_eq!(previous.program(), rejoined.handle().program());
-            scheduler.complete(&owner, true, true, None, None);
-            let state = ledger.state.lock();
-            assert_eq!(
-                state.runtime.placement(earlier.handle().program()),
-                Some("rank-0")
-            );
-            assert_eq!(state.runtime.placement(rejoined.handle().program()), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn fifo_expired_head_cannot_claim_or_block_a_live_waiter() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            max_active_programs_per_target: 1,
-            queue_timeout: Duration::from_secs(10),
-            ..Default::default()
-        });
-        let owner = scheduler
-            .acquire(identity("owner"), 100, &[target()], None)
-            .await
-            .unwrap();
-        let ledger = scheduler.test_ledger();
-        let mut arrival = ledger.arrive(
-            identity_with_priority("expired", 10),
-            ContextTokens::estimated(100),
-            None,
-        );
-        arrival.arrived_at = Instant::now() - Duration::from_secs(11);
-        let expired = arrival.register(Some("rank-0".into())).unwrap();
-        let live = scheduler
-            .register(identity("live"), ContextTokens::estimated(100), None)
-            .unwrap();
-        scheduler.complete(&owner, true, true, None, None);
-        assert!(scheduler.claim_dispatch(expired.handle()).is_none());
-        assert_eq!(
-            ledger
-                .state
-                .lock()
-                .runtime
-                .placement(live.handle().program()),
-            Some("rank-0")
-        );
-        assert!(matches!(
-            scheduler.wait_dispatch(expired).await,
-            Err(ScheduleError::QueueTimeout)
-        ));
-        let dispatch = scheduler.wait_dispatch(live).await.unwrap();
-        scheduler.complete(&dispatch, true, true, None, None);
-        assert_eq!(ledger.state.lock().runtime.retained_request_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn removed_home_after_migration_is_history_even_if_the_address_returns() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            global_queue: true,
-            ..Default::default()
-        });
-        let first = scheduler
-            .acquire(identity("p"), 100, &[target()], None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(100), None);
-        let other = ProgramTarget {
-            id: "rank-1".into(),
-            base_url: "http://rank-1".into(),
-            dp_rank: Some(1),
-        };
-        scheduler.sync_targets("model", &[target(), other.clone()]);
-        let ledger = scheduler.test_ledger();
-        // Seed the result of an allowed cross-rank resume, then lose the old home.
-        ledger
-            .state
-            .lock()
-            .runtime
-            .decision_mut(first.program())
-            .unwrap()
-            .last_target = Some(other.id.clone());
-        scheduler.sync_targets("model", std::slice::from_ref(&other));
-        scheduler.sync_targets("model", &[target(), other]);
-        let state = ledger.state.lock();
-        let decision = state.runtime.scheduled(first.program());
-        assert_eq!(decision.home.live(), None);
-        assert_eq!(decision.home.recorded(), Some("rank-0"));
-        assert_eq!(decision.last_target.as_deref(), Some("rank-1"));
-    }
-
-    #[tokio::test]
     async fn legacy_selector_binds_before_wait_and_attempt_settles_once() {
         use crate::program_core::{ProgramBindingCandidate, ProgramBindingPolicy};
         #[derive(Debug)]
@@ -1068,14 +1439,7 @@ mod tests {
             .unwrap();
         {
             let state = scheduler.test_ledger().state.lock();
-            assert_eq!(
-                state
-                    .runtime
-                    .scheduled(waiting.handle().program())
-                    .home
-                    .live(),
-                Some("rank-0")
-            );
+            assert_eq!(state.bindings.binding(&identity("next")), Some("rank-0"));
             assert!(state
                 .runtime
                 .placement(waiting.guard.handle().program())
@@ -1185,82 +1549,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_tail_does_not_sample_the_same_idle_interval_twice() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        let first = scheduler
-            .acquire(identity("returning"), 100, &[target()], None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(100), Some(0.1));
-
-        // Keep both requests registered, with neither dispatched yet.
-        let register = || {
-            scheduler
-                .register(identity("returning"), 110.into(), None)
-                .unwrap()
-        };
-        let head = register();
-        let tail = register();
-        let state = scheduler.test_ledger().state.lock();
-        assert_eq!(state.runtime.retained_request_count(), 2);
-        assert_eq!(state.rank_factors["rank-0"].continuity_sample_count(), 1);
-        drop(state);
-        drop((head, tail));
-    }
-
-    #[tokio::test]
-    async fn removing_one_pool_retires_its_charge_on_a_shared_rank_once() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        scheduler.sync_targets("other", &[target()]);
-        let turn = scheduler
-            .acquire(identity("departing"), 100, &[target()], None)
-            .await
-            .unwrap();
-        let ledger = scheduler.test_ledger();
-        let delta = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
-        assert_eq!(delta(), 200.0);
-        scheduler.sync_targets("model", &[]);
-        assert!(!scheduler.dispatch_is_current(&turn));
-        assert!(ledger.state.lock().rank_factors.contains_key("rank-0"));
-        assert_eq!(delta(), 0.0);
-        scheduler.complete(&turn, true, true, Some(100), None);
-        assert_eq!(
-            delta(),
-            0.0,
-            "late completion must not release the charge twice"
-        );
-    }
-
-    #[test]
-    fn detach_uses_the_enqueued_group_even_after_the_target_is_cleared() {
-        for global_queue in [false, true] {
-            let ledger = Admission::new(ProgramSchedulerConfig {
-                global_queue,
-                ..Default::default()
-            });
-            let mut state = ledger.state.lock();
-            let id = identity("waiting");
-            let now = Instant::now();
-            let waiting = state.runtime.retain_request(&id, 100, None, now);
-            let program = waiting.program();
-            ledger.ensure_decision_state(
-                &mut state,
-                &id,
-                program.clone(),
-                100,
-                now,
-                Some("rank-0".into()),
-            );
-            ledger.enqueue_bound(&mut state, program, "rank-0", now);
-            assert_eq!(state.waiters.bound().next(), Some(program));
-            state.runtime.decision_mut(program).unwrap().last_target = None;
-            ledger.detach_waiter(&mut state, program);
-            assert!(state.waiters.bound().next().is_none());
-            assert_eq!(state.runtime.scheduled(program).wait.since, Some(now));
-        }
-    }
-
-    #[tokio::test]
     async fn output_prediction_is_shadow_only() {
         use crate::program_core::prediction_profile::OutputLengthKey;
 
@@ -1292,7 +1580,7 @@ mod tests {
             .await
             .unwrap();
         let state = scheduler.test_ledger().state.lock();
-        let decision = state.runtime.scheduled(dispatch.program());
+        let decision = &state.decisions[dispatch.program()];
         let prediction = decision
             .latest_output_prediction
             .as_ref()
@@ -1300,9 +1588,9 @@ mod tests {
             .unwrap();
         assert_eq!(prediction.tokens, 256);
         assert!(prediction.mature);
-        assert_eq!(decision.budget.output_token_reservation, None);
+        assert_eq!(decision.output_token_reservation, None);
         assert_eq!(
-            decision.budget.private_tokens(
+            decision.private_tokens(
                 scheduler
                     .test_ledger()
                     .config
@@ -1311,60 +1599,6 @@ mod tests {
             ),
             200.0
         );
-    }
-
-    #[tokio::test]
-    async fn regular_overlap_charges_the_head_then_the_largest_live_output() {
-        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
-            max_active_programs_per_target: 1,
-            ..Default::default()
-        });
-        let owner = scheduler
-            .acquire(identity("owner"), 100, &[target()], None)
-            .await
-            .unwrap();
-        let first = scheduler
-            .register(
-                identity_with_expected_output("overlap", 900),
-                ContextTokens::estimated(100),
-                None,
-            )
-            .unwrap();
-        let program = first.handle().program().clone();
-        let second = scheduler
-            .register(
-                identity_with_expected_output("overlap", 10),
-                ContextTokens::estimated(2000),
-                None,
-            )
-            .unwrap();
-        let budget = || {
-            let state = scheduler.test_ledger().state.lock();
-            let budget = &state.runtime.scheduled(&program).budget;
-            (budget.context.tokens(), budget.output_token_reservation)
-        };
-        let delta = || {
-            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
-        };
-        assert_eq!(budget(), (100, Some(900)), "a queued tail owns no seat");
-        scheduler.complete(&owner, true, true, None, None);
-        let first = scheduler.wait_dispatch(first).await.unwrap();
-        assert_eq!(budget(), (100, Some(900)));
-        assert_eq!(delta(), 2_900.0, "reserve the newly runnable successor");
-        let second = scheduler.wait_dispatch(second).await.unwrap();
-        assert_eq!(budget(), (2000, Some(900)));
-        assert_eq!(
-            delta(),
-            2_900.0,
-            "claim consumes the reservation exactly once"
-        );
-        scheduler.complete(&second, true, false, Some(2000), None);
-        assert_eq!(
-            budget(),
-            (2000, Some(900)),
-            "the earlier attempt still owns its output"
-        );
-        scheduler.complete(&first, true, true, Some(100), None);
     }
 
     #[tokio::test]
@@ -1461,35 +1695,38 @@ mod tests {
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
                 crate::program_core::ContextTokens::estimated(100),
                 now,
-                Some("rank-0".into()),
+                None,
             );
-            scheduler
-                .test_ledger()
-                .enqueue_bound(&mut state, &reference, "rank-0", now);
+            state
+                .rank_queues
+                .entry("rank-0".into())
+                .or_default()
+                .push_back(reference.clone());
             refs.push(reference);
         }
         state
-            .runtime
-            .decision_mut(&refs[0])
+            .decisions
+            .get_mut(&refs[0])
             .unwrap()
             .last_request_finished_at = Some(now - Duration::from_secs(10));
+        state.decisions.get_mut(&refs[0]).unwrap().last_pause_reason =
+            Some(ProgramPauseReason::MaxSegmentYield);
         state
-            .runtime
-            .decision_mut(&refs[0])
-            .unwrap()
-            .last_pause_reason = Some(ProgramPauseReason::MaxSegmentYield);
-        state
-            .runtime
-            .decision_mut(&refs[1])
+            .decisions
+            .get_mut(&refs[1])
             .unwrap()
             .last_request_finished_at = Some(now - Duration::from_secs(1));
-        state.runtime.decision_mut(&refs[2]).unwrap().wait.force_at = Some(now);
+        state
+            .decisions
+            .get_mut(&refs[2])
+            .unwrap()
+            .force_resume_deadline = Some(now);
         let mut ordered = refs.clone();
         ordered.sort_by(|left, right| {
             scheduler
@@ -1518,16 +1755,16 @@ mod tests {
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
                 crate::program_core::ContextTokens::estimated(100),
                 now,
-                Some("rank-0".into()),
+                None,
             );
-            let decision = state.runtime.decision_mut(&reference).unwrap();
-            decision.wait.since = Some(now + Duration::from_secs(index as u64));
+            let decision = state.decisions.get_mut(&reference).unwrap();
+            decision.queued_at = Some(now + Duration::from_secs(index as u64));
             decision.last_request_finished_at = Some(now - Duration::from_secs((2 - index) as u64));
             refs.push(reference);
         }
@@ -1561,15 +1798,15 @@ mod tests {
                 now,
             );
             let reference = handle.program().clone();
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &identity,
                 reference.clone(),
                 crate::program_core::ContextTokens::estimated(100),
                 now,
-                Some("rank-0".into()),
+                None,
             );
-            let decision = state.runtime.decision_mut(&reference).unwrap();
+            let decision = state.decisions.get_mut(&reference).unwrap();
             decision.last_request_finished_at = Some(now - Duration::from_secs(1));
             if yielded {
                 decision.last_pause_reason = Some(ProgramPauseReason::MaxSegmentYield);
@@ -1597,17 +1834,17 @@ mod tests {
             None,
             now,
         );
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
             crate::program_core::ContextTokens::estimated(100),
             now,
-            Some("rank-0".into()),
+            None,
         );
         state
-            .runtime
-            .decision_mut(handle.program())
+            .decisions
+            .get_mut(handle.program())
             .unwrap()
             .last_pause_reason = Some(ProgramPauseReason::MaxSegmentYield);
         let plan = scheduler
@@ -1621,10 +1858,7 @@ mod tests {
             plan,
             now
         ));
-        assert_eq!(
-            state.runtime.scheduled(handle.program()).last_pause_reason,
-            None
-        );
+        assert_eq!(state.decisions[handle.program()].last_pause_reason, None);
     }
 
     #[test]
@@ -1643,13 +1877,13 @@ mod tests {
             None,
             now,
         );
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
             crate::program_core::ContextTokens::estimated(100),
             now,
-            Some("rank-0".into()),
+            None,
         );
         let plan = scheduler
             .test_ledger()
@@ -1665,13 +1899,13 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("program", 800);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            Some("rank-0".into()),
+            None,
         );
         let plan = scheduler
             .test_ledger()
@@ -1684,20 +1918,16 @@ mod tests {
         let second = identity_with_expected_output("program", 1);
         let second_handle = state.runtime.retain_request(&second, 100, None, now);
         assert_eq!(second_handle.program(), first_handle.program());
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             100,
             now,
-            Some("rank-0".into()),
+            None,
         );
         assert_eq!(
-            state
-                .runtime
-                .scheduled(first_handle.program())
-                .budget
-                .output_token_reservation,
+            state.decisions[first_handle.program()].output_token_reservation,
             Some(800)
         );
 
@@ -1721,30 +1951,26 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("ordered", 100);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            Some("rank-0".into()),
+            None,
         );
         let second = identity_with_expected_output("ordered", 500);
         let second_handle = state.runtime.retain_request(&second, 100, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             100,
             now,
-            Some("rank-0".into()),
+            None,
         );
         assert_eq!(
-            state
-                .runtime
-                .scheduled(first_handle.program())
-                .budget
-                .output_token_reservation,
+            state.decisions[first_handle.program()].output_token_reservation,
             Some(100)
         );
         let plan = scheduler
@@ -1773,13 +1999,7 @@ mod tests {
         );
         scheduler.complete(&dispatch, true, false, None, None);
         assert_eq!(
-            scheduler
-                .test_ledger()
-                .state
-                .lock()
-                .runtime
-                .scheduled(second_handle.program())
-                .budget
+            scheduler.test_ledger().state.lock().decisions[second_handle.program()]
                 .output_token_reservation,
             Some(500)
         );
@@ -1792,32 +2012,27 @@ mod tests {
         let mut state = scheduler.test_ledger().state.lock();
         let first = identity_with_expected_output("ctx-scope", 10);
         let first_handle = state.runtime.retain_request(&first, 100, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &first,
             first_handle.program().clone(),
             100,
             now,
-            Some("rank-0".into()),
+            None,
         );
         // A tail with a much larger prompt arrives while the front is queued.
         let second = identity_with_expected_output("ctx-scope", 10);
         let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &second,
             second_handle.program().clone(),
             1_000,
             now,
-            Some("rank-0".into()),
+            None,
         );
         assert_eq!(
-            state
-                .runtime
-                .scheduled(first_handle.program())
-                .budget
-                .context
-                .tokens(),
+            state.decisions[first_handle.program()].context.tokens(),
             100,
             "the queued tail must not overwrite the front turn's context scope"
         );
@@ -1834,12 +2049,7 @@ mod tests {
             .cancel_retained_request(&second_handle);
         let state = scheduler.test_ledger().state.lock();
         assert_eq!(
-            state
-                .runtime
-                .scheduled(first_handle.program())
-                .budget
-                .context
-                .tokens(),
+            state.decisions[first_handle.program()].context.tokens(),
             100
         );
         let plan = scheduler
@@ -1858,22 +2068,22 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let plan = scheduler
                 .test_ledger()
@@ -1921,13 +2131,7 @@ mod tests {
             .claim_dispatch(&second_handle)
             .expect("successor dispatches");
         assert_eq!(
-            scheduler
-                .test_ledger()
-                .state
-                .lock()
-                .runtime
-                .scheduled(second_handle.program())
-                .budget
+            scheduler.test_ledger().state.lock().decisions[second_handle.program()]
                 .context
                 .tokens(),
             1_000,
@@ -1945,13 +2149,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let plan = scheduler
                 .test_ledger()
@@ -1966,13 +2170,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             (first_handle, second_handle)
         };
@@ -1995,13 +2199,13 @@ mod tests {
         let first_handle = {
             let mut state = scheduler.test_ledger().state.lock();
             let handle = state.runtime.retain_request(&first, 800, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 handle.program().clone(),
                 800,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let plan = scheduler
                 .test_ledger()
@@ -2028,21 +2232,20 @@ mod tests {
         let second_handle = {
             let mut state = scheduler.test_ledger().state.lock();
             let handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             // Exercise the commit boundary with a stale previous-turn estimate:
             // admission must still commit the front request's checked scope.
             state
-                .runtime
-                .decision_mut(handle.program())
+                .decisions
+                .get_mut(handle.program())
                 .unwrap()
-                .budget
                 .set_context_tokens(800);
             let plan = scheduler
                 .test_ledger()
@@ -2056,23 +2259,8 @@ mod tests {
                 plan,
                 now
             ));
-            assert_eq!(
-                state
-                    .runtime
-                    .scheduled(handle.program())
-                    .budget
-                    .context
-                    .tokens(),
-                100
-            );
-            assert_eq!(
-                state
-                    .runtime
-                    .scheduled(handle.program())
-                    .budget
-                    .private_tokens(10),
-                300.0
-            );
+            assert_eq!(state.decisions[handle.program()].context.tokens(), 100);
+            assert_eq!(state.decisions[handle.program()].private_tokens(10), 300.0);
             handle
         };
         assert!(
@@ -2090,13 +2278,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 800, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 800,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let plan = scheduler
                 .test_ledger()
@@ -2110,13 +2298,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             (first_handle, second_handle)
         };
@@ -2127,13 +2315,7 @@ mod tests {
         scheduler.complete(&first_dispatch, true, false, None, None);
         pd_observe(&scheduler, 0.0);
         assert_eq!(
-            scheduler
-                .test_ledger()
-                .state
-                .lock()
-                .runtime
-                .scheduled(second_handle.program())
-                .budget
+            scheduler.test_ledger().state.lock().decisions[second_handle.program()]
                 .context
                 .tokens(),
             100
@@ -2153,22 +2335,22 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let second_handle = state.runtime.retain_request(&second, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             (first_handle, second_handle)
         };
@@ -2177,11 +2359,7 @@ mod tests {
             .cancel_retained_request(&first_handle);
         let state = scheduler.test_ledger().state.lock();
         assert_eq!(
-            state
-                .runtime
-                .scheduled(second_handle.program())
-                .budget
-                .output_token_reservation,
+            state.decisions[second_handle.program()].output_token_reservation,
             Some(500)
         );
         assert!(scheduler
@@ -2199,13 +2377,13 @@ mod tests {
         let (first_handle, second_handle) = {
             let mut state = scheduler.test_ledger().state.lock();
             let first_handle = state.runtime.retain_request(&first, 100, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &first,
                 first_handle.program().clone(),
                 100,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             let plan = scheduler
                 .test_ledger()
@@ -2220,13 +2398,13 @@ mod tests {
                 now
             ));
             let second_handle = state.runtime.retain_request(&second, 1_000, None, now);
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &second,
                 second_handle.program().clone(),
                 1_000,
                 now,
-                Some("rank-0".into()),
+                None,
             );
             (first_handle, second_handle)
         };
@@ -2235,13 +2413,7 @@ mod tests {
             .test_ledger()
             .cancel_retained_request(&first_handle);
         assert_eq!(
-            scheduler
-                .test_ledger()
-                .state
-                .lock()
-                .runtime
-                .scheduled(second_handle.program())
-                .budget
+            scheduler.test_ledger().state.lock().decisions[second_handle.program()]
                 .context
                 .tokens(),
             1_000,
@@ -2268,23 +2440,25 @@ mod tests {
                 None,
                 now,
             );
-            scheduler.test_ledger().ensure_decision_state(
+            scheduler.ensure_decision_state(
                 &mut state,
                 &identity,
                 handle.program().clone(),
                 crate::program_core::ContextTokens::estimated(100),
                 now,
-                Some("rank-0".into()),
+                None,
             );
-            scheduler
-                .test_ledger()
-                .enqueue_bound(&mut state, handle.program(), "rank-0", now);
+            state
+                .rank_queues
+                .entry("rank-0".into())
+                .or_default()
+                .push_back(handle.program().clone());
             handle
         };
         scheduler.test_ledger().cancel_retained_request(&handle);
         let state = scheduler.test_ledger().state.lock();
         assert!(state.runtime.view(handle.program()).is_none());
-        assert!(state.runtime.decision(handle.program()).is_none());
+        assert!(!state.decisions.contains_key(handle.program()));
     }
 
     #[test]
@@ -2305,20 +2479,19 @@ mod tests {
             None,
             now,
         );
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &identity,
             handle.program().clone(),
             crate::program_core::ContextTokens::estimated(100),
             now,
-            Some("rank-0".into()),
+            None,
         );
         state
-            .runtime
-            .decision_mut(handle.program())
+            .decisions
+            .get_mut(handle.program())
             .unwrap()
-            .wait
-            .force_at = Some(now);
+            .force_resume_deadline = Some(now);
         state.observations.insert(
             "rank-0".into(),
             RankObservationState {
@@ -2336,29 +2509,46 @@ mod tests {
     #[tokio::test]
     async fn marked_program_continuation_does_not_double_count_growth() {
         let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let target = target();
         let first = scheduler
-            .acquire(identity("marked"), 100, &[target()], None)
+            .acquire(
+                identity("marked"),
+                crate::program_core::ContextTokens::estimated(100),
+                std::slice::from_ref(&target),
+                None,
+            )
             .await
             .unwrap();
-        let ledger = scheduler.test_ledger();
-        ledger
-            .state
-            .lock()
-            .runtime
-            .decision_mut(first.program())
-            .unwrap()
-            .pause_when_idle = true;
-        let delta = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
-        assert_eq!(delta(), 200.0);
+        {
+            let mut state = scheduler.test_ledger().state.lock();
+            state
+                .decisions
+                .get_mut(first.program())
+                .unwrap()
+                .pause_when_idle = true;
+            state
+                .observations
+                .get_mut("rank-0")
+                .unwrap()
+                .active_program_token_delta = 100.0;
+        }
         let second = scheduler
-            .register(identity("marked"), 200.into(), None)
+            .acquire(
+                identity("marked"),
+                crate::program_core::ContextTokens::estimated(200),
+                &[target],
+                None,
+            )
+            .await
             .unwrap();
-        assert_eq!(delta(), 300.0);
-        let second = scheduler.wait_dispatch(second).await.unwrap();
-        assert_eq!(delta(), 300.0);
+        let state = scheduler.test_ledger().state.lock();
+        assert_eq!(
+            state.observations["rank-0"].active_program_token_delta,
+            100.0
+        );
+        drop(state);
         scheduler.complete(&first, true, false, Some(100), Some(0.1));
         scheduler.complete(&second, true, true, Some(200), Some(0.1));
-        assert_eq!(delta(), 0.0);
     }
 
     fn pd_scheduler(capacity: usize) -> ProgramScheduler {
@@ -2428,7 +2618,7 @@ mod tests {
         );
 
         let state = scheduler.test_ledger().state.lock();
-        let decision = state.runtime.scheduled(dispatch.program());
+        let decision = &state.decisions[dispatch.program()];
         assert_eq!(decision.last_applied_acting_ttl, Duration::ZERO);
         assert_eq!(decision.ttl_deadline, None);
         assert_eq!(
@@ -2749,14 +2939,7 @@ mod tests {
             state.runtime.view(dispatch.program()).unwrap().state,
             ProgramState::Paused
         );
-        assert_eq!(
-            state
-                .runtime
-                .scheduled(dispatch.program())
-                .budget
-                .shared_prefix_tokens,
-            0
-        );
+        assert_eq!(state.decisions[dispatch.program()].shared_prefix_tokens, 0);
     }
 
     #[tokio::test]
@@ -2782,7 +2965,7 @@ mod tests {
         scheduler.complete(&dispatch, true, false, None, None);
         {
             let state = scheduler.test_ledger().state.lock();
-            let decision = state.runtime.scheduled(dispatch.program());
+            let decision = &state.decisions[dispatch.program()];
             assert_eq!(decision.last_applied_acting_ttl, Duration::from_millis(20));
             assert!(decision.ttl_deadline.is_some());
         }

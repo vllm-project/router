@@ -27,47 +27,6 @@ pub(super) const MAX_TOKEN_USAGE_MISSES: u8 = 3;
 const MAX_TOKEN_USAGE_POOLS: usize = 64;
 
 impl Admission {
-    pub(super) fn reconcile_attempt_tokens(
-        &self,
-        state: &mut ProgramSchedulerState,
-        dispatch: &super::ProgramDispatch,
-        success: bool,
-        prompt_tokens: Option<usize>,
-    ) {
-        // Reconcile the prepared fact the attempt carried. In shadow mode the
-        // applied decision used the estimate, so the prepared count lives in the
-        // counterfactual; reconciling it there is what lets a shadow rollout
-        // detect tokenizer/template drift before enabling exact mode.
-        let (reconcile_source, reconcile_fingerprint, reconcile_prepared_tokens) =
-            if dispatch.context_token_source().is_prepared() {
-                (
-                    dispatch.context_token_source(),
-                    dispatch.context_token_fingerprint(),
-                    Some(dispatch.context_tokens()),
-                )
-            } else if let Some(shadow) = dispatch.shadow_context_facts() {
-                (shadow.source(), shadow.fingerprint(), Some(shadow.tokens()))
-            } else {
-                (
-                    dispatch.context_token_source(),
-                    dispatch.context_token_fingerprint(),
-                    None,
-                )
-            };
-        // A failed/cancelled request without usage is not evidence that the
-        // backend lacks usage support.
-        if success || prompt_tokens.is_some() {
-            self.reconcile_observed_prompt_tokens(
-                state,
-                dispatch.program().model_pool(),
-                reconcile_source,
-                reconcile_fingerprint,
-                reconcile_prepared_tokens,
-                prompt_tokens,
-            );
-        }
-    }
-
     /// Record the active token-count mode once at startup.
     pub fn publish_token_count_mode(&self) {
         RouterMetrics::set_agent_aware_context_token_mode(self.config.token_count_mode.as_str());
@@ -158,26 +117,40 @@ impl Admission {
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
                 if let Some(target) = state
-                    .runtime
-                    .decision(&program)
+                    .decisions
+                    .get(&program)
                     .and_then(|decision| decision.last_target.clone())
                 {
-                    self.enqueue_bound(state, &program, &target, now);
+                    let queue = if self.config.global_queue {
+                        state
+                            .global_queues
+                            .entry(program.model_pool().to_string())
+                            .or_default()
+                    } else {
+                        state.rank_queues.entry(target.clone()).or_default()
+                    };
+                    if !queue.contains(&program) {
+                        queue.push_back(program.clone());
+                    }
+                    if let Some(decision) = state.decisions.get_mut(&program) {
+                        decision.queued_at.get_or_insert(now);
+                    }
+                    self.set_force_resume_deadline(state, &target, &program, now);
                 }
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
-            // A revoked pending prompt must not overwrite a live attempt.
-            let in_flight = state.runtime.has_in_flight(&program);
-            if let Some(decision) = state.runtime.decision_mut(&program).filter(|_| !in_flight) {
-                // Preserve larger historical demand. On a tie the
+            if let Some(decision) = state.decisions.get_mut(&program) {
+                let before = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                // Preserve larger historical/in-flight demand. On a tie the
                 // fallback must replace the old provenance after revocation.
-                if context.tokens() >= decision.budget.context.tokens() {
-                    decision.budget.context = context;
-                    decision.budget.context_shrink_observations = 0;
+                if context.tokens() >= decision.context.tokens() {
+                    decision.context = context;
+                    decision.context_shrink_observations = 0;
                 }
-            }
-            if let Some(target) = placement {
-                self.reprice_head(state, &program, &target);
+                let after = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
+                if let Some(target) = placement {
+                    Self::adjust_usage(state, &target, after - before);
+                }
             }
             state.runtime.notify_front(&program);
         }
@@ -270,7 +243,7 @@ impl Admission {
         now: Instant,
         shadow_tokens: usize,
     ) -> Option<&'static str> {
-        state.runtime.decision(program)?;
+        state.decisions.get(program)?;
         if self.config.pd_mode || shadow_tokens == 0 {
             return None;
         }
@@ -468,6 +441,11 @@ impl Admission {
     pub fn exact_text_enabled(&self) -> bool {
         self.config.token_count_mode.uses_prepared_facts()
             && !self.config.exact_text_endpoints.is_empty()
+    }
+
+    /// HTTP metrics endpoint overrides configured for Program targets.
+    pub fn metrics_base_urls(&self) -> std::collections::BTreeMap<String, String> {
+        self.config.metrics_base_urls.clone()
     }
 
     /// Lifetime count of fingerprint revocations, for diagnostics.
@@ -705,13 +683,13 @@ mod tests {
         let handle = state
             .runtime
             .retain_request(&identity("p"), context, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &identity("p"),
             handle.program().clone(),
             context,
             now,
-            Some("rank-0".into()),
+            None,
         );
         assert_eq!(
             scheduler.test_ledger().shadow_admission_outcome(
@@ -766,13 +744,13 @@ mod tests {
         let handle = state
             .runtime
             .retain_request(&identity("p"), context, None, now);
-        scheduler.test_ledger().ensure_decision_state(
+        scheduler.ensure_decision_state(
             &mut state,
             &identity("p"),
             handle.program().clone(),
             context,
             now,
-            Some("rank-0".into()),
+            None,
         );
         let applied = scheduler
             .test_ledger()
@@ -1417,13 +1395,13 @@ mod revocation_tests {
                     .runtime
                     .retain_request(&identity("queued"), front, None, now);
                 let reference = handle.program().clone();
-                scheduler.test_ledger().ensure_decision_state(
+                scheduler.ensure_decision_state(
                     &mut state,
                     &identity("queued"),
                     reference.clone(),
                     front,
                     now,
-                    Some("rank-0".into()),
+                    None,
                 );
                 let plan = scheduler
                     .test_ledger()

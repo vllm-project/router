@@ -5,42 +5,15 @@
 
 use super::lineage::ProgramLineage;
 use super::output_length::PendingOutputPrediction;
-use super::prediction_profile::{PredictionProfileStore, ReturnPrediction, ReturnTimeKey};
+use super::prediction_profile::PredictionProfileStore;
+use super::return_time::PendingReturnPrediction;
 use super::{
-    ContextTokens, ProgramIdentity, ProgramRef, ProgramRuntime, ProgramSchedulerConfig,
-    ProgramTarget, ProgressTtlFactors, TokenizerFingerprint,
+    ContextTokens, ProgramRef, ProgramRuntime, ProgramSchedulerConfig, ProgramTarget,
+    ProgressTtlFactors, TokenizerFingerprint,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingReturnPrediction {
-    pub keys: Vec<ReturnTimeKey>,
-    pub prediction: Option<ReturnPrediction>,
-}
-
-/// One continuous wait at Program level, with the current head's promotion
-/// deadline and the frozen estimate used in diagnostics.
-#[derive(Debug, Default, Clone)]
-pub(super) struct WaitState {
-    // The index key can outlive a target change during a continuous wait.
-    pub(super) group: Option<String>,
-    pub(super) since: Option<Instant>,
-    pub(super) force_at: Option<Instant>,
-    pub(super) force_after: Option<Duration>,
-    pub(super) active_remaining_rounds: f64,
-    pub(super) pool_remaining_rounds: f64,
-    pub(super) request_throughput_per_second: f64,
-}
-
-/// The scheduling mode is fixed at construction. Each bound Program belongs
-/// to one group, keyed by rank for local scheduling or by pool for migration.
-/// Fairness, not insertion order, determines the order inside a group.
-#[derive(Debug, Default)]
-pub(super) struct AdmissionWaiters {
-    pub(super) bound: HashMap<String, HashSet<ProgramRef>>,
-}
 
 /// Cause of the most recently committed pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,120 +37,28 @@ impl ProgramPauseReason {
     }
 }
 
-/// A migration changes the current target without rewriting the original
-/// home. If that home disappears, diagnostics retain the historical ID while
-/// later eligibility checks must never treat a recycled ID as a live binding.
-#[derive(Debug, Clone, Default)]
-pub(super) enum HomeBinding {
-    #[default]
-    Unbound,
-    Bound(String),
-    Invalidated(String),
-}
-
-impl From<Option<String>> for HomeBinding {
-    fn from(target: Option<String>) -> Self {
-        target.map_or(Self::Unbound, Self::Bound)
-    }
-}
-
-impl HomeBinding {
-    pub(super) fn live(&self) -> Option<&str> {
-        match self {
-            Self::Bound(id) => Some(id),
-            _ => None,
-        }
-    }
-
-    pub(super) fn recorded(&self) -> Option<&str> {
-        match self {
-            Self::Bound(id) | Self::Invalidated(id) => Some(id),
-            Self::Unbound => None,
-        }
-    }
-
-    pub(super) fn invalidate_removed(&mut self, current: &BTreeSet<String>) {
-        if let Some(id) = self.live().filter(|id| !current.contains(*id)) {
-            *self = Self::Invalidated(id.to_owned());
-        }
-    }
-}
-
-/// Latest arrival metadata for diagnostics and prediction keys. Every dispatch
-/// carries its own frozen keys; a later arrival cannot relabel a completion.
-#[derive(Debug, Clone)]
-pub(super) struct TurnMetadata {
-    pub(super) task_id: Option<String>,
-    pub(super) session_id: Option<String>,
-    pub(super) agent_id: Option<String>,
-    pub(super) parent_program_id: Option<String>,
-    pub(super) blocks_parent: bool,
-    pub(super) expected_resume: bool,
-    pub(super) agent_role: Option<String>,
-    pub(super) spawn_reason: Option<String>,
-    pub(super) workflow_profile_id: Option<String>,
-    pub(super) profile_version: Option<String>,
-    pub(super) step_id: u64,
-}
-
-impl TurnMetadata {
-    fn from_identity(identity: &ProgramIdentity, implicit_step: u64) -> Self {
-        Self {
-            task_id: identity.task_id().map(str::to_owned),
-            session_id: identity.session_id().map(str::to_owned),
-            agent_id: identity.agent_id().map(str::to_owned),
-            parent_program_id: identity.parent_program_id().map(str::to_owned),
-            blocks_parent: identity.blocks_parent(),
-            expected_resume: identity.expected_resume(),
-            agent_role: identity.agent_role().map(str::to_owned),
-            spawn_reason: identity.spawn_reason().map(str::to_owned),
-            workflow_profile_id: identity.workflow_profile_id().map(str::to_owned),
-            profile_version: identity.profile_version().map(str::to_owned),
-            step_id: identity.step_id().unwrap_or(implicit_step),
-        }
-    }
-
-    pub(super) fn update(&mut self, identity: &ProgramIdentity) {
-        *self = Self::from_identity(identity, self.step_id.saturating_add(1));
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct TokenBudget {
-    /// Conservative input-token estimate and its provenance across placements.
-    pub(super) context: ContextTokens,
-    pub(super) output_token_reservation: Option<usize>,
-    pub(super) context_shrink_observations: u8,
-    pub(super) shared_prefix_tokens: usize,
-    pub(super) shared_prefix_observed: bool,
-    pub(super) shared_prefix_freshness_anchor_at: Instant,
-    pub(super) shared_prefix_fresh_until: Option<Instant>,
-}
-
-/// Absolute private tokens held by one placement. A running backend sample
-/// cannot include growth reserved for a head that has yet to dispatch.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct PlacementCharge {
-    pub(super) live: f64,
-    pub(super) pending_growth: f64,
-}
-
-impl PlacementCharge {
-    pub(super) fn total(self) -> f64 {
-        self.live + self.pending_growth
-    }
-}
-
 /// Scheduling facts associated with one exact live Program generation.
 #[derive(Debug, Clone)]
 pub(crate) struct ProgramDecisionState {
     pub(crate) placement_key: String,
     pub(crate) placement_hash_key: String,
-    pub(super) latest: TurnMetadata,
-    pub(super) home: HomeBinding,
+    pub(crate) task_id: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) agent_id: Option<String>,
+    pub(crate) parent_program_id: Option<String>,
+    pub(crate) blocks_parent: bool,
+    pub(crate) expected_resume: bool,
+    pub(crate) agent_role: Option<String>,
+    pub(crate) spawn_reason: Option<String>,
+    pub(crate) workflow_profile_id: Option<String>,
+    pub(crate) profile_version: Option<String>,
+    pub(crate) step_id: u64,
+    pub(crate) home_target: Option<String>,
     pub(crate) last_target: Option<String>,
-    pub(super) budget: TokenBudget,
-    pub(super) charge: PlacementCharge,
+    /// Input-token demand currently reserved in the rank ledger and its provenance.
+    pub(crate) context: ContextTokens,
+    pub(crate) output_token_reservation: Option<usize>,
+    pub(crate) context_shrink_observations: u8,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
     pub(crate) rounds_since_activation: usize,
@@ -186,13 +67,22 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) segment_started_at: Option<Instant>,
     pub(crate) last_context_tokens: Option<usize>,
     pub(crate) last_completion_tokens: usize,
+    pub(crate) shared_prefix_tokens: usize,
+    pub(crate) shared_prefix_observed: bool,
+    pub(crate) shared_prefix_freshness_anchor_at: Instant,
+    pub(crate) shared_prefix_fresh_until: Option<Instant>,
     pub(crate) lifetime_generated_tokens: usize,
     pub(crate) last_request_finished_at: Option<Instant>,
     pub(crate) last_cache_miss_impact_seconds: f64,
     pub(crate) last_applied_acting_ttl: Duration,
     pub(crate) acting_since: Option<Instant>,
     pub(crate) ttl_deadline: Option<Instant>,
-    pub(super) wait: WaitState,
+    pub(crate) queued_at: Option<Instant>,
+    pub(crate) force_resume_deadline: Option<Instant>,
+    pub(crate) force_resume_timeout: Option<Duration>,
+    pub(crate) force_resume_active_remaining_rounds: f64,
+    pub(crate) force_resume_pool_remaining_rounds: f64,
+    pub(crate) force_resume_request_throughput_per_second: f64,
     pub(crate) paused_at: Option<Instant>,
     pub(crate) last_pause_reason: Option<ProgramPauseReason>,
     pub(crate) pause_when_idle: bool,
@@ -205,23 +95,31 @@ pub(crate) struct ProgramDecisionState {
 
 impl ProgramDecisionState {
     pub(crate) fn new(
-        identity: &ProgramIdentity,
+        placement_key: String,
+        placement_hash_key: String,
         home_target: Option<String>,
         context: ContextTokens,
         now: Instant,
     ) -> Self {
         Self {
-            placement_key: identity.placement_key().to_owned(),
-            placement_hash_key: identity.placement_hash_key().to_owned(),
-            latest: TurnMetadata::from_identity(identity, 0),
+            placement_key,
+            placement_hash_key,
+            task_id: None,
+            session_id: None,
+            agent_id: None,
+            parent_program_id: None,
+            blocks_parent: false,
+            expected_resume: true,
+            agent_role: None,
+            spawn_reason: None,
+            workflow_profile_id: None,
+            profile_version: None,
+            step_id: 0,
             last_target: home_target.clone(),
-            home: home_target.into(),
-            budget: TokenBudget::new(
-                context,
-                identity.request_hints().expected_output_tokens,
-                now,
-            ),
-            charge: PlacementCharge::default(),
+            home_target,
+            context,
+            output_token_reservation: None,
+            context_shrink_observations: 0,
             completed_requests: 0,
             segment_served_rounds: 0,
             rounds_since_activation: 0,
@@ -230,16 +128,22 @@ impl ProgramDecisionState {
             segment_started_at: None,
             last_context_tokens: None,
             last_completion_tokens: 0,
+            shared_prefix_tokens: 0,
+            shared_prefix_observed: false,
+            shared_prefix_freshness_anchor_at: now,
+            shared_prefix_fresh_until: None,
             lifetime_generated_tokens: 0,
             last_request_finished_at: None,
             last_cache_miss_impact_seconds: 0.0,
             last_applied_acting_ttl: Duration::ZERO,
             acting_since: None,
             ttl_deadline: None,
-            wait: WaitState {
-                since: Some(now),
-                ..Default::default()
-            },
+            queued_at: Some(now),
+            force_resume_deadline: None,
+            force_resume_timeout: None,
+            force_resume_active_remaining_rounds: 0.0,
+            force_resume_pool_remaining_rounds: 0.0,
+            force_resume_request_throughput_per_second: 0.0,
             paused_at: Some(now),
             last_pause_reason: None,
             pause_when_idle: false,
@@ -250,37 +154,24 @@ impl ProgramDecisionState {
             last_output_actual_tokens: None,
         }
     }
-}
 
-impl TokenBudget {
-    fn new(context: ContextTokens, output_token_reservation: Option<usize>, now: Instant) -> Self {
-        Self {
-            context,
-            output_token_reservation,
-            context_shrink_observations: 0,
-            shared_prefix_tokens: 0,
-            shared_prefix_observed: false,
-            shared_prefix_freshness_anchor_at: now,
-            shared_prefix_fresh_until: None,
-        }
+    pub(crate) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {
+        self.private_tokens_with_output(decode_buffer_tokens, None)
     }
 
-    pub(super) fn arrive(&mut self, context: ContextTokens, output: Option<usize>, serial: bool) {
-        // A serial PD turn owns its entire budget. A smaller overlapping
-        // regular arrival must preserve an earlier shrink confirmation.
-        if serial || context.tokens() >= self.context.tokens() {
-            self.context_shrink_observations = 0;
-        }
-        self.context = if serial {
-            context
-        } else {
-            self.context.max_with(context)
-        };
-        self.output_token_reservation = output;
-    }
-
-    pub(super) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {
-        self.private_tokens_from_context(self.context.tokens(), decode_buffer_tokens, None)
+    pub(crate) fn private_tokens_with_output(
+        &self,
+        decode_buffer_tokens: usize,
+        expected_output_tokens: Option<usize>,
+    ) -> f64 {
+        self.context
+            .tokens()
+            .saturating_sub(self.shared_prefix_tokens)
+            .saturating_add(
+                expected_output_tokens
+                    .or(self.output_token_reservation)
+                    .unwrap_or(decode_buffer_tokens),
+            ) as f64
     }
 
     /// Private KV footprint for an explicit request-scoped context estimate.
@@ -346,9 +237,6 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
-    /// Cumulative overlap growth converted to live tokens on this rank.
-    /// Claims change what a scrape can see without changing the total charge.
-    pub(super) claimed_overlap_growth: f64,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
 }
 
@@ -375,12 +263,15 @@ impl CapacityAccountingSource {
 #[derive(Debug)]
 pub(super) struct ProgramSchedulerState {
     pub(super) runtime: ProgramRuntime,
+    pub(super) bindings: crate::program_core::binding::BindingTable,
+    pub(super) decisions: HashMap<ProgramRef, ProgramDecisionState>,
     pub(super) targets: BTreeMap<String, ProgramTarget>,
     pub(super) model_targets: HashMap<String, BTreeSet<String>>,
     pub(super) model_target_snapshots: HashMap<String, Arc<[ProgramTarget]>>,
     /// Monotonic fence for target topology or target-attribute changes.
     pub(super) target_snapshot_revision: u64,
-    pub(super) waiters: AdmissionWaiters,
+    pub(super) rank_queues: HashMap<String, VecDeque<ProgramRef>>,
+    pub(super) global_queues: HashMap<String, VecDeque<ProgramRef>>,
     pub(super) observations: HashMap<String, RankObservationState>,
     pub(super) rank_factors: HashMap<String, ProgressTtlFactors>,
     pub(super) prediction_profiles: PredictionProfileStore,
@@ -435,11 +326,14 @@ impl ProgramSchedulerState {
     pub(crate) fn new(config: &ProgramSchedulerConfig) -> Self {
         Self {
             runtime: ProgramRuntime::default(),
+            bindings: Default::default(),
+            decisions: HashMap::new(),
             targets: BTreeMap::new(),
             model_targets: HashMap::new(),
             model_target_snapshots: HashMap::new(),
             target_snapshot_revision: 0,
-            waiters: AdmissionWaiters::default(),
+            rank_queues: HashMap::new(),
+            global_queues: HashMap::new(),
             observations: HashMap::new(),
             rank_factors: HashMap::new(),
             prediction_profiles: PredictionProfileStore::empty(
@@ -478,7 +372,13 @@ mod tests {
     #[test]
     fn context_shrink_requires_two_authoritative_observations() {
         let now = Instant::now();
-        let mut state = TokenBudget::new(ContextTokens::estimated(100), None, now);
+        let mut state = ProgramDecisionState::new(
+            "task".into(),
+            "hash".into(),
+            Some("rank-0".into()),
+            ContextTokens::estimated(100),
+            now,
+        );
         state.observe_completed_context(80, false, true);
         assert_eq!(state.context.tokens(), 100);
         state.observe_completed_context(80, false, true);
@@ -490,7 +390,13 @@ mod tests {
     #[test]
     fn trusted_prepared_context_may_shrink_immediately() {
         let now = Instant::now();
-        let mut state = TokenBudget::new(ContextTokens::estimated(100_000), None, now);
+        let mut state = ProgramDecisionState::new(
+            "task".into(),
+            "hash".into(),
+            Some("rank-0".into()),
+            ContextTokens::estimated(100_000),
+            now,
+        );
         state.observe_completed_context(80_000, true, true);
         assert_eq!(state.context.tokens(), 80_000);
     }
@@ -498,7 +404,13 @@ mod tests {
     #[test]
     fn trusted_prepared_context_keeps_overlap_confirmation() {
         let now = Instant::now();
-        let mut state = TokenBudget::new(ContextTokens::estimated(100_000), None, now);
+        let mut state = ProgramDecisionState::new(
+            "task".into(),
+            "hash".into(),
+            Some("rank-0".into()),
+            ContextTokens::estimated(100_000),
+            now,
+        );
         state.observe_completed_context(80_000, true, false);
         assert_eq!(state.context.tokens(), 100_000);
         state.observe_completed_context(80_000, true, false);

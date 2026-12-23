@@ -1,12 +1,11 @@
 //! Compatibility interface for standalone binding users.
 
+use super::binding::BindingTable;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use super::ProgramRef;
 use super::{
     ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy, ProgramIdentity,
 };
-mod table;
-use table::BindingTable;
 
 /// Stable Program binding table plus one selected initial-binding policy.
 ///

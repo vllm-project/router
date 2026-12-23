@@ -2,8 +2,10 @@
 
 mod policy;
 mod selector;
+mod table;
 pub(crate) use policy::initial_policy;
 pub(crate) use selector::BindingSelector;
+pub(crate) use table::BindingTable;
 
 use crate::program_core::ProgramIdentity;
 use serde::{Deserialize, Serialize};

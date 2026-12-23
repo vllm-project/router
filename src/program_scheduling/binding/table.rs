@@ -1,15 +1,15 @@
 //! Long-lived home bindings. Never stores a runtime placement or policy state.
 
-use crate::program_core::ProgramIdentity;
+use crate::program_core::{ProgramIdentity, ProgramRef};
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
-pub(super) struct BindingTable {
+pub(crate) struct BindingTable {
     bindings: HashMap<ProgramBindingKey, String>,
 }
 
 impl BindingTable {
-    pub(super) fn commit(&mut self, identity: &ProgramIdentity, target: &str) {
+    pub(crate) fn commit(&mut self, identity: &ProgramIdentity, target: &str) {
         self.bindings
             .insert(ProgramBindingKey::from(identity), target.to_owned());
     }
@@ -24,6 +24,19 @@ impl BindingTable {
     /// Release the binding for one Program generation.
     pub fn release(&mut self, identity: &ProgramIdentity) -> Option<String> {
         self.bindings.remove(&ProgramBindingKey::from(identity))
+    }
+
+    /// Release by exact runtime reference after lifecycle termination.
+    pub(crate) fn release_program(&mut self, program: &ProgramRef) -> Option<String> {
+        self.bindings.remove(&ProgramBindingKey {
+            model_pool: program.model_pool().to_string(),
+            program_id: program.program_id().to_string(),
+        })
+    }
+
+    pub(crate) fn remove_from_pool(&mut self, pool: &str, target_id: &str) {
+        self.bindings
+            .retain(|key, bound| key.model_pool != pool || bound != target_id);
     }
 
     /// Invalidate bindings whose backend disappeared from discovery.

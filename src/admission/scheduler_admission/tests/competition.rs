@@ -292,6 +292,15 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
         let mut state = ledger.state.lock();
         ledger.schedule_waiting(&mut state, Instant::now() + ledger.config.metrics_interval);
 
+        if migrate {
+            // A waiting local Program protects the destination from a migrant,
+            // even if that local Program cannot yet clear its growth reserve.
+            for turn in [&first, &second, &third] {
+                assert_eq!(state.runtime.placement(turn.handle().program()), None);
+            }
+            continue;
+        }
+
         // First needs 320 and cannot initially fit the reserve. Second
         // needs only 40. With a running batch, First now qualifies for
         // the last seat through batch gain, ahead of Third.
@@ -309,4 +318,45 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
         );
         assert_eq!(status(&third), ProgramState::Paused);
     }
+}
+
+#[tokio::test]
+async fn fifo_expired_head_cannot_claim_or_block_a_live_waiter() {
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+        max_active_programs_per_target: 1,
+        queue_timeout: Duration::from_secs(10),
+        ..Default::default()
+    });
+    let owner = scheduler
+        .acquire(identity("owner"), 100, &[target()], None)
+        .await
+        .unwrap();
+    let ledger = scheduler.test_ledger();
+    let mut arrival = ledger.arrive(
+        identity_with_priority("expired", 10),
+        ContextTokens::estimated(100),
+        None,
+    );
+    arrival.arrived_at = Instant::now() - Duration::from_secs(11);
+    let expired = arrival.register(Some("rank-0".into())).unwrap();
+    let live = scheduler
+        .register(identity("live"), ContextTokens::estimated(100), None)
+        .unwrap();
+    scheduler.complete(&owner, true, true, None, None);
+    assert!(scheduler.claim_dispatch(expired.handle()).is_none());
+    assert_eq!(
+        ledger
+            .state
+            .lock()
+            .runtime
+            .placement(live.handle().program()),
+        Some("rank-0")
+    );
+    assert!(matches!(
+        scheduler.wait_dispatch(expired).await,
+        Err(ScheduleError::QueueTimeout)
+    ));
+    let dispatch = scheduler.wait_dispatch(live).await.unwrap();
+    scheduler.complete(&dispatch, true, true, None, None);
+    assert_eq!(ledger.state.lock().runtime.retained_request_count(), 0);
 }
