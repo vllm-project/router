@@ -7202,9 +7202,8 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "556c39cab83e7b52b85503df323ea8bcc8a65a217be9bd4219d8d831ae20d31b"
+version = "0.8.0"
+source = "git+https://github.com/vllm-project/vllm?rev=d1f09404cf1272932d6f2f8f00c2404b68b3a709#d1f09404cf1272932d6f2f8f00c2404b68b3a709"
 dependencies = [
  "prost 0.14.4",
  "prost-types",
@@ -7322,6 +7321,7 @@ dependencies = [
  "hf-hub 0.4.3",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "k8s-openapi",
  "kube",

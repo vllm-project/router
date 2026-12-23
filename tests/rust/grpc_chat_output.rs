@@ -283,7 +283,7 @@ async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
             .decoding
             .as_ref()
             .unwrap()
-            .structured_output
+            .legacy_structured_output
             .is_some());
         assert_eq!(
             captured
@@ -894,7 +894,7 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
 
     let model = model();
     let frontend = EngineFrontend::new();
-    use vllm_router_rs::backend::pb::decoding_parameters::StructuredOutput;
+    use vllm_router_rs::backend::pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
         frames: Some(frames(&model, OUTPUT)),
         ..Default::default()
@@ -941,7 +941,7 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
                 .decoding
                 .as_ref()
                 .unwrap()
-                .structured_output
+                .legacy_structured_output
                 .as_ref()
             else {
                 panic!("expected one composed structural tag on the worker request");
@@ -1186,19 +1186,27 @@ async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_le
                 gate.reasoning_ended, None,
                 "the engine must infer the prompt's reasoning boundary"
             );
-            let kwargs = vllm_router_rs::backend::convert::proto_struct_to_json(
-                gate.chat_template_kwargs.as_ref().unwrap(),
-            );
+            use vllm_router_rs::backend::pb::engine_reasoning_gate::ChatTemplateKwargsEncoding;
+            let Some(ChatTemplateKwargsEncoding::ChatTemplateKwargs(fields)) =
+                gate.chat_template_kwargs_encoding.as_ref()
+            else {
+                panic!("expected backward-compatible template kwargs");
+            };
+            let kwargs = vllm_router_rs::backend::convert::proto_struct_to_json(fields);
             assert_eq!(kwargs["reasoning_effort"], "high");
             assert_eq!(kwargs["enable_thinking"], thinking);
-            use vllm_router_rs::backend::pb::decoding_parameters::StructuredOutput;
+            use vllm_router_rs::backend::pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
             let expected = if field == "response_format" {
                 StructuredOutput::JsonObject(true)
             } else {
                 StructuredOutput::Regex(".*".into())
             };
             assert_eq!(
-                captured[0].decoding.as_ref().unwrap().structured_output,
+                captured[0]
+                    .decoding
+                    .as_ref()
+                    .unwrap()
+                    .legacy_structured_output,
                 Some(expected)
             );
         }

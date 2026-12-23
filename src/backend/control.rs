@@ -14,6 +14,7 @@ pub use crate::kv_index::discovery::{
 };
 
 use super::detect::grpc_connect_uri;
+use super::grpc::ChannelTaskExecutor;
 use super::pb::{
     control_client::ControlClient, GetModelInfoRequest, GetServerInfoRequest, ModelInfo, ServerInfo,
 };
@@ -29,6 +30,7 @@ pub(crate) async fn control_channel<'a>(
         .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
         .connect_timeout(timeout)
         .timeout(timeout)
+        .executor(ChannelTaskExecutor::default())
         .connect()
         .await
         .map_err(|e| format!("grpc control connect {uri}: {e}"))?;

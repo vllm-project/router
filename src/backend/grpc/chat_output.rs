@@ -1,10 +1,21 @@
 //! Adapt the existing token stream through vLLM's request-local chat processor.
 //! Transport, P/D handoff and cancellation remain owned by the gRPC backend.
 
-use super::*;
-use crate::routers::http::router::{HandOff, SseForward, SseForwardBody};
+use super::{
+    decode_stream, final_response, grpc_status_code, notify_first_output, output_frame_tracking,
+    progress_only, read_generation, sse_usage_chunk, stages_header, ChatReply, EngineUsage,
+    FinishReason, GrpcStreamTask, PrefillProgressCallback, ResponseShape, Usage, SSE_DONE,
+};
+use crate::backend::sse::{HandOff, SseForward, SseForwardBody};
+use axum::{
+    body::Body,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use futures_util::{stream::BoxStream, StreamExt};
+use std::sync::Arc;
 use std::sync::OnceLock;
+use tokio::sync::watch;
 use vllm_chat::{AssistantBlockKind, AssistantMessageExt, ChatEvent, DynChatOutputProcessor};
 use vllm_text::output::{DecodedText, DecodedTextEvent, Finished, SampledDelta};
 
@@ -35,9 +46,8 @@ fn worker_visible_prefix(
     }
 }
 
-// Carry transport errors through the chat parser. Prefill bypass can retry a
-// tagged refusal only before any worker message, including prompt info.
-type ReadFailure = Arc<OnceLock<(StatusCode, Option<tonic::Status>)>>;
+// Carry the transport status through the chat parser.
+type ReadFailure = Arc<OnceLock<StatusCode>>;
 
 fn decoded_events(
     mut stream: impl futures_util::Stream<Item = Result<super::super::pb::GenerateResponse, tonic::Status>>
@@ -45,6 +55,7 @@ fn decoded_events(
         + Unpin
         + 'static,
     reply: &ChatReply,
+    on_progress: Option<PrefillProgressCallback>,
     error_status: ReadFailure,
 ) -> BoxStream<'static, vllm_chat::Result<DecodedTextEvent>> {
     let tok = reply.tok.clone();
@@ -61,7 +72,6 @@ fn decoded_events(
         let mut engine_prompt_tokens = None;
         let mut output_tokens = 0;
         let mut first = false;
-        let mut first_message = true;
         let mut pending_decoded = DecodedText::default();
         let mut pending_visible = String::new();
         yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None, prompt_cache_usage: Default::default() };
@@ -69,12 +79,11 @@ fn decoded_events(
             let msg = read_generation(&mut stream, timeout, deadline).await
                 .map_err(|e| {
                     let error = parser_error(format!("gRPC stream: {}", e.message()));
-                    let early = first_message && e.code() != tonic::Code::DeadlineExceeded;
-                    let _ = error_status.set((grpc_status_code(&e), early.then_some(e)));
+                    let _ = error_status.set(grpc_status_code(&e));
                     error
                 })?
                 .ok_or_else(|| parser_error("gRPC stream closed before finish_info"))?;
-            first_message = false;
+            if progress_only(&msg, on_progress.as_ref()) { continue; }
             if let Some(info) = &msg.prompt_info {
                 prompt_tokens = info.num_prompt_tokens as usize;
                 engine_prompt_tokens = Some(prompt_tokens);
@@ -162,7 +171,13 @@ pub(super) async fn respond(
         reply.on_first_output = None;
     }
     let error_status = ReadFailure::default();
-    let events = match processor.process(decoded_events(stream, &reply, error_status.clone())) {
+    let on_progress = reply.on_progress.take();
+    let events = match processor.process(decoded_events(
+        stream,
+        &reply,
+        on_progress,
+        error_status.clone(),
+    )) {
         Ok(events) => events,
         Err(error) => {
             if let Some(observer) = &reply.observer {
@@ -245,13 +260,11 @@ async fn collect_events(
                 if let Some(observer) = &reply.observer {
                     observer.record_error();
                 }
-                let (status, early) = error_status
-                    .get()
-                    .cloned()
-                    .unwrap_or((StatusCode::BAD_GATEWAY, None));
                 return (
-                    status,
-                    early.map(axum::Extension),
+                    error_status
+                        .get()
+                        .copied()
+                        .unwrap_or(StatusCode::BAD_GATEWAY),
                     format!("chat output stream: {error}"),
                 )
                     .into_response();
@@ -435,13 +448,16 @@ async fn stream_events(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::super::{Channel, EngineAbortGuard, EngineOutcomeObserver};
     use super::*;
     use crate::backend::pb::{FinishInfo, GenerateResponse, PromptInfo, SequenceOutput};
+    use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
 
-    use crate::routers::http::router::SSE_FORWARD_QUEUE_CHUNKS as FRAME_CAPACITY;
+    use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS as FRAME_CAPACITY;
 
     fn test_forward() -> (SseForward, SseForwardBody) {
-        crate::routers::http::router::sse_forward_channel(
+        crate::backend::sse::sse_forward_channel(
             Duration::from_secs(3),
             "grpc://worker",
             "/v1/chat/completions",
@@ -466,6 +482,7 @@ mod tests {
             stages: serde_json::json!({}),
             t_req: Instant::now(),
             on_first_output: None,
+            on_progress: None,
             fail_on_abort: false,
             abort: EngineAbortGuard::default(),
             observer,
@@ -506,11 +523,9 @@ mod tests {
                 yield Err(tonic::Status::cancelled("stream reset"));
             };
             let failure = ReadFailure::default();
-            let mut events = decoded_events(stream.boxed(), &reply, failure.clone());
+            let mut events = decoded_events(stream.boxed(), &reply, None, failure.clone());
             while let Some(Ok(_)) = events.next().await {}
-            let (status, early) = failure.get().unwrap();
-            assert_eq!(*status, expected);
-            assert!(early.is_none());
+            assert_eq!(failure.get(), Some(&expected));
         }
     }
 
@@ -702,10 +717,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parsed_progress_reaches_the_stage_without_creating_an_output_event() {
+        let reply = test_reply(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stream = futures_util::stream::iter([
+            Ok(GenerateResponse {
+                prefill_progress: Some(crate::backend::pb::PrefillProgress {
+                    remaining_prefill_tokens: 7,
+                }),
+                ..Default::default()
+            }),
+            Err(tonic::Status::unavailable("disconnected")),
+        ]);
+        let mut events = decoded_events(
+            stream,
+            &reply,
+            Some(Box::new(move |remaining| {
+                tx.send(remaining).unwrap();
+            })),
+            ReadFailure::default(),
+        );
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(DecodedTextEvent::Start { .. }))
+        ));
+        assert!(matches!(events.next().await, Some(Err(_))));
+        assert_eq!(rx.try_recv().unwrap(), 7);
+    }
+
+    #[tokio::test]
     async fn generated_tokens_require_ids_but_empty_finish_is_valid() {
         for num_tokens in [0, 1] {
             let reply = test_reply(None);
             let response = GenerateResponse {
+                prefill_progress: None,
                 prompt_info: None,
                 outputs: Some(SequenceOutput {
                     text: if num_tokens > 0 {
@@ -725,6 +770,7 @@ mod tests {
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
                 &reply,
+                None,
                 ReadFailure::default(),
             );
             assert!(matches!(
@@ -760,6 +806,7 @@ mod tests {
             let observer = Arc::new(EngineOutcomeObserver::default());
             let reply = test_reply(Some(observer.clone()));
             let response = GenerateResponse {
+                prefill_progress: None,
                 prompt_info: reported.map(|count| PromptInfo {
                     num_prompt_tokens: count,
                     ..Default::default()
@@ -778,6 +825,7 @@ mod tests {
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
                 &reply,
+                None,
                 ReadFailure::default(),
             );
             let mut client_usage = None;

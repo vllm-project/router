@@ -40,6 +40,7 @@ impl GatedChannels {
         uri: String,
         request: &PreparedRequest,
         limit: Duration,
+        executor: super::ChannelTaskExecutor,
         authorization: Option<&AsciiMetadataValue>,
     ) -> Result<Channel, Response> {
         // Publish the slot, never an async result. Removal during connect or
@@ -58,7 +59,7 @@ impl GatedChannels {
         // concurrent callers could queue behind multiple failed attempts.
         let conn = timeout(
             limit,
-            slot.get_or_try_init(|| Connection::open(&uri, limit)),
+            slot.get_or_try_init(|| Connection::open(&uri, limit, executor)),
         )
         .await
         .map_err(|_| timed_out("connect"))?
@@ -88,6 +89,7 @@ impl Connection {
     async fn open(
         uri: &str,
         timeout: Duration,
+        executor: super::ChannelTaskExecutor,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let lifetime = Arc::new(());
         let socket = Arc::downgrade(&lifetime);
@@ -114,6 +116,7 @@ impl Connection {
             }
         });
         let channel = Channel::from_shared(uri.to_owned())?
+            .executor(executor)
             .connect_timeout(timeout)
             .connect_with_connector(connector)
             .await?;

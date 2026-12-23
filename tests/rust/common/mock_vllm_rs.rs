@@ -25,7 +25,9 @@ use vllm_router_rs::backend::pb::{
     control_server::{Control, ControlServer},
     finish_info, generate_request,
     inference_server::{Inference, InferenceServer},
-    FinishInfo, GenerateRequest, GenerateResponse, PromptInfo, SequenceOutput, TokenIds,
+    kv_cache_parameters::KvTransferParamsEncoding::{KvTransferParams, KvTransferParamsJson},
+    FinishInfo, GenerateRequest, GenerateResponse, PrefillProgress, PromptInfo, SequenceOutput,
+    TokenIds,
 };
 
 #[derive(Clone, Default)]
@@ -121,6 +123,10 @@ pub struct MockVllmRs {
     pub proto_version: String,
     pub reasoning_parser: String,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Remaining prefill tokens to stream before the output frames.
+    pub progress: Vec<u64>,
+    /// Hold the output until the test has observed the progress frames.
+    pub progress_gate: Option<HoldGate>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -151,7 +157,7 @@ impl HoldGate {
     }
 
     pub fn release(&self) {
-        let _ = self.released.send(true);
+        self.released.send_replace(true);
     }
 
     pub async fn wait(&self) {
@@ -183,6 +189,8 @@ impl Default for MockVllmRs {
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             abort_gate: None,
+            progress: Vec::new(),
+            progress_gate: None,
             hold: None,
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
@@ -378,6 +386,7 @@ impl Inference for MockVllmRs {
             }
         }
         Ok(Response::new(GenerateResponse {
+            prefill_progress: None,
             prompt_info,
             outputs: Some(SequenceOutput {
                 index: 0,
@@ -429,10 +438,12 @@ impl Inference for MockVllmRs {
                     decoding: req.decoding,
                     engine_reasoning_gate: req.engine_reasoning_gate,
                     response: req.response,
-                    kv_transfer_params: req
-                        .kv
-                        .and_then(|kv| kv.kv_transfer_params)
-                        .map(|params| proto_struct_to_json(&params)),
+                    kv_transfer_params: req.kv.and_then(|kv| kv.kv_transfer_params_encoding).map(
+                        |params| match params {
+                            KvTransferParams(s) => proto_struct_to_json(&s),
+                            KvTransferParamsJson(s) => serde_json::from_str(&s).unwrap(),
+                        },
+                    ),
                     unary: false,
                     dp_rank,
                     authorization,
@@ -466,6 +477,8 @@ impl Inference for MockVllmRs {
             .as_ref()
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
+        let progress = self.progress.clone();
+        let progress_gate = self.progress_gate.clone();
         let cancelled = self.cancelled.clone();
         let fail_stream = self
             .stream_failures_remaining
@@ -488,8 +501,26 @@ impl Inference for MockVllmRs {
                     return;
                 }
             }
+            for remaining in progress {
+                let _ = tx
+                    .send(Ok(GenerateResponse {
+                        prefill_progress: Some(PrefillProgress {
+                            remaining_prefill_tokens: remaining,
+                        }),
+                        prompt_info: None,
+                        outputs: None,
+                    }))
+                    .await;
+            }
+            if let Some(gate) = progress_gate {
+                tokio::select! {
+                    _ = gate.wait() => {}
+                    _ = tx.closed() => return,
+                }
+            }
             let _ = tx
                 .send(Ok(GenerateResponse {
+                    prefill_progress: None,
                     prompt_info: Some(PromptInfo {
                         num_prompt_tokens: n_prompt,
                         ..Default::default()
@@ -513,6 +544,7 @@ impl Inference for MockVllmRs {
                 });
                 let sent = tx
                     .send(Ok(GenerateResponse {
+                        prefill_progress: None,
                         prompt_info: None,
                         outputs: Some(SequenceOutput {
                             index: 0,
@@ -616,6 +648,9 @@ macro_rules! mock_control {
 
 mock_control! {
     shutdown(ShutdownRequest) -> ShutdownResponse;
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse;
+    start_profile(StartProfileRequest) -> StartProfileResponse;
+    stop_profile(StopProfileRequest) -> StopProfileResponse;
     load_lora(LoadLoraRequest) -> LoadLoraResponse;
     unload_lora(UnloadLoraRequest) -> UnloadLoraResponse;
     list_loras(ListLorasRequest) -> ListLorasResponse;
