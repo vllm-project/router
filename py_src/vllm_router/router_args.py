@@ -837,17 +837,19 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
-        if self.vllm_pd_disaggregation or self.enable_igw:
-            for stage in ("prefill", "decode"):
-                pin = getattr(self, f"{stage}_session_affinity")
-                if (pin or self.session_affinity) != "hard":
-                    continue
-                field = f"{stage}_session_affinity_ttl_secs"
-                ttl = getattr(self, field)
-                if ttl is None:
-                    ttl = self.session_affinity_ttl_secs
-                if not 1 <= ttl <= 31_536_000:
-                    raise ValueError(f"{field} must be between 1 and 31536000")
+        for stage in ("prefill", "decode"):
+            field = f"{stage}_session_affinity_ttl_secs"
+            ttl = getattr(self, field)
+            # Explicit values always obey the same bounds as the Rust CLI.
+            # A hard stage may inherit a TTL even with the global pin off.
+            if (
+                ttl is None
+                and (self.vllm_pd_disaggregation or self.enable_igw)
+                and getattr(self, f"{stage}_session_affinity") == "hard"
+            ):
+                ttl = self.session_affinity_ttl_secs
+            if ttl is not None and not 1 <= ttl <= 31_536_000:
+                raise ValueError(f"{field} must be between 1 and 31536000")
 
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(
