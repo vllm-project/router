@@ -756,3 +756,79 @@ async fn checkpoint_pending_credit_remains_claimable_after_live_repricing() {
     }
     assert_eq!(estimates, [10_000; 4]);
 }
+
+#[tokio::test]
+async fn checkpoint_credit_survives_partial_promotion() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(100_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(99_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let acquire = |prompt, output| {
+        scheduler.acquire(
+            overlap_identity(output),
+            ContextTokens::estimated(prompt),
+            &ranks,
+            None,
+        )
+    };
+    let mut a = Box::pin(acquire(200, 1_000));
+    let mut b = Box::pin(acquire(100, 100));
+    let mut c = Box::pin(acquire(500, 100));
+    let mut next = Box::pin(acquire(100, 2_000));
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    assert!(futures::poll!(&mut c).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+    let c = c.await.unwrap();
+    assert_eq!(usage(&scheduler), 2_500);
+    let epoch = scheduler.begin_observation(&ranks);
+
+    // Pending growth starts at 1,000, then increases to 1,900 during the
+    // scrape. Promotion transfers 1,500 into the undispatched head, retaining
+    // all 1,000 checkpoint tokens and 500 tokens of later growth.
+    scheduler.complete(&a, true, false, Some(500), None);
+    assert_eq!(usage(&scheduler), 2_500);
+    scheduler.complete(&b, true, false, Some(100), None);
+    scheduler.complete(&c, true, false, Some(1_000), None);
+    assert_eq!(usage(&scheduler), 2_100);
+    let next = next.await.unwrap();
+    scheduler.apply_observations(
+        epoch,
+        [BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.1),
+            running_requests: Some(2),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    assert_eq!(usage(&scheduler), 9_600);
+
+    // The 400-token overcount formerly prevented this request from fitting.
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(90_100),
+        &ranks,
+        None,
+    ));
+    let std::task::Poll::Ready(competitor) = futures::poll!(&mut competitor) else {
+        panic!("competitor should fit after the observation");
+    };
+    scheduler.complete(&competitor.unwrap(), true, true, None, None);
+    scheduler.complete(&next, true, true, Some(100), None);
+}

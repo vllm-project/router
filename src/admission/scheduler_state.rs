@@ -253,8 +253,8 @@ impl ObservedGrowth {
         charge: PlacementCharge,
         promoted_growth: f64,
     ) {
-        let later_pending = (previous.pending_growth - self.pending).max(0.0);
-        self.unclaimed_head += (promoted_growth - later_pending).clamp(0.0, self.pending);
+        // A partial promotion retires later growth before checkpoint credit.
+        self.unclaimed_head += promoted_growth.min(self.pending);
 
         // The same pending request now owns the head. Credit that was
         // reclassified into base live stays deferred even if promotion adds
@@ -695,6 +695,61 @@ mod tests {
             }
             assert_eq!(observation.pending, *expected, "repricing {repricings:?}");
             assert_eq!(observation.pending_in_live, 0.0);
+        }
+    }
+
+    #[test]
+    fn partial_promotion_preserves_pending_credit_across_epochs() {
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"p","expected_resume":true
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        for promoted_growth in [0.0_f64, 600.0, 1_000.0, 1_500.0, 1_900.0] {
+            let mut decision = ProgramDecisionState::new(
+                &identity,
+                None,
+                ContextTokens::estimated(100),
+                Instant::now(),
+            );
+            decision.charge = PlacementCharge {
+                live: 1_500.0,
+                pending_growth: 1_000.0,
+                pending_request_id: Some(1),
+                ..Default::default()
+            };
+            let early = Arc::new(Mutex::new(0.0));
+            decision.observe_growth(&early);
+
+            let repriced = PlacementCharge {
+                live: 600.0,
+                pending_growth: 1_900.0,
+                pending_request_id: Some(1),
+                ..Default::default()
+            };
+            let previous = std::mem::replace(&mut decision.charge, repriced);
+            decision.reprice_observed_growth(previous, repriced, None);
+            let later = Arc::new(Mutex::new(0.0));
+            decision.observe_growth(&later);
+
+            let promoted = PlacementCharge {
+                live: 600.0 + promoted_growth,
+                unclaimed_head_growth: promoted_growth,
+                ..Default::default()
+            };
+            decision.charge = promoted;
+            decision.reprice_observed_growth(repriced, promoted, Some(promoted_growth));
+            assert_eq!(*early.lock(), 0.0);
+            assert_eq!(*later.lock(), 0.0);
+
+            decision.claim_observed_growth(false);
+            assert_eq!(*early.lock(), promoted_growth.min(1_000.0));
+            assert_eq!(*later.lock(), promoted_growth);
+            assert!(decision.growth_observations.is_empty());
         }
     }
 
