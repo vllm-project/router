@@ -32,18 +32,25 @@ def bash_executable():
     return bash
 
 
-@pytest.mark.parametrize("pipeline", ["test-ready.yml", "test-nightly.yml"])
 @pytest.mark.parametrize(
-    "failed_stage",
+    "pipeline,failed_stage",
     [
-        None,
-        "python_dependencies",
-        "unit_tests",
-        "dependencies",
-        "release_tests",
-        "timing_tests",
-        "build",
-        "gdb_tests",
+        (pipeline, phase)
+        for pipeline in ("test-ready.yml", "test-nightly.yml")
+        for phase in (
+            None,
+            "python_dependencies",
+            "unit_tests",
+            "dependencies",
+            "release_tests",
+            "timing_tests",
+            "build",
+            "gdb_tests",
+            "mooncake_tests",
+            "mooncake_timing_tests",
+        )
+        if pipeline == "test-ready.yml"
+        or phase not in ("mooncake_tests", "mooncake_timing_tests")
     ],
 )
 def test_job_propagates_failures_and_removes_old_evidence(
@@ -65,7 +72,7 @@ def test_job_propagates_failures_and_removes_old_evidence(
         for group in config["steps"]
         for step in group.get("steps", [])
     ), "Reliability must remain in the existing Python job"
-    assert job["timeout_in_minutes"] == 25
+    assert job["timeout_in_minutes"] == (30 if pipeline == "test-ready.yml" else 25)
     assert job["env"]["KV_RELIABILITY_ARTIFACTS"] == "1"
     docker = job["plugins"][0]["docker#v5.11.0"]
     assert docker["mount-buildkite-agent"] is True
@@ -76,7 +83,9 @@ def test_job_propagates_failures_and_removes_old_evidence(
     )
     assert docker["command"][:2] == ["bash", "-c"]
     script = docker["command"][2]
-    assert sum(line.lstrip().startswith("pytest ") for line in script.splitlines()) == 4
+    assert sum(line.lstrip().startswith("pytest ") for line in script.splitlines()) == (
+        6 if pipeline == "test-ready.yml" else 4
+    )
     coverage = pipeline == "test-nightly.yml"
     assert job["artifact_paths"] == (["coverage.xml"] if coverage else []) + [
         "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
@@ -123,6 +132,8 @@ case "$*" in
   *'not requires_gdb and not timing_sensitive'*) phase=release ;;
   *'timing_sensitive and not requires_gdb'*) phase=timing ;;
   *'-m requires_gdb'*) phase=gdb ;;
+  *'ready and cpu and not timing_sensitive'*) phase=mooncake ;;
+  *'ready and cpu and timing_sensitive'*) phase=mooncake-timing ;;
   *) exit 98 ;;
 esac
 printf 'router:%s:%s\n' "$phase" "$ROUTER_BIN" >> "$ACC_TRACE"
@@ -141,6 +152,8 @@ ln -s "$ACC_EXTERNAL_DIR" "$ACC_ARTIFACT_DIR/$phase/external"
 if [ "$ACC_FAILURE_STAGE:$phase" = release_tests:release ]; then exit 33; fi
 if [ "$ACC_FAILURE_STAGE:$phase" = timing_tests:timing ]; then exit 35; fi
 if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
+if [ "$ACC_FAILURE_STAGE:$phase" = mooncake_tests:mooncake ]; then exit 37; fi
+if [ "$ACC_FAILURE_STAGE:$phase" = mooncake_timing_tests:mooncake-timing ]; then exit 38; fi
 """,
     )
     evidence.mkdir(parents=True)
@@ -178,6 +191,8 @@ if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
             "timing_tests": 35,
             "build": 32,
             "gdb_tests": 36,
+            "mooncake_tests": 37,
+            "mooncake_timing_tests": 38,
         }[failed_stage]
     ), result.stderr
     assert outside_log.read_text() == "outside the diagnostic directory"
@@ -222,6 +237,8 @@ if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
         "timing_tests": 2,
         "build": 2,
         "gdb_tests": 3,
+        "mooncake_tests": 3,
+        "mooncake_timing_tests": 3,
     }[failed_stage]
     acceptance = [args for args in pytest_calls if "tests/python/e2e/acc" in args]
     assert len(acceptance) == count
@@ -240,6 +257,27 @@ if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
         assert f"--basetemp={phase_dir}" in args, f"Observed pytest arguments: {args!r}"
         assert f"--junitxml={phase_dir / 'junit.xml'}" in args
     expected_phases = ["release", "timing", "gdb"][:count]
+    mooncake_calls = [
+        args
+        for args in pytest_calls
+        if "tests/python/e2e/function/mooncake_store/test_mooncake_store.py" in args
+    ]
+    mooncake_count = (
+        {None: 2, "mooncake_tests": 1, "mooncake_timing_tests": 2}.get(failed_stage, 0)
+        if pipeline == "test-ready.yml"
+        else 0
+    )
+    assert len(mooncake_calls) == mooncake_count
+    for index, args in enumerate(mooncake_calls):
+        selector = "ready and cpu and " + (
+            "not timing_sensitive" if index == 0 else "timing_sensitive"
+        )
+        assert args[args.index("-m") + 1] == selector
+        assert "--confcutdir=tests/python/e2e/function/mooncake_store" in args
+        assert ("-n" in args) == (index == 0)
+        if index == 0:
+            assert args[args.index("-n") + 1] == "4"
+    expected_phases += ["mooncake", "mooncake-timing"][:mooncake_count]
     assert set(contents) == {
         f"{phase}/{filename}"
         for phase in expected_phases
@@ -250,15 +288,22 @@ if [ "$ACC_FAILURE_STAGE:$phase" = gdb_tests:gdb ]; then exit 36; fi
         assert ET.fromstring(contents[f"{phase}/junit.xml"]).get("name") == phase
     assert all(path.stat().st_mode & 0o044 == 0o044 for path in paths if path.is_file())
     assert [line for line in calls if line.startswith("router:")] == [
-        f"router:{phase}:{tmp_path / 'target' / ('debug' if phase == 'gdb' else 'release') / 'vllm-router'}"
+        f"router:{phase}:{tmp_path / 'target' / ('debug' if phase == 'gdb' or phase.startswith('mooncake') else 'release') / 'vllm-router'}"
         for phase in expected_phases
     ]
     assert [line for line in calls if line.startswith("cargo:")] == (
         ["cargo:build --bin vllm-router"]
-        if failed_stage in (None, "build", "gdb_tests")
+        if failed_stage
+        in (None, "build", "gdb_tests", "mooncake_tests", "mooncake_timing_tests")
         else []
     )
-    if failed_stage in (None, "build", "gdb_tests"):
+    if failed_stage in (
+        None,
+        "build",
+        "gdb_tests",
+        "mooncake_tests",
+        "mooncake_timing_tests",
+    ):
         assert calls.index("cargo:build --bin vllm-router") > next(
             index
             for index, line in enumerate(calls)

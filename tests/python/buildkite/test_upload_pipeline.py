@@ -13,6 +13,7 @@ HTTP_PD_JOB = "pd-disagg-smoke"
 GRPC_PD_JOB = "grpc-pd-disagg-smoke"
 L4_JOBS = {HTTP_PD_JOB, GRPC_PD_JOB}
 H100_JOB = "kv-aware-hybrid-smoke"
+MOONCAKE_JOB = "mooncake-store-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -181,10 +182,10 @@ def test_ready_upload_filters_l4_jobs(
     path, steps = upload_test_steps("upload-ready-pipeline", changed_files)
     selected_l4_jobs = {step["key"] for step in steps if step.get("key") in L4_JOBS}
     full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
-    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
-    assert [step for step in steps if step.get("key") != H100_JOB] == [
-        step for step in full_steps if step.get("key") not in filtered_keys
-    ]
+    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB, MOONCAKE_JOB}
+    assert [
+        step for step in steps if step.get("key") not in {H100_JOB, MOONCAKE_JOB}
+    ] == [step for step in full_steps if step.get("key") not in filtered_keys]
     assert selected_l4_jobs == expected_l4_jobs
 
 
@@ -370,3 +371,31 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
             },
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "changed_files,selected",
+    [
+        (None, True),
+        (["src/kv_index/source/events/mooncake_store.rs"], True),
+        (["tests/python/e2e/function/mooncake_store/real_worker.py"], True),
+        (["tests/python/e2e/acc/runtime.py"], True),
+        (["docker/Dockerfile.ci"], True),
+        ([".buildkite/ci_apt_packages.conf"], True),
+        ([".buildkite/test-ready.yml"], True),
+        ([".buildkite/ci_mirror_hardwares.yml"], True),
+        ([".buildkite/scripts/upload_pipeline.py"], True),
+        (["tests/python/e2e/perf/baseline.py"], False),
+    ],
+)
+def test_ready_upload_selects_mooncake_smoke(
+    changed_files, selected, upload_test_steps
+):
+    _, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    jobs = [step for step in steps if step.get("key") == MOONCAKE_JOB]
+    assert bool(jobs) is selected
+    if jobs:
+        (job,) = jobs
+        assert job["depends_on"] == ["upload-ready-pipeline", "image-build"]
+        assert job["if"] == 'build.env("ROCM_ONLY") != "1"'
+        assert job["agents"]["queue"] == "l4-k8s"
