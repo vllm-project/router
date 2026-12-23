@@ -1915,11 +1915,11 @@ impl VllmPDRouter {
                         return Some(match result {
                             Ok((response, Some(context))) => {
                                 pd_program_adapter::track_warm_remote_response(
-                                    response, completion, streaming, context,
+                                    response, completion, streaming, path, context,
                                 )
                             }
                             Ok((response, None)) => pd_program_adapter::track_forwarded_response(
-                                response, completion, streaming,
+                                response, completion, streaming, path,
                             ),
                             Err(error) => {
                                 RouterMetrics::record_pd_error("program_warm_remote");
@@ -1983,6 +1983,7 @@ impl VllmPDRouter {
                 attempt.track_response(response),
                 completion,
                 streaming,
+                path,
             ),
             Err(error) => {
                 completion.finish(false);
@@ -3129,11 +3130,12 @@ impl VllmPDRouter {
 
         let prefill_result = self
             .grpc_frontend
-            .prefill(
+            .prefill_streaming(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
                 &prefill_params,
+                |remaining| attempt.apply_prefill_progress(remaining),
             )
             .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
             .await;
@@ -3252,7 +3254,13 @@ impl VllmPDRouter {
         let prefill = async {
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
             self.grpc_frontend
-                .prefill(prefill_worker.url(), &prepared, prefill_id, &prefill_params)
+                .prefill_streaming(
+                    prefill_worker.url(),
+                    &prepared,
+                    prefill_id,
+                    &prefill_params,
+                    |remaining| attempt.apply_prefill_progress(remaining),
+                )
                 .instrument(prefill_span)
                 .await
         };
@@ -4207,6 +4215,16 @@ impl RouterTrait for VllmPDRouter {
             return (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "Only POST requests are supported for transparent proxy",
+            )
+                .into_response();
+        }
+
+        // The gRPC frontend has no Messages RPC. Reject before preparing
+        // policy inputs or admitting a P/D pair; gRPC chat uses its typed path.
+        if path == "/v1/messages" && !self.use_discovery && self.uses_grpc_pools() {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Messages requests are not supported by gRPC P/D workers",
             )
                 .into_response();
         }

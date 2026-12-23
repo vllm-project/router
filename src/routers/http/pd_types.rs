@@ -90,6 +90,39 @@ pub struct PdLoadSample {
 }
 
 impl PdLoadSample {
+    /// Each request contributes either tokens or one unknown request. If a
+    /// prior report filled the counter, admit new work as unknown.
+    fn charge_prefill(&mut self, tokens: Option<u64>) -> Option<u64> {
+        self.prefill_requests += 1;
+        if let Some(total) = tokens.and_then(|n| self.active_prefill_tokens.checked_add(n)) {
+            self.active_prefill_tokens = total;
+            tokens
+        } else {
+            self.unknown_prefill_requests += 1;
+            None
+        }
+    }
+
+    fn release_prefill(&mut self, tokens: Option<u64>) {
+        self.prefill_requests -= 1;
+        if let Some(tokens) = tokens {
+            self.active_prefill_tokens -= tokens;
+        } else {
+            self.unknown_prefill_requests -= 1;
+        }
+    }
+
+    fn restate_prefill(&mut self, from: Option<u64>, to: u64) -> bool {
+        // Ignore an overflowing report without losing the previous charge.
+        let mut next = *self;
+        next.release_prefill(from);
+        if next.charge_prefill(Some(to)).is_none() {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
     fn publish(self, stage: Stage, endpoint: &PdEndpoint) {
         let rank = endpoint
             .dp_rank
@@ -363,12 +396,7 @@ impl PdLoadManager {
         let p = loads
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
-        p.prefill_requests += 1;
-        if let Some(tokens) = prefill.new_prefill_tokens {
-            p.active_prefill_tokens += tokens;
-        } else {
-            p.unknown_prefill_requests += 1;
-        }
+        let prefill_tokens = p.charge_prefill(prefill.new_prefill_tokens);
         p.publish(Stage::Prefill, &prefill.endpoint);
         let now = std::time::Instant::now();
         let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
@@ -398,12 +426,12 @@ impl PdLoadManager {
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
-            prefill_tokens: selection.prefill.new_prefill_tokens,
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill: true,
+                prefill_tokens,
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
@@ -495,8 +523,7 @@ impl PdLoadManager {
         {
             let mut loads = self.loads.lock();
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
-            p.prefill_requests += 1;
-            p.unknown_prefill_requests += 1;
+            p.charge_prefill(None);
             p.publish(Stage::Prefill, &prefill);
             let d = loads.entry((Stage::Decode, decode.clone())).or_default();
             d.pending_decode_requests += 1;
@@ -510,7 +537,6 @@ impl PdLoadManager {
             prefill_trace,
             prefill_worker: Mutex::new(None),
             decode_worker: Mutex::new(None),
-            prefill_tokens: None,
             observation: None,
             // The prompt length is unknown here, so the Decode charge is
             // unknown too and the pool stays on request counts for this
@@ -520,6 +546,7 @@ impl PdLoadManager {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill: true,
+                prefill_tokens: None,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -547,6 +574,8 @@ struct AttemptState {
     draining_prefill: bool,
     draining_decode: bool,
     prefill: bool,
+    /// Current charge, initially the admission estimate and then the latest report.
+    prefill_tokens: Option<u64>,
     decode: DecodeState,
     /// Committed decode endpoint; `None` while the commitment is deferred.
     decode_endpoint: Option<PdEndpoint>,
@@ -564,7 +593,6 @@ struct AttemptInner {
     prefill_trace: Option<KvDecisionTrace>,
     prefill_worker: Mutex<Option<Arc<dyn Worker>>>,
     decode_worker: Mutex<Option<Arc<dyn Worker>>>,
-    prefill_tokens: Option<u64>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
     /// never measured.
@@ -601,12 +629,7 @@ impl AttemptInner {
         let mut loads = self.loads.lock();
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
-            load.prefill_requests -= 1;
-            if let Some(tokens) = self.prefill_tokens {
-                load.active_prefill_tokens -= tokens;
-            } else {
-                load.unknown_prefill_requests -= 1;
-            }
+            load.release_prefill(state.prefill_tokens);
             load.publish(Stage::Prefill, &self.prefill);
             if load.idle() {
                 loads.remove(&key);
@@ -749,7 +772,22 @@ impl PdAttempt {
     }
 
     pub(super) fn prefill_token_charge(&self) -> Option<u64> {
-        self.0.prefill_tokens
+        self.0.state.lock().prefill_tokens
+    }
+
+    pub(super) fn apply_prefill_progress(&self, remaining: u64) {
+        let mut state = self.0.state.lock();
+        if !state.prefill || state.prefill_tokens == Some(remaining) {
+            return;
+        }
+        let mut loads = self.0.loads.lock();
+        let Some(load) = loads.get_mut(&(Stage::Prefill, self.0.prefill.clone())) else {
+            return;
+        };
+        if load.restate_prefill(state.prefill_tokens, remaining) {
+            state.prefill_tokens = Some(remaining);
+            load.publish(Stage::Prefill, &self.0.prefill);
+        }
     }
 
     pub(super) fn kv_observation(&self) -> Option<&Arc<KvRouteAttempt>> {

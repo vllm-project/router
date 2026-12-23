@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
+use futures_util::{Stream, TryStreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{metadata::AsciiMetadataValue, transport::Channel};
@@ -34,7 +35,7 @@ use super::outcome::{EngineOutcomeObserver, EngineUsage};
 use super::pb::control_client::ControlClient;
 use super::pb::finish_info::FinishReason;
 use super::pb::inference_client::InferenceClient;
-use super::pb::AbortRequest;
+use super::pb::{AbortRequest, FinishInfo, GenerateResponse};
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
@@ -269,6 +270,32 @@ fn generation_timed_out(status: &tonic::Status, deadline: tokio::time::Instant) 
         || (status.code() == tonic::Code::Cancelled && tokio::time::Instant::now() >= deadline)
 }
 
+async fn collect_prefill<S>(
+    open: impl std::future::Future<Output = Result<S, tonic::Status>>,
+    mut on_progress: impl FnMut(u64),
+    deadline: tokio::time::Instant,
+) -> Result<FinishInfo, tonic::Status>
+where
+    S: Stream<Item = Result<GenerateResponse, tonic::Status>> + Unpin,
+{
+    // Opening the RPC and reading every frame share one deadline.
+    tokio::time::timeout_at(deadline, async {
+        let mut stream = open.await?;
+        let mut finish = None;
+        while let Some(message) = stream.try_next().await? {
+            if let Some(progress) = message.prefill_progress {
+                on_progress(progress.remaining_prefill_tokens);
+            }
+            if let Some(info) = message.outputs.and_then(|output| output.finish_info) {
+                finish = Some(info);
+            }
+        }
+        finish.ok_or_else(|| tonic::Status::internal("prefill stream ended without a finish frame"))
+    })
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("prefill timeout"))?
+}
+
 fn grpc_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
         tonic::Code::InvalidArgument
@@ -347,14 +374,15 @@ impl GrpcEngineBackend {
         }
     }
 
-    /// P/D prefill leg as unary `Generate`. Returns the engine's
-    /// `FinishInfo.kv_transfer_params`, which the decode leg consumes.
+    /// Use `GenerateStream` for progress reports, otherwise unary `Generate`.
+    /// Both return the KV transfer parameters for the decode leg.
     pub(crate) async fn prefill_prepared(
         &self,
         worker_url: &str,
         prepared: &PreparedRequest,
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
+        on_progress: Option<impl FnMut(u64)>,
     ) -> Result<Option<serde_json::Value>, Response> {
         let mut proto = chat_to_generate_request(
             prepared.request.as_ref(),
@@ -371,7 +399,7 @@ impl GrpcEngineBackend {
             (StatusCode::BAD_GATEWAY, error).into_response()
         })?;
         let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
-        let abort = EngineAbortGuard::new(
+        let mut abort = EngineAbortGuard::new(
             &channel,
             Some(&engine_request_id),
             self.connect_timeout,
@@ -387,13 +415,31 @@ impl GrpcEngineBackend {
         }
         set_bearer_metadata(&mut tonic_req, authorization);
         let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let response = match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
-            Ok(Ok(response)) => {
-                abort.disarm();
-                response.into_inner()
+        let result = if let Some(report) = on_progress {
+            let open = async {
+                let stream = client.generate_stream(tonic_req).await?.into_inner();
+                abort.answered();
+                Ok(stream)
+            };
+            collect_prefill(open, report, deadline).await.map(Some)
+        } else {
+            match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
+                Ok(response) => {
+                    response.map(|r| r.into_inner().outputs.and_then(|o| o.finish_info))
+                }
+                Err(_) => Err(tonic::Status::deadline_exceeded("prefill timeout")),
             }
-            Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
+        };
+        let finish = match result {
+            Ok(finish) => {
                 abort.disarm();
+                finish
+            }
+            Err(status) if !generation_timed_out(&status, deadline) => {
+                // A rejected RPC has no live stream to abort. A read error can leave one.
+                if !abort.answered {
+                    abort.disarm();
+                }
                 warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
                 return Err((
                     grpc_status_code(&status),
@@ -401,7 +447,7 @@ impl GrpcEngineBackend {
                 )
                     .into_response());
             }
-            Ok(Err(_)) | Err(_) => {
+            Err(_) => {
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     "grpc Generate exceeded request timeout",
@@ -409,7 +455,6 @@ impl GrpcEngineBackend {
                     .into_response());
             }
         };
-        let finish = response.outputs.and_then(|outputs| outputs.finish_info);
         if finish
             .as_ref()
             .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
@@ -513,8 +558,10 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    let message = format!("grpc GenerateStream: {}", status.message());
-                    return (grpc_status_code(&status), axum::Extension(status), message)
+                    return (
+                        grpc_status_code(&status),
+                        format!("grpc GenerateStream: {}", status.message()),
+                    )
                         .into_response();
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -918,13 +965,10 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
-    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                // Even a progress-only frame rules out retrying a refusal.
-                received_message = true;
                 if progress_only(&msg, on_progress.as_ref()) {
                     continue;
                 }
@@ -977,12 +1021,9 @@ async fn collect_openai(
                     return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
                         .into_response();
                 }
-                let message = format!("grpc stream: {}", status.message());
-                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    (!received_message).then_some(axum::Extension(status)),
-                    message,
+                    format!("grpc stream: {}", status.message()),
                 )
                     .into_response();
             }
@@ -1237,6 +1278,60 @@ mod tests {
                 .unwrap();
             server.abort();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_progress_does_not_restart_the_deadline() {
+        use crate::backend::pb::PrefillProgress;
+        use tokio_stream::StreamExt;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let open = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let frames = [8, 4].map(|remaining| {
+                Ok(GenerateResponse {
+                    prefill_progress: Some(PrefillProgress {
+                        remaining_prefill_tokens: remaining,
+                    }),
+                    ..Default::default()
+                })
+            });
+            Ok(Box::pin(
+                tokio_stream::iter(frames).throttle(Duration::from_secs(6)),
+            ))
+        };
+        let mut reports = Vec::new();
+        let err = collect_prefill(open, |n| reports.push(n), deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(reports, [8]);
+    }
+
+    #[tokio::test]
+    async fn prefill_keeps_the_last_finish_and_requires_one() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let collect = |counts: Vec<u32>| {
+            let frames = counts.into_iter().map(|num_output_tokens| {
+                Ok(GenerateResponse {
+                    outputs: Some(SequenceOutput {
+                        finish_info: Some(FinishInfo {
+                            num_output_tokens,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            });
+            collect_prefill(
+                async move { Ok(tokio_stream::iter(frames)) },
+                |_| {},
+                deadline,
+            )
+        };
+        assert_eq!(collect(vec![1, 2]).await.unwrap().num_output_tokens, 2);
+        assert!(collect(vec![]).await.is_err());
     }
 
     #[test]
