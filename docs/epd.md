@@ -40,7 +40,9 @@ Send ordinary OpenAI chat requests to `/v1/chat/completions`. Each raw media ite
 is sent to an encoder. When every item comes back with an expansion and kwargs,
 the consumer receives those features and does not preprocess the media. vLLM
 rejects raw media mixed with features, so if any item cannot be featured the
-whole request is sent raw and the consumer preprocesses every item. Repeated
+whole request is sent raw and the consumer preprocesses every item. In E→P→D
+with gRPC workers, that fallback runs P first and D receives the expanded prompt
+and features P returns, so a language-model-only D never sees raw media. Repeated
 images keep their original positions and independent transfer IDs.
 Other request fields, including sampling options, pass through unchanged.
 Text-only and existing embeds inputs do not call the encoders. Mooncake consumers

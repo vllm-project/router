@@ -1,0 +1,460 @@
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
+//! Encoder disaggregation over `grpc://` encoder, E+PD and E→P→D pools.
+//!
+//! In-process `Inference` mocks stand in for vLLM Rust workers, and a ZMQ REP
+//! socket for the consumer's EC control address. No GPU is involved.
+//!
+//!   cargo test --features cpu,ready --test grpc_epd_routing
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use common::create_test_context;
+use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use serde_json::{json, Value};
+use vllm_router_rs::backend::convert::{json_to_proto_struct, proto_struct_to_json};
+use vllm_router_rs::backend::pb::{
+    self, finish_info::FinishReason, generate_request::Prompt, media_item::Source,
+};
+use vllm_router_rs::config::{EpdConfig, PolicyConfig, RouterConfig, RoutingMode};
+use vllm_router_rs::protocols::spec::ChatCompletionRequest;
+use vllm_router_rs::routers::http::router::Router;
+use vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter;
+use vllm_router_rs::routers::RouterTrait;
+
+/// The pinned prompt: text, one video pad (2), text.
+const PROMPT: [u32; 3] = [50, 2, 51];
+/// The same prompt once the video pad expanded to three tokens.
+const EXPANDED: [u32; 5] = [50, 2, 2, 2, 51];
+
+/// A video request with an explicit sampling rate.
+fn video_chat(stream: bool) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "http://x/a.mp4"}},
+            {"type": "text", "text": "describe"},
+        ]}],
+        "media_io_kwargs": {"video": {"fps": 2.0}},
+        "max_tokens": 8,
+        "stream": stream,
+    }))
+    .unwrap()
+}
+
+/// A finished reply that describes `token_ids` with one expanded video.
+fn described(
+    token_ids: Vec<u32>,
+    offset: u64,
+    finish_reason: FinishReason,
+    kv_transfer_params: Option<Value>,
+) -> pb::GenerateResponse {
+    pb::GenerateResponse {
+        prefill_progress: None,
+        prompt_info: Some(pb::PromptInfo {
+            num_prompt_tokens: token_ids.len() as u32,
+            token_ids,
+            media: vec![pb::MediaItem {
+                modality: pb::Modality::Video as i32,
+                source: Some(Source::Features(pb::PreprocessedMediaFeatures {
+                    kwargs: Some(b"grid".to_vec()),
+                    identifier: "vid".into(),
+                    offset,
+                    length: 3,
+                    mm_hash: Some("mm-vid".into()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        outputs: Some(pb::SequenceOutput {
+            num_tokens: 1,
+            token_ids: vec![7],
+            finish_info: Some(pb::FinishInfo {
+                num_output_tokens: 1,
+                finish_reason: finish_reason as i32,
+                ec_transfer_params: json_to_proto_struct(
+                    &json!({"vid": {"metadata": {}, "item_indices": [0]}}),
+                )
+                .ok(),
+                kv_transfer_params: kv_transfer_params
+                    .map(|params| json_to_proto_struct(&params).unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+fn answer_next(server: &MockVllmRsServer, reply: pb::GenerateResponse) {
+    *server.state.next_generate.lock().unwrap() = Some(Ok(vec![Ok(reply)]));
+}
+
+fn encode_next(encoder: &MockVllmRsServer, finish_reason: FinishReason) {
+    answer_next(encoder, described(vec![2; 3], 0, finish_reason, None));
+}
+
+fn fail_next(server: &MockVllmRsServer) {
+    server.state.failures_remaining.store(1, Ordering::SeqCst);
+}
+
+fn epd_config(encoder: &MockVllmRsServer, control: Option<(&str, &str)>) -> RouterConfig {
+    RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        worker_startup_timeout_secs: 5,
+        disable_retries: true,
+        epd: Some(EpdConfig {
+            encoder_urls: vec![encoder.grpc_url.clone()],
+            consumer_zmq_addrs: control
+                .map(|(worker, address)| (worker.to_string(), address.to_string()))
+                .into_iter()
+                .collect(),
+        }),
+        ..Default::default()
+    }
+}
+
+async fn combined_router(
+    encoder: &MockVllmRsServer,
+    pd: &MockVllmRsServer,
+    control: Option<&str>,
+) -> Router {
+    let config = epd_config(
+        encoder,
+        control.map(|address| (pd.grpc_url.as_str(), address)),
+    );
+    let router = Router::new(vec![pd.grpc_url.clone()], &create_test_context(config))
+        .await
+        .unwrap();
+    router.pin_test_token_ids(PROMPT.to_vec());
+    router
+}
+
+async fn split_router(
+    encoder: &MockVllmRsServer,
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) -> VllmPDRouter {
+    let prefill_urls = vec![(prefill.grpc_url.clone(), None)];
+    let decode_urls = vec![decode.grpc_url.clone()];
+    let config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: prefill_urls.clone(),
+            decode_urls: decode_urls.clone(),
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        ..epd_config(encoder, None)
+    };
+    vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let context = create_test_context(config);
+    let router = VllmPDRouter::new(prefill_urls, decode_urls, None, &context)
+        .await
+        .unwrap();
+    router.pin_test_token_ids(PROMPT.to_vec());
+    router
+}
+
+async fn read(response: Response) -> (StatusCode, String) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn send(router: &dyn RouterTrait, stream: bool) -> (StatusCode, String) {
+    read(router.route_chat(None, &video_chat(stream), None).await).await
+}
+
+fn last_request(server: &MockVllmRsServer) -> pb::GenerateRequest {
+    server
+        .captured()
+        .last()
+        .expect("no request")
+        .request
+        .clone()
+}
+
+fn prompt_ids(request: &pb::GenerateRequest) -> &[u32] {
+    match &request.prompt {
+        Some(Prompt::TokenIds(ids)) => &ids.ids,
+        other => panic!("token ids expected, got {other:?}"),
+    }
+}
+
+/// vLLM rejects `media_io_kwargs` next to preprocessed features.
+#[track_caller]
+fn assert_features(request: &pb::GenerateRequest) {
+    assert_eq!(request.media.len(), 1);
+    let Some(Source::Features(feature)) = &request.media[0].source else {
+        panic!("features expected, got {:?}", request.media[0].source);
+    };
+    assert_eq!((feature.offset, feature.length), (1, 3));
+    assert_eq!(prompt_ids(request), EXPANDED);
+    assert!(request.media_io_kwargs.is_none());
+}
+
+/// The worker preprocesses this one, so it needs the sampling rate.
+#[track_caller]
+fn assert_raw(request: &pb::GenerateRequest) {
+    assert_eq!(request.media.len(), 1);
+    assert!(matches!(&request.media[0].source, Some(Source::Url(url)) if url == "http://x/a.mp4"));
+    assert_eq!(prompt_ids(request), PROMPT);
+    assert_eq!(
+        proto_struct_to_json(request.media_io_kwargs.as_ref().expect("media_io_kwargs")),
+        json!({"video": {"fps": 2}})
+    );
+}
+
+fn has_ec_params(request: &pb::GenerateRequest) -> bool {
+    request
+        .kv
+        .as_ref()
+        .is_some_and(|kv| kv.ec_transfer_params_encoding.is_some())
+}
+
+#[tokio::test]
+async fn combined_worker_gets_video_fps_only_with_raw_media() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    let router = combined_router(&encoder, &pd, None).await;
+
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert!(last_request(&encoder).media_io_kwargs.is_some());
+    assert_features(&last_request(&pd));
+
+    fail_next(&encoder);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert_raw(&last_request(&pd));
+}
+
+/// P's KV parameters carry a NIXL push identity, so the first request lets
+/// later ones start both legs together. The fallback must still wait for P.
+#[tokio::test]
+async fn decode_never_receives_raw_media() {
+    let push_identity = json!({
+        "do_remote_prefill": true,
+        "do_remote_decode": false,
+        "remote_engine_id": "P",
+        "remote_block_ids": [[7, 8]],
+        "remote_host": "prefill",
+        "remote_port": 5600,
+        "tp_size": 1,
+        "transfer_mode": "push",
+    });
+    let encoder = MockVllmRsServer::spawn().await;
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(push_identity.clone()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let router = split_router(&encoder, &prefill, &decode).await;
+
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert_features(&last_request(&prefill));
+    assert_features(&last_request(&decode));
+
+    fail_next(&encoder);
+    answer_next(
+        &prefill,
+        described(
+            EXPANDED.to_vec(),
+            1,
+            FinishReason::Length,
+            Some(push_identity),
+        ),
+    );
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    let sent = last_request(&prefill);
+    assert_raw(&sent);
+    let options = sent.response.unwrap();
+    assert!(options.prompt_token_ids && options.prompt_media);
+    let sent = last_request(&decode);
+    assert_features(&sent);
+    assert!(!has_ec_params(&sent));
+
+    // P describes no media, so D has nothing it could accept.
+    fail_next(&encoder);
+    let (status, body) = send(&router, false).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("0 media features"), "{body}");
+    assert_eq!((prefill.captured().len(), decode.captured().len()), (3, 2));
+}
+
+/// The consumer's EC control address, recording the transfers it cancels.
+struct EcControl {
+    address: String,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl EcControl {
+    fn start() -> Self {
+        let socket = zmq::Context::new().socket(zmq::REP).unwrap();
+        socket.set_linger(0).unwrap();
+        socket.set_rcvtimeo(20).unwrap();
+        socket.bind("tcp://127.0.0.1:*").unwrap();
+        let address = socket.get_last_endpoint().unwrap().unwrap();
+        let port: u16 = address.rsplit_once(':').unwrap().1.parse().unwrap();
+        let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        std::thread::spawn({
+            let (cancelled, stop) = (cancelled.clone(), stop.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(message) = socket.recv_bytes(0) else {
+                        continue;
+                    };
+                    let message: Value = serde_json::from_slice(&message).unwrap();
+                    let result = if message["op"] == "peers" {
+                        json!({"ports": [port]})
+                    } else {
+                        let id = message["transfer_id"].as_str().unwrap().to_string();
+                        cancelled.lock().unwrap().push(id);
+                        json!({"cancelled": true})
+                    };
+                    let reply = json!({"ok": true, "result": result}).to_string();
+                    socket.send(reply.as_bytes(), 0).unwrap();
+                }
+            }
+        });
+        Self {
+            address,
+            cancelled,
+            stop,
+        }
+    }
+
+    fn cancelled(&self) -> Vec<String> {
+        self.cancelled.lock().unwrap().clone()
+    }
+
+    async fn wait_for_cancels(&self, count: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.cancelled().len() < count && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.cancelled()
+    }
+}
+
+impl Drop for EcControl {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The transfer the last encoder call was told to push.
+fn pushed_transfer(encoder: &MockVllmRsServer) -> String {
+    use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
+    let Some(EcTransferParamsJson(params)) = last_request(encoder)
+        .kv
+        .unwrap()
+        .ec_transfer_params_encoding
+    else {
+        panic!("encoder request carries EC parameters as JSON");
+    };
+    let params: Value = serde_json::from_str(&params).unwrap();
+    params["ec_items"][0]["transfer_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn streaming_ec_push_is_cancelled_unless_the_worker_generates() {
+    let control = EcControl::start();
+    let encoder = MockVllmRsServer::spawn().await;
+    // A progress frame comes before the failure and proves nothing consumed.
+    let pd = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![4],
+        ..Default::default()
+    })
+    .await;
+    let router = combined_router(&encoder, &pd, Some(&control.address)).await;
+
+    encode_next(&encoder, FinishReason::Length);
+    let (status, body) = send(&router, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("hello from worker"), "{body}");
+    let consumed = pushed_transfer(&encoder);
+
+    encode_next(&encoder, FinishReason::Length);
+    pd.state
+        .stream_failures_remaining
+        .store(1, Ordering::SeqCst);
+    let (status, body) = send(&router, true).await;
+    assert_eq!(status, StatusCode::OK, "the error follows the headers");
+    assert!(body.contains("decode failed"), "{body}");
+    let abandoned = pushed_transfer(&encoder);
+
+    assert_ne!(consumed, abandoned);
+    assert_eq!(control.wait_for_cancels(1).await, [abandoned]);
+}
+
+#[tokio::test]
+async fn aborted_encoder_reply_is_discarded_and_its_push_cancelled() {
+    let control = EcControl::start();
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    let router = combined_router(&encoder, &pd, Some(&control.address)).await;
+
+    encode_next(&encoder, FinishReason::Aborted);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    let sent = last_request(&pd);
+    assert_raw(&sent);
+    assert!(!has_ec_params(&sent));
+    assert_eq!(
+        control.wait_for_cancels(1).await,
+        [pushed_transfer(&encoder)]
+    );
+}
+
+#[tokio::test]
+async fn failed_encoder_rpc_aborts_its_engine_request() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    let router = combined_router(&encoder, &pd, None).await;
+
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    fail_next(&encoder);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+
+    let failed = last_request(&encoder).request_id;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while encoder.aborts().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(encoder.aborts(), [failed]);
+}
+
+#[tokio::test]
+async fn empty_pool_accepts_only_grpc_workers() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    // Healthy, so only its scheme can keep it out.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let context = create_test_context(epd_config(&encoder, None));
+    let router = Router::new(vec![], &context).await.unwrap();
+
+    let error = router.add_worker(&http_url).await.unwrap_err();
+    assert!(error.contains("need a grpc:// worker"), "{error}");
+    router.add_worker(&pd.grpc_url).await.unwrap();
+    http.abort();
+}

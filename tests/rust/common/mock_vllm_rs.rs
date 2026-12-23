@@ -32,6 +32,8 @@ use vllm_router_rs::backend::pb::{
 
 #[derive(Clone, Default)]
 pub struct CapturedGrpcGenerate {
+    /// The whole request, for fields without a shortcut below.
+    pub request: GenerateRequest,
     pub token_ids: Vec<u32>,
     pub had_text_prompt: bool,
     pub model: String,
@@ -401,6 +403,7 @@ impl Inference for MockVllmRs {
             .map(str::to_string);
         self.authorization.verify(&request)?;
         let req = request.into_inner();
+        let request = req.clone();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
             Some(generate_request::Prompt::Text(_)) => (Vec::new(), true),
@@ -411,6 +414,7 @@ impl Inference for MockVllmRs {
             if captured.len() < self.capture_limit {
                 let stopping = req.stopping.unwrap_or_default();
                 captured.push(CapturedGrpcGenerate {
+                    request,
                     token_ids: token_ids.clone(),
                     had_text_prompt,
                     model: req.model,

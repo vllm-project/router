@@ -3010,8 +3010,20 @@ impl Router {
             }
             // Dropping a callback must not release the request's load guard.
             let slot = load.state.kv_slot.as_ref();
-            let on_first_output = slot.filter(|_| !is_stream).cloned().map(|slot| {
-                Arc::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
+            let begin_decode = slot.filter(|_| !is_stream).cloned();
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output = (begin_decode.is_some() || transfers.is_some()).then(|| {
+                let transfers = std::sync::Mutex::new(transfers);
+                Arc::new(move || {
+                    if let Some(slot) = &begin_decode {
+                        slot.begin_decode();
+                    }
+                    if let Some(transfers) = transfers.lock().unwrap().as_mut() {
+                        transfers.disarm();
+                    }
+                }) as crate::backend::grpc::FirstOutputCallback
             });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
@@ -3030,11 +3042,6 @@ impl Router {
                     engine_observer,
                 )
                 .await;
-            if response.status().is_success() {
-                if let Some(transfers) = transfers.as_mut() {
-                    transfers.disarm();
-                }
-            }
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
                 // and cancellation, instead of the response header.
@@ -3481,6 +3488,13 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if let Some(error) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_scheme_error(worker_url))
+        {
+            return Err(error);
+        }
         let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());

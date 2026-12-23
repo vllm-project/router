@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use axum::response::Response;
 
 use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
-use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback};
+use super::grpc::{
+    FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback, PrefillReply,
+};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::pb;
 use super::preprocess::{
@@ -86,6 +88,12 @@ impl PreparedRequest {
         self
     }
 
+    /// Whether P has to preprocess the media itself, so D's features and
+    /// expanded prompt exist only once P has answered.
+    pub fn needs_prefill_media(&self) -> bool {
+        self.media.as_ref().is_some_and(GrpcMedia::has_raw_items)
+    }
+
     /// Exact prompt length the worker receives. `None` while EPD media still
     /// sit at unexpanded markers: the marker prompt is shorter than the
     /// worker's, so it must not be reported as exact.
@@ -123,6 +131,36 @@ pub struct GrpcMedia {
 }
 
 impl GrpcMedia {
+    fn has_raw_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| !matches!(item.source, Some(pb::media_item::Source::Features(_))))
+    }
+
+    /// What D gets after P preprocessed raw media: P's expanded prompt and
+    /// metadata-only features. A language-model-only D cannot take raw media.
+    pub(crate) fn from_prefill(prompt: pb::PromptInfo, items: usize) -> Result<Self, String> {
+        let usable = prompt.media.iter().all(|item| {
+            matches!(&item.source, Some(pb::media_item::Source::Features(feature))
+                if feature.kwargs.is_some())
+        });
+        if prompt.media.len() != items || !usable || prompt.token_ids.is_empty() {
+            return Err(format!(
+                "prefill returned {} media features and {} prompt tokens for {items} raw items",
+                prompt.media.len(),
+                prompt.token_ids.len()
+            ));
+        }
+        let ids: Arc<[u32]> = prompt.token_ids.into();
+        Ok(Self {
+            items: prompt.media,
+            encoded: true,
+            routing_token_ids: Some(ids.clone()),
+            prompt_token_ids: Some(ids),
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn apply(&self, proto: &mut pb::GenerateRequest) -> Result<(), String> {
         if !self.encoded {
             return Err("gRPC EPD media was not encoded before dispatch".into());
@@ -133,6 +171,11 @@ impl GrpcMedia {
             }));
         }
         proto.media = self.items.clone();
+        // The encoder already applied these options, and vLLM rejects them
+        // next to features. Raw media still needs them.
+        if !self.items.is_empty() && !self.has_raw_items() {
+            proto.media_io_kwargs = None;
+        }
         if let Some(params) = &self.ec_transfer_params {
             super::convert::set_ec_transfer_params(proto, params)?;
         }
@@ -463,7 +506,8 @@ impl EngineFrontend {
     }
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
-    /// engine's `kv_transfer_params` for the decode leg, if it sent any.
+    /// engine's `kv_transfer_params` for the decode leg, if it sent any, and
+    /// the media D needs when P preprocessed it.
     /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
     pub async fn prefill(
         &self,
@@ -471,7 +515,7 @@ impl EngineFrontend {
         prepared: &PreparedRequest,
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
-    ) -> Result<Option<serde_json::Value>, Response> {
+    ) -> Result<PrefillReply, Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
@@ -491,7 +535,7 @@ impl EngineFrontend {
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
         on_progress: impl FnMut(u64),
-    ) -> Result<Option<serde_json::Value>, Response> {
+    ) -> Result<PrefillReply, Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
