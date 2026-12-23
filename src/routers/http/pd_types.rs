@@ -6,6 +6,7 @@ use crate::policies::{
     AffinityKey, AffinityRecord, ObservedPrefillWork, PdWorkPrices, RequestHeaders,
     ValidatedWorkPrices,
 };
+use crate::session_affinity::{SessionAffinity, StagePins};
 use axum::body::Body;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -225,6 +226,9 @@ pub struct PdRequestContext<'a> {
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
+    /// Session pin key and the stage pins it may use. Separate from kv_aware's
+    /// affinity key. `None` places the request by policy on both stages.
+    pub session: Option<StageSession<'a>>,
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
@@ -246,6 +250,26 @@ pub struct PdRequestContext<'a> {
     pub probe: bool,
 }
 
+/// One keyed request in front of the P/D stage pins.
+#[derive(Clone, Copy)]
+pub struct StageSession<'a> {
+    pub key: &'a str,
+    /// Optional parent in the same model and identity namespace.
+    pub parent: Option<&'a str>,
+    pub pins: &'a StagePins,
+}
+
+impl<'a> StageSession<'a> {
+    /// The pin in front of `policy_name` on this stage, if there is one.
+    pub(super) fn pin(&self, stage: Stage, policy_name: &str) -> Option<&'a SessionAffinity> {
+        match stage {
+            Stage::Prefill => &self.pins.prefill,
+            Stage::Decode => &self.pins.decode,
+        }
+        .for_policy(policy_name)
+    }
+}
+
 impl<'a> StagePricing<'a> {
     /// The caller keeps the guard slot outside the selection callback so it
     /// outlives both the callback and the ledger write.
@@ -261,6 +285,18 @@ impl<'a> StagePricing<'a> {
             StagePricing::Validated(validated.insert(prices.validate(workers)))
         } else {
             self
+        }
+    }
+}
+
+impl<'a> PdRequestContext<'a> {
+    pub(super) fn stage_cache(
+        &self,
+        stage: Stage,
+    ) -> Option<&'a crate::policies::PreparedCacheSelection> {
+        match stage {
+            Stage::Prefill => self.prefill_cache,
+            Stage::Decode => self.decode_cache,
         }
     }
 }
@@ -430,6 +466,7 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                decode_session_pin: false,
                 prefill: true,
                 prefill_tokens,
                 decode: decode_state,
@@ -545,6 +582,7 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
+                decode_session_pin: false,
                 prefill: true,
                 prefill_tokens: None,
                 decode: DecodeState::Pending,
@@ -573,6 +611,7 @@ struct AttemptState {
     decode_trace: Option<KvDecisionTrace>,
     draining_prefill: bool,
     draining_decode: bool,
+    decode_session_pin: bool,
     prefill: bool,
     /// Current charge, initially the admission estimate and then the latest report.
     prefill_tokens: Option<u64>,
@@ -812,6 +851,16 @@ impl PdAttempt {
     pub(super) fn attach_decode_worker(&self, decode_worker: Arc<dyn Worker>) {
         decode_worker.increment_load();
         *self.0.decode_worker.lock() = Some(decode_worker);
+    }
+
+    // Capture native admission's decision. Program-scheduled turns use
+    // fresh worker objects and must never be checked against native pins.
+    pub(super) fn mark_decode_session_pin(&self) {
+        self.0.state.lock().decode_session_pin = true;
+    }
+
+    pub(super) fn has_decode_session_pin(&self) -> bool {
+        self.0.state.lock().decode_session_pin
     }
 
     /// True until the decode stage is charged, i.e. for a deferred commitment.

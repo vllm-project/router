@@ -1,5 +1,6 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
+use super::super::discovered_workers;
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
 use super::{
@@ -178,7 +179,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                discovered_workers::expand(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -202,7 +203,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = VllmPDRouter::discovered_base_url(&url);
+                            let base = discovered_workers::base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {

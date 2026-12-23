@@ -2,6 +2,7 @@
 
 mod completion_output;
 pub(super) mod completion_route;
+mod discovered_workers;
 pub mod dp_utils;
 mod epd;
 pub mod logprobs_merge;

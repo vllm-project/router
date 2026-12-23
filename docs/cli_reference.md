@@ -101,6 +101,27 @@ and the Rust OpenAI backend use different configuration paths. See
 
 ## Routing policies
 
+With `--session-affinity hard --policy least_load` on the regular HTTP router,
+send a new `X-Session-ID` and the parent's ID in `X-Dynamo-Parent-Session-ID`.
+The child can reuse the parent's live worker in the same resolved pool if it has at most
+one more active session than the least loaded available worker. Otherwise,
+normal placement applies. The child has its own pin and never refreshes the
+parent's idle timer.
+
+Native vLLM P/D admission checks the hint independently for each stage
+with static HTTP or gRPC pools and registered discovery workers.
+A replacement registration at the same address does not inherit an old pin.
+Program-scheduled chat and completion requests bypass native admission and
+neither read nor create these stage pins. Use
+`--prefill-session-affinity hard --prefill-policy least_load` for prefill and
+`--decode-session-affinity hard --decode-policy least_load` for decode.
+Enabling one stage does not require enabling the other.
+
+With hard Decode affinity and a session key, `cache_aware` commits the
+Decode worker at admission. This keeps an in-flight request from recreating
+a pin after `/finish_session`. Without a session key, the policy can still
+defer its decision until Prefill completes.
+
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
@@ -111,8 +132,12 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | [Hard session pin](load_balancing/README.md#hard-session-pin) in front of a stateless policy. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning; so does OpenAI mode. In P/D it pins both stages, and a stage flag overrides one stage; see [upgrading a P/D deployment](load_balancing/README.md#upgrading-a-pd-deployment). |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard` or when inherited by a hard P/D stage, even if the global pin is off. |
+| `--prefill-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--decode-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D prefill pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
+| `--decode-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D decode pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
 | `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
 | `--balance-abs-threshold` | `usize` | `64` | `integer` | `64` | Cache-aware load balancing absolute threshold; used together with the relative threshold. |

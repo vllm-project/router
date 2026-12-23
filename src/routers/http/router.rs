@@ -30,8 +30,9 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::KvRequestTokens;
 use crate::policies::{
-    kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
-    ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
+    cache_aware_policy, kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot,
+    LoadBalancingPolicy, ObservedKvSelection, PolicyRegistry, PreparedCacheSelection,
+    QualifiedKvInput, RequestHeaders,
 };
 use crate::program_core::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
@@ -43,11 +44,15 @@ use crate::protocols::spec::{
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
     ResponsesRequest,
 };
-use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::request_identity::{
+    read_nonempty_header, resolve_affinity_identity, scoped_program_id, IdentityFields,
+    IdentitySource, StableIdentity, GENERIC_SESSION_HEADER, MAX_IDENTITY_COMPONENT_BYTES,
+};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::program::ProgramScheduler;
 use crate::routers::{RouterTrait, WorkerManagement};
+use crate::session_affinity::{pin_key, PinRequest, SessionAffinity};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;
 use axum::{
@@ -62,6 +67,7 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use reqwest::Client;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -548,6 +554,35 @@ struct TypedDispatch<'a> {
     traffic: Option<UserTraffic>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct SessionKeys {
+    pub(super) key: String,
+    pub(super) parent: Option<String>,
+}
+
+impl SessionKeys {
+    pub(super) fn new(identity: &StableIdentity, model: &str, headers: Option<&HeaderMap>) -> Self {
+        let key_for = |id: &str| pin_key(identity.source.as_str(), id, model);
+        let parent = headers.and_then(|headers| {
+            let id = read_nonempty_header(headers, "x-dynamo-parent-session-id").ok()??;
+            let child = read_nonempty_header(headers, GENERIC_SESSION_HEADER).ok()??;
+            if identity.source != IdentitySource::FrameworkHeader
+                || identity.agent_id.is_some()
+                || identity.session_id.as_deref() != Some(&child)
+                || id == child
+            {
+                return None;
+            }
+            let program = scoped_program_id(&id, None);
+            (program.len() <= MAX_IDENTITY_COMPONENT_BYTES).then(|| key_for(&program))
+        });
+        Self {
+            key: key_for(&identity.program_id),
+            parent,
+        }
+    }
+}
+
 struct SelectedWorker {
     worker: Arc<dyn Worker>,
     kv_receipt: Option<ObservedKvSelection>,
@@ -681,6 +716,67 @@ fn kv_discovery_urls(urls: &[String], dp_size: usize) -> Vec<String> {
         .filter(|origin| seen.insert(*origin))
         .map(str::to_owned)
         .collect()
+}
+
+/// What a policy without its own request state may read about one request.
+struct PolicyInputs<'a> {
+    text: Option<&'a str>,
+    headers: Option<&'a RequestHeaders>,
+    tokens: KvRequestTokens<'a>,
+    model_id: Option<&'a str>,
+    lora_name: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+}
+
+impl PolicyInputs<'_> {
+    fn pick(&self, policy: &dyn LoadBalancingPolicy, workers: &[Arc<dyn Worker>]) -> Option<usize> {
+        match cache_aware_policy(policy) {
+            Some(cache) => cache.select_worker_with_inputs(
+                workers,
+                self.tokens,
+                self.model_id,
+                self.lora_name,
+                self.cache_salt,
+                "regular",
+            ),
+            None => policy.select_worker_with_headers(workers, self.text, self.headers),
+        }
+    }
+
+    /// [`Self::pick`] among the workers whose URL is not in `excluded`.
+    fn pick_excluding(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+    ) -> Option<usize> {
+        if excluded.is_empty() {
+            return self.pick(policy, workers);
+        }
+        let (indices, subset): (Vec<_>, Vec<_>) = workers
+            .iter()
+            .enumerate()
+            .filter(|(_, worker)| !excluded.iter().any(|url| url == worker.url()))
+            .map(|(idx, worker)| (idx, Arc::clone(worker)))
+            .unzip();
+        let chosen = self.pick(policy, &subset)?;
+        indices.get(chosen).copied()
+    }
+
+    /// The prefix selection `policy` would record on `worker`.
+    fn prompt_for(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<PreparedCacheSelection> {
+        cache_aware_policy(policy)?.prepare_selection(
+            std::slice::from_ref(worker),
+            self.tokens,
+            self.model_id,
+            self.lora_name,
+            self.cache_salt,
+        )
+    }
 }
 
 impl Router {
@@ -2040,113 +2136,37 @@ impl Router {
         supervisor.cache_eligible_workers(workers, model)
     }
 
-    /// First pick for the session module. An excluded URL is a failed retry
-    /// target: skip it here, and leave the stored pin where it is.
-    #[allow(clippy::too_many_arguments)]
-    fn affinity_first_pick(
-        policy: &dyn LoadBalancingPolicy,
-        available: &[Arc<dyn Worker>],
-        excluded: &[String],
-        counts: Option<&crate::session_affinity::SessionCounts>,
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-    ) -> Option<usize> {
-        // Same rule as kv_aware: once every healthy worker has failed this
-        // request, retry them all instead of returning no worker.
-        let every_healthy_failed = crate::policies::get_healthy_worker_indices(available)
-            .iter()
-            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
-        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
-        if let Some(counts) = counts.filter(|_| policy.ranks_by_load()) {
-            let loads: Vec<(usize, usize)> = crate::policies::get_healthy_worker_indices(available)
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
-                .collect();
-            return policy.select_by_loads(available, &loads);
-        }
-        if excluded.is_empty() {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                return cache.select_worker_with_inputs(
-                    available, token_ids, model_id, lora_name, cache_salt, "regular",
-                );
-            }
-            return policy.select_worker_with_headers(available, text, headers);
-        }
-        let candidates: Vec<usize> = available
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| allowed(worker.url()))
-            .map(|(idx, _)| idx)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let subset: Vec<Arc<dyn Worker>> = candidates
-            .iter()
-            .map(|&idx| Arc::clone(&available[idx]))
-            .collect();
-        let chosen = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                &subset, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(&subset, text, headers)?
-        };
-        candidates.get(chosen).copied()
+    /// The session pin in front of `policy`, if there is one.
+    fn session_pin(&self, policy: &dyn LoadBalancingPolicy) -> Option<&SessionAffinity> {
+        self.policy_registry
+            .session_affinity_ref()
+            .for_policy(policy.name())
     }
 
-    /// Hard session pin in front of `policy`, shared by the typed and
-    /// transparent paths. A sticky hit skips the policy, so `cache_aware`
-    /// still records the prompt on the pinned worker.
-    #[allow(clippy::too_many_arguments)]
-    fn select_with_session_affinity(
-        affinity: &crate::session_affinity::SessionAffinity,
+    /// Route one request through the session pin in front of `policy`, for the
+    /// typed and the transparent path.
+    fn select_pinned(
+        pin: &SessionAffinity,
         policy: &dyn LoadBalancingPolicy,
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
         available: &[Arc<dyn Worker>],
         excluded: &[String],
-        text: Option<&str>,
-        headers: Option<&crate::policies::RequestHeaders>,
-        token_ids: KvRequestTokens<'_>,
-        model_id: Option<&str>,
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
+        inputs: &PolicyInputs<'_>,
     ) -> Option<Arc<dyn Worker>> {
-        let (idx, outcome) = affinity.route(
-            session_key,
-            available,
-            excluded,
-            policy.ranks_by_load(),
-            |counts| {
-                Self::affinity_first_pick(
-                    policy, available, excluded, counts, text, headers, token_ids, model_id,
-                    lora_name, cache_salt,
-                )
+        let (idx, _) = pin.select_with_parent(
+            policy,
+            session_key.and_then(|keys| keys.parent.as_deref()),
+            PinRequest {
+                key: session_key.map(|keys| keys.key.as_str()),
+                registered: available,
+                candidates: available,
+                excluded,
+                stage: "regular",
             },
+            |excluded| inputs.pick_excluding(policy, available, excluded),
+            |worker| inputs.prompt_for(policy, worker).map(Cow::Owned),
         )?;
-        let worker = available.get(idx)?.clone();
-        if outcome == crate::session_affinity::AffinityOutcome::StickyHit {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                cache.record_prompt(&worker, token_ids, model_id, lora_name, cache_salt);
-            }
-            worker.record_processed_policy_decision(policy.name());
-        }
-        Some(worker)
+        available.get(idx).cloned()
     }
 
     /// Select worker for a specific model considering circuit breaker state.
@@ -2168,7 +2188,7 @@ impl Router {
         affinity_key: Option<&AffinityKey>,
         body_session_key: Option<&str>,
         excluded_workers: &[String],
-        session_key: Option<&str>,
+        session_key: Option<&SessionKeys>,
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
             return None;
@@ -2180,21 +2200,23 @@ impl Router {
         let request_headers =
             Self::apply_session_key(Self::headers_to_request_headers(headers), body_session_key);
 
-        let affinity = self.policy_registry.session_affinity();
-        if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
-            let worker = Self::select_with_session_affinity(
-                &affinity,
+        let inputs = PolicyInputs {
+            text,
+            headers: request_headers.as_ref(),
+            tokens: token_ids,
+            model_id,
+            lora_name,
+            cache_salt,
+        };
+
+        if let Some(pin) = self.session_pin(policy.as_ref()) {
+            let worker = Self::select_pinned(
+                pin,
                 policy.as_ref(),
                 session_key,
                 available,
                 excluded_workers,
-                text,
-                request_headers.as_ref(),
-                token_ids,
-                model_id,
-                lora_name,
-                cache_salt,
+                &inputs,
             )?;
             return Some(SelectedWorker {
                 worker,
@@ -2224,16 +2246,7 @@ impl Router {
             });
         }
 
-        let idx = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
-        };
+        let idx = inputs.pick(policy.as_ref(), available)?;
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
@@ -2482,8 +2495,7 @@ impl Router {
         let request_policy = self.policy_for_model(model_id);
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some()
             && kv_aware_ops(request_policy.as_ref()).is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(request_policy.name());
+        let wants_session_key = self.session_pin(request_policy.as_ref()).is_some();
         let affinity_identity = (wants_kv_key || wants_session_key)
             .then(|| {
                 resolve_affinity_identity(headers, typed_req.affinity_identity())
@@ -2494,13 +2506,7 @@ impl Router {
         let session_key = affinity_identity
             .as_ref()
             .filter(|_| wants_session_key)
-            .map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    model_id.unwrap_or(""),
-                )
-            });
+            .map(|identity| SessionKeys::new(identity, model_id.unwrap_or(""), headers));
         let affinity_key = affinity_identity.filter(|_| wants_kv_key).map(|identity| {
             AffinityKey::from_identity(
                 identity,
@@ -2688,7 +2694,7 @@ impl Router {
                         affinity_key.as_ref(),
                         typed_req.session_affinity_key(),
                         &excluded_workers,
-                        session_key.as_deref(),
+                        session_key.as_ref(),
                     )
                 };
                 let SelectedWorker { worker, kv_receipt } = match selected_worker {
@@ -2750,9 +2756,7 @@ impl Router {
                     self.worker_registry.notify_worker_state_change();
                 }
                 if is_retryable_status(status)
-                    && (kv_ops.is_some()
-                        || (self.policy_registry.session_affinity().is_enabled()
-                            && crate::session_affinity::SessionAffinity::applies(policy.name())))
+                    && (kv_ops.is_some() || self.session_pin(policy.as_ref()).is_some())
                 {
                     failed_workers.lock().push(worker.url().to_string());
                 }
@@ -4274,9 +4278,8 @@ impl RouterTrait for Router {
         // One parse serves whichever key this request's policy uses: the
         // kv_aware binding or the session pin.
         let wants_kv_key = self.kv_aware_session_affinity_ttl_secs.is_some() && kv_ops.is_some();
-        let wants_session_key = self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name());
-        let affinity_identity = (wants_kv_key || wants_session_key)
+        let session_pin = self.session_pin(policy.as_ref());
+        let affinity_identity = (wants_kv_key || session_pin.is_some())
             .then(|| {
                 resolve_affinity_identity(headers, IdentityFields::from_body(&body))
                     .ok()
@@ -4364,29 +4367,25 @@ impl RouterTrait for Router {
                     });
                     SelectedWorker { worker, kv_receipt }
                 })
-        } else if self.policy_registry.session_affinity().is_enabled()
-            && crate::session_affinity::SessionAffinity::applies(policy.name())
-        {
-            let session_key = affinity_identity.as_ref().map(|identity| {
-                crate::session_affinity::pin_key(
-                    identity.source.as_str(),
-                    &identity.program_id,
-                    routing_model.unwrap_or(""),
-                )
-            });
+        } else if let Some(pin) = session_pin {
+            let session_key = affinity_identity
+                .as_ref()
+                .map(|identity| SessionKeys::new(identity, routing_model.unwrap_or(""), headers));
             let request_headers = Self::headers_to_request_headers(headers);
-            Self::select_with_session_affinity(
-                &self.policy_registry.session_affinity(),
+            Self::select_pinned(
+                pin,
                 policy.as_ref(),
-                session_key.as_deref(),
+                session_key.as_ref(),
                 &workers,
                 &[],
-                request_text.as_deref(),
-                request_headers.as_ref(),
-                request_tokens,
-                model_id,
-                lora_name,
-                cache_salt,
+                &PolicyInputs {
+                    text: request_text.as_deref(),
+                    headers: request_headers.as_ref(),
+                    tokens: request_tokens,
+                    model_id,
+                    lora_name,
+                    cache_salt,
+                },
             )
             .map(|worker| SelectedWorker {
                 worker,
@@ -10281,10 +10280,11 @@ mod tests {
             ..RouterConfig::default()
         };
         let ctx = crate::server::AppContext::new(owned, Client::new(), 10, None, vec![]).unwrap();
-        assert!(ctx.policy_registry.session_affinity().is_enabled());
-        assert!(!crate::session_affinity::SessionAffinity::applies(
-            ctx.policy_registry.get_default_policy().name()
-        ));
+        let pin = ctx.policy_registry.session_affinity();
+        assert!(pin.is_enabled());
+        assert!(pin
+            .for_policy(ctx.policy_registry.get_default_policy().name())
+            .is_none());
 
         let openai = RouterConfig {
             mode: RoutingMode::OpenAI {
@@ -10311,6 +10311,56 @@ mod tests {
         };
         let ctx = crate::server::AppContext::new(pd, Client::new(), 10, None, vec![]).unwrap();
         assert!(!ctx.policy_registry.session_affinity().is_enabled());
+        assert!(ctx.policy_registry.stage_pins().prefill.is_enabled());
+        assert!(ctx.policy_registry.stage_pins().decode.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn least_load_inherits_a_parent_pin_on_both_http_paths() {
+        let (a, _, server_a) = spawn_chat_worker(StatusCode::OK).await;
+        let (b, _, server_b) = spawn_chat_worker(StatusCode::OK).await;
+        let (router, ctx) = start_router(
+            crate::config::RouterConfig {
+                policy: crate::config::PolicyConfig::LeastLoad,
+                ..hard_round_robin_config()
+            },
+            vec![a.clone(), b.clone()],
+        )
+        .await;
+        let request = chat_request();
+        let path = "/v1/chat/completions";
+        for typed in [true, false] {
+            for (session, expected) in [("parent", [0, 1]), ("child", [0, 2]), ("sibling", [1, 2])]
+            {
+                let mut headers = session_header(session);
+                if session != "parent" {
+                    headers.insert("x-dynamo-parent-session-id", "parent".parse().unwrap());
+                }
+                let response = if typed {
+                    router
+                        .route_typed_request(Some(&headers), &request, path, None)
+                        .await
+                } else {
+                    router
+                        .route_transparent(
+                            Some(&headers),
+                            path,
+                            &Method::POST,
+                            serde_json::to_value(&request).unwrap(),
+                        )
+                        .await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                let mut counts = [pins_on(&router, &ctx, &a), pins_on(&router, &ctx, &b)];
+                counts.sort();
+                assert_eq!(counts, expected);
+            }
+            for session in ["parent", "child", "sibling"] {
+                ctx.policy_registry.finish_session(session);
+            }
+        }
+        server_a.abort();
+        server_b.abort();
     }
 
     #[tokio::test]
@@ -10442,18 +10492,23 @@ mod tests {
         }
         let affinity = crate::session_affinity::SessionAffinity::hard(7200);
         let pick = |key: &str, ids: &[u32]| {
-            Router::select_with_session_affinity(
-                &affinity,
+            Router::select_pinned(
+                affinity.for_policy(policy.name()).unwrap(),
                 &policy,
-                Some(key),
+                Some(&SessionKeys {
+                    key: key.into(),
+                    parent: None,
+                }),
                 &workers,
                 &[],
-                None,
-                None,
-                KvRequestTokens::Shared(Some(ids)),
-                Some("m"),
-                None,
-                None,
+                &PolicyInputs {
+                    text: None,
+                    headers: None,
+                    tokens: KvRequestTokens::Shared(Some(ids)),
+                    model_id: Some("m"),
+                    lora_name: None,
+                    cache_salt: None,
+                },
             )
             .unwrap()
             .url()
@@ -10477,6 +10532,8 @@ mod tests {
             line.starts_with("vllm_router_policy_decisions_total{")
                 && line.contains(r#"worker="unregistered""#)
         }));
+        assert!(scrape.lines().any(|line| line
+            == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#));
         // The other worker is idle: only the second turn's recorded prefix
         // sends a new session that shares it to the pinned worker.
         workers

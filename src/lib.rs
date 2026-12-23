@@ -74,6 +74,10 @@ struct Router {
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefill_session_affinity: Option<config::SessionAffinityMode>,
+    decode_session_affinity: Option<config::SessionAffinityMode>,
+    prefill_session_affinity_ttl_secs: Option<u64>,
+    decode_session_affinity_ttl_secs: Option<u64>,
     prefix_preparation_timeout_ms: u64,
     pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
@@ -316,6 +320,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity,
+            decode_session_affinity: self.decode_session_affinity,
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -457,7 +465,11 @@ impl Router {
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
-        allow_plaintext_grpc_worker_auth = false
+        allow_plaintext_grpc_worker_auth = false,
+        prefill_session_affinity = None,
+        decode_session_affinity = None,
+        prefill_session_affinity_ttl_secs = None,
+        decode_session_affinity_ttl_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -552,19 +564,28 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        prefill_session_affinity: Option<String>,
+        decode_session_affinity: Option<String>,
+        prefill_session_affinity_ttl_secs: Option<u64>,
+        decode_session_affinity_ttl_secs: Option<u64>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let session_affinity = match session_affinity.as_str() {
-            "off" => config::SessionAffinityMode::Off,
-            "hard" => config::SessionAffinityMode::Hard,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
-                )))
-            }
+        let parse_session_affinity = |field: &str, value: &str| match value {
+            "off" => Ok(config::SessionAffinityMode::Off),
+            "hard" => Ok(config::SessionAffinityMode::Hard),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 'off' or 'hard', got {other:?}"
+            ))),
         };
+        let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
+        let prefill_session_affinity = prefill_session_affinity
+            .map(|value| parse_session_affinity("prefill_session_affinity", &value))
+            .transpose()?;
+        let decode_session_affinity = decode_session_affinity
+            .map(|value| parse_session_affinity("decode_session_affinity", &value))
+            .transpose()?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -592,6 +613,10 @@ impl Router {
             kv_aware_session_affinity_ttl_secs,
             session_affinity,
             session_affinity_ttl_secs,
+            prefill_session_affinity,
+            decode_session_affinity,
+            prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
             pd_prefill_bypass: PdPrefillBypassConfig {
                 max_tokens: pd_bypass_d_max_tokens

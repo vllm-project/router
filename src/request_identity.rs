@@ -370,7 +370,10 @@ pub(crate) fn framework_session_header(headers: &HeaderMap) -> Option<(&'static 
     None
 }
 
-fn read_nonempty_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, IdentityError> {
+pub(crate) fn read_nonempty_header(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Option<String>, IdentityError> {
     headers
         .get(name)
         .map(|value| {

@@ -129,6 +129,12 @@ class RouterArgs:
     worker_metric_label: str = "slot"
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
+    # P/D stage pins. Unset inherits session_affinity and its TTL.
+    # Appended for the same positional-binding reason as above.
+    prefill_session_affinity: Optional[str] = None
+    decode_session_affinity: Optional[str] = None
+    prefill_session_affinity_ttl_secs: Optional[int] = None
+    decode_session_affinity_ttl_secs: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -299,7 +305,8 @@ class RouterArgs:
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
             "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
-            "rendezvous_hash keep their own placement.",
+            "rendezvous_hash keep their own placement. In P/D it sets both the "
+            "prefill and the decode pin; a stage flag overrides one stage.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity-ttl-secs",
@@ -307,6 +314,22 @@ class RouterArgs:
             default=RouterArgs.session_affinity_ttl_secs,
             help="Idle seconds before a hard session pin is forgotten (1-31536000).",
         )
+        for stage in ("prefill", "decode"):
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity",
+                type=str,
+                default=None,
+                choices=["off", "hard"],
+                help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
+                "Ignored with a warning without --vllm-pd-disaggregation or --enable-igw.",
+            )
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity-ttl-secs",
+                type=int,
+                default=None,
+                help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
+                "inherits --session-affinity-ttl-secs.",
+            )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,
@@ -814,6 +837,19 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+        for stage in ("prefill", "decode"):
+            field = f"{stage}_session_affinity_ttl_secs"
+            ttl = getattr(self, field)
+            # Explicit values always obey the same bounds as the Rust CLI.
+            # A hard stage may inherit a TTL even with the global pin off.
+            if (
+                ttl is None
+                and (self.vllm_pd_disaggregation or self.enable_igw)
+                and getattr(self, f"{stage}_session_affinity") == "hard"
+            ):
+                ttl = self.session_affinity_ttl_secs
+            if ttl is not None and not 1 <= ttl <= 31_536_000:
+                raise ValueError(f"{field} must be between 1 and 31536000")
 
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(
