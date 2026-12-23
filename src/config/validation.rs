@@ -57,6 +57,12 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let Some(policy) = &config.prefill_policy {
+            Self::validate_policy(policy)?;
+        }
+        if let Some(policy) = &config.decode_policy {
+            Self::validate_policy(policy)?;
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -1487,6 +1493,29 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn igw_validates_both_stage_overrides() {
+        let invalid = PolicyConfig::CacheAware {
+            cache_threshold: 2.0,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1_000_000,
+        };
+        for (prefill_policy, decode_policy) in
+            [(Some(invalid.clone()), None), (None, Some(invalid))]
+        {
+            let config = RouterConfig {
+                enable_igw: true,
+                prefill_policy,
+                decode_policy,
+                ..RouterConfig::default()
+            };
+            let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+            assert!(error.contains("cache_threshold"), "{error}");
+        }
     }
 
     #[test]

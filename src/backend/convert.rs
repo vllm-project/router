@@ -6,6 +6,7 @@
 //! this only fills proto.
 
 use crate::backend::pb;
+use crate::backend::pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
@@ -57,7 +58,7 @@ pub fn requires_worker_output_text(request: &ChatCompletionRequest) -> bool {
             .is_some_and(|ids| !ids.is_empty()))
 }
 
-/// Wire adapter: OpenAI chat fields → `vllm-proto`.
+/// Wire adapter: OpenAI chat fields → `vllm-proto` GenerateRequest.
 pub fn chat_to_generate_request(
     request: &ChatCompletionRequest,
     token_ids: Vec<u32>,
@@ -116,15 +117,16 @@ pub fn chat_to_generate_request(
         .transpose()?
         .unwrap_or_default();
 
-    let mut decoding = pb::DecodingParameters {
+    let decoding = pb::DecodingParameters {
         // Omitted keeps the model default. Zero is an explicit "no penalty".
         presence_penalty: request.presence_penalty,
         frequency_penalty: request.frequency_penalty,
         repetition_penalty: request.repetition_penalty,
         logit_bias,
+        // Keep the original field numbers for workers predating the nested message.
+        legacy_structured_output: structured_output(request)?,
         ..Default::default()
     };
-    decoding.structured_output = structured_output(request)?;
 
     if request.top_k.is_some_and(|top_k| top_k < -1) {
         return Err("top_k must be -1 (disabled) or non-negative".to_string());
@@ -200,56 +202,52 @@ pub(crate) fn other_struct(
     }
 }
 
-fn structured_output(
-    request: &ChatCompletionRequest,
-) -> Result<Option<pb::StructuredOutput>, String> {
-    use pb::structured_output::{Kind, StringChoices};
-
+fn structured_output(request: &ChatCompletionRequest) -> Result<Option<StructuredOutput>, String> {
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
-        selected.push(Kind::Regex(regex.clone()));
+        selected.push(StructuredOutput::Regex(regex.clone()));
     }
     if let Some(ebnf) = &request.ebnf {
-        selected.push(Kind::Grammar(ebnf.clone()));
+        selected.push(StructuredOutput::Grammar(ebnf.clone()));
     }
     if let Some(format) = &request.response_format {
         match format {
             crate::protocols::spec::ResponseFormat::Text => {}
             crate::protocols::spec::ResponseFormat::JsonObject => {
-                selected.push(Kind::JsonObject(true));
+                selected.push(StructuredOutput::JsonObject(true));
             }
             crate::protocols::spec::ResponseFormat::JsonSchema { json_schema } => {
-                selected.push(Kind::Json(json_schema.schema.to_string()));
+                selected.push(StructuredOutput::Json(json_schema.schema.to_string()));
             }
         }
     }
     if let Some(params) = &request.structured_outputs {
         if let Some(json) = &params.json {
-            selected.push(Kind::Json(json.to_string()));
+            selected.push(StructuredOutput::Json(json.to_string()));
         }
         if let Some(regex) = &params.regex {
-            selected.push(Kind::Regex(regex.clone()));
+            selected.push(StructuredOutput::Regex(regex.clone()));
         }
         if let Some(choices) = &params.choice {
-            selected.push(Kind::Choice(StringChoices {
-                choices: choices.clone(),
-            }));
+            selected.push(StructuredOutput::Choice(
+                pb::structured_output::StringChoices {
+                    choices: choices.clone(),
+                },
+            ));
         }
         if let Some(grammar) = &params.grammar {
-            selected.push(Kind::Grammar(grammar.clone()));
+            selected.push(StructuredOutput::Grammar(grammar.clone()));
         }
         if params.json_object == Some(true) {
-            selected.push(Kind::JsonObject(true));
+            selected.push(StructuredOutput::JsonObject(true));
         }
         if let Some(tag) = &params.structural_tag {
-            selected.push(Kind::StructuralTag(tag.clone()));
+            selected.push(StructuredOutput::StructuralTag(tag.clone()));
         }
     }
     match selected.len() {
         0 => Ok(None),
-        1 => Ok(Some(pb::StructuredOutput {
-            kind: selected.pop(),
-        })),
+        1 => Ok(selected.pop()),
         _ => Err("only one structured output constraint may be specified".to_string()),
     }
 }
@@ -768,6 +766,7 @@ mod tests {
             "model": "qwen",
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 32,
+            "top_k": 0,
             "temperature": 0.2
         }));
         let proto = chat_to_generate_request(&req, vec![11, 22, 33], "req-1".into()).unwrap();
@@ -779,6 +778,10 @@ mod tests {
         }
         assert_eq!(proto.stopping.unwrap().max_new_tokens, 32);
         assert_eq!(proto.temperature, Some(0.2));
+        let sampling = proto.sampling.unwrap();
+        assert_eq!(sampling.top_k, Some(0));
+        assert_eq!(sampling.top_p, None);
+        assert_eq!(proto.decoding.unwrap().repetition_penalty, None);
         assert_eq!(proto.model, "qwen");
         assert_eq!(proto.response.unwrap().output_text, Some(false));
     }
@@ -910,11 +913,8 @@ mod tests {
         let decoding = proto.decoding.unwrap();
         assert_eq!(decoding.logit_bias.get(&42), Some(&-10.0));
         assert!(matches!(
-            decoding
-                .structured_output
-                .as_ref()
-                .and_then(|output| output.kind.as_ref()),
-            Some(pb::structured_output::Kind::Json(_))
+            decoding.legacy_structured_output,
+            Some(StructuredOutput::Json(_))
         ));
     }
 
@@ -961,7 +961,8 @@ mod tests {
         }));
         let mut proto = chat_to_generate_request(&req, vec![1, 2], "r".into()).unwrap();
         limit_to_prefill(&mut proto);
-        set_kv_transfer_params(&mut proto, &serde_json::json!({"do_remote_decode": true})).unwrap();
+        let params = serde_json::json!({"do_remote_decode": true});
+        set_kv_transfer_params(&mut proto, &params).unwrap();
         let stopping = proto.stopping.unwrap();
         assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
         let kv = proto.kv.unwrap();
