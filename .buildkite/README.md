@@ -94,8 +94,10 @@ The existing `Python Tests` jobs in ready and nightly run the general CPU
 Python tests and mock KV reliability acceptance sequentially in one job. The
 25-minute limit includes dependency installation, compilation, and all tests.
 The general tests remain serial because some use fixed ports. A PR labeled
-`ready` skips the duplicate nightly CPU group; scheduled default-branch nightly
-builds run it.
+`ready` skips the three duplicate nightly CPU jobs; scheduled default-branch
+nightly builds run them. The nightly `CPU Test` group also contains the separate
+L1 encoding performance job, which still runs when a PR has both `ready` and
+`nightly-test`.
 
 The general Python setup downloads this build's release Router. After those
 tests, `prepare_kv_reliability` installs the mock dependencies and sets

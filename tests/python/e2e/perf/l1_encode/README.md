@@ -75,6 +75,10 @@ baseline workload.
 
 ## Nightly CI
 
+The L1 performance job is a separate step inside the nightly `CPU Test` group,
+alongside Rust unit/integration and Python tests. A PR's `ready` label skips
+only those three duplicate jobs; it does not skip L1 performance.
+
 The nightly Rust build also builds and uploads
 `target/release/examples/mock_vllm_rs_serve`. The existing L1 job downloads both
 binaries and executes the same pytest selector in `rust:1.95.0-bookworm` on
