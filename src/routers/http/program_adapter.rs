@@ -3,6 +3,7 @@
 //! This module understands transport envelopes only. Identity parsing and all
 //! scheduling decisions remain in `program_scheduling`.
 
+use super::sse::{sse_lines, FrameScanner};
 use crate::backend::EngineOutcomeObserver;
 use crate::program_scheduling::{ProgramDispatch, ProgramScheduler, ProgramUsageObservation};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateCalibration};
@@ -235,40 +236,81 @@ pub(super) fn prepare_stream_usage_body<T: serde::Serialize>(
     Some(value)
 }
 
-/// Removes the trailing `usage` SSE data line from a client-visible stream.
-///
-/// The Router injects `stream_options.include_usage` upstream for exact token
-/// facts, but a client that did not request usage must not receive that chunk.
-/// Lines are buffered across chunk boundaries; other bytes pass through.
-#[derive(Debug, Default)]
+/// Hide usage requested by the router. A single JSON payload can span
+/// several data fields, so decide only at an event boundary or EOF.
+#[derive(Default)]
 pub(super) struct SseUsageStripper {
+    scanner: FrameScanner,
     pending: Vec<u8>,
+    error_event: bool,
+    prefix_ends_cr: bool,
 }
 
 impl SseUsageStripper {
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let mut out = Vec::new();
-        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
-            // Fail the filtered stream before forwarding an oversized line
-            // that might contain injected usage.
+        for part in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
+            let end = self.scanner.frame_end(part).is_some();
             if part.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.pending.len()) {
                 self.pending.clear();
-                return Err("upstream SSE line exceeds the 1 MiB usage-filter limit");
+                return Err("upstream SSE event exceeds the 1 MiB usage-filter limit");
             }
             self.pending.extend_from_slice(part);
-            if part.ends_with(b"\n") {
-                if !is_usage_sse_line(&self.pending) {
-                    out.extend_from_slice(&self.pending);
+            if end {
+                self.emit(&mut out);
+            } else if matches!(part.last(), Some(b'\r' | b'\n'))
+                && !self.pending.starts_with(b"data:")
+            {
+                // Forward comments and metadata before the first data field
+                // immediately. Retain their event type for error handling.
+                self.prefix_ends_cr = self.pending.ends_with(b"\r");
+                if let Some(name) = sse_event_name(&self.pending[..self.pending.len() - 1]) {
+                    self.error_event = name == b"error";
                 }
-                self.pending.clear();
+                out.append(&mut self.pending);
             }
         }
         Ok((!out.is_empty()).then(|| Bytes::from(out)))
     }
 
+    fn emit(&mut self, out: &mut Vec<u8>) {
+        let mut data = Vec::new();
+        for (line, _) in sse_lines(&self.pending) {
+            if let Some(name) = sse_event_name(line) {
+                self.error_event = name == b"error";
+            }
+            if let Some(value) = line.strip_prefix(b"data:") {
+                data.extend_from_slice(value);
+                data.push(b'\n');
+            }
+        }
+        if !self.error_event && is_usage_payload(&data) {
+            // Keep id, retry, comments and the original event delimiter.
+            for (line, ending) in sse_lines(&self.pending) {
+                if !line.starts_with(b"data:") {
+                    // Removing a data line must not join a preceding CR and
+                    // the blank LF into one line ending.
+                    if self.prefix_ends_cr && line.is_empty() && ending == b"\n" {
+                        out.push(b'\n');
+                    }
+                    self.prefix_ends_cr = ending == b"\r";
+                    out.extend_from_slice(line);
+                    out.extend_from_slice(ending);
+                }
+            }
+            self.pending.clear();
+        } else {
+            out.append(&mut self.pending);
+        }
+        self.error_event = false;
+        self.prefix_ends_cr = false;
+    }
+
     pub(super) fn finish(&mut self) -> Option<Bytes> {
-        let line = std::mem::take(&mut self.pending);
-        (!line.is_empty() && !is_usage_sse_line(&line)).then(|| Bytes::from(line))
+        let mut out = Vec::new();
+        self.emit(&mut out);
+        self.scanner = FrameScanner::default();
+        (!out.is_empty()).then(|| Bytes::from(out))
     }
 }
 
@@ -302,17 +344,14 @@ fn top_level_usage(value: &Value) -> Option<&Value> {
     value.get("usage").filter(|usage| !usage.is_null())
 }
 
-/// Whether one SSE line is the final usage-only frame.
+/// Whether the joined SSE data is a usage-only payload.
 ///
 /// Only the trailing frame emitted for `stream_options.include_usage` may be
 /// removed. A backend that also attaches `usage` (possibly `null`) to ordinary
 /// deltas, or emits usage alongside non-empty `choices`, must keep those
 /// frames: dropping them would lose content, tool calls and finish reasons.
 /// Error frames must also survive, even when they include usage.
-fn is_usage_sse_line(line: &[u8]) -> bool {
-    let Some(data) = sse_data(line) else {
-        return false;
-    };
+fn is_usage_payload(data: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(data) else {
         return false;
     };
@@ -655,6 +694,70 @@ mod tests {
     }
 
     #[test]
+    fn usage_filter_joins_data_fields_and_preserves_other_events() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let text = "data: {\"choices\":[{\"text\":\"hi\"}],\ndata: \"usage\":null}\n\n";
+            let error = "event: error\ndata: {\"usage\":{\"prompt_tokens\":3}}\n\n";
+            let usage = "id: 3\ndata: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":3}}\n\n";
+            let done = "data: [DONE]\n\n";
+            let wire = format!("{text}{error}{usage}{done}").replace('\n', eol);
+            let expected = format!("{text}{error}id: 3\n\n{done}").replace('\n', eol);
+            for width in [1, 7, wire.len()] {
+                let mut stripper = SseUsageStripper::default();
+                let mut out = Vec::new();
+                for chunk in wire.as_bytes().chunks(width) {
+                    if let Some(bytes) = stripper.push(chunk).unwrap() {
+                        out.extend_from_slice(&bytes);
+                    }
+                }
+                if let Some(tail) = stripper.finish() {
+                    out.extend_from_slice(&tail);
+                }
+                assert_eq!(out, expected.as_bytes(), "eol={eol:?}, width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn usage_filter_preserves_event_names_and_mixed_line_boundaries() {
+        let data = "data: {\"choices\":[],\"usage\":{}}\n\n";
+        for (prefix, expected) in [
+            ("event: usage\r", "event: usage\r\n\n".to_owned()),
+            ("event: error \n", "event: error \n\n".to_owned()),
+            (
+                "event: error\nevent \n",
+                format!("event: error\nevent \n{data}"),
+            ),
+        ] {
+            let wire = format!("{prefix}{data}data: [DONE]\n\n");
+            for width in [1, wire.len()] {
+                let mut filter = SseUsageStripper::default();
+                let mut out = Vec::new();
+                for part in wire.as_bytes().chunks(width) {
+                    if let Some(bytes) = filter.push(part).unwrap() {
+                        out.extend_from_slice(&bytes);
+                    }
+                }
+                assert!(filter.finish().is_none());
+                assert_eq!(out, format!("{expected}data: [DONE]\n\n").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn usage_filter_bounds_a_split_event_and_filters_a_tail_at_eof() {
+        let mut stripper = SseUsageStripper::default();
+        assert!(stripper
+            .push(b"data: {\"choices\":[],\ndata: \"usage\":{}}")
+            .unwrap()
+            .is_none());
+        assert!(stripper.finish().is_none());
+        let line = format!("data: {}\n", "x".repeat(MAX_SSE_LINE_BYTES / 2));
+        assert!(stripper.push(line.as_bytes()).unwrap().is_none());
+        assert!(stripper.push(line.as_bytes()).is_err());
+    }
+
+    #[test]
     fn sse_usage_stripper_bounds_partial_lines_without_limiting_complete_chunks() {
         let limit = MAX_SSE_LINE_BYTES;
         let mut stripper = SseUsageStripper::default();
@@ -666,7 +769,7 @@ mod tests {
         assert!(stripper.pending.is_empty());
         let mut line = vec![b'x'; limit - 1];
         line.push(b'\n');
-        // The bound is per line, even when one transport chunk exceeds 1 MiB.
+        // Non-data lines need no event buffering, even in a chunk over 1 MiB.
         let chunk = line.repeat(2);
         assert_eq!(stripper.push(&chunk).unwrap().unwrap().as_ref(), chunk);
         assert!(stripper.pending.is_empty());
