@@ -99,7 +99,7 @@ def rust_options():
                 value = "flag"
             elif field_type in ("String", "Option<String>", "Vec<String>"):
                 value = "string"
-            elif field_type in ("u16", "u32", "u64", "usize"):
+            elif field_type in ("u8", "u16", "u32", "u64", "usize"):
                 value = field_type
             elif field_type.startswith("Option<") and field_type.endswith(">"):
                 # Optional scalar: document the inner type; `unset` marks the

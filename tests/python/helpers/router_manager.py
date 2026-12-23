@@ -224,6 +224,7 @@ class RouterManager:
                 # Rate limiting
                 "max_concurrent_requests": "--max-concurrent-requests",
                 "queue_size": "--queue-size",
+                "queue_priority_levels": "--queue-priority-levels",
                 "queue_timeout_secs": "--queue-timeout-secs",
                 "rate_limit_tokens_per_second": "--rate-limit-tokens-per-second",
                 # WASM OnRequest middleware

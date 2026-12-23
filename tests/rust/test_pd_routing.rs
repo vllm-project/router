@@ -1186,6 +1186,7 @@ mod test_pd_routing {
                 request_id_headers: None,
                 max_concurrent_requests: 64,
                 queue_size: 0,
+                queue_priority_levels: 0,
                 queue_timeout_secs: 60,
                 cors_allowed_origins: vec![],
                 retry: RetryConfig::default(),

@@ -16,6 +16,8 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub use crate::core::token_bucket::TokenBucket;
 
+pub(crate) mod priority;
+
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
@@ -522,15 +524,31 @@ async fn too_many_requests(token_bucket: &TokenBucket) -> Response {
     response
 }
 
+static EMBEDDINGS_QUEUE_SIZE: AtomicU64 = AtomicU64::new(0);
+
+struct EmbeddingWait;
+
+impl EmbeddingWait {
+    fn new() -> Self {
+        let size = EMBEDDINGS_QUEUE_SIZE.fetch_add(1, Ordering::Relaxed) + 1;
+        RouterMetrics::set_embeddings_queue_size(size as usize);
+        Self
+    }
+}
+
+impl Drop for EmbeddingWait {
+    fn drop(&mut self) {
+        let size = EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
+        RouterMetrics::set_embeddings_queue_size(size as usize);
+    }
+}
+
 /// Middleware function for concurrency limiting with optional queuing
 pub async fn concurrency_limit_middleware(
     State(app_state): State<Arc<AppState>>,
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    // Static counter for embeddings queue size
-    static EMBEDDINGS_QUEUE_SIZE: AtomicU64 = AtomicU64::new(0);
-
     // Identify if this is an embeddings request based on path
     let is_embeddings = request.uri().path().contains("/v1/embeddings");
     let token_bucket = app_state.context.rate_limiter.clone();
@@ -560,23 +578,12 @@ pub async fn concurrency_limit_middleware(
             // Try to send to queue
             match queue_tx.try_send(queued) {
                 Ok(_) => {
-                    // On successful enqueue, update embeddings queue gauge if applicable
-                    if is_embeddings {
-                        let new_val = EMBEDDINGS_QUEUE_SIZE.fetch_add(1, Ordering::Relaxed) + 1;
-                        RouterMetrics::set_embeddings_queue_size(new_val as usize);
-                    }
-
-                    // Wait for token from queue processor
-                    match permit_rx.await {
+                    let embedding_wait = is_embeddings.then(EmbeddingWait::new);
+                    let result = permit_rx.await;
+                    drop(embedding_wait);
+                    match result {
                         Ok(Ok(())) => {
                             debug!("Acquired token from queue");
-                            // Dequeue for embeddings
-                            if is_embeddings {
-                                let new_val =
-                                    EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
-                                RouterMetrics::set_embeddings_queue_size(new_val as usize);
-                            }
-
                             let response = next.run(request).await;
 
                             // Return the token to the bucket
@@ -586,22 +593,10 @@ pub async fn concurrency_limit_middleware(
                         }
                         Ok(Err(status)) => {
                             warn!("Queue returned error status: {}", status);
-                            // Dequeue for embeddings on error
-                            if is_embeddings {
-                                let new_val =
-                                    EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
-                                RouterMetrics::set_embeddings_queue_size(new_val as usize);
-                            }
                             status.into_response()
                         }
                         Err(_) => {
                             error!("Queue response channel closed");
-                            // Dequeue for embeddings on channel error
-                            if is_embeddings {
-                                let new_val =
-                                    EMBEDDINGS_QUEUE_SIZE.fetch_sub(1, Ordering::Relaxed) - 1;
-                                RouterMetrics::set_embeddings_queue_size(new_val as usize);
-                            }
                             StatusCode::INTERNAL_SERVER_ERROR.into_response()
                         }
                     }
