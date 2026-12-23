@@ -5,14 +5,12 @@
 
 use crate::core::{Worker, WorkerLoadGuard};
 use rand::Rng;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
 mod factory;
-pub(crate) mod hash_key;
 mod kv_aware;
 mod least_load;
 mod power_of_two;
@@ -41,7 +39,8 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, QualifiedKvInput, ValidatedWorkPrices,
+    select_with_kv_observation, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput,
+    ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
@@ -51,9 +50,7 @@ pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
 pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
-/// HTTP headers passed to policies for routing decisions
-/// Key is lowercase header name, value is header value
-pub type RequestHeaders = HashMap<String, String>;
+pub use crate::request_identity::RequestHeaders;
 
 /// Coordinates selection and reservation for one worker pool.
 ///
