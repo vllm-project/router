@@ -3778,18 +3778,26 @@ impl Router {
             }
 
             // A URL may have been reused while another probe was pending.
-            let mut loads = HashMap::new();
-            for (worker, load) in samples {
-                if registry
+            samples.retain(|(worker, _)| {
+                registry
                     .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, &worker))
-                {
-                    loads.insert(worker.url().to_owned(), load);
-                }
-            }
+                    .is_some_and(|current| Arc::ptr_eq(&current, worker))
+            });
 
-            // An empty snapshot clears stale entries and restores local accounting.
-            policy.update_loads(&loads);
+            // Publish even on total failure: rejected credentials and stale
+            // samples must fall back to current local in-flight counts.
+            let loads = samples
+                .iter()
+                .map(|(w, load)| (w.url().to_owned(), *load))
+                .collect();
+            if let Some(p2) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::PowerOfTwoPolicy>()
+            {
+                p2.update_registered_loads(&samples);
+            } else {
+                policy.update_loads(&loads);
+            }
             if tx.send(loads).is_err() {
                 break;
             }
@@ -8527,6 +8535,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn power_of_two_does_not_charge_a_replacement_for_a_published_load() {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/get_load",
+            get(|| async { Json(serde_json::json!({"load": 7})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let original: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        registry.register(original.clone());
+        let peer: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular));
+        peer.increment_load();
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            registry.clone(),
+            tx,
+            60,
+            policy.clone(),
+            Client::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.borrow().get(&url), Some(&7));
+        assert_eq!(
+            policy.select_worker(&[original.clone(), peer.clone()], None),
+            Some(1)
+        );
+
+        // Replace the registration after publication, before the next sample.
+        let replacement: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        registry.register(replacement.clone());
+        assert_eq!(policy.select_worker(&[replacement, peer], None), Some(0));
+        assert!(!rx.has_changed().unwrap());
+        let old = Arc::downgrade(&original);
+        drop(original);
+        assert!(
+            old.upgrade().is_none(),
+            "the cache must not retain removed workers"
+        );
+        monitor.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn power_of_two_drops_a_sample_from_a_replaced_worker() {
         use axum::routing::get;
 
@@ -11643,6 +11704,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_poll_clears_stale_samples_after_rejected_key() {
+        assert_failed_load_poll_uses_local_load(StatusCode::UNAUTHORIZED).await;
+    }
+
+    #[tokio::test]
+    async fn test_load_poll_clears_stale_samples_after_server_error() {
+        assert_failed_load_poll_uses_local_load(StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    async fn assert_failed_load_poll_uses_local_load(on_failure: StatusCode) {
         let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
         let app = axum::Router::new().route(
             "/get_load",
@@ -11653,7 +11723,7 @@ mod tests {
                     if authorized {
                         Ok(Json(serde_json::json!({"load": 4})))
                     } else {
-                        Err(StatusCode::UNAUTHORIZED)
+                        Err(on_failure)
                     }
                 }
             }),
