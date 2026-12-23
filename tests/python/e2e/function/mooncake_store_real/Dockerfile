@@ -2,6 +2,9 @@
 ARG VLLM_IMAGE=vllm/vllm-openai:v0.30.0
 FROM ${VLLM_IMAGE}
 ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libibverbs1 ibverbs-providers librdmacm1 libnuma1 \
+    && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" \
     mooncake-transfer-engine-cuda13==0.3.14 pytest==9.2.0 \
     requests psutil pyzmq msgpack cbor2 prometheus-client setuptools wheel
