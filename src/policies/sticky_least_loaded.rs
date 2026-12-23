@@ -312,7 +312,20 @@ impl StickyLeastLoadedPolicy {
             );
         }
 
-        // New session: assign to least-loaded replica (tie-broken by hashing).
+        // New session: bind only to a replica that admits new requests. With
+        // every candidate probing, return no selection rather than pinning the
+        // session to a worker that would refuse it.
+        if !fresh
+            .iter()
+            .any(|(idx, _)| workers[*idx].can_accept_new_request())
+        {
+            debug!(
+                "SLL: new session '{}' not bound: every replica is probing",
+                session_id
+            );
+            return None;
+        }
+        // Assign to the least-loaded replica (tie-broken by hashing).
         let idx = Self::select_least_loaded(&state.active_counts, &fresh, &session_id);
         let worker_url = workers[idx].url().to_string();
         state.sessions.insert(
@@ -502,6 +515,45 @@ mod tests {
             assert_eq!(idx, 1, "new session {session} must skip the probing worker");
         }
         drop(probe);
+    }
+
+    #[test]
+    fn test_new_session_is_not_bound_while_every_worker_probes() {
+        use crate::core::CircuitBreakerConfig;
+        let policy = StickyLeastLoadedPolicy::new();
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .iter()
+            .map(|url| {
+                Arc::new(
+                    BasicWorker::new((*url).to_string(), WorkerType::Regular)
+                        .with_circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 1,
+                            timeout_duration: Duration::ZERO,
+                            ..Default::default()
+                        }),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+        for worker in &workers {
+            worker.circuit_breaker().record_failure();
+        }
+        let probe_w1 = workers[0].circuit_breaker().try_admit().expect("probe w1");
+        let probe_w2 = workers[1].circuit_breaker().try_admit().expect("probe w2");
+        let headers = header_with_session("new-session");
+
+        assert_eq!(
+            policy.select_worker_with_headers(&workers, None, Some(&headers)),
+            None
+        );
+        assert_eq!(policy.active_session_count(), 0, "no binding is created");
+
+        drop(probe_w2);
+        assert_eq!(
+            policy.select_worker_with_headers(&workers, None, Some(&headers)),
+            Some(1),
+            "the session binds to the worker that admits again"
+        );
+        drop(probe_w1);
     }
 
     #[test]
