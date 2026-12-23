@@ -11266,41 +11266,44 @@ mod tests {
         (router, ctx)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn power_of_two_polls_at_the_policy_interval_after_startup() {
         use crate::config::{PolicyConfig, RouterConfig};
-        use axum::routing::get;
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let app = axum::Router::new()
-            .route("/health", get(|| async { "ok" }))
-            .route(
-                "/get_load",
-                get(|| async { Json(serde_json::json!({"load": 3})) }),
-            );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let config = RouterConfig {
-            policy: PolicyConfig::PowerOfTwo {
-                load_check_interval_secs: 1,
-            },
-            worker_startup_check_interval_secs: 30,
-            ..Default::default()
-        };
-        let (router, _ctx) = start_router(config, vec![url.clone()]).await;
-        let mut loads = router._worker_loads.as_ref().clone();
-        // The initial tick is immediate. A second update must use the policy period.
-        let start = tokio::time::Instant::now();
-        for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), loads.changed())
+        // An empty discovery registry still publishes a snapshot on each tick.
+        // Keep network I/O out of the paused clock so only the timer sets the pace.
+        for seconds in [1, 7] {
+            let config = RouterConfig {
+                policy: PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: seconds,
+                },
+                worker_startup_check_interval_secs: 30,
+                ..Default::default()
+            };
+            let (router, _ctx) = start_router(config, vec![]).await;
+            let mut loads = router._worker_loads.as_ref().clone();
+            let monitor = router._load_monitor_handle.as_ref().unwrap();
+
+            // The first tick is immediate. Time two successive periods.
+            tokio::time::timeout(Duration::from_millis(10), loads.changed())
                 .await
-                .expect("worker load monitor missed the policy interval")
+                .expect("missing initial load sample")
                 .unwrap();
-            assert_eq!(loads.borrow_and_update().get(&url), Some(&3));
+            for _ in 0..2 {
+                let start = tokio::time::Instant::now();
+                let period = Duration::from_secs(seconds);
+                tokio::time::timeout(period + Duration::from_millis(10), loads.changed())
+                    .await
+                    .expect("late load sample")
+                    .unwrap();
+                assert!(
+                    start.elapsed().abs_diff(period) <= Duration::from_millis(1),
+                    "expected {period:?} between samples, got {:?}",
+                    start.elapsed()
+                );
+            }
+            monitor.abort();
         }
-        assert!(start.elapsed() >= Duration::from_millis(900));
-        router._load_monitor_handle.as_ref().unwrap().abort();
-        server.abort();
     }
 
     /// Run the startup wait, add_worker, the periodic check and
