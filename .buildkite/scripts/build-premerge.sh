@@ -19,20 +19,40 @@ key=$(
 cache="$registry:router-rust-deps-$key"
 echo "Premerge dependency image: $cache"
 
-cache_is_missing() {
+warn_cache() {
+  local message="Router Rust cache $1 for $cache"
+  echo "Warning: $message" >&2
+  buildkite-agent annotate "$message" --style warning --context router-rust-cache ||
+    echo "Could not annotate the Buildkite build" >&2
+}
+
+restore_cache() {
+  if docker pull "$cache"; then
+    image=$cache
+  else
+    echo "Could not restore $cache, using $RUST_IMAGE" >&2
+  fi
+}
+
+prepare_rust_cache() {
   # docker manifest inspect can report "no such manifest" on HTTP 401.
   # Only accept Buildx's not-found response for this exact image.
   local error status=0
   error=$(timeout 30s docker buildx imagetools inspect --raw "$cache" 2>&1 >/dev/null) || status=$?
-  if [[ $status == 1 && $error == "ERROR: $cache: not found" ]]; then
-    return 0
-  fi
-  if (( status == 124 )); then
+  if (( status == 0 )); then
+    restore_cache
+  elif [[ $status == 1 && $error == "ERROR: $cache: not found" ]]; then
+    if docker build --build-arg "RUST_IMAGE=$RUST_IMAGE" -f "$dockerfile" -t "$cache" .; then
+      image=$cache
+      publish_cache || warn_cache "publication failed"
+    else
+      warn_cache "build failed"
+    fi
+  elif (( status == 124 )); then
     echo "Warning: skipping cache creation because the lookup timed out after 30s" >&2
-  elif (( status != 0 )); then
+  else
     echo "Warning: skipping cache creation after a failed lookup (exit $status) $error" >&2
   fi
-  return 1
 }
 
 publish_cache() (
@@ -48,16 +68,14 @@ publish_cache() (
 image=$RUST_IMAGE
 if [[ ${BUILDKITE_PULL_REQUEST:-} =~ ^[0-9]+$ ]]; then
   # PRs only read the public cache. A new dependency graph can build cold.
-  if docker pull "$cache"; then
-    image=$cache
-  fi
-elif [[ $job == rust && ${BUILDKITE_PULL_REQUEST:-} == false &&
-        ${BUILDKITE_BRANCH:-} == "${BUILDKITE_PIPELINE_DEFAULT_BRANCH:?}" ]] &&
-     cache_is_missing; then
-  # Seed once on the default branch, using only local inputs for that build.
-  if docker build --build-arg "RUST_IMAGE=$RUST_IMAGE" -f "$dockerfile" -t "$cache" .; then
-    image=$cache
-    publish_cache || echo "Could not publish dependency image" >&2
+  restore_cache
+elif [[ ${BUILDKITE_PULL_REQUEST:-} == false &&
+        ${BUILDKITE_BRANCH:-} == "${BUILDKITE_PIPELINE_DEFAULT_BRANCH:?}" ]]; then
+  if [[ $job == rust ]]; then
+    prepare_rust_cache
+  else
+    # The parallel wheel job can miss while Rust is still seeding.
+    restore_cache
   fi
 fi
 

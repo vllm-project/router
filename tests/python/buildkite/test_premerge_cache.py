@@ -38,6 +38,11 @@ def build(tmp_path):
     tools.mkdir()
     for name, body in {
         "aws": "echo test-password",
+        "buildkite-agent": """
+echo "$1" >> calls
+echo "$@" > annotation
+[[ ! -f reject-annotation ]]
+""",
         "docker": """
 echo "$1" >> calls
 case "$1" in
@@ -51,7 +56,7 @@ case "$1" in
     esac
     exit 1 ;;
   pull|build|push) [[ "$1" != "$FAIL" ]] ;;
-  login) grep -q test-password ;;
+  login) grep -q test-password && [[ "$FAIL" != login ]] || exit 1 ;;
   run)
     while [[ $2 != bash ]]; do shift; done
     echo "$1" > image
@@ -118,10 +123,20 @@ def test_pr_cache_miss_and_build_failure(build, job):
     assert build(job, fail="run", status=42)[0] == ["pull", "run"]
 
 
+@pytest.mark.parametrize("job", ["rust", "wheel"])
+def test_default_branch_restores_existing_image(build, job):
+    _, cache = build(job)
+    calls = ["buildx", "pull", "run"] if job == "rust" else ["pull", "run"]
+    assert build(job, pr="false") == (calls, cache)
+    # A failed pull must not trigger another seed, even on the default branch.
+    actual, image = build(job, pr="false", fail="pull")
+    assert actual == calls
+    assert image.startswith("rust:")
+
+
 def test_only_default_branch_rust_seeds_missing_image(build):
     assert build("rust", pr="false", branch="feature")[0] == ["run"]
-    assert build("wheel", pr="false")[0] == ["run"]
-    assert build("rust", pr="false")[0] == ["buildx", "run"]
+    assert build("wheel", pr="false", fail="pull")[0] == ["pull", "run"]
     calls, image = build("rust", pr="false", probe="missing")
     assert calls == ["buildx", "build", "login", "push", "run"]
     assert image == build("rust")[1]
@@ -148,10 +163,24 @@ def test_lookup_errors_skip_cache_creation(build, capfd, probe):
     assert ("timed out" if probe == "timeout" else probe) in warning
 
 
-def test_cache_failures_do_not_block_default_branch(build):
-    calls, image = build("rust", pr="false", probe="missing", fail="build")
-    assert calls == ["buildx", "build", "run"]
-    assert image.startswith("rust:")
-    calls, image = build("rust", pr="false", probe="missing", fail="push")
-    assert calls[-2:] == ["push", "run"]
-    assert ":router-rust-deps-" in image
+@pytest.mark.parametrize("failure", ["build", "login", "push"])
+def test_seed_failures_warn_without_blocking_rust(build, tmp_path, failure):
+    _, cache = build("rust")
+    calls, image = build("rust", pr="false", probe="missing", fail=failure)
+    assert calls[-3:] == [failure, "annotate", "run"]
+    annotation = (tmp_path / "annotation").read_text()
+    assert "--style warning" in annotation
+    assert cache in annotation
+    if failure == "build":
+        assert "build failed" in annotation
+        assert image.startswith("rust:")
+    else:
+        assert "publication failed" in annotation
+        assert image == cache
+
+
+def test_annotation_failure_does_not_block_build(build, tmp_path, capfd):
+    (tmp_path / "reject-annotation").touch()
+    calls, _ = build("rust", pr="false", probe="missing", fail="push")
+    assert calls[-2:] == ["annotate", "run"]
+    assert "Could not annotate" in capfd.readouterr().err

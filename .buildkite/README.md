@@ -491,7 +491,7 @@ Nightly builds (triggered by `NIGHTLY=1` or the `nightly-test` label)
 keep the repository release profile so that perf baselines match the
 published binary. Only one variant of each pair runs per build.
 
-Premerge PRs try the public ECR image `router-rust-deps-<key>` in both
+PRs and default-branch premerge builds use `router-rust-deps-<key>` in both
 jobs. Its key covers the Rust image tag, Cargo manifest, lockfile, `.cargo/config.toml`,
 dependency Dockerfile, package list and installer. The image contains the
 Cargo registry, Git dependencies and precompiled release dependencies.
@@ -502,14 +502,19 @@ The two jobs get private writable copies of `/opt/router-target`. Cargo
 can rebuild crates with different features for the Python extension.
 Both jobs build the actual checkout and upload the usual artifacts.
 
-Only the default branch's non-PR Rust job seeds the cache. It builds and
-publishes to the NVIDIA image's ECR repository only when Buildx reports
-the exact image reference as missing. If the lookup exceeds 30 seconds or
-fails for another reason, the job warns and builds with the ordinary Rust
-image without publishing. PRs never publish. A cache miss or pull
-failure uses the ordinary Rust image. A failed application build still
-fails the job. Check the image tag and Cargo's `Compiling` lines in both
-jobs when comparing cold and warm builds.
+Only the default branch's non-PR Rust job seeds the cache. It pulls an
+existing image and builds one locally only when Buildx reports the exact
+reference as missing. A failed lookup or 30-second timeout skips creation.
+If building or publishing the image fails, the job logs a warning and
+requests a Buildkite warning annotation. The job can still use a locally
+built image after publication fails. Application build failures fail CI.
+
+PRs and the parallel wheel job only pull. A failed pull falls back to the
+ordinary Rust image, so the wheel job can run cold during the first seed.
+To verify reuse, check the default-branch Rust job for a successful push,
+then check a fresh PR agent with the same key for `Building rust with` or
+`Building wheel with` followed by the full public ECR reference. Compare
+Cargo's `Compiling` lines against a cold build.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
 
