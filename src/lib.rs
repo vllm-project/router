@@ -1,6 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use pyo3::prelude::*;
+pub mod admission;
 pub mod backend;
 pub mod config;
 pub mod logging;
@@ -8,16 +9,31 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
+pub mod kv_decision;
 pub mod kv_index;
 pub mod metrics;
 pub mod middleware;
 pub mod otel_http;
 pub mod otel_trace;
 pub mod policies;
-pub mod program_scheduling;
+#[path = "program_scheduling/mod.rs"]
+mod program_core;
+
+/// Stable public API for Program scheduling. Internal modules import the
+/// components they use directly so the core never depends on the router.
+pub mod program_scheduling {
+    pub use crate::admission::{
+        BackendObservationEpoch, ProgramDiagnostic, ProgramRequestHandle, ProgramRuntime,
+        ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
+    };
+    pub use crate::program_core::*;
+    pub use crate::routers::program::ProgramScheduler;
+}
+
 pub mod protocols;
 pub mod request_identity;
 pub mod routers;
+mod routing_key;
 pub mod server;
 pub mod service_discovery;
 pub mod session_affinity;

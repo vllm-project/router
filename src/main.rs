@@ -232,10 +232,10 @@ struct CliArgs {
     /// prepared tokens for that request.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
-    /// Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.
+    /// Exclusive threshold for estimated uncached tokens on D (minimum 2). Requires a cached prefix.
     #[arg(long, default_value_t = 2048)]
     pd_bypass_d_max_tokens: usize,
-    /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
+    /// Exclusive threshold for the estimated uncached prompt fraction on D in short-suffix checks.
     #[arg(long, default_value_t = 0.7)]
     pd_bypass_d_max_ratio: f64,
     /// Router bypass policy. Unset leaves bypass off.

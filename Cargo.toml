@@ -13,9 +13,14 @@ crate-type = ["cdylib", "rlib"]
 name = "vllm-router"
 path = "src/main.rs"
 
+[[example]]
+name = "mock_vllm_rs_serve"
+path = "tests/helpers/mock_vllm_rs_serve.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
+hyper = { version = "1", default-features = false }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = [
     "trace",
@@ -103,7 +108,8 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-vllm-proto = "0.2"
+# TODO: Replace this pin with the first vllm-proto release that includes PrefillProgress.
+vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf1272932d6f2f8f00c2404b68b3a709" }
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
@@ -222,8 +228,16 @@ name = "grpc_vs_http_e2e"
 path = "tests/rust/grpc_vs_http_e2e.rs"
 
 [[test]]
+name = "messages_api_test"
+path = "tests/rust/messages_api_test.rs"
+
+[[test]]
 name = "otel_config_test"
 path = "tests/rust/otel_config_test.rs"
+
+[[test]]
+name = "kv_decision_trace_test"
+path = "tests/rust/kv_decision_trace_test.rs"
 
 [[test]]
 name = "otel_disabled_path_test"
@@ -302,12 +316,28 @@ name = "test_pd_warm_remote"
 path = "tests/rust/test_pd_warm_remote.rs"
 
 [[test]]
+name = "test_pd_compatibility"
+path = "tests/rust/test_pd_compatibility.rs"
+
+[[test]]
+name = "test_pd_error_observability"
+path = "tests/rust/test_pd_error_observability.rs"
+
+[[test]]
+name = "test_pd_error_passthrough"
+path = "tests/rust/test_pd_error_passthrough.rs"
+
+[[test]]
 name = "test_pd_program_scheduling"
 path = "tests/rust/test_pd_program_scheduling.rs"
 
 [[test]]
 name = "test_pd_routing"
 path = "tests/rust/test_pd_routing.rs"
+
+[[test]]
+name = "test_program_boundaries"
+path = "tests/rust/test_program_boundaries.rs"
 
 [[test]]
 name = "test_prompt_input"

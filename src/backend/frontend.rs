@@ -13,7 +13,7 @@ use super::convert::{
     completion_prompt_logprobs, lower_completion_prompts, CompletionOptions, CompletionPrompt,
     CompletionPromptsWithOptions, PreparedCompletionPrompts,
 };
-use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff};
+use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::preprocess::{
     decode_completion_text, tokenize_chat_request_timed, tokenize_completion_text, FrontendHandle,
@@ -394,15 +394,16 @@ impl EngineFrontend {
 
     /// Convert + GenerateStream + detok on the selected worker URL.
     pub async fn dispatch(&self, worker_url: &str, prepared: PreparedRequest) -> Response {
-        self.dispatch_with_first_output(worker_url, prepared.into(), None, None)
+        self.dispatch_with_callbacks(worker_url, prepared.into(), None, None, None)
             .await
     }
 
-    pub(crate) async fn dispatch_with_first_output(
+    pub(crate) async fn dispatch_with_callbacks(
         &self,
         worker_url: &str,
         prepared: DispatchRequest,
         on_first_output: Option<FirstOutputCallback>,
+        on_progress: Option<PrefillProgressCallback>,
         observer: Option<std::sync::Arc<super::outcome::EngineOutcomeObserver>>,
     ) -> Response {
         self.grpc
@@ -410,6 +411,7 @@ impl EngineFrontend {
                 worker_url,
                 prepared,
                 on_first_output,
+                on_progress,
                 KvHandoff::default(),
                 observer,
             )
@@ -422,6 +424,7 @@ impl EngineFrontend {
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
     /// engine's `kv_transfer_params` for the decode leg, if it sent any.
+    /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
     pub async fn prefill(
         &self,
         worker_url: &str,
@@ -430,7 +433,33 @@ impl EngineFrontend {
         kv_transfer_params: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, Response> {
         self.grpc
-            .prefill_prepared(worker_url, prepared, engine_request_id, kv_transfer_params)
+            .prefill_prepared(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                None::<fn(u64)>,
+            )
+            .await
+    }
+
+    /// P/D prefill leg as a stream, reporting each prefill progress update.
+    pub async fn prefill_streaming(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Option<serde_json::Value>, Response> {
+        self.grpc
+            .prefill_prepared(
+                worker_url,
+                prepared,
+                engine_request_id,
+                kv_transfer_params,
+                Some(on_progress),
+            )
             .await
     }
 
@@ -448,7 +477,7 @@ impl EngineFrontend {
             kv_transfer_params,
         };
         self.grpc
-            .dispatch_prepared(worker_url, prepared.into(), None, handoff, None)
+            .dispatch_prepared(worker_url, prepared.into(), None, None, handoff, None)
             .await
     }
 }

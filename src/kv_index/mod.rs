@@ -5,8 +5,8 @@ pub use config::apply_kv_layout_file;
 pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
-pub use routing_provider::TieredMatchProvider;
-pub(crate) use routing_provider::{MatchLookup, PlacementEvidence, PlacementPinError, PromptKey};
+pub use routing_provider::{MatchLookup, ObservedMatches, TieredMatchProvider};
+pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey};
 #[doc(hidden)]
 pub use routing_provider::{RequestHashCache, SharedPrefixLookup};
 pub(crate) mod source;

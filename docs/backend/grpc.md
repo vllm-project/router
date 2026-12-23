@@ -1,7 +1,7 @@
 # gRPC Worker Backend
 
 `grpc://` workers speak vLLM's Rust `Inference.GenerateStream` API through
-the crates.io [`vllm-proto`](https://crates.io/crates/vllm-proto) bindings.
+the [`vllm-proto` bindings](https://github.com/vllm-project/vllm/tree/d1f09404cf1272932d6f2f8f00c2404b68b3a709/rust/proto).
 HTTP `http://` workers stay a transparent reverse proxy of OpenAI requests.
 
 The current gRPC wire sends router-produced `token_ids`:
@@ -349,8 +349,9 @@ proto media fields and adding parity tests against vLLM HTTP behavior.
 ## P/D Disaggregation
 
 `--vllm-pd-disaggregation` accepts all-`grpc://` prefill and decode pools.
-The router sends P a unary one-token `Generate` and D a `GenerateStream`, both
-carrying the connector's JSON in `GenerateRequest.kv.kv_transfer_params`.
+Both P and D use `GenerateStream` even when prefill progress is disabled.
+P generates one token. Both requests carry the connector's JSON in
+`GenerateRequest.kv.kv_transfer_params`.
 When D needs P's `FinishInfo.kv_transfer_params` or routing can change D
 after prefill, the router waits for P. With a final D placement, NIXL push
 can overlap both stages using P's cached identity. Static Mooncake V1 pools
