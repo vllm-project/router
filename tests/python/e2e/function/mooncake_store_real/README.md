@@ -43,10 +43,21 @@ boundaries come from the actual reported layout, not a fixed 16-token assumption
 
 ## Assertions and synchronization
 
-- Read actual `/kv_routing_capabilities` reports. Assert the full/hybrid layout,
-  Master/tenant identity and identical object prefixes for the matching workers.
-- Establish a clean output baseline for receiver B using the fixed token IDs
-  for its own model. Compare restored output with that baseline.
+- Read actual `/kv_routing_capabilities` reports for GPU layout and hashing.
+  A read-only worker extension queries the native vLLM 0.30 connector through
+  the dev-only `/collective_rpc` endpoint for Store chunk sizes and object
+  prefixes. Assert group IDs, partial-hash behavior, Master/tenant identity and
+  identical prefixes for the matching workers. Write these actual values to
+  `operator-layout.json` and pass `--kv-hybrid-layout` to Router. This exercises
+  the documented operator-configured Store binding, not automatic Store
+  discovery, which requires a newer engine. The extension never changes KV data.
+- Establish a cold output baseline for receiver B using fixed token IDs for
+  its own model. Hybrid also computes an independent local-GPU checkpoint
+  baseline: warm 2U+1 then 3U+1 input tokens and submit the target input without
+  resetting the GPU between them. Assert actual local cached tokens of
+  0/2U/3U and zero external-hit/load-byte deltas. Compare Store restoration
+  exactly with this equivalent checkpoint execution; compare zero restoration
+  with the cold baseline. Full attention uses its invariant cold baseline.
 - Wait for successful GPU-only `/reset_prefix_cache?reset_external=false`.
   A one-token sentinel advances the scheduler to publish its queued native
   `AllBlocksCleared` event without creating a complete cache block.
@@ -76,29 +87,47 @@ Only test-owned subprocesses are terminated.
 The full-attention Qwen3 workers explicitly use
 `VLLM_BATCH_INVARIANT=1`. Cold prefills and prefix-restored prefills use different
 compute shapes; `temperature=0` and a fixed seed alone do not make their
-floating-point kernels reproducible. See the pinned vLLM 0.34.0
-[reproducibility documentation](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/usage/reproducibility.md)
-and [batch-invariance support](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/batch_invariance.md).
+floating-point kernels reproducible. See the pinned vLLM 0.30.0
+[reproducibility documentation](https://github.com/vllm-project/vllm/blob/v0.30.0/docs/usage/reproducibility.md)
+and [batch-invariance support](https://github.com/vllm-project/vllm/blob/v0.30.0/docs/features/batch_invariance.md).
 
 Qwen3.5 uses `VLLM_BATCH_INVARIANT=0` because the pinned `GDN_ATTN` backend
-explicitly rejects invariant mode. Its exact-output assertions remain enabled;
-passing these fixed inputs is empirical evidence for this stack, not a general
-hybrid determinism guarantee. Each worker's selected mode is retained in
-`evidence.json`. These modes also affect the measured runtime.
+explicitly rejects invariant mode. Cold and checkpoint-based GDN computations
+have different floating-point shapes, so a single all-cold output is not an
+exact numerical oracle for a restored suffix. Hybrid positive probes use the
+validated local-GPU checkpoint reference described above; zero-reuse probes
+use the cold reference. Every probe retains exact text equality, and both
+references and their actual hit/read counters are recorded in `evidence.json`.
+This is empirical fixed-input/stack evidence, not a general hybrid determinism
+guarantee. Each worker's selected mode is retained too.
 
-The previous 2016-token mismatch reproduced with Mooncake completely disabled:
+A separate vLLM 0.30 control disabled both Router and Mooncake. For the same
+1904-token input it reproduced cold output `tracting)\t` twice, while genuine
+GPU-only incremental reuse of 1632 tokens produced `ploration)\t`, exactly the
+initial Store-restored output. This establishes a numerical-oracle mismatch
+for that symptom rather than identifying a Router/Store payload defect. The
+checkpoint reference preserves the original tokens, lengths and restore counts.
+
+In the historical 0.34 investigation, the 2016-token mismatch reproduced with
+Mooncake completely disabled:
 GPU-only incremental prefix reuse produced the same changed output and first-token
 log probabilities. A separate real Store audit compared 142 PUT and 138 GET
 payloads byte for byte with zero mismatches. Enabling invariant kernels for the
 full model made cold/GPU/three Store restores agree. See [RESULTS.md](RESULTS.md)
-for the controls and scope. No output assertion, request, or cache-boundary
-expectation was weakened.
+for the historical controls and scope; those results do not establish 0.30
+compatibility. Current results use the explicit 0.30 numerical references
+above; requests and cache-boundary expectations are unchanged.
 
 ## Pinned stack and models
 
-Use the separate [Dockerfile](Dockerfile): vLLM **0.34.0** and
+Use the separate [Dockerfile](Dockerfile): vLLM **0.30.0** and
 `mooncake-transfer-engine-cuda13==0.3.14`, with the Router worker-layout plugin.
-This image leaves the repository's existing CI worker image unchanged.
+The default base and runtime assertion both pin 0.30.0, matching the existing
+CI version. The image adds the Store SDK, its native system libraries and test
+dependencies; it does not upgrade vLLM. The plugin is reinstalled from this
+checkout, even when the base image already contains a Router package.
+`VLLM_IMAGE` can select an existing CI image, and `PIP_INDEX_URL` can select a
+package mirror; the final version assertion still requires vLLM 0.30.0.
 The native Router binary is mounted separately.
 
 [prepare_models.py](prepare_models.py) pins both Hugging Face revisions
@@ -113,8 +142,8 @@ Override `MOONCAKE_REAL_LOCAL_IP` only when hostname resolution does not select
 the intended private interface.
 
 Workers use eager execution, context 4096 and one sequence. Hybrid workers use
-batch budget 4096 to accommodate their runtime-selected attention blocks
-(the inspected Qwen3.5-0.8B stack selects 576 tokens); full workers use 512.
+batch budget 4096 to accommodate their runtime-selected attention blocks;
+full workers use 512. Exact group/block sizes are recorded in `evidence.json`.
 The context bound includes the actual 4U prefix, trailing input and output length.
 Each worker has 1 GiB explicit GPU
 KV cache and 1 GiB embedded CPU Store segment each. These bounds target L4
