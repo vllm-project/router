@@ -121,6 +121,7 @@ impl PdWarmRemoteRuntime {
             | "source_epoch_rejected"
             | "expired_before_read"
             | "warm_skipped_pressure"
+            | "warm_skipped_capability"
             | "calibrated_cold_preferred"
             | "warm_local_cache_hit"
             | "warm_read_cold_retry" => "miss",
@@ -798,18 +799,16 @@ pub(super) async fn execute(
     let warm_pressure_ok = p_kv_usage
         .is_none_or(|usage| usage >= warm_remote.config.warm_min_p_kv_usage)
         && p_running.is_none_or(|running| running <= warm_remote.config.warm_max_p_running);
-    let mut route = if warm_remote.config.warm_remote
-        && pe.bidirectional
-        && pe.fail_on_load_error
-        && candidate.is_some()
-        && warm_pressure_ok
-    {
-        PdPath::WarmRemote
-    } else {
-        if warm_remote.config.warm_remote && candidate.is_some() && !warm_pressure_ok {
-            warm_remote.count("warm_skipped_pressure");
-        }
+    let mut route = if !warm_remote.config.warm_remote || candidate.is_none() {
         PdPath::ColdRemote
+    } else if !warm_pressure_ok {
+        warm_remote.count("warm_skipped_pressure");
+        PdPath::ColdRemote
+    } else if !pe.bidirectional || !pe.fail_on_load_error {
+        warm_remote.count("warm_skipped_capability");
+        PdPath::ColdRemote
+    } else {
+        PdPath::WarmRemote
     };
     let mut predicted = None;
     let mut local_permit = None;

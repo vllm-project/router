@@ -246,6 +246,7 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    disabled_capability: Arc<Mutex<Option<&'static str>>>,
 }
 struct Engine {
     url: String,
@@ -280,6 +281,7 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        disabled_capability: Arc::default(),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -296,7 +298,11 @@ async fn engine_with_cold_metadata(
             {
                 return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
             }
-            Json(json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false})).into_response()
+            let mut capabilities = json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false});
+            if let Some(key) = *s.disabled_capability.lock().unwrap() {
+                capabilities[key] = json!(false);
+            }
+            Json(capabilities).into_response()
         }))
         .route("/v1/completions",post(generate)).with_state(state.clone());
     let app = if cold_metadata {
@@ -609,6 +615,48 @@ async fn capability_probe_is_cached_across_turns() {
         probes_after_first
     );
 }
+async fn warm_counters(r: &VllmPDRouter) -> Value {
+    let response = r.get_worker_loads().await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    value
+        .pointer("/program_scheduling/warm_remote/counters")
+        .expect("warm-remote diagnostics")
+        .clone()
+}
+
+#[tokio::test]
+async fn unsupported_prefill_skips_one_warm_read_per_candidate() {
+    for capability in ["bidirectional", "fail_on_load_error"] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        *p.state.disabled_capability.lock().unwrap() = Some(capability);
+        let r = router(&p, &d).await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
+        assert!(p.state.calls.lock().unwrap()[1]
+            .pointer("/kv_transfer_params/remote_request_id")
+            .is_none());
+
+        // One initial lookup miss and one claimed candidate skipped at prefill.
+        let counters = warm_counters(&r).await;
+        assert_eq!(counters["candidate_claimed"], 1);
+        assert_eq!(counters["warm_skipped_capability"], 1);
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+            "{capability}: {scrape}"
+        );
+        assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
+    }
+}
+
 #[tokio::test]
 async fn warm_gate_respects_prefill_running_ceiling() {
     let p = engine(true, false, false).await;
@@ -780,14 +828,7 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
     .await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
     assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
-    let response = r.get_worker_loads().await;
-    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .unwrap();
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    let counters = value
-        .pointer("/program_scheduling/warm_remote/counters")
-        .expect("warm-remote diagnostics");
+    let counters = warm_counters(&r).await;
     assert!(counters.get("candidate_published").is_none());
     assert!(counters.get("candidate_claimed").is_none());
 }
