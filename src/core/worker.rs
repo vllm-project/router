@@ -395,7 +395,7 @@ pub(crate) fn worker_health_url(base_url: &str, endpoint: &str) -> String {
 }
 
 // Strip the rank before parsing a worker ID so host:port@rank isn't read as userinfo.
-fn health_worker_label(worker_url: &str) -> String {
+pub(crate) fn health_worker_label(worker_url: &str) -> String {
     health_diagnostic_target(crate::backend::strip_dp_suffix(worker_url))
 }
 

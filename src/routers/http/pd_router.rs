@@ -7,7 +7,9 @@ use super::pd_types::{
     PdLoadManager, PdPrefillInput, PdRequestContext, Stage, StageDecision,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
-use crate::core::worker::{fetch_worker_load, flush_worker_cache, WorkerMetadata};
+use crate::core::worker::{
+    fetch_worker_load, flush_worker_cache, health_worker_label, WorkerMetadata,
+};
 use crate::core::{
     BasicWorker, CircuitBreaker, CircuitBreakerConfig, ConnectionMode, DPAwareWorker, HealthConfig,
     Worker, WorkerRegistry, WorkerResult, WorkerType,
@@ -1014,7 +1016,7 @@ impl PdRouterBase {
         )
         .await
         .map_err(|_| PDRouterError::HealthCheckFailed {
-            url: url.to_string(),
+            url: health_worker_label(url),
         })
     }
 

@@ -10570,6 +10570,7 @@ mod tests {
     #[tokio::test]
     async fn custom_http_health_endpoint_for_pd_and_igw_registration() {
         use crate::config::{HealthCheckConfig, RouterConfig};
+        use crate::routers::http::pd_types::PDRouterError;
         use crate::routers::{http::pd_router::PdRouterBase, router_manager::RouterManager};
 
         let (url, server) = start_healthy_mock_server("/{worker}/readyz").await;
@@ -10584,7 +10585,7 @@ mod tests {
         let ctx = Arc::new(
             crate::server::AppContext::new(config, Client::new(), 1, None, vec![]).unwrap(),
         );
-        let pd = PdRouterBase::new(vec![(format!("{url}/prefill"), None)], vec![], &ctx)
+        let mut pd = PdRouterBase::new(vec![(format!("{url}/prefill"), None)], vec![], &ctx)
             .await
             .unwrap();
         let decode = format!("{url}/decode");
@@ -10595,6 +10596,17 @@ mod tests {
             .check_health_async()
             .await
             .unwrap();
+
+        // Fail before connecting to exercise the P/D registration error wrapper.
+        pd.worker_startup_timeout_secs = 0;
+        let error = pd
+            .add_decode_server("http://probe:secret@worker:8000/slot?private".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PDRouterError::HealthCheckFailed { url } if url == "http://worker:8000/slot"),
+            "{error}"
+        );
 
         let manager = RouterManager::new(
             ctx.router_config.clone(),
