@@ -2071,15 +2071,9 @@ impl Router {
             return policy.select_by_loads(available, &loads);
         }
         if excluded.is_empty() {
-            if let Some(cache) = policy
-                .as_any()
-                .downcast_ref::<crate::policies::CacheAwarePolicy>()
-            {
-                return cache.select_worker_with_inputs(
-                    available, token_ids, model_id, lora_name, cache_salt, "regular",
-                );
-            }
-            return policy.select_worker_with_headers(available, text, headers);
+            return Self::select_cache_aware_or_headers(
+                policy, available, text, headers, token_ids, model_id, lora_name, cache_salt,
+            );
         }
         let candidates: Vec<usize> = available
             .iter()
@@ -2094,17 +2088,35 @@ impl Router {
             .iter()
             .map(|&idx| Arc::clone(&available[idx]))
             .collect();
-        let chosen = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                &subset, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(&subset, text, headers)?
-        };
+        let chosen = Self::select_cache_aware_or_headers(
+            policy, &subset, text, headers, token_ids, model_id, lora_name, cache_salt,
+        )?;
         candidates.get(chosen).copied()
+    }
+
+    /// Prefer token keys when preparation succeeded; otherwise use text keys.
+    #[allow(clippy::too_many_arguments)]
+    fn select_cache_aware_or_headers(
+        policy: &dyn LoadBalancingPolicy,
+        available: &[Arc<dyn Worker>],
+        text: Option<&str>,
+        headers: Option<&crate::policies::RequestHeaders>,
+        token_ids: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) -> Option<usize> {
+        if token_ids.has_any_prompt() {
+            if let Some(cache) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            {
+                return cache.select_worker_with_inputs(
+                    available, token_ids, model_id, lora_name, cache_salt, "regular",
+                );
+            }
+        }
+        policy.select_worker_with_headers(available, text, headers)
     }
 
     /// Hard session pin in front of `policy`, shared by the typed and
@@ -2224,16 +2236,16 @@ impl Router {
             });
         }
 
-        let idx = if let Some(cache) = policy
-            .as_any()
-            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-        {
-            cache.select_worker_with_inputs(
-                available, token_ids, model_id, lora_name, cache_salt, "regular",
-            )?
-        } else {
-            policy.select_worker_with_headers(available, text, request_headers.as_ref())?
-        };
+        let idx = Self::select_cache_aware_or_headers(
+            policy.as_ref(),
+            available,
+            text,
+            request_headers.as_ref(),
+            token_ids,
+            model_id,
+            lora_name,
+            cache_salt,
+        )?;
         Some(SelectedWorker {
             worker: available.get(idx)?.clone(),
             kv_receipt: None,
