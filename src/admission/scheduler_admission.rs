@@ -404,8 +404,16 @@ impl Admission {
         target: &str,
         live: f64,
     ) {
+        let previous = state.runtime.scheduled(program).charge;
+        let unclaimed_head_growth = if state.runtime.has_in_flight(program) {
+            0.0
+        } else {
+            // Repricing an undispatched head can shrink its deferred growth.
+            (previous.unclaimed_head_growth - (previous.live - live).max(0.0)).max(0.0)
+        };
         let mut charge = PlacementCharge {
             live,
+            unclaimed_head_growth,
             ..Default::default()
         };
         if !self.config.pd_mode {
@@ -422,9 +430,9 @@ impl Admission {
         Self::set_charge(state, program, target, charge);
     }
 
-    // Moving the already-reserved growth to the seat changes what a scrape
-    // may see without necessarily changing the rank's total reservation.
-    pub(super) fn promote_charge(
+    // Promotion commits the successor's seat while it is still waiting to
+    // dispatch. Carry the converted growth until its actual claim.
+    pub(super) fn promote_unclaimed_head_charge(
         &self,
         state: &mut ProgramSchedulerState,
         program: &ProgramRef,
@@ -432,13 +440,17 @@ impl Admission {
         live: f64,
     ) {
         let previous = state.runtime.scheduled(program).charge;
-        let converted = previous.pending_growth.min((live - previous.live).max(0.0));
-        if converted > 0.0 {
-            if let Some(rank) = state.observations.get_mut(target) {
-                rank.claimed_overlap_growth += converted;
-            }
-        }
+        let unclaimed_head_growth = (previous.unclaimed_head_growth + live - previous.live).clamp(
+            0.0,
+            previous.unclaimed_head_growth + previous.pending_growth,
+        );
         self.reserve_head(state, program, target, live);
+        state
+            .runtime
+            .decision_mut(program)
+            .expect("promoted Program has decision state")
+            .charge
+            .unclaimed_head_growth = unclaimed_head_growth;
     }
 
     fn waits_for_completion(&self, state: &ProgramSchedulerState, program: &ProgramRef) -> bool {
@@ -491,7 +503,12 @@ impl Admission {
                     self.reprice_head(&mut state, handle.program(), &target_id);
                 } else {
                     let live = self.head_private_tokens(&state, handle.program());
-                    self.promote_charge(&mut state, handle.program(), &target_id, live);
+                    self.promote_unclaimed_head_charge(
+                        &mut state,
+                        handle.program(),
+                        &target_id,
+                        live,
+                    );
                 }
             }
         }
@@ -771,21 +788,18 @@ impl AdmissionTransaction<'_> {
         // in this transaction. No other Program can consume the gap.
         if !self.ledger.config.pd_mode {
             let charge = state.runtime.scheduled(dispatch.program()).charge;
-            if overlapping {
-                self.ledger.promote_charge(
-                    state,
-                    dispatch.program(),
-                    &dispatch.target_id,
-                    charge.total(),
-                );
+            let (live, converted) = if overlapping {
+                (charge.total(), charge.pending_growth)
             } else {
-                self.ledger.reserve_head(
-                    state,
-                    dispatch.program(),
-                    &dispatch.target_id,
-                    charge.live,
-                );
+                (charge.live, charge.unclaimed_head_growth)
+            };
+            if converted > 0.0 {
+                if let Some(rank) = state.observations.get_mut(&dispatch.target_id) {
+                    rank.claimed_overlap_growth += converted;
+                }
             }
+            self.ledger
+                .reserve_head(state, dispatch.program(), &dispatch.target_id, live);
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,

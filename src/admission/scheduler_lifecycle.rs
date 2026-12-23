@@ -564,7 +564,12 @@ impl Admission {
                     .is_some()
             {
                 let live = self.head_private_tokens(&state, dispatch.program());
-                self.promote_charge(&mut state, dispatch.program(), &target_id, live);
+                self.promote_unclaimed_head_charge(
+                    &mut state,
+                    dispatch.program(),
+                    &target_id,
+                    live,
+                );
             } else {
                 let live = state
                     .runtime

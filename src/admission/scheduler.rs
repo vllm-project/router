@@ -247,7 +247,8 @@ impl Admission {
                     checkpoint.active_reasoning_programs += 1;
                     checkpoint.active_reasoning_requests += program.in_flight_requests;
                     checkpoint.active_reasoning_private_tokens += charge.total();
-                    checkpoint.pending_growth += charge.pending_growth;
+                    checkpoint.pending_growth +=
+                        charge.pending_growth + charge.unclaimed_head_growth;
                 }
                 ProgramStatus::Acting => {
                     checkpoint.active_acting_private_tokens += charge.total();
@@ -305,11 +306,11 @@ impl Admission {
                     let claimed =
                         observation.claimed_overlap_growth - checkpoint.claimed_overlap_growth;
                     if claimed > 0.0 || (!self.config.pd_mode && seat_shrank) {
-                        // A running sample may already include claims made during I/O.
-                        // Growth reserved after the checkpoint is in the ledger delta,
-                        // so reconcile those claims too. If the sample preceded the
-                        // claim, preserve the reservation via the checkpoint floor.
-                        (scaled + checkpoint.pending_growth - claimed)
+                        // Reconcile only growth already reserved at the checkpoint.
+                        // Later growth belongs to the ledger delta, and an aggregate
+                        // sample during I/O cannot prove that it is visible yet.
+                        let consumed = claimed.min(checkpoint.pending_growth);
+                        (scaled + checkpoint.pending_growth - consumed)
                             .max(checkpoint.active_reasoning_private_tokens)
                     } else {
                         scaled + checkpoint.pending_growth

@@ -287,3 +287,113 @@ async fn legacy_trace_rebound_head_retries_without_external_tick() {
     assert_eq!(next.target_id, replacement.id);
     scheduler.complete(&next, true, true, None, None);
 }
+
+// These two traces also run against the main merge base (badbc0c). The
+// native sample is deliberately lagging and includes non-Program traffic.
+#[tokio::test]
+async fn main_trace_overlap_reserved_and_dispatched_after_checkpoint() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let first = scheduler
+        .acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch = scheduler.begin_observation(&ranks);
+    let sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.32), // First turn (200) and native traffic (3,000).
+        running_requests: Some(2),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    let next = scheduler
+        .acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(2_000),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    scheduler.apply_observations(epoch, [sample]);
+    assert_eq!(usage(&scheduler), 5_100);
+
+    // The additional 1,900 tokens cannot disappear from the admission gate.
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(5_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    drop(competitor);
+    scheduler.complete(&first, true, false, Some(100), None);
+    scheduler.complete(&next, true, true, Some(2_000), None);
+}
+
+#[tokio::test]
+async fn main_trace_overlap_promoted_then_cancelled_after_checkpoint() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(scheduler.acquire(
+        legacy_identity("p", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let epoch = scheduler.begin_observation(&ranks);
+
+    let mut successor = Box::pin(scheduler.acquire(
+        legacy_identity("p", false),
+        ContextTokens::estimated(600),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut successor).is_pending());
+    let first = first.await.unwrap();
+    let sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.1), // First turn (200) and native traffic (800).
+        running_requests: Some(2),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    scheduler.complete(&first, true, false, Some(100), None);
+    drop(successor);
+    scheduler.apply_observations(epoch, [sample]);
+    assert_eq!(usage(&scheduler), 800);
+
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(9_200),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+}

@@ -160,6 +160,10 @@ pub(super) struct TokenBudget {
 pub(super) struct PlacementCharge {
     pub(super) live: f64,
     pub(super) pending_growth: f64,
+    /// Portion of `live` transferred from a pending reservation when a new
+    /// FIFO head was promoted. It stays invisible to native metrics until
+    /// the promoted head claims its dispatch.
+    pub(super) unclaimed_head_growth: f64,
 }
 
 impl PlacementCharge {
@@ -346,8 +350,9 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
-    /// Cumulative overlap growth converted to live tokens on this rank.
-    /// Claims change what a scrape can see without changing the total charge.
+    /// Cumulative reserved overlap growth claimed for dispatch on this rank.
+    /// A claim makes the growth potentially visible to native metrics without
+    /// changing the total charge.
     pub(super) claimed_overlap_growth: f64,
     /// Detect a seat shrinking during a scrape even when another reservation
     /// offsets that decrease in the rank's net delta.

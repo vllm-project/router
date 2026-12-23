@@ -379,6 +379,41 @@ async fn compacted_head_replacement_uses_the_successors_own_demand() {
     }
 }
 
+#[tokio::test]
+async fn promoted_growth_becomes_claimed_only_when_its_head_dispatches() {
+    for cancel_front in [false, true] {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        scheduler.sync_targets("model", &[target()]);
+        let front = scheduler.register(identity("p"), 100.into(), None).unwrap();
+        let successor = scheduler.register(identity("p"), 600.into(), None).unwrap();
+        let tail = scheduler.register(identity("p"), 300.into(), None).unwrap();
+        let program = front.handle().program().clone();
+        if cancel_front {
+            drop(front);
+        } else {
+            let front = scheduler.wait_dispatch(front).await.unwrap();
+            scheduler.complete(&front, true, false, Some(100), None);
+        }
+        let ledger = scheduler.test_ledger();
+        let check = |live, unclaimed, claimed| {
+            let state = ledger.state.lock();
+            let charge = state.runtime.scheduled(&program).charge;
+            assert_eq!(charge.live, live);
+            assert_eq!(charge.unclaimed_head_growth, unclaimed);
+            assert_eq!(state.observations["rank-0"].claimed_overlap_growth, claimed);
+        };
+        check(700.0, 500.0, 0.0);
+        // Replacing the promoted head with a smaller request keeps only the
+        // growth still reserved for the remaining, undispatched head.
+        drop(successor);
+        check(400.0, 200.0, 0.0);
+        let tail = scheduler.wait_dispatch(tail).await.unwrap();
+        check(400.0, 0.0, 200.0);
+        scheduler.complete(&tail, true, true, None, None);
+        assert_eq!(delta(&scheduler), 0.0);
+    }
+}
+
 fn retained_identity(name: &str) -> ProgramIdentity {
     ProgramIdentity::from_request(
         None,
