@@ -1,28 +1,23 @@
-# Real Mooncake Store scenario implementation
+# Physical smoke coverage and mock routing coverage
 
-The five requested L4 x 2 groups are implemented in the
-[separate real-worker suite](../mooncake_store_real/README.md).
-Worker A uses one allocated GPU and B uses the other; each has TP=1.
+The real suite retains **two cases** on the L4 x 2 resource target, one worker
+per GPU and TP=1. Actual measured hardware is identified in
+[RESULTS.md](../mooncake_store_real/RESULTS.md).
 
-| Large scenario | Small scenarios in both full/incomplete-block variants |
+| Original large scenario | Current coverage |
 | --- | --- |
-| Full / full, same model | A writes real KV; GPU-cold B restores it with positive Router credit, external hits and actual read bytes. |
-| Full / full, different models | Both isolation directions, each receiver's clean output baseline and own-model restoration control. |
-| Hybrid / full | Hybrid-to-full and full-to-hybrid isolation, plus both own-model restoration controls. |
-| Hybrid / hybrid, same model | Cross-worker restore, real state-checkpoint removal, zero restore after losing all checkpoints, then rebuild with real writes. |
-| Hybrid / hybrid, different models | Both isolation directions and own-model restoration controls using different actual weights/state layouts. |
+| Full/full, same model | Retained real full-block restoration and final-token boundary/control. |
+| Full/full, different models | Mock model-prefix isolation with an own-prefix positive control; different real weights are outside the smoke scope. |
+| Hybrid/full | Mock reported full/hybrid groups, restore boundaries and attention/state namespace checks; heterogeneous real-model integration is outside the smoke scope. |
+| Hybrid/hybrid, same model | Retained real incomplete-block restoration, actual state removal, zero reuse and genuine-write rebuild. |
+| Hybrid/hybrid, different models | Hybrid mock namespace negatives prevent mixing another model's attention/state with the receiver's own groups; different real weights/layout interoperability is outside the smoke scope. |
 
-The suite collects ten cases. It derives full and incomplete request lengths
-from reported cache groups and Store chunks and applies final-token
-recomputation when selecting the seeded prefix. Native events and metric
-deltas verify real behavior; no mock worker or synthetic KV is used.
+The real tests verify actual KV payload reads, engine external-hit/byte counters
+and receiver-specific generated output. The 65 mocks verify Router credit,
+dispatch, isolation, invalidation and recovery using the Store wire protocol.
+Mock replies stay GPU-cold and report zero actual cached tokens.
 
-Each group gets its own Master using tenant `default`, rather than relying
-on a tenant name without enabling Master multi-tenancy. The suite owns
-and cleans only that Master's objects and its own processes.
-
-The README provides the exact stack, pinned model download helper, launch
-command, synchronization and evidence contract. Real execution results,
-sampled GPU memory, durations and outstanding L4 validation are recorded
-separately in [RESULTS.md](../mooncake_store_real/RESULTS.md).
-CI placement remains deferred until measurements have been reviewed.
+The previous five-pair/ten-case L20 run remains historical evidence at
+`873eb689b5bba82f54a697fb479ebca4723b4b65`; it is not the current selection.
+Only Qwen3-0.6B and Qwen3.5-0.8B are downloaded for the current real suite.
+CI placement and the ready mark remain deferred.

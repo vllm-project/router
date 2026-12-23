@@ -71,16 +71,21 @@ that rotation. The case checks routing and logical GPU reservation only.
 
 ## Real-worker coverage
 
-[REAL_SCENARIOS.md](REAL_SCENARIOS.md) maps the five requested groups to the
-[separate real-worker suite](../mooncake_store_real/README.md). It has ten
-parametrized cases: full/full with the same or different checkpoints,
-hybrid/full, and hybrid/hybrid with the same or different checkpoints, each
-with a full-block and an incomplete-block request.
+[REAL_SCENARIOS.md](REAL_SCENARIOS.md) maps the routing checks and the two retained
+[physical smoke cases](../mooncake_store_real/README.md): full/full same model
+with a full-block boundary/control, and hybrid/hybrid same model with incomplete
+input, checkpoint loss and recovery.
 
-One job allocates two L4 GPUs: worker A on the first allocated device, B on
-the second, TP=1 each. These real tests start their own Mooncake Master
-and genuine vLLM engines. Their results and resource measurements remain
-separate from the 64 CPU mock cases.
+One job allocates two L4 GPUs: A on the first allocated device, B on the second,
+TP=1 each. Each case starts its own real Master and vLLM engines. The broader
+different-model real matrix was removed to reduce startup cost. The 65 CPU
+cases retain routing-rule coverage; they do not replace physical transfer,
+actual tensor layout or generated-output checks.
+
+The full/hybrid model-prefix negative uses identical token hashes. For a hybrid
+receiver, foreign attention plus own state gets zero credit; own attention plus
+foreign state also gets zero. Complete own-model objects give 38, removal gives
+zero and genuine matching event writes rebuild 38.
 
 ## Synchronization and limits
 
