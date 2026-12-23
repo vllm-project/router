@@ -39,6 +39,9 @@ pub struct CapturedGrpcGenerate {
     pub request_id: String,
     pub max_new_tokens: u32,
     pub min_new_tokens: u32,
+    pub decoding: Option<pb::DecodingParameters>,
+    pub engine_reasoning_gate: Option<pb::EngineReasoningGate>,
+    pub response: Option<pb::ResponseOptions>,
     pub kv_transfer_params: Option<serde_json::Value>,
     /// Unary `Generate` rather than `GenerateStream`.
     pub unary: bool,
@@ -114,6 +117,11 @@ pub struct MockVllmRs {
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
     pub server_info: pb::ServerInfo,
     pub served_model_name: String,
+    pub server_info_calls: Arc<AtomicUsize>,
+    pub fail_next_server_info: Arc<std::sync::atomic::AtomicBool>,
+    pub model_info_calls: Arc<AtomicUsize>,
+    pub proto_version: String,
+    pub reasoning_parser: String,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
     /// Remaining prefill tokens to stream before the output frames.
     pub progress: Vec<u64>,
@@ -191,6 +199,11 @@ impl Default for MockVllmRs {
                 ..Default::default()
             },
             served_model_name: String::new(),
+            server_info_calls: Default::default(),
+            fail_next_server_info: Default::default(),
+            model_info_calls: Default::default(),
+            proto_version: "0.6.0".into(),
+            reasoning_parser: "qwen3".into(),
             next_generate: Default::default(),
         }
     }
@@ -422,6 +435,9 @@ impl Inference for MockVllmRs {
                     request_id: req.request_id,
                     max_new_tokens: stopping.max_new_tokens,
                     min_new_tokens: stopping.min_new_tokens,
+                    decoding: req.decoding,
+                    engine_reasoning_gate: req.engine_reasoning_gate,
+                    response: req.response,
                     kv_transfer_params: req.kv.and_then(|kv| kv.kv_transfer_params_encoding).map(
                         |params| match params {
                             KvTransferParams(s) => proto_struct_to_json(&s),
@@ -584,10 +600,12 @@ macro_rules! mock_control {
                 request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 self.verify_control("GetModelInfo", &request)?;
+                self.model_info_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),
                     supports_token_ids_input: true,
+                    reasoning_parser: self.reasoning_parser.clone(),
                     ..Default::default()
                 }))
             }
@@ -597,7 +615,14 @@ macro_rules! mock_control {
                 request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 self.verify_control("GetServerInfo", &request)?;
-                Ok(Response::new(self.server_info.clone()))
+                self.server_info_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_next_server_info.swap(false, Ordering::Relaxed) {
+                    return Err(Status::unavailable("control busy"));
+                }
+                Ok(Response::new(pb::ServerInfo {
+                    proto_version: self.proto_version.clone(),
+                    ..self.server_info.clone()
+                }))
             }
 
             async fn get_kv_event_sources(

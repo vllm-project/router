@@ -13,8 +13,8 @@ use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
 use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback};
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::preprocess::{
-    tokenize_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
-    TokenizerCache,
+    prepare_chat_request_timed, tokenize_completion_text, ChatPreparation, FrontendHandle,
+    TokenizeOut, TokenizerCache,
 };
 use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
@@ -58,6 +58,10 @@ pub struct PreparedRequest {
     pub shape: ResponseShape,
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
+    pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    // Only set on the attempt-local copy for a statically selected pair.
+    pub(crate) checked_pair: Option<Arc<[(String, tonic::transport::Channel); 2]>>,
+    pub(crate) engine_reasoning_gate: Option<super::pb::EngineReasoningGate>,
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -95,6 +99,11 @@ impl EngineFrontend {
 
     pub(crate) fn worker_key(&self, url: &str) -> Option<Arc<str>> {
         self.grpc.auth.key_for(url)
+    }
+
+    pub(crate) fn with_sse_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.grpc.sse_stall_timeout = timeout;
+        self
     }
 
     /// Enable L0 with a shared budget across models.
@@ -170,9 +179,45 @@ impl EngineFrontend {
         mut request: ChatCompletionRequest,
     ) -> Result<PreparedRequest, PrepareError> {
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        let mut tokenized = tokenize_chat_request_timed(&request, &handle)
+        let ChatPreparation {
+            mut tokenized,
+            output_chat,
+            template_kwargs,
+        } = prepare_chat_request_timed(&mut request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
+        let started = Instant::now();
+        let reasoning_ended = match output_chat.as_ref() {
+            Some(chat) => handle
+                .apply_chat_output_grammar(&mut request, chat, &tokenized.token_ids)
+                .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?,
+            None => None,
+        };
+        // Explicit answer constraints need the same thinking mode as rendering,
+        // even when the output parser did not construct a tool grammar. Keep
+        // the initial state unset unless the grammar covers token zero.
+        let constrained = output_chat.as_ref().is_some_and(|chat| {
+            chat.sampling_params.structured_outputs.is_some()
+                || request
+                    .structured_outputs
+                    .as_ref()
+                    .is_some_and(|p| p.structural_tag.is_some())
+        });
+        let engine_reasoning_gate = if constrained
+            && (reasoning_ended.is_some() || handle.reasoning_parser_name().is_some())
+        {
+            Some(super::pb::EngineReasoningGate {
+                reasoning_ended,
+                // Keep field 2 for workers that predate the JSON encoding.
+                chat_template_kwargs_encoding: Some(super::pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(
+                    super::convert::json_to_proto_struct(&serde_json::json!(template_kwargs))
+                        .map_err(PrepareError::Invalid)?,
+                )),
+            })
+        } else {
+            None
+        };
+        tokenized.adapt_ms += started.elapsed().as_secs_f64() * 1000.0;
         Ok(PreparedRequest {
             request: Arc::new(request),
             tokenized,
@@ -181,6 +226,9 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
+            output_chat,
+            checked_pair: None,
+            engine_reasoning_gate,
         })
     }
 
@@ -203,6 +251,9 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
+            output_chat: None,
+            checked_pair: None,
+            engine_reasoning_gate: None,
         })
     }
 
@@ -276,6 +327,9 @@ impl EngineFrontend {
                 t_req,
                 shape: ResponseShape::Completion,
                 emit_token_ids,
+                output_chat: None,
+                checked_pair: None,
+                engine_reasoning_gate: None,
             });
         }
         Ok(prepared)
@@ -308,6 +362,9 @@ impl EngineFrontend {
             t_req,
             shape: ResponseShape::Completion,
             emit_token_ids,
+            output_chat: None,
+            checked_pair: None,
+            engine_reasoning_gate: None,
         })
     }
 
@@ -335,6 +392,23 @@ impl EngineFrontend {
                 observer,
             )
             .await
+    }
+
+    pub(crate) async fn preflight_pair(
+        &self,
+        prepared: &mut PreparedRequest,
+        prefill: &str,
+        decode: &str,
+    ) -> Result<(), Response> {
+        if prepared.engine_reasoning_gate.is_some() {
+            let (p, d) = tokio::try_join!(
+                self.grpc.checked_channel(prefill, prepared),
+                self.grpc.checked_channel(decode, prepared),
+            )?;
+            prepared.checked_pair =
+                Some(Arc::new([(prefill.to_owned(), p), (decode.to_owned(), d)]));
+        }
+        Ok(())
     }
 
     pub fn remove_worker(&self, worker_url: &str) {

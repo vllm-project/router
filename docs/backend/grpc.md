@@ -27,7 +27,7 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Chat-level gaps (tool calling, `reasoning_effort`, multimodal content) are
+Tool/reasoning support and remaining chat-level gaps are
 listed under [Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
@@ -136,10 +136,6 @@ pool returns `501`.
 `vllm-tokenizer` objects per model key. The load key is a valid local
 `VLLM_ROUTER_TOKENIZER`, then `VLLM_ROUTER_MODEL`, then the request `model`.
 The request `model` remains the protobuf model name sent to the worker.
-
-The lowering in `src/backend/vllm_frontend.rs` tracks vLLM 0.29's private
-`prepare_chat_request` conversion. Replace the local adapter if vLLM exposes a
-public frontend-only lowering API.
 
 Omitted temperature is resolved from the loaded model's `generation_config.json`
 and then falls back to OpenAI's `1.0`; protobuf omission is not used because
@@ -255,21 +251,37 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
 
 ## Capability Boundaries
 
-Reasoning/tool history, tool definitions, tool choice, template kwargs,
-documents, and response format are preserved while rendering.
+- Use `tools` or `reasoning_effort` for parsed `tool_calls` and `reasoning` in
+  JSON and SSE. The router selects parsers from the model source name, not the
+  served alias. Unknown parsers return 400. Harmony models do not support
+  parsed tools or reasoning on this path.
+- For parsed output, set `include_reasoning=false` to hide reasoning in both formats or
+  `stream_reasoning=false` for SSE only. Tool calls and usage counts are preserved.
+- To combine tools with `response_format` or `structured_outputs`, use
+  `tool_choice: "auto"` for a constrained answer or a tool call.
+  Required, named and strict tools need a compatible parser. Required or named
+  tools with an answer constraint, custom structural tags with tools, and
+  unsupported combinations return 400.
+- For parser-generated structural tags, use workers with
+  [vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Constraints
+  covering the first token or combined with reasoning require schema 0.6.0+
+  on each gRPC worker. For constraints applied after reasoning, configure a
+  matching reasoning parser on the worker.
+- Send `documents` as objects with string values in an array. Non-string
+  values and multimodal content return 400.
 
-Active tool calling and `reasoning_effort` currently return 400 on the gRPC
-path. vLLM HTTP works because its OpenAI server owns the model-specific
-tool-call parser and response shaping. The current vLLM gRPC/proto path does
-not expose structured tool-call output from `GenerateStream`, so returning raw
-text as `content` would silently violate OpenAI tool/reasoning semantics.
-Full support needs vLLM gRPC/proto support for structured tool-call output, or
-an equivalent parser/response adapter in this router.
-
-Multimodal content also currently returns 400 on the gRPC path. The proto has
-`GenerateRequest.media`, but the router does not yet populate it from OpenAI
-chat content. Supporting it requires mapping OpenAI image/media parts into the
-proto media fields and adding parity tests against vLLM HTTP behavior.
+**Capability checks.** Requests with an engine reasoning gate use a dedicated
+gRPC connection to each selected worker. On that connection the router checks
+the schema with `GetServerInfo` once. A successful RPC also caches a missing,
+malformed or older schema as incompatible. Timeouts and failed control RPCs
+leave the check open for retry. The first request where reasoning may still
+be active fetches `GetModelInfo`. Each such request compares the declared
+parser. This assumes stable capabilities on one connection. Eviction or a
+new connection requires fresh checks.
+A request holding a disconnected channel can fail, including between Prefill
+and Decode. It cannot silently reconnect and send a checked request to a
+different worker. A schema or parser mismatch returns 502 for that attempt
+and leaves the regular pool's circuit breaker unchanged.
 
 ## P/D Disaggregation
 
@@ -295,6 +307,22 @@ dropped before it finishes, for example on client disconnect or a failed
 sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
+
+**Parsed SSE backpressure.** Each wait for queue space is bounded by
+`--sse-forward-stall-timeout-secs`. A stalled reader releases the parser
+and cancels unfinished work. If the reader resumes, it receives queued
+frames followed by an SSE error without `[DONE]`. A client stall does
+not count as a worker failure.
+
+During concurrent P/D, the router reads ahead
+while Prefill is pending so a full eight-frame queue does not immediately hide
+a Decode failure. It replays the buffered frames in order when Prefill
+succeeds. An observed Decode failure cancels pending Prefill and the client
+receives the stream error. At 256 KiB of staged data per request, including
+the complete frame that crosses the limit, the router pauses reads. A later
+error may remain unread. If Prefill remains pending for another
+`--sse-forward-stall-timeout-secs` (default 120 seconds), the router drops
+both legs and returns 504 before sending headers.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill

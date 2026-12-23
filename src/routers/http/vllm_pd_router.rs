@@ -126,6 +126,7 @@ pub struct VllmPDRouter {
     use_discovery: bool,
     /// Opt-in profiling sessions on vLLM workers
     profiler: PdProfiler,
+    sse_forward_stall_timeout: std::time::Duration,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -466,6 +467,30 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         attempt.finish_decode();
         response
     }
+}
+
+/// While Prefill owns the response, drain enough of the bounded parsed SSE
+/// queue to observe a trailing Decode failure. The caller replays the prefix
+/// when either leg resolves. A full buffer starts the stall timer. EOF and
+/// unparsed responses leave the ordinary Prefill deadline in control.
+async fn stage_parsed_decode(
+    stream: Option<&mut futures_util::stream::Fuse<axum::body::BodyDataStream>>,
+    prefix: &mut Vec<Result<Bytes, axum::Error>>,
+    stall_timeout: std::time::Duration,
+) {
+    let Some(stream) = stream else {
+        return std::future::pending().await;
+    };
+    // Bound staging by bytes plus at most one indivisible frame.
+    let mut remaining = 256 * 1024usize;
+    while remaining > 0 {
+        let Some(frame) = stream.next().await else {
+            return std::future::pending().await;
+        };
+        remaining = remaining.saturating_sub(frame.as_ref().map_or(0, |b| b.len()));
+        prefix.push(frame);
+    }
+    tokio::time::sleep(stall_timeout).await;
 }
 
 /// Read before the response body moves on, which takes the stream task.
@@ -2551,7 +2576,10 @@ impl VllmPDRouter {
                 headers,
                 true,
                 Some(&router_prompts),
-                self.decode_commit_can_defer(&prefill_workers),
+                // A schema rejection after prefill would strand KV on P.
+                // Bind the actual D now so both checks run before Generate.
+                prepared.engine_reasoning_gate.is_none()
+                    && self.decode_commit_can_defer(&prefill_workers),
             )
             .await
         else {
@@ -2567,8 +2595,7 @@ impl VllmPDRouter {
             decode_worker.url(),
             self.policy_registry.get_decode_policy().name()
         );
-        // The gRPC handshake carries the same connector JSON as HTTP, so a
-        // connector that tolerates a late decode choice gets one here too.
+        // Only requests that need no pair preflight can defer Decode.
         let commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
@@ -3060,7 +3087,7 @@ impl VllmPDRouter {
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
-        prepared: crate::backend::PreparedRequest,
+        mut prepared: crate::backend::PreparedRequest,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
@@ -3070,6 +3097,17 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Response {
         let start_time = Instant::now();
+        if commit.is_none() {
+            if let Err(response) = self
+                .grpc_frontend
+                .preflight_pair(&mut prepared, prefill_worker.url(), decode_worker.url())
+                .await
+            {
+                attempt.release();
+                return response;
+            }
+        }
+
         let prefill_base_url = prefill_worker.base_url().to_string();
         let prefill_dp_rank = prefill_worker.dp_rank();
         let decode_base_url = decode_worker.base_url().to_string();
@@ -3330,21 +3368,36 @@ impl VllmPDRouter {
                     Err(response) => return fail(response, true),
                 }
             }
-            (response, decode_failed, decode_outcome) = &mut decode => {
+            (mut response, decode_failed, decode_outcome) = &mut decode => {
                 if !response.status().is_success() {
                     return fail(response, false);
                 }
                 // D's stream can fail after it opened, while P is still
-                // running. Its error frame is already queued in `response`.
+                // running. The failure signal can precede the error frame
+                // when the response queue is full.
                 let decode_failed = async {
                     match decode_failed {
                         Some(failed) => failed.await,
                         None => std::future::pending().await,
                     }
                 };
-                let prefill_result = tokio::select! {
-                    prefill_result = &mut prefill => prefill_result,
-                    () = decode_failed => return fail(response, false),
+                let parsed_sse = prepared.output_chat.is_some() && prepared.request.stream;
+                let mut stream = parsed_sse.then(|| {
+                    std::mem::take(response.body_mut()).into_data_stream().fuse()
+                });
+                let mut prefix = Vec::new();
+                let result = tokio::select! {
+                    prefill_result = &mut prefill => Some(prefill_result),
+                    () = decode_failed => None,
+                    () = stage_parsed_decode(stream.as_mut(), &mut prefix, self.sse_forward_stall_timeout) => return fail((
+                        StatusCode::GATEWAY_TIMEOUT, "gRPC Decode stalled waiting for Prefill",
+                    ).into_response(), false),
+                };
+                if let Some(rest) = stream {
+                    *response.body_mut() = Body::from_stream(futures_util::stream::iter(prefix).chain(rest));
+                }
+                let Some(prefill_result) = result else {
+                    return fail(response, false);
                 };
                 match prefill_result {
                     Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
@@ -3705,6 +3758,9 @@ impl VllmPDRouter {
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
                 use_discovery: true,
+                sse_forward_stall_timeout: std::time::Duration::from_secs(
+                    ctx.router_config.sse_forward_stall_timeout_secs,
+                ),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 prefill_bypass: Default::default(),
@@ -3732,7 +3788,10 @@ impl VllmPDRouter {
                     .map_err(|error| format!("tokenizer cache: {error}"))?
             } else {
                 crate::backend::EngineFrontend::with_request_timeout(request_timeout)
-            };
+            }
+            .with_sse_stall_timeout(std::time::Duration::from_secs(
+                ctx.router_config.sse_forward_stall_timeout_secs,
+            ));
 
             // Create underlying PD router with provided worker lists
             let grpc_workers: Vec<String> = prefill_urls
@@ -3831,6 +3890,9 @@ impl VllmPDRouter {
                 http_client,
                 policy_registry: ctx.policy_registry.clone(),
                 use_discovery: false,
+                sse_forward_stall_timeout: std::time::Duration::from_secs(
+                    ctx.router_config.sse_forward_stall_timeout_secs,
+                ),
                 intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                 kv_connector,
                 prefill_bypass: Default::default(),

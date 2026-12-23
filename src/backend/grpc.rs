@@ -17,7 +17,7 @@ use futures_util::{Stream, TryStreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{metadata::AsciiMetadataValue, transport::Channel};
-use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
+use tracing::{debug, info, instrument::WithSubscriber, warn, Instrument};
 use uuid::Uuid;
 
 use super::auth::set_bearer_metadata;
@@ -39,6 +39,9 @@ use super::pb::{AbortRequest, FinishInfo, GenerateResponse};
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
+
+mod capabilities;
+mod chat_output;
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -111,7 +114,10 @@ pub(crate) fn track_leg<F: std::future::Future>(
 /// vLLM registers a request before it answers the RPC, and an Abort for an
 /// unregistered id is a no-op. A leg dropped before its answer may race its
 /// own registration, so it gets a second Abort after a short delay.
+#[cfg_attr(test, derive(Default))]
 struct EngineAbortGuard {
+    #[cfg(test)]
+    abort_probe: Option<tokio::sync::oneshot::Sender<()>>,
     target: Option<(Channel, String)>,
     timeout: Duration,
     authorization: Option<AsciiMetadataValue>,
@@ -127,6 +133,8 @@ impl EngineAbortGuard {
         authorization: Option<AsciiMetadataValue>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            abort_probe: None,
             target: engine_request_id.map(|id| (channel.clone(), id.to_string())),
             timeout,
             authorization,
@@ -149,6 +157,11 @@ impl Drop for EngineAbortGuard {
         let Some((channel, request_id)) = self.target.take() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(probe) = self.abort_probe.take() {
+            let _ = probe.send(());
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -166,6 +179,11 @@ impl Drop for EngineAbortGuard {
         });
     }
 }
+
+/// A schema or parser mismatch prevents this request from using the worker.
+/// The regular pool may still use the worker for unconstrained traffic.
+#[derive(Clone, Copy)]
+pub(crate) struct ChatCapabilityMismatch;
 
 async fn send_engine_abort(
     channel: &Channel,
@@ -222,7 +240,7 @@ impl GrpcStreamTask {
         self
     }
 
-    /// Resolves once the producer has queued an error frame and stopped.
+    /// Resolves when the producer reports failure, even if the body queue is full.
     /// Stays pending for a stream that finishes cleanly.
     pub(crate) fn failure(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let outcome = self.outcome();
@@ -233,8 +251,8 @@ impl GrpcStreamTask {
         }
     }
 
-    /// Resolves once the producer stops: `true` if it queued an error frame,
-    /// `false` if it finished cleanly or was dropped.
+    /// Returns `true` when the producer reports failure and `false` when
+    /// it finishes cleanly or is dropped without reporting failure.
     pub(crate) fn outcome(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let failed = self.failed.clone();
         async move {
@@ -313,6 +331,8 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
+    gated: Arc<capabilities::GatedChannels>,
+    pub(super) sse_stall_timeout: Duration,
     channel_executor: ChannelTaskExecutor,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -345,6 +365,10 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            gated: Arc::default(),
+            sse_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             channel_executor: ChannelTaskExecutor::default(),
             connect_timeout,
             request_timeout,
@@ -368,9 +392,39 @@ impl GrpcEngineBackend {
         Ok(channel)
     }
 
+    pub(crate) async fn checked_channel(
+        &self,
+        url: &str,
+        prepared: &PreparedRequest,
+    ) -> Result<Channel, Response> {
+        if let Some(pair) = &prepared.checked_pair {
+            if let Some((_, channel)) = pair.iter().find(|(worker, _)| worker == url) {
+                return Ok(channel.clone());
+            }
+        }
+        if prepared.engine_reasoning_gate.is_some() {
+            let uri =
+                grpc_connect_uri(url).map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
+            return self
+                .gated
+                .checked(
+                    uri,
+                    prepared,
+                    self.connect_timeout,
+                    self.channel_executor,
+                    self.auth.grpc_bearer_for(url),
+                )
+                .await;
+        }
+        self.channel_for(url)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())
+    }
+
     pub fn remove_client(&self, worker_url: &str) {
         if let Ok(uri) = grpc_connect_uri(worker_url) {
             self.clients.remove(&uri);
+            self.gated.remove(&uri);
         }
     }
 
@@ -390,14 +444,12 @@ impl GrpcEngineBackend {
             engine_request_id.clone(),
         )
         .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+        proto.engine_reasoning_gate = prepared.engine_reasoning_gate.clone();
         limit_to_prefill(&mut proto);
         set_kv_transfer_params(&mut proto, kv_transfer_params)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
 
-        let channel = self.channel_for(worker_url).await.map_err(|error| {
-            error!(error = %error, "grpc prefill connect failed");
-            (StatusCode::BAD_GATEWAY, error).into_response()
-        })?;
+        let channel = self.checked_channel(worker_url, prepared).await?;
         let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
         let mut abort = EngineAbortGuard::new(
             &channel,
@@ -477,6 +529,7 @@ impl GrpcEngineBackend {
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
         let PreparedRequest {
+            checked_pair: _,
             request,
             tokenized,
             handle,
@@ -484,7 +537,9 @@ impl GrpcEngineBackend {
             t_req,
             shape,
             emit_token_ids,
-        } = prepared;
+            output_chat,
+            engine_reasoning_gate,
+        } = &prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
         let adapt_ms = tokenized.adapt_ms;
@@ -514,20 +569,33 @@ impl GrpcEngineBackend {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
+        proto.engine_reasoning_gate = engine_reasoning_gate.clone();
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
             }
         }
 
-        let t_connect = Instant::now();
-        let channel = match self.channel_for(worker_url).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(error = %e, "grpc backend connect failed");
-                return (StatusCode::BAD_GATEWAY, e).into_response();
+        let output_processor = match output_chat
+            .as_ref()
+            .map(|chat| handle.chat_output_processor(chat.as_ref().clone(), &tokenized.token_ids))
+            .transpose()
+        {
+            Ok(processor) => processor,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("chat output parser: {error}"),
+                )
+                    .into_response()
             }
         };
+        let t_connect = Instant::now();
+        let channel = match self.checked_channel(worker_url, &prepared).await {
+            Ok(channel) => channel,
+            Err(response) => return response,
+        };
+        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
         let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
         let mut abort = EngineAbortGuard::new(
             &channel,
@@ -536,7 +604,6 @@ impl GrpcEngineBackend {
             authorization.clone(),
         );
         let mut client = InferenceClient::new(channel);
-        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
 
         let mut tonic_req = tonic::Request::new(proto);
         tonic_req.set_timeout(self.request_timeout);
@@ -598,26 +665,39 @@ impl GrpcEngineBackend {
             prompt_ids: detok_prompt_ids,
             skip_special,
             prefer_worker_text: requires_worker_output_text(request),
+            include_reasoning: request.include_reasoning
+                && (!request.stream || request.stream_reasoning),
             include_usage: request
                 .stream_options
                 .as_ref()
                 .and_then(|options| options.include_usage)
                 .unwrap_or(false),
-            shape,
-            emit_token_ids,
+            shape: *shape,
+            emit_token_ids: *emit_token_ids,
             request_timeout: self.request_timeout,
+            deadline,
             stages,
-            t_req,
+            t_req: *t_req,
             on_first_output,
             on_progress,
             fail_on_abort: abort_request_id.is_some(),
             abort,
             observer,
         };
+        if let Some(processor) = output_processor {
+            let forward = request.stream.then(|| {
+                crate::backend::sse::sse_forward_channel(
+                    self.sse_stall_timeout,
+                    worker_url,
+                    "/v1/chat/completions",
+                )
+            });
+            return chat_output::respond(stream, reply, processor, forward).await;
+        }
         if request.stream {
-            stream_openai(stream, reply, n_prompt_tokens, deadline).await
+            stream_openai(stream, reply, n_prompt_tokens).await
         } else {
-            collect_openai(stream, reply, deadline).await
+            collect_openai(stream, reply).await
         }
     }
 }
@@ -634,10 +714,12 @@ struct ChatReply {
     prompt_ids: Arc<[u32]>,
     skip_special: bool,
     prefer_worker_text: bool,
+    include_reasoning: bool,
     include_usage: bool,
     shape: ResponseShape,
     emit_token_ids: bool,
     request_timeout: Duration,
+    deadline: tokio::time::Instant,
     stages: serde_json::Value,
     t_req: Instant,
     on_first_output: Option<FirstOutputCallback>,
@@ -688,11 +770,13 @@ fn record_finish_outcome(observer: Option<&EngineOutcomeObserver>, finish: Optio
 // Each read has an idle timeout. For worker cancellations use the original
 // grpc-timeout deadline, even when earlier frames have reset the idle timer.
 async fn read_generation(
-    stream: &mut tonic::Streaming<super::pb::GenerateResponse>,
+    stream: &mut (impl futures_util::TryStream<Ok = super::pb::GenerateResponse, Error = tonic::Status>
+              + Unpin),
     idle_timeout: Duration,
     deadline: tokio::time::Instant,
 ) -> Result<Option<super::pb::GenerateResponse>, tonic::Status> {
-    match tokio::time::timeout(idle_timeout, stream.message()).await {
+    use futures_util::TryStreamExt;
+    match tokio::time::timeout(idle_timeout, stream.try_next()).await {
         Ok(Ok(msg)) => Ok(msg),
         Ok(Err(status)) if !generation_timed_out(&status, deadline) => Err(status),
         Ok(Err(_)) | Err(_) => Err(tonic::Status::deadline_exceeded(
@@ -720,7 +804,6 @@ async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
-    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -730,10 +813,12 @@ async fn stream_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        include_reasoning: _,
         include_usage,
         shape,
         emit_token_ids,
         request_timeout,
+        deadline,
         mut stages,
         t_req,
         on_first_output: _,
@@ -933,7 +1018,6 @@ async fn stream_openai(
 async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     reply: ChatReply,
-    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -943,10 +1027,12 @@ async fn collect_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        include_reasoning: _,
         include_usage: _,
         shape,
         emit_token_ids,
         request_timeout,
+        deadline,
         mut stages,
         t_req,
         on_first_output,

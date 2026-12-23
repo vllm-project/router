@@ -11,6 +11,7 @@ use crate::backend::pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransfe
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 /// Passthrough keys the gRPC pipeline forwards to the worker. Anything else is
 /// rejected: a field the adapter cannot express must not be dropped silently.
@@ -123,7 +124,7 @@ pub fn chat_to_generate_request(
         repetition_penalty: request.repetition_penalty,
         logit_bias,
         // Keep the original field numbers for workers predating the nested message.
-        legacy_structured_output: structured_output(request)?,
+        legacy_structured_output: structured_output(request)?.map(wire_constraint),
         ..Default::default()
     };
 
@@ -194,47 +195,59 @@ pub fn chat_to_generate_request(
     })
 }
 
-fn structured_output(request: &ChatCompletionRequest) -> Result<Option<StructuredOutput>, String> {
+fn wire_constraint(params: StructuredOutputsParams) -> StructuredOutput {
+    use pb::structured_output::StringChoices;
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint::*;
+    match params.constraint {
+        Json(schema) => StructuredOutput::Json(schema.to_string()),
+        JsonObject => StructuredOutput::JsonObject(true),
+        Regex(regex) => StructuredOutput::Regex(regex),
+        Grammar(grammar) => StructuredOutput::Grammar(grammar),
+        Choice(choices) => StructuredOutput::Choice(StringChoices { choices }),
+        StructuralTag(tag) => StructuredOutput::StructuralTag(tag),
+    }
+}
+
+/// Select one answer constraint for both vllm-chat and the gRPC wire.
+pub(crate) fn structured_output(
+    request: &ChatCompletionRequest,
+) -> Result<Option<StructuredOutputsParams>, String> {
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
-        selected.push(StructuredOutput::Regex(regex.clone()));
+        selected.push(StructuredOutputsParams::regex(regex.clone()));
     }
     if let Some(ebnf) = &request.ebnf {
-        selected.push(StructuredOutput::Grammar(ebnf.clone()));
+        selected.push(StructuredOutputsParams::grammar(ebnf.clone()));
     }
     if let Some(format) = &request.response_format {
         match format {
             crate::protocols::spec::ResponseFormat::Text => {}
             crate::protocols::spec::ResponseFormat::JsonObject => {
-                selected.push(StructuredOutput::JsonObject(true));
+                selected.push(StructuredOutputsParams::json_object());
             }
             crate::protocols::spec::ResponseFormat::JsonSchema { json_schema } => {
-                selected.push(StructuredOutput::Json(json_schema.schema.to_string()));
+                selected.push(StructuredOutputsParams::json(json_schema.schema.clone()));
             }
         }
     }
     if let Some(params) = &request.structured_outputs {
         if let Some(json) = &params.json {
-            selected.push(StructuredOutput::Json(json.to_string()));
+            selected.push(StructuredOutputsParams::json(json.clone()));
         }
         if let Some(regex) = &params.regex {
-            selected.push(StructuredOutput::Regex(regex.clone()));
+            selected.push(StructuredOutputsParams::regex(regex.clone()));
         }
         if let Some(choices) = &params.choice {
-            selected.push(StructuredOutput::Choice(
-                pb::structured_output::StringChoices {
-                    choices: choices.clone(),
-                },
-            ));
+            selected.push(StructuredOutputsParams::choice(choices.clone()));
         }
         if let Some(grammar) = &params.grammar {
-            selected.push(StructuredOutput::Grammar(grammar.clone()));
+            selected.push(StructuredOutputsParams::grammar(grammar.clone()));
         }
         if params.json_object == Some(true) {
-            selected.push(StructuredOutput::JsonObject(true));
+            selected.push(StructuredOutputsParams::json_object());
         }
         if let Some(tag) = &params.structural_tag {
-            selected.push(StructuredOutput::StructuralTag(tag.clone()));
+            selected.push(StructuredOutputsParams::structural_tag(tag.clone()));
         }
     }
     match selected.len() {
@@ -702,6 +715,30 @@ mod tests {
             chat_to_generate_request(&prepared.chat, prepared.token_ids, "r".into()).unwrap();
         assert_eq!(proto.lora_name, "adapter");
         assert_eq!(proto.kv.unwrap().cache_salt, "tenant");
+    }
+
+    #[test]
+    fn sampling_preserves_omission_and_explicit_zero() {
+        let mut request = chat(serde_json::json!({"messages": []}));
+        let defaults = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (defaults.top_k, defaults.top_p, defaults.min_p),
+            (None, None, None)
+        );
+        request.top_k = Some(0);
+        request.top_p = Some(1.0);
+        request.min_p = Some(0.0);
+        let explicit = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (explicit.top_k, explicit.top_p, explicit.min_p),
+            (Some(0), Some(1.0), Some(0.0))
+        );
     }
 
     #[test]
