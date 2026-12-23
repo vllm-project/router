@@ -4,11 +4,13 @@ use smallvec::SmallVec;
 
 use super::{align_down, GroupEvidence, GroupRule};
 
+#[derive(PartialEq, Eq)]
 pub(in crate::kv_index) struct AlignedTailDrop {
     pub groups: Vec<u32>,
     pub alignment: u32,
 }
 
+#[derive(PartialEq, Eq)]
 pub(in crate::kv_index) struct DenseLookup {
     pub positions: Vec<usize>,
     pub drop_tail: bool,

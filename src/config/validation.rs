@@ -7,6 +7,19 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate a complete router configuration
     pub fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        if let Some(endpoint) = &config.mooncake_store_events {
+            if !endpoint.starts_with("tcp://")
+                || endpoint
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
+                || endpoint.ends_with('/')
+                || crate::kv_index::canonical_endpoint(endpoint).is_err()
+            {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--mooncake-store-events must be a tcp://host:port address".into(),
+                });
+            }
+        }
         if let Some(ttl_secs) = config.kv_aware_session_affinity_ttl_secs {
             if !(1..=31_536_000).contains(&ttl_secs) {
                 return Err(ConfigError::InvalidValue {
@@ -44,6 +57,12 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let Some(policy) = &config.prefill_policy {
+            Self::validate_policy(policy)?;
+        }
+        if let Some(policy) = &config.decode_policy {
+            Self::validate_policy(policy)?;
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -557,6 +576,14 @@ impl ConfigValidator {
             return Err(ConfigError::InvalidValue {
                 field: "request_timeout_secs".to_string(),
                 value: config.request_timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+
+        if config.sse_forward_stall_timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "sse_forward_stall_timeout_secs".to_string(),
+                value: config.sse_forward_stall_timeout_secs.to_string(),
                 reason: "Must be > 0".to_string(),
             });
         }
@@ -1185,6 +1212,41 @@ mod tests {
     }
 
     #[test]
+    fn mooncake_events_require_a_tcp_connect_address() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        for valid in ["tcp://mooncake-master:5557", "tcp://[::1]:5557"] {
+            config.mooncake_store_events = Some(valid.into());
+            assert!(ConfigValidator::validate(&config).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "TCP://mooncake-master:5557",
+            "http://mooncake-master:5557",
+            "tcp://mooncake-master",
+            "tcp://mooncake-master:0",
+            "tcp://*:5557",
+            "tcp://0.0.0.0:5557",
+            "tcp://[::]:5557",
+            "tcp://@mooncake-master:5557",
+            "tcp://mooncake-master:5557/",
+            "tcp://mooncake-master:5557/events",
+            "tcp://mooncake-master:\t5557",
+        ] {
+            config.mooncake_store_events = Some(invalid.into());
+            let error = ConfigValidator::validate(&config).unwrap_err();
+            assert!(
+                error.to_string().contains("--mooncake-store-events"),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
     fn test_validate_empty_worker_urls() {
         let config = RouterConfig::new(
             RoutingMode::Regular {
@@ -1337,6 +1399,29 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn igw_validates_both_stage_overrides() {
+        let invalid = PolicyConfig::CacheAware {
+            cache_threshold: 2.0,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1_000_000,
+        };
+        for (prefill_policy, decode_policy) in
+            [(Some(invalid.clone()), None), (None, Some(invalid))]
+        {
+            let config = RouterConfig {
+                enable_igw: true,
+                prefill_policy,
+                decode_policy,
+                ..RouterConfig::default()
+            };
+            let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+            assert!(error.contains("cache_threshold"), "{error}");
+        }
     }
 
     #[test]

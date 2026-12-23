@@ -27,23 +27,7 @@ steps:
         if: |
           build.env("NIGHTLY") != "1" &&
           !(build.pull_request.labels includes "nightly-test")
-        plugins:
-          - docker#v5.11.0:
-              image: "$RUST_IMAGE"
-              workdir: /workdir
-              volumes:
-                - ".:/workdir"
-              environment:
-                - "CARGO_INCREMENTAL=0"
-                - "RUST_BACKTRACE=1"
-                - "CARGO_PROFILE_RELEASE_LTO=false"
-                - "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
-              command:
-                - bash
-                - -c
-                - |
-                  bash .buildkite/scripts/install_packages.sh rust
-                  cargo build --release
+        command: bash .buildkite/scripts/build-premerge.sh rust
         artifact_paths:
           - "target/release/vllm-router"
         agents:
@@ -77,23 +61,7 @@ steps:
         if: |
           build.env("NIGHTLY") != "1" &&
           !(build.pull_request.labels includes "nightly-test")
-        plugins:
-          - docker#v5.11.0:
-              image: "$RUST_IMAGE"
-              workdir: /workdir
-              volumes:
-                - ".:/workdir"
-              environment:
-                - "CARGO_INCREMENTAL=0"
-                - "RUST_BACKTRACE=1"
-                - "CARGO_PROFILE_RELEASE_LTO=false"
-                - "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
-              command:
-                - bash
-                - -c
-                - |
-                  source .buildkite/scripts/install_packages.sh python-wheel
-                  python -m build
+        command: bash .buildkite/scripts/build-premerge.sh wheel
         artifact_paths:
           - "dist/*.whl"
           - "dist/*.tar.gz"
