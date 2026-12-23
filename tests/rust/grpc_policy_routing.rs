@@ -12,6 +12,8 @@
 //!   cargo test --features cpu,ready --test grpc_policy_routing
 
 mod common;
+#[path = "common/grpc_frontend_fixture.rs"]
+mod grpc_frontend_fixture;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -752,6 +754,120 @@ async fn power_of_two_spreads_across_idle_grpc_workers() {
         seen.len() >= 2,
         "idle power-of-two should use more than one worker: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn power_of_two_routes_grpc_requests_using_scraped_worker_load() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let model = grpc_frontend_fixture::model_fixture();
+        let model_name = model.path().to_str().unwrap();
+        let hold = HoldGate::hold_all();
+        let mut servers = Vec::new();
+        for gate in [Some(hold.clone()), None] {
+            servers.push(
+                MockVllmRsServer::spawn_with_state(MockVllmRs {
+                    served_model_name: model_name.into(),
+                    hold: gate,
+                    ..Default::default()
+                })
+                .await,
+            );
+        }
+        let localhost_worker = servers[1].grpc_url.replace("127.0.0.1", "localhost");
+
+        // The configured metrics port is shared, but the monitor uses each worker's host.
+        let metrics = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(|headers: HeaderMap| async move {
+                if headers["host"].as_bytes().starts_with(b"localhost:") {
+                    "vllm:num_requests_running 8\nvllm:num_requests_waiting 0\n"
+                } else {
+                    "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metrics_port = listener.local_addr().unwrap().port().to_string();
+        let metrics_server =
+            tokio::spawn(async move { axum::serve(listener, metrics).await.unwrap() });
+        let port = portpicker::pick_unused_port().unwrap().to_string();
+        let prometheus_port = loop {
+            let candidate = portpicker::pick_unused_port().unwrap().to_string();
+            if candidate != port {
+                break candidate;
+            }
+        };
+        let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_vllm-router"))
+            .kill_on_drop(true)
+            .args([
+                "--port",
+                &port,
+                "--prometheus-port",
+                &prometheus_port,
+                "--worker-urls",
+                &servers[0].grpc_url,
+                &localhost_worker,
+                "--policy",
+                "power_of_two",
+                "--grpc-worker-metrics-port",
+                &metrics_port,
+                "--worker-startup-check-interval",
+                "1",
+            ])
+            .spawn()
+            .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let readiness = format!("http://127.0.0.1:{port}/readiness");
+        while !client
+            .get(&readiness)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            assert!(
+                router.try_wait().unwrap().is_none(),
+                "router exited before becoming ready"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let endpoint = format!("http://127.0.0.1:{port}/v1/completions");
+        let body = json!({"model": model_name, "prompt": [1, 2], "max_tokens": 1});
+        let send = || {
+            let request = client.post(&endpoint).json(&body);
+            tokio::spawn(async move {
+                let response = request.send().await.unwrap();
+                let status = response.status();
+                let payload = response.text().await.unwrap();
+                assert!(status.is_success(), "status={status} body={payload}");
+            })
+        };
+
+        // Keep the first request held on worker 0. Local-only routing would send
+        // every subsequent attempt to the idle worker 1.
+        let mut held = Vec::with_capacity(2);
+        while held.len() < 2 {
+            let before = hits(&servers);
+            let response = send();
+            wait_for_hit(&servers, &before).await;
+            if grew(&before, &hits(&servers)) == 0 {
+                held.push(response);
+            } else {
+                response.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        hold.release();
+        for response in held {
+            response.await.unwrap();
+        }
+        router.kill().await.unwrap();
+        metrics_server.abort();
+    })
+    .await
+    .expect("timed out exercising metrics-enabled gRPC routing");
 }
 
 #[tokio::test]

@@ -35,6 +35,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    num::NonZeroU16,
     sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
     time::Duration,
@@ -1146,6 +1147,17 @@ pub async fn startup_with_prefill_bypass(
     canary_interval: Duration,
     bypass: PdPrefillBypassConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_grpc_worker_metrics(config, canary_interval, bypass, None).await
+}
+
+/// Start the server with optional gRPC worker load scraping. The port is the
+/// shared HTTP metrics port on the registered gRPC worker hosts. `None` disables scraping.
+pub async fn startup_with_grpc_worker_metrics(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+    grpc_worker_metrics_port: Option<NonZeroU16>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Fail before starting services. WorkerCanary::start also checks direct callers.
     crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
 
@@ -1449,13 +1461,39 @@ pub async fn startup_with_prefill_bypass(
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    let result = serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
+    let result = async {
+        let serving = async {
+            serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        };
+        if let Some(port) = grpc_worker_metrics_port {
+            let interval = Duration::from_secs(
+                app_context
+                    .router_config
+                    .worker_startup_check_interval_secs
+                    .max(1),
+            );
+            let sampling = crate::routers::load_monitor::run_grpc_load_monitor(
+                port,
+                interval,
+                &app_context.worker_registry,
+                &app_context.policy_registry,
+            )?;
+            tokio::select! {
+                result = serving => result?,
+                never = sampling => match never {},
+            }
+        } else {
+            serving.await?;
+        }
+        Ok(())
+    }
+    .await;
     if let Some(canary) = worker_canary {
         canary.shutdown().await;
     }
-    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+    result
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.

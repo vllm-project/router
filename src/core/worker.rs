@@ -7,7 +7,7 @@ use futures;
 use serde_json;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -515,15 +515,43 @@ impl WorkerLoadGauge {
 #[derive(Default)]
 pub struct WorkerLoad {
     counter: AtomicUsize,
+    // Remote samples belong to this instance, not the shared URL gauge.
+    reported_load: parking_lot::RwLock<Option<ReportedLoad>>,
     gauge: parking_lot::Mutex<Option<Arc<WorkerMetricBinding>>>,
     // Keep concurrent status publishers ordered without serializing counters.
     status: parking_lot::Mutex<()>,
     discovery_load_key: Option<metrics::Key>,
 }
 
+struct ReportedLoad {
+    count: usize,
+    expires_at: std::time::Instant,
+    topology: Weak<()>,
+}
+
 impl WorkerLoad {
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_reported_load(
+        &self,
+        sample: Option<(usize, std::time::Instant)>,
+        topology: &Weak<()>,
+    ) {
+        *self.reported_load.write() = sample.map(|(count, expires_at)| ReportedLoad {
+            count,
+            expires_at,
+            topology: topology.clone(),
+        });
+    }
+
+    pub(crate) fn reported_load(&self, now: std::time::Instant) -> Option<usize> {
+        self.reported_load
+            .read()
+            .as_ref()
+            .filter(|load| now < load.expires_at && load.topology.strong_count() != 0)
+            .map(|load| load.count)
     }
 
     fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {

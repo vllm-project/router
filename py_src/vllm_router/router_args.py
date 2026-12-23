@@ -129,6 +129,7 @@ class RouterArgs:
     worker_metric_label: str = "slot"
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
+    grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -167,6 +168,12 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+        parser.add_argument(
+            f"--{prefix}grpc-worker-metrics-port",
+            type=int,
+            default=RouterArgs.grpc_worker_metrics_port,
+            help="Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping",
         )
 
         parser.add_argument(

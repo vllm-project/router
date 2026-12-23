@@ -4,14 +4,16 @@
 
 use super::worker::WorkerLoadGauge;
 use super::worker_canary::RetiredTraffic;
+use crate::backend::grpc_connect_uri;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, RwLock, Weak,
 };
+use url::Url;
 use uuid::Uuid;
 
 /// Unique identifier for a worker
@@ -49,6 +51,8 @@ struct WorkerLoadSlots {
     label: WorkerMetricLabel,
     by_url: HashMap<String, Arc<WorkerLoadGauge>>,
     free: Vec<usize>,
+    // Dropping a host's token invalidates its cached and in-flight load reports.
+    grpc_load_epochs: HashMap<String, Arc<()>>,
 }
 
 impl WorkerLoadSlots {
@@ -157,6 +161,18 @@ impl WorkerRegistry {
         let previous = self.get(&worker_id);
         let worker_type = worker.worker_type();
         let connection_mode = worker.connection_mode();
+        if connection_mode == ConnectionMode::Grpc
+            || previous
+                .as_ref()
+                .is_some_and(|worker| worker.connection_mode() == ConnectionMode::Grpc)
+        {
+            if let Some(host) = grpc_load_address(worker.url())
+                .as_ref()
+                .and_then(Url::host_str)
+            {
+                slots.grpc_load_epochs.remove(host);
+            }
+        }
         let mut replaces_same_type = false;
         let mut replaces_same_connection = false;
 
@@ -292,6 +308,14 @@ impl WorkerRegistry {
         slots: &mut WorkerLoadSlots,
     ) -> Option<Arc<dyn Worker>> {
         let worker = self.get(worker_id)?;
+        if worker.connection_mode() == ConnectionMode::Grpc {
+            if let Some(host) = grpc_load_address(worker.url())
+                .as_ref()
+                .and_then(Url::host_str)
+            {
+                slots.grpc_load_epochs.remove(host);
+            }
+        }
         {
             let entry = self.model_index.get(worker.model_id());
             let mut model_workers = entry
@@ -428,6 +452,27 @@ impl WorkerRegistry {
             .get(connection_mode)
             .map(|ids| ids.iter().filter_map(|id| self.get(id)).collect())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn grpc_load_snapshot(&self) -> Vec<(Arc<dyn Worker>, Url, Weak<()>)> {
+        let mut slots = self.mutation_lock.lock();
+        let epochs = &mut slots.grpc_load_epochs;
+        self.get_by_connection(&ConnectionMode::Grpc)
+            .into_iter()
+            .filter_map(|worker| {
+                let address = grpc_load_address(worker.url())?;
+                let host = address.host_str()?;
+                let epoch = if let Some(epoch) = epochs.get(host) {
+                    Arc::downgrade(epoch)
+                } else {
+                    let epoch = Arc::new(());
+                    let weak = Arc::downgrade(&epoch);
+                    epochs.insert(host.to_owned(), epoch);
+                    weak
+                };
+                Some((worker, address, epoch))
+            })
+            .collect()
     }
 
     /// Get all workers
@@ -642,6 +687,19 @@ impl WorkerRegistry {
 
         crate::core::HealthChecker::new(handle, shutdown)
     }
+}
+
+fn grpc_load_address(worker_url: &str) -> Option<Url> {
+    let url = Url::parse(&grpc_connect_uri(worker_url).ok()?).ok()?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 impl Default for WorkerRegistry {

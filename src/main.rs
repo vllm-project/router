@@ -5,6 +5,7 @@ mod debug_pause;
 
 use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
@@ -125,6 +126,10 @@ struct CliArgs {
     /// List of worker URLs (`http(s)://` reverse-proxy, or `grpc://` Inference)
     #[arg(long, num_args = 0..)]
     worker_urls: Vec<String>,
+
+    /// Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping
+    #[arg(long)]
+    grpc_worker_metrics_port: Option<NonZeroU16>,
 
     /// Load balancing policy to use. kv_aware uses stage-specific load profiles in PD mode.
     #[arg(long, default_value = "cache_aware", value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
@@ -942,7 +947,13 @@ Provide --worker-urls or PD flags as usual.",
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
         let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
-        let result = server::startup_with_prefill_bypass(server_config, interval, bypass).await;
+        let result = server::startup_with_grpc_worker_metrics(
+            server_config,
+            interval,
+            bypass,
+            cli_args.grpc_worker_metrics_port,
+        )
+        .await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {
@@ -1019,6 +1030,26 @@ mod tests {
         let args =
             CliArgs::try_parse_from(["vllm-router", "--kv-connector", "mooncake-v2"]).unwrap();
         assert_eq!(args.kv_connector, KvConnector::MooncakeV2);
+    }
+
+    #[test]
+    fn grpc_worker_metrics_port_is_opt_in_and_must_be_nonzero() {
+        assert!(CliArgs::try_parse_from(["vllm-router"])
+            .unwrap()
+            .grpc_worker_metrics_port
+            .is_none());
+        let parse =
+            |port| CliArgs::try_parse_from(["vllm-router", "--grpc-worker-metrics-port", port]);
+        assert_eq!(
+            parse("8000")
+                .unwrap()
+                .grpc_worker_metrics_port
+                .unwrap()
+                .get(),
+            8000
+        );
+        assert!(parse("0").is_err());
+        assert!(parse("65536").is_err());
     }
 
     #[test]
