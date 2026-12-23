@@ -45,27 +45,13 @@ impl ConfigValidator {
             config.session_affinity_ttl_secs,
             "session_affinity_ttl_secs",
         )?;
-        // Stage pins exist only in P/D. Elsewhere the server warns and
-        // ignores the stage flags, so they have nothing to validate.
-        if config.mode.is_pd_mode() {
-            require_pin_ttl(
-                config
-                    .prefill_session_affinity
-                    .unwrap_or(config.session_affinity),
-                config
-                    .prefill_session_affinity_ttl_secs
-                    .unwrap_or(config.session_affinity_ttl_secs),
-                "prefill_session_affinity_ttl_secs",
-            )?;
-            require_pin_ttl(
-                config
-                    .decode_session_affinity
-                    .unwrap_or(config.session_affinity),
-                config
-                    .decode_session_affinity_ttl_secs
-                    .unwrap_or(config.session_affinity_ttl_secs),
-                "decode_session_affinity_ttl_secs",
-            )?;
+        // Outside P/D both stages resolve to off, so there is nothing to bound.
+        let stages = StageSessionAffinity::resolve(config);
+        for (pin, field) in [
+            (stages.prefill, "prefill_session_affinity_ttl_secs"),
+            (stages.decode, "decode_session_affinity_ttl_secs"),
+        ] {
+            require_pin_ttl(pin.mode, pin.ttl_secs, field)?;
         }
         if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
             return Err(ConfigError::InvalidValue {

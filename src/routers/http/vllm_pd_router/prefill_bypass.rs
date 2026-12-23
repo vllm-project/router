@@ -1,8 +1,10 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
+use super::super::discovered_workers;
+use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
 use super::{
-    dp_utils, error_chain, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode,
+    dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, Method, PdAttempt, PdEndpoint,
     PdRequestContext, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType, StatusCode,
@@ -12,6 +14,7 @@ use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::worker::worker_get;
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::policies::{KvAwareOps, KvAwarePolicy, PromptHashes};
 use crate::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
@@ -20,6 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 const REFRESH: Duration = Duration::from_secs(5);
 const ERROR_CODE: &str = "local_prefill_limit_exceeded";
@@ -184,7 +188,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                discovered_workers::expand(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -208,7 +212,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = VllmPDRouter::discovered_base_url(&url);
+                            let base = discovered_workers::base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -244,7 +248,7 @@ impl VllmPDRouter {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
-        otel_http::send_client_request(
+        otel_http::prepare_client_request(
             dp_utils::add_dp_rank_header(builder, rank),
             headers,
             ClientRequestOptions {
@@ -254,6 +258,8 @@ impl VllmPDRouter {
                 request_phase: Some("decode"),
             },
         )
+        .with_error_description(pd_error_description)
+        .send()
         .await
     }
 
@@ -334,6 +340,8 @@ impl VllmPDRouter {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
+        // No prefill has been sent yet. Read the charge before the reservation locks.
+        let own = attempt.prefill_token_charge();
         let mut limit = None;
         let mut allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
@@ -341,7 +349,6 @@ impl VllmPDRouter {
             }
             let ratio = capacity().and_then(|budget| {
                 let load = loads.get(&p_key)?;
-                let own = attempt.prefill_token_charge();
                 if load.unknown_prefill_requests != usize::from(own.is_none()) {
                     return None;
                 }
@@ -382,10 +389,12 @@ impl VllmPDRouter {
         let id = uuid::Uuid::new_v4().to_string();
         let mut grpc_outcome = None;
         let duration;
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
         let response = if let Some((prepared, _)) = grpc {
             let response = self
                 .grpc_frontend
                 .dispatch_decode(decode.url(), prepared.clone(), id, Some(params))
+                .instrument(dispatch)
                 .await;
             duration = start.elapsed();
             RouterMetrics::record_pd_decode_request(base);
@@ -401,24 +410,33 @@ impl VllmPDRouter {
         } else {
             let mut body = request.clone();
             body["kv_transfer_params"] = params;
-            let decode_profile = self.start_profiling(base).await;
+            let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
             let sent = self.send_http_decode(target, &id, (&body, path, headers));
-            let response = sent.await;
-            self.stop_profiling(base, decode_profile).await;
-            duration = start.elapsed();
-            match local_http_response(response, request["stream"] == true, attempt, base).await {
+            let response = sent.instrument(dispatch).await;
+            // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
+            let success = matches!(&response, Ok(r) if r.status().is_success());
+            let local = local_http_response(response, request["stream"] == true, attempt, base);
+            let result = if success {
+                self.profiler.stop_detached(base, profiling);
+                duration = start.elapsed();
+                local.await
+            } else {
+                // Read diagnostics during cleanup, keeping the legacy timing boundary.
+                let cleanup = async {
+                    self.profiler.stop(base, profiling).await;
+                    start.elapsed()
+                };
+                let (result, elapsed) = tokio::join!(local, cleanup);
+                duration = elapsed;
+                result
+            };
+            match result {
                 Ok(response) => response,
                 Err(error) => {
                     attempt.finish_decode();
-                    let status = if error.is_timeout() {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    let msg = format!("Decode request failed to {base}: {}", error_chain(&error));
-                    Some((status, msg).into_response())
+                    Some(PdRequestError::from_reqwest(PdPhase::Decode, error).into_response())
                 }
             }
         };
@@ -469,6 +487,11 @@ async fn local_http_response(
     if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
         return Ok(None);
     }
+    if !status.is_success() {
+        attempt.finish_decode();
+        let error = capture_upstream_error(PdPhase::Decode, response).await;
+        return Ok(Some(error.into_response()));
+    }
     let mut headers = header_utils::preserve_response_headers(response.headers());
     headers.remove(ERROR_HEADER);
     headers.remove(http::header::CONTENT_LENGTH);
@@ -480,12 +503,10 @@ async fn local_http_response(
     let body = match body {
         ResponseBody::Buffered(bytes) => {
             attempt.finish_decode();
-            if status.is_success() {
-                RouterMetrics::pd_bypass("accepted").increment(1);
-            }
+            RouterMetrics::pd_bypass("accepted").increment(1);
             Body::from(bytes)
         }
-        ResponseBody::Passthrough(body) if status.is_success() => {
+        ResponseBody::Passthrough(body) => {
             let state = (body.into_data_stream(), base.to_owned());
             Body::from_stream(stream::try_unfold(state, |(mut source, base)| async move {
                 let Some(chunk) = source.next().await else {
@@ -499,7 +520,6 @@ async fn local_http_response(
                 Ok::<_, axum::Error>(Some((bytes, (source, base))))
             }))
         }
-        ResponseBody::Passthrough(body) => body,
     };
     Ok(Some((status, headers, body).into_response()))
 }

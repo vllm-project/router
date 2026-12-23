@@ -271,6 +271,10 @@ HTTP workers that have not prepared token IDs within the shared deadline are rou
 For colocated and P/D prefill routing, `kv_aware` uses worker KV events to
 track reusable prefixes and scores remaining prefill work alongside worker load.
 
+For colocated gRPC pools, add `--enable-prefill-progress` to workers using
+the vLLM Rust frontend. Expected minimum versions are vLLM Router 0.2.0
+and vLLM 0.37.0. Without reports, Router keeps its initial estimate.
+
 See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes.
 
 ### P/D decode load
@@ -295,24 +299,58 @@ Multiple router replicas need ingress stickiness to preserve affinity.
 
 ## Hard session pin
 
-`--session-affinity hard` keeps a returning ordinary session on the worker that first served it. A new session is placed by `--policy`. A request with no session id is also placed by `--policy` and does not create a pin. The default is `off`, so a launch line that omits the flag routes as it does today.
+`--session-affinity hard` keeps a returning session on the worker that first served it. The default is `off`, which leaves every request to `--policy`.
 
 ```bash
 vllm-router --policy round_robin --session-affinity hard \
   --worker-urls http://worker1:8000,http://worker2:8000
 ```
 
-The pin applies to `random`, `round_robin`, `cache_aware`, `power_of_two`, and `least_load`. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement; the router logs a warning and leaves the pin off. OpenAI mode logs a warning and leaves the pin off.
+Send the same session id on each turn. The pin uses the first one it finds:
 
-Send the same session id on each turn (`X-Session-ID`, `session_params.session_id`, or the other keys `consistent_hash` already reads). Idle pins expire after `--session-affinity-ttl-secs` (default `7200`).
+1. Body `vllm_xargs.agentic_context`, then `agent_hint.session_id`
+2. A session header: `X-Claude-Code-Session-ID`, `Session-ID`, `X-DeepSeek-Harness-Session-ID`, or `X-Session-ID`
+3. Body `session_params.session_id`, then `session_id`
 
-With `least_load` and the pin on, a new session is placed by live pin counts. With the pin off, `least_load` uses worker load.
+A session is pinned per model. An agent or thread id sent with the session (`X-Claude-Code-Agent-ID`, `Thread-ID`) gets its own pin. User, tenant, request, correlation, and trace ids do not create a pin, although `consistent_hash` hashes some of them.
 
-On P/D, `--session-affinity hard` sets both the prefill pin and the decode pin, and both stages inherit `--session-affinity-ttl-secs`. `--prefill-session-affinity` and `--decode-session-affinity` override one stage. `--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override that stage's idle timeout. A stage TTL while that stage's pin is off logs a warning and has no effect. Each stage has its own pin map. A decode sticky hit increments `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}`. Program-scheduled turns stay on Program scheduling. Encoder requests are never pinned.
+| Request | Placement |
+|---------|-----------|
+| First turn of a session | `--policy` picks the worker, and the pin binds to it |
+| Later turn | The pinned worker, whatever its load |
+| Later turn after the pin expired, or after its worker became unhealthy or left | `--policy` picks again, and the pin moves |
+| Retry of a failed turn, regular router | Another worker when one is healthy; the pin stays where it was |
+| No session id | `--policy`; no pin is created |
 
-[Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode. The hard pin does not apply to that decode stage; `kv_aware` keeps its own decode affinity.
+A pin expires after `--session-affinity-ttl-secs` without a request (default `7200`). A worker that is removed and registered again is a new worker, so it starts without pins.
 
-See the [CLI reference](../cli_reference.md).
+### Which policies take the pin
+
+| Policy | With `--session-affinity hard` |
+|--------|--------------------------------|
+| `random`, `round_robin`, `power_of_two` | The policy places new sessions |
+| `least_load` | New sessions choose the worker with the fewest live pins unless a parent hint qualifies |
+| `cache_aware` | Prefix match and load place new sessions. A later turn does not rerank, and its prompt is still recorded on the pinned worker |
+| `kv_aware`, `sticky_least_loaded`, `consistent_hash`, `rendezvous_hash` | The policy keeps its own placement. The router logs a warning and leaves the pin off |
+
+OpenAI mode logs a warning and leaves the pin off.
+
+### Child sessions
+
+With hard affinity and `least_load`, give the child its own `X-Session-ID` and send the parent's `X-Session-ID` as `X-Dynamo-Parent-Session-ID`. The child can reuse a live parent pin in the same model pool if that worker is eligible and has at most one more active session than the least-loaded available worker. The child gets its own pin. Inheritance leaves the parent's idle timer unchanged. Existing child pins take precedence.
+
+The hint applies only to a resolved `X-Session-ID` without an agent identity. Missing, invalid or ineligible hints leave normal placement in effect. Prefill and Decode check the hint independently.
+
+### Prefill and decode
+
+In P/D, each stage has its own pin, and the stage's own policy decides whether it applies. Both stages inherit `--session-affinity` and `--session-affinity-ttl-secs`. A stage flag overrides one stage:
+
+| Launch line | Prefill pin | Decode pin |
+|-------------|-------------|------------|
+| no session flag | off | off |
+| `--session-affinity hard` | hard | hard |
+| `--session-affinity hard --prefill-session-affinity off` | off | hard |
+| `--decode-session-affinity hard` | off | hard |
 
 ```bash
 vllm-router --vllm-pd-disaggregation \
@@ -320,6 +358,35 @@ vllm-router --vllm-pd-disaggregation \
   --decode http://decode1:8000 --decode http://decode2:8000 \
   --policy round_robin --session-affinity hard
 ```
+
+`--prefill-session-affinity-ttl-secs` and `--decode-session-affinity-ttl-secs` override the idle timeout of one stage. At startup the router logs each stage whose pin is on, with its policy and timeout. It warns about a stage flag that has no effect: a TTL for a stage whose pin is off, or any stage flag without `--vllm-pd-disaggregation` or `--enable-igw`.
+
+- With `--enable-igw`, the same flags cover both routers: `--session-affinity` pins regular models, and P/D models follow the stage rules above.
+- [`--pd-pair`](kv_aware.md) requires `kv_aware` prefill, which does not take the pin. A decode pin moves when the pinned worker is not a peer of the chosen prefill worker.
+- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves. A worker found through `--vllm-discovery-address` is not health-checked by the router, so its pins stay until they expire or it leaves discovery.
+- A keyed hard Decode pin commits at admission, including with `cache_aware`. Finishing the session during Prefill leaves it closed. If the pinned Decode worker disappears, is replaced or becomes unavailable during sequential Prefill, the request returns 503.
+- Discovery reuses a registration only for a live heartbeat with the same sender, control address and reported TP/DP sizes.
+- A turn that Program scheduling takes is never pinned.
+- Encoder requests are never pinned.
+- [Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode, which keeps its own decode affinity.
+
+#### Upgrading a P/D deployment
+
+Earlier builds that accept `--session-affinity` ignore it in P/D, with a warning except under `--enable-igw`. The flag now pins both stages. If a P/D or IGW launch line already passes `--session-affinity hard`, choose one:
+
+- Keep it, to pin both stages.
+- Add `--prefill-session-affinity off --decode-session-affinity off`, to keep the previous routing. Without `--enable-igw` you can remove the flag instead; with it, removing the flag also unpins regular models.
+
+### Metrics
+
+A pinned turn counts in the same worker metrics as a policy decision, under the same [worker label](#worker-metric-labels). Two series show sticky hits:
+
+| Series | Counts |
+|--------|--------|
+| `vllm_router_pd_affinity_decisions_total{stage="decode",outcome="sticky_hit"}` | P/D decode turns served by a pin |
+| `vllm_router_prefix_routing_decisions_total{policy="cache_aware",outcome="sticky_hit"}` | `cache_aware` turns served by a pin. `stage` is `regular`, `prefill`, or `decode` |
+
+See the [CLI reference](../cli_reference.md) for every flag.
 
 ---
 
@@ -361,3 +428,17 @@ This allows optimizing each stage independently:
 warns at startup when a worker reports an older `engine_version`, and
 `power_of_two` uses the router's local load counts for them. See
 [gRPC P/D disaggregation](../backend/grpc.md#pd-disaggregation).
+
+### Prefill progress
+
+In [gRPC P/D](kv_aware.md#grpc-pd), the router can use each worker's
+remaining prefill tokens to route new requests.
+
+**Expected minimum versions** are vLLM Router 0.2.0 and vLLM 0.37.0.
+
+1. Start the router with `--prefill-policy kv_aware`.
+2. Add `--enable-prefill-progress` to each prefill worker's `vllm serve`
+   command. With `vllm-rs serve`, put the flag after `--`.
+
+Reporting is off by default. If a worker sends no updates, the router keeps
+its initial estimate for that request. HTTP workers do not report progress.

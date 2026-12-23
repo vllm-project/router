@@ -1598,6 +1598,27 @@ impl RouterConfig {
     pub fn is_igw_mode(&self) -> bool {
         self.enable_igw
     }
+
+    /// Whether this launch line serves P/D. IGW runs a P/D router next to the
+    /// regular one, behind a placeholder `mode`.
+    pub fn has_pd_stages(&self) -> bool {
+        self.enable_igw || self.mode.is_pd_mode()
+    }
+
+    /// The prefill and decode policies. IGW keeps its overrides outside `mode`.
+    pub fn stage_policies(&self) -> (&PolicyConfig, &PolicyConfig) {
+        if self.enable_igw {
+            (
+                self.prefill_policy.as_ref().unwrap_or(&self.policy),
+                self.decode_policy.as_ref().unwrap_or(&self.policy),
+            )
+        } else {
+            (
+                self.mode.get_prefill_policy(&self.policy),
+                self.mode.get_decode_policy(&self.policy),
+            )
+        }
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

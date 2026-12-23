@@ -89,17 +89,8 @@ struct RegistrationIdentity {
     generation: u64,
 }
 
-/// One discovered registration, copied out of the registry for candidate
-/// construction. `generation` is part of the discovered-worker cache key.
-#[derive(Clone, Debug)]
-pub(super) struct DiscoveredInstance {
-    pub http_address: String,
-    pub dp_size: Option<usize>,
-    pub generation: u64,
-}
-
 type Instances = Mutex<HashMap<String, (ServiceInstance, RegistrationIdentity)>>;
-type Snapshot<T> = (String, T, Option<usize>);
+pub(super) type Snapshot<T> = (String, T, Option<usize>);
 
 /// Service registry maintaining prefill and decode instances
 #[derive(Debug)]
@@ -523,16 +514,9 @@ impl ServiceRegistry {
 
     /// Native P/D needs live endpoints with their generation from the same
     /// registry read, even before the next expiry cleanup pass.
-    pub(super) fn live_instance_snapshots(
-        &self,
-        service_type: ServiceType,
-    ) -> Vec<DiscoveredInstance> {
+    pub(super) fn generations(&self, service_type: ServiceType) -> Vec<Snapshot<u64>> {
         self.live_snapshots(service_type, |http, instance, generation| {
-            DiscoveredInstance {
-                http_address: http.to_owned(),
-                dp_size: instance.dp_size,
-                generation,
-            }
+            (http.to_owned(), generation, instance.dp_size)
         })
     }
 
@@ -816,7 +800,7 @@ mod tests {
                 &registry.next_generation,
             )
             .await;
-            registry.live_instance_snapshots(ServiceType::Decode)[0].generation
+            registry.generations(ServiceType::Decode)[0].1
         };
         let first = register(1, 9000, 1, 1).await;
         let owner = registry.registrations(ServiceType::Decode)[0].1.clone();
@@ -840,9 +824,7 @@ mod tests {
             .unwrap()
             .0
             .expires_at = 0;
-        assert!(registry
-            .live_instance_snapshots(ServiceType::Decode)
-            .is_empty());
+        assert!(registry.generations(ServiceType::Decode).is_empty());
         // Program dispatch also rechecks the public endpoint view after a wait.
         assert!(registry.get_decode_instances().is_empty());
         assert_ne!(register(2, 9001, 2, 2).await, dp);
@@ -856,13 +838,13 @@ mod tests {
             String::new(),
             ServiceType::Prefill,
         );
-        let first = registry.live_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let first = registry.generations(ServiceType::Prefill)[0].1;
         registry.register_service(
             "10.0.0.1:8001".to_string(),
             String::new(),
             ServiceType::Prefill,
         );
-        let heartbeat = registry.live_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let heartbeat = registry.generations(ServiceType::Prefill)[0].1;
         assert_eq!(heartbeat, first);
 
         registry.drop_registration_for_test("10.0.0.1:8001", ServiceType::Prefill);
@@ -871,7 +853,7 @@ mod tests {
             String::new(),
             ServiceType::Prefill,
         );
-        let replaced = registry.live_instance_snapshots(ServiceType::Prefill)[0].generation;
+        let replaced = registry.generations(ServiceType::Prefill)[0].1;
         assert_ne!(replaced, first);
     }
 }

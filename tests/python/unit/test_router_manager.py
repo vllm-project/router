@@ -51,6 +51,28 @@ def test_start_router_selects_distinct_prometheus_port(
     wait_health.assert_called_once_with(handle.url, timeout, proc=popen.return_value)
 
 
+def test_start_router_forwards_session_affinity_flags(monkeypatch):
+    manager = router_manager.RouterManager()
+    popen = Mock()
+    popen.return_value.stdout = io.StringIO()
+    monkeypatch.setattr(router_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(manager, "_wait_health", Mock())
+    extra = {
+        "session_affinity": "hard",
+        "session_affinity_ttl_secs": 900,
+        "prefill_session_affinity": "off",
+        "decode_session_affinity": "hard",
+        "prefill_session_affinity_ttl_secs": 60,
+        "decode_session_affinity_ttl_secs": 90,
+    }
+
+    manager.start_router(router_bin="test-router", extra=extra)
+
+    cmd = popen.call_args.args[0]
+    for name, value in extra.items():
+        assert cmd[cmd.index(f"--{name.replace('_', '-')}") + 1] == str(value)
+
+
 def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     procs = iter(Mock(returncode=1, stdout=io.StringIO(out)) for out in outputs)
     cmds = []

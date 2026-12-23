@@ -1,18 +1,23 @@
 //! Hard session pin in front of a stateless policy.
 //!
 //! The module stores the worker for a session key. It calls the policy only
-//! when that pin is missing, expired, or the worker is gone. `kv_aware`,
-//! `sticky_least_loaded`, and the key-owner policies do not use it.
+//! when that pin is missing, expired, or the worker is gone.
+//!
+//! Routers use it in two steps. [`SessionAffinity::for_policy`] is the one gate:
+//! it answers whether a pin sits in front of a policy. [`SessionAffinity::select`]
+//! then routes one request, for the regular router and for each P/D stage.
 //!
 //! A pin belongs to one worker registration. A worker removed and added again
 //! at the same URL is a new instance: its old pins neither match nor count.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::Worker;
+use crate::policies::{get_healthy_worker_indices, LoadBalancingPolicy, PreparedCacheSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityOutcome {
@@ -32,6 +37,38 @@ pub struct SessionCounts {
 impl SessionCounts {
     pub fn get(&self, worker: &dyn Worker) -> usize {
         self.counts.get(&instance(worker)).copied().unwrap_or(0)
+    }
+}
+
+/// One request in front of a pin. `registered` and `candidates` name the same
+/// workers in the same order.
+pub struct PinRequest<'a> {
+    pub key: Option<&'a str>,
+    /// Registered workers. The pin holds one of these allocations.
+    pub registered: &'a [Arc<dyn Worker>],
+    /// The workers as the policy ranks them. A P/D stage passes views that
+    /// report the stage's sampled load.
+    pub candidates: &'a [Arc<dyn Worker>],
+    /// URLs that already failed this request.
+    pub excluded: &'a [String],
+    /// `stage` label of the prefix routing metric.
+    pub stage: &'static str,
+}
+
+/// The pin of each P/D stage. The maps are separate, so a prefill URL cannot
+/// move a decode count.
+#[derive(Debug, Clone)]
+pub struct StagePins {
+    pub prefill: Arc<SessionAffinity>,
+    pub decode: Arc<SessionAffinity>,
+}
+
+impl StagePins {
+    pub fn off() -> Self {
+        Self {
+            prefill: Arc::new(SessionAffinity::off()),
+            decode: Arc::new(SessionAffinity::off()),
+        }
     }
 }
 
@@ -186,12 +223,76 @@ impl SessionAffinity {
         self.enabled
     }
 
-    /// Policies that already pin, or that own the key, stay outside this module.
+    /// The one gate. Returns this pin when it is on and sits in front of
+    /// `policy_name`. Policies that already pin, or that own the key, keep
+    /// their own placement and get `None`.
+    pub fn for_policy(&self, policy_name: &str) -> Option<&Self> {
+        (self.enabled && Self::applies(policy_name)).then_some(self)
+    }
+
+    /// Whether a pin may sit in front of `policy_name`. Policies that already
+    /// pin, or that own the key, stay outside this module.
     pub fn applies(policy_name: &str) -> bool {
         !matches!(
             policy_name,
             "kv_aware" | "consistent_hash" | "rendezvous_hash" | "sticky_least_loaded"
         )
+    }
+
+    pub(crate) fn select_with_parent<'p>(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        parent: Option<&str>,
+        request: PinRequest<'_>,
+        first_pick: impl FnOnce(&[String]) -> Option<usize>,
+        prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<Cow<'p, PreparedCacheSelection>>,
+    ) -> Option<(usize, AffinityOutcome)> {
+        if request.excluded.is_empty() && policy.ranks_by_load() {
+            if let Some((key, parent)) = request.key.zip(parent) {
+                if let Some(idx) = self.try_bind_child(key, parent, request.registered) {
+                    request.registered[idx].record_processed_policy_decision(policy.name());
+                    return Some((idx, AffinityOutcome::Bind));
+                }
+            }
+        }
+        self.select(policy, request, first_pick, prompt)
+    }
+
+    /// Route one request through the pin, with `policy` behind it.
+    ///
+    /// A policy that ranks by load places a new session by live pin counts.
+    /// Any other placement runs `first_pick`, which gets the URLs to skip.
+    /// A sticky hit does not run the policy, so the policy records the hit and
+    /// the `prompt` prepared for the pinned worker.
+    pub fn select<'p>(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        request: PinRequest<'_>,
+        first_pick: impl FnOnce(&[String]) -> Option<usize>,
+        prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<Cow<'p, PreparedCacheSelection>>,
+    ) -> Option<(usize, AffinityOutcome)> {
+        let (idx, outcome) = self.route(
+            request.key,
+            request.registered,
+            request.excluded,
+            policy.ranks_by_load(),
+            |counts| {
+                let excluded = retry_exclusions(request.candidates, request.excluded);
+                match counts {
+                    Some(counts) => pick_by_session_counts(policy, &request, excluded, counts),
+                    None => first_pick(excluded),
+                }
+            },
+        )?;
+        if outcome == AffinityOutcome::StickyHit {
+            let prompt = prompt(&request.registered[idx]);
+            policy.record_sticky_hit(
+                request.candidates[idx].as_ref(),
+                prompt.as_deref(),
+                request.stage,
+            );
+        }
+        Some((idx, outcome))
     }
 
     pub fn active_sessions(&self, worker: &dyn Worker) -> usize {
@@ -409,6 +510,37 @@ impl SessionAffinity {
         drop(binder);
         self.store.lock().unwrap().release_idle_binder(key);
     }
+}
+
+/// Same rule as `kv_aware`: once every healthy worker has failed this request,
+/// retry them all instead of returning no worker.
+fn retry_exclusions<'a>(workers: &[Arc<dyn Worker>], excluded: &'a [String]) -> &'a [String] {
+    let every_healthy_failed = get_healthy_worker_indices(workers)
+        .iter()
+        .all(|&idx| excluded.iter().any(|url| url == workers[idx].url()));
+    if every_healthy_failed {
+        &[]
+    } else {
+        excluded
+    }
+}
+
+fn pick_by_session_counts(
+    policy: &dyn LoadBalancingPolicy,
+    request: &PinRequest<'_>,
+    excluded: &[String],
+    counts: &SessionCounts,
+) -> Option<usize> {
+    let loads: Vec<(usize, usize)> = get_healthy_worker_indices(request.candidates)
+        .into_iter()
+        .filter(|&idx| {
+            !excluded
+                .iter()
+                .any(|url| url == request.candidates[idx].url())
+        })
+        .map(|idx| (idx, counts.get(request.registered[idx].as_ref())))
+        .collect();
+    policy.select_by_loads(request.candidates, &loads)
 }
 
 /// Index of the pinned registration among the candidates, if it is usable.
@@ -635,16 +767,65 @@ mod tests {
     }
 
     #[test]
-    fn kv_aware_and_key_owners_do_not_apply() {
-        assert!(!SessionAffinity::applies("kv_aware"));
-        assert!(!SessionAffinity::applies("consistent_hash"));
-        assert!(!SessionAffinity::applies("rendezvous_hash"));
-        assert!(!SessionAffinity::applies("sticky_least_loaded"));
-        assert!(SessionAffinity::applies("round_robin"));
-        assert!(SessionAffinity::applies("random"));
-        assert!(SessionAffinity::applies("least_load"));
-        assert!(SessionAffinity::applies("power_of_two"));
-        assert!(SessionAffinity::applies("cache_aware"));
+    fn the_gate_opens_only_for_an_enabled_pin_on_a_stateless_policy() {
+        let (hard, off) = (SessionAffinity::hard(7200), SessionAffinity::off());
+        for policy in [
+            "kv_aware",
+            "consistent_hash",
+            "rendezvous_hash",
+            "sticky_least_loaded",
+        ] {
+            assert!(!SessionAffinity::applies(policy), "{policy}");
+            assert!(hard.for_policy(policy).is_none(), "{policy}");
+        }
+        for policy in [
+            "round_robin",
+            "random",
+            "least_load",
+            "power_of_two",
+            "cache_aware",
+        ] {
+            assert!(SessionAffinity::applies(policy), "{policy}");
+            assert!(hard.for_policy(policy).is_some(), "{policy}");
+            assert!(off.for_policy(policy).is_none(), "{policy}");
+        }
+    }
+
+    #[test]
+    fn select_ranks_new_sessions_by_the_counts_of_registered_workers() {
+        let affinity = SessionAffinity::hard(7200);
+        let registered = pool(&["http://w0:8000", "http://w1:8000"]);
+        // Same URLs, other allocations: how a P/D stage ranks its workers.
+        let candidates = pool(&["http://w0:8000", "http://w1:8000"]);
+        candidates[1].increment_load();
+        let policy = crate::policies::LeastLoadPolicy::new();
+        let place = |key, excluded: &[String]| {
+            affinity
+                .select(
+                    &policy,
+                    PinRequest {
+                        key: Some(key),
+                        registered: &registered,
+                        candidates: &candidates,
+                        excluded,
+                        stage: "regular",
+                    },
+                    |_| panic!("a counted policy ranks by session counts"),
+                    |_| None,
+                )
+                .unwrap()
+        };
+        let (first, _) = place("a", &[]);
+        let (second, _) = place("b", &[]);
+        assert_ne!(first, second);
+        assert_eq!(affinity.active_sessions(registered[0].as_ref()), 1);
+        assert_eq!(affinity.active_sessions(registered[1].as_ref()), 1);
+
+        // A failed worker is skipped until every healthy worker has failed.
+        let w0 = "http://w0:8000".to_string();
+        assert_eq!(place("c", std::slice::from_ref(&w0)).0, 1);
+        let all = [w0, "http://w1:8000".to_string()];
+        assert_eq!(place("d", &all).0, 0);
     }
 
     #[test]

@@ -221,6 +221,7 @@ mod tests {
                 max_tree_size: 1_000_000,
             }),
             decode_policy: Some(PolicyConfig::ConsistentHash { virtual_nodes: 160 }),
+            session_affinity: crate::config::SessionAffinityMode::Hard,
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
@@ -239,5 +240,12 @@ mod tests {
             ctx.policy_registry.get_decode_policy().name(),
             "consistent_hash"
         );
+
+        // The session pins of both IGW routers come from the same flags.
+        let pins = ctx.policy_registry.stage_pins();
+        assert!(pins.prefill.for_policy("cache_aware").is_some());
+        assert!(pins.decode.for_policy("consistent_hash").is_none());
+        let regular = ctx.policy_registry.session_affinity();
+        assert!(regular.for_policy("round_robin").is_some());
     }
 }
