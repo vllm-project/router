@@ -553,6 +553,22 @@ impl KvIndexSupervisor {
         }
     }
 
+    /// A sibling may have retired or replaced the source while this probe awaited.
+    pub(crate) fn probe_source_changed(&self, url: &str, probe: &PendingWorkerDiscovery) -> bool {
+        let workers = self.installed.workers.lock();
+        let owner_changed = match (&probe.observed, workers.get(url)) {
+            (Some(old), Some(current)) => !Arc::ptr_eq(old, &current.active),
+            (None, None) => false,
+            _ => true,
+        };
+        owner_changed
+            || match (&probe.lifecycle, self.lifecycles.lock().get(url)) {
+                (Some(old), Some(current)) => !Arc::ptr_eq(old, current),
+                (None, None) => false,
+                _ => true,
+            }
+    }
+
     pub(crate) fn install_worker_registration(
         &self,
         worker_url: &str,

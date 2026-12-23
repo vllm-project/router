@@ -320,6 +320,15 @@ impl RouterManager {
             Arc::new(BasicWorker::new(config.url.clone(), role).with_labels(labels.clone()))
         };
 
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let regular = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        });
         // Serialize the registry update and its policy notification. Discovery
         // below can await, so release the mutation guard before it runs.
         let (worker_id, policy) = {
@@ -330,6 +339,9 @@ impl RouterManager {
                 |worker, previous| {
                     if let Some(previous) = previous {
                         if previous.worker_type() == WorkerType::Regular {
+                            if let Some(router) = regular {
+                                router.begin_kv_replacement(previous, &worker_arc);
+                            }
                             crate::routers::router::Router::unregister_kv_target(
                                 &self.policy_registry,
                                 previous,
@@ -365,25 +377,13 @@ impl RouterManager {
 
             if let Some(previous) = registration.previous.as_ref() {
                 self.invalidate_child_worker_state(previous.as_ref());
-                if worker_arc.worker_type() != WorkerType::Regular {
-                    self.retire_regular_source(previous);
-                }
             }
             (registration.worker_id, policy)
         };
 
         if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
-                .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                let pending = router.discover_kv_worker(worker_arc.base_url()).await;
-                router.finish_kv_registration(&worker_arc, pending);
+            if let Some(router) = regular {
+                router.complete_kv_registration(&worker_arc).await;
             }
         }
 
