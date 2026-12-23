@@ -6141,7 +6141,7 @@ mod admission_tests {
                 ctx.decode_cache = Some(&cache);
                 let before: Vec<_> = d.iter().map(|w| w.processed_requests()).collect();
                 let pick = select_decode_stage(&Loads::default(), &d, &policy, &ctx).unwrap();
-                assert_eq!(pick.worker_index, actual);
+                assert_eq!(pick.0.worker_index, actual);
                 for (i, w) in d.iter().enumerate() {
                     assert_eq!(w.processed_requests() - before[i], usize::from(i == actual));
                 }

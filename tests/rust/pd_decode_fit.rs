@@ -471,12 +471,7 @@ async fn http_pd_on_dispatches_actual_pair_and_cleans_up_failures() {
         assert_no_pd_occupancy(&handle);
         for failure in [1, 2] {
             fixture.seen.fail_stage.store(failure, Ordering::SeqCst);
-            fixture
-                .request(
-                    false,
-                    StatusCode::BAD_GATEWAY,
-                )
-                .await;
+            fixture.request(false, StatusCode::BAD_GATEWAY).await;
             assert!(fixture
                 .context
                 .worker_registry
