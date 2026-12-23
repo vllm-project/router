@@ -17,7 +17,8 @@
 //! forwarded as the encoder sent them. vLLM refuses raw media mixed with
 //! features, so one item the encoder did not publish sends every item raw
 //! and PD preprocesses them all. The published items still carry
-//! `ec_transfer_params`.
+//! `ec_transfer_params`. In E→P→D that fallback runs P first: D gets the
+//! expanded prompt and features P returns, never the raw media.
 //!
 //! Item identity is the engine's: only a caller's uuid is forwarded, and the
 //! encoder-cache key comes from the encoder's feature. An encoder that
@@ -72,6 +73,18 @@ struct Published {
 type GroupOutcome = (Vec<Option<Published>>, Map<String, Value>);
 
 impl EncoderStage {
+    /// Why `worker_url` cannot join this pool. gRPC encoders pair only with
+    /// gRPC workers, and a pool that starts empty has no scheme of its own yet.
+    pub(in crate::routers::http) fn worker_scheme_error(&self, worker_url: &str) -> Option<String> {
+        let grpc = self
+            .config
+            .encoder_urls
+            .iter()
+            .all(|url| crate::backend::is_grpc_url(url));
+        (grpc && !crate::backend::is_grpc_url(worker_url))
+            .then(|| format!("gRPC EPD encoders need a grpc:// worker, not {worker_url}"))
+    }
+
     /// Whether the encoder stage must wait for the consumer to be selected:
     /// Mooncake producers push to the consumer's address.
     pub(in crate::routers::http) fn encodes_after_selection(&self) -> bool {
@@ -550,7 +563,20 @@ fn encoder_request<'a>(
 /// Split one encoder reply over its `items` items. Features come back in
 /// `PromptInfo.media`, one per item, ordered by offset after sorting. An item
 /// whose kwargs the encoder omitted cannot skip preprocessing.
+///
+/// The RPC also succeeds for an aborted request, whose reply can still describe
+/// the prompt. Its embeddings may never have been sent, so nothing in it counts.
 fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<GroupOutcome, String> {
+    let aborted = reply
+        .outputs
+        .as_ref()
+        .and_then(|outputs| outputs.finish_info.as_ref())
+        .is_some_and(|finish| {
+            finish.finish_reason == pb::finish_info::FinishReason::Aborted as i32
+        });
+    if aborted {
+        return Err("encoder request finished aborted".into());
+    }
     let prompt = reply
         .prompt_info
         .as_ref()

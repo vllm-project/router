@@ -54,6 +54,8 @@ def long_text(tokenizer):
 
 
 def png(index):
+    # Channels alone repeat every 256 indexes, so the corner pixel holds the
+    # whole index and keeps every image distinct for the encoder cache.
     color = ((index * 47) % 256, (index * 29) % 256, (index * 13) % 256)
     image = Image.new("RGB", (896, 896), color)
     # A second block keeps two indexes from collapsing to one flat color
@@ -61,6 +63,7 @@ def png(index):
     for x in range(40):
         for y in range(40):
             image.putpixel((x, y), ((index * 13 + x) % 256, y, index % 256))
+    image.putpixel((895, 895), (index & 255, (index >> 8) & 255, (index >> 16) & 255))
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
@@ -94,13 +97,22 @@ def one(url, model, text, index):
     answer = []
     prompt = None
     completion = None
+    finished = False
+    done = False
+    stream_error = None
     try:
         with urllib.request.urlopen(request, timeout=300) as response:
             for raw in response:
                 line = raw.decode().strip()
-                if not line.startswith("data: ") or line == "data: [DONE]":
+                if line == "data: [DONE]":
+                    done = True
+                    break
+                if not line.startswith("data: "):
                     continue
                 event = json.loads(line[6:])
+                if event.get("error"):
+                    stream_error = str(event["error"])[:240]
+                    break
                 usage = event.get("usage") or {}
                 if usage.get("prompt_tokens"):
                     prompt = usage["prompt_tokens"]
@@ -108,6 +120,10 @@ def one(url, model, text, index):
                     completion = usage["completion_tokens"]
                 now = time.perf_counter()
                 for choice in event.get("choices", []):
+                    if choice.get("finish_reason") == "abort":
+                        stream_error = "finish_reason=abort"
+                    elif choice.get("finish_reason"):
+                        finished = True
                     delta = (choice.get("delta") or {}).get("content") or ""
                     if delta:
                         if ttft is None:
@@ -120,14 +136,21 @@ def one(url, model, text, index):
         return {"ok": False, "error": repr(error)[:240],
                 "e2e_ms": (time.perf_counter() - started) * 1000}
     e2e_s = time.perf_counter() - started
+    # HTTP 200 only opens the stream. A row counts once it finished and ended.
+    if stream_error is None and not (finished and done):
+        stream_error = "stream ended before finish_reason and [DONE]"
+    if stream_error is None and ttft is None:
+        stream_error = "completion had no content"
+    if stream_error is not None:
+        return {"ok": False, "error": stream_error, "e2e_ms": e2e_s * 1000}
     # Mean inter-token gap after the first token. One completion token has
     # no gap, so TPOT stays empty.
     tpot_ms = None
-    if ttft is not None and completion and completion > 1:
+    if completion and completion > 1:
         tpot_ms = (e2e_s - ttft) / (completion - 1) * 1000
     return {
         "ok": True,
-        "ttft_ms": None if ttft is None else ttft * 1000,
+        "ttft_ms": ttft * 1000,
         "e2e_ms": e2e_s * 1000,
         "tpot_ms": tpot_ms,
         "prompt": prompt,
@@ -137,8 +160,8 @@ def one(url, model, text, index):
 
 
 def summary(rows):
-    good = [row for row in rows if row["ok"] and row["ttft_ms"] is not None]
-    bad = [row for row in rows if not row["ok"] or row["ttft_ms"] is None]
+    good = [row for row in rows if row["ok"]]
+    bad = [row for row in rows if not row["ok"]]
 
     def pct(values, p):
         if not values:

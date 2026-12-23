@@ -213,6 +213,10 @@ name = "grpc_frontend_l1"
 path = "tests/rust/grpc_frontend_l1.rs"
 
 [[test]]
+name = "grpc_epd_routing"
+path = "tests/rust/grpc_epd_routing.rs"
+
+[[test]]
 name = "grpc_pd_routing"
 path = "tests/rust/grpc_pd_routing.rs"
 

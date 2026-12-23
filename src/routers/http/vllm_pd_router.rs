@@ -3132,7 +3132,7 @@ impl VllmPDRouter {
     #[allow(clippy::too_many_arguments)]
     async fn process_grpc_two_stage(
         &self,
-        prepared: crate::backend::PreparedRequest,
+        mut prepared: crate::backend::PreparedRequest,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
@@ -3164,7 +3164,8 @@ impl VllmPDRouter {
             }
         };
 
-        if commit.is_none() {
+        // D cannot start beside P when it needs the features P will return.
+        if commit.is_none() && !prepared.needs_prefill_media() {
             let concurrent_params = match self.kv_connector {
                 KvConnector::Nixl => self
                     .get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
@@ -3214,8 +3215,8 @@ impl VllmPDRouter {
             .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
             .await;
         attempt.finish_prefill();
-        let prefill_kv = match prefill_result {
-            Ok(kv) => kv,
+        let prefill_reply = match prefill_result {
+            Ok(reply) => reply,
             Err(response) => {
                 attempt.release();
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -3227,8 +3228,11 @@ impl VllmPDRouter {
         if let Some(transfers) = ec_transfers.as_mut() {
             transfers.disarm();
         }
+        if let Some(media) = prefill_reply.media {
+            prepared.media = Some(media);
+        }
         // Same shape as an HTTP prefill body, so the connector helpers apply.
-        let prefill_response_json = match prefill_kv {
+        let prefill_response_json = match prefill_reply.kv_transfer_params {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
@@ -3399,7 +3403,7 @@ impl VllmPDRouter {
 
         tokio::pin!(prefill, decode);
 
-        let (prefill_kv, response, decode_outcome) = tokio::select! {
+        let (prefill_reply, response, decode_outcome) = tokio::select! {
             prefill_result = &mut prefill => {
                 match prefill_result {
                     Ok(kv) => {
@@ -3440,7 +3444,7 @@ impl VllmPDRouter {
         }
         // Prefill is finished. Normal response ownership now covers Decode.
         cleanup.pending = None;
-        if let Some(kv) = prefill_kv {
+        if let Some(kv) = prefill_reply.kv_transfer_params {
             self.maybe_cache_nixl_push_identity(
                 &prefill_base_url,
                 prefill_worker.dp_rank(),
