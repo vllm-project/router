@@ -10,84 +10,39 @@ import random
 import re
 import shutil
 import socket
-import subprocess
-import threading
 import time
 from contextlib import ExitStack
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from uuid import uuid4
 
-import msgpack
 import requests
 import zmq
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.python.e2e.function.helpers import launch
-from tests.python.e2e.function.mooncake_store_real.prepare_models import REVISIONS
+from tests.python.e2e.acc.kv_events import batch_events
+from tests.python.e2e.acc.runtime import ANSI_ESCAPE, wait_for
+from tests.python.e2e.function.mooncake_store.runtime import (
+    _DECISION_LOG,
+    _SEQUENCE_LOG,
+    _log_fields,
+)
+from tests.python.helpers.process import launch_process, launch_router, router_cmd
 
 PAIRS = {
     "full-full-same": ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
     "hybrid-hybrid-same": ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-0.8B"),
 }
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-FIELDS = re.compile(
-    r'\b(source|rank|seq|worker|input_tokens|new_prefill_tokens)=("[^"]*"|\S+)'
-)
+REVISIONS = {
+    "Qwen/Qwen3-0.6B": "c1899de289a04d12100db370d81485cdf75e47ca",
+    "Qwen/Qwen3.5-0.8B": "2fc06364715b967f1860aea9cf38778875588b17",
+}
+wait = partial(wait_for, timeout=45)
 EXTERNAL_HITS = "vllm:external_prefix_cache_hits_total"
 LOAD_BYTES = "vllm:mooncake_store_operation_bytes_total"
 FAILED_KEYS = "vllm:mooncake_store_operation_failed_keys_total"
-
-
-def wait(predicate, description, timeout=45):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = predicate()
-        if result:
-            return result
-        time.sleep(0.1)
-    raise AssertionError(f"Timed out waiting for {description}")
-
-
-class GpuMemorySampler:
-    """One-second nvidia-smi samples, retained separately from correctness data."""
-
-    def __init__(self, directory, gpus):
-        self.path = directory / "gpu-memory.json"
-        self.gpus = gpus
-        self.stopping = threading.Event()
-        self.samples = []
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
-
-    def run(self):
-        while not self.stopping.is_set():
-            result = subprocess.run(
-                [
-                    "nvidia-smi",
-                    "-i",
-                    ",".join(self.gpus),
-                    "--query-gpu=index,name,memory.total,memory.used",
-                    "--format=csv,noheader,nounits",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.samples.append(
-                {
-                    "monotonic": time.monotonic(),
-                    "returncode": result.returncode,
-                    "output": result.stdout,
-                    "error": result.stderr,
-                }
-            )
-            self.path.write_text(json.dumps(self.samples, indent=2))
-            self.stopping.wait(1)
-
-    def close(self):
-        self.stopping.set()
-        self.thread.join(timeout=12)
 
 
 class NativeFeed:
@@ -113,8 +68,7 @@ class NativeFeed:
                     "Native event stream lost history"
                 )
             self.last_sequence = sequence
-            batch = msgpack.unpackb(frames[2], raw=False)
-            for event in batch[1]:
+            for event in batch_events(frames[2]):
                 self.records.append((sequence, event))
                 kind = event.get("event_type")
                 key = event.get("object_key")
@@ -132,10 +86,11 @@ class NativeFeed:
 
 
 class RealStorePair:
-    def __init__(self, directory: Path, group: str):
+    def __init__(self, directory: Path, group: str, manifest):
         self.directory = directory
         self.group = group
         self.models = PAIRS[group]
+        self.manifest = manifest
         # The pinned GDN_ATTN backend rejects batch-invariant mode.
         self.batch_invariant = [
             "0" if "Qwen3.5" in model else "1" for model in self.models
@@ -182,9 +137,6 @@ class RealStorePair:
         mask = os.environ.get("CUDA_VISIBLE_DEVICES")
         self.gpus = mask.split(",")[:2] if mask else ["0", "1"]
         assert len(self.gpus) == 2 and len(set(self.gpus)) == 2, self.gpus
-        manifest_path = os.environ.get("MOONCAKE_REAL_MODEL_MANIFEST")
-        assert manifest_path, "Set MOONCAKE_REAL_MODEL_MANIFEST; see README.md"
-        self.manifest = json.loads(Path(manifest_path).read_text())
         self.hardware = [torch.cuda.get_device_name(index) for index in range(2)]
         for model in self.models:
             entry = self.manifest[model]
@@ -199,8 +151,6 @@ class RealStorePair:
             expected_hybrid = "Qwen3.5" in model
             assert ("linear_attention" in kinds) == expected_hybrid, model
 
-        sampler = GpuMemorySampler(self.directory, self.gpus)
-        self.cleanup.callback(sampler.close)
         self.ports = self.cleanup.enter_context(launch.reserve_available_ports(14))
         rpc, metadata, events, metrics = self.ports[:4]
         self.master_address = f"127.0.0.1:{rpc}"
@@ -209,9 +159,6 @@ class RealStorePair:
         master = shutil.which("mooncake_master")
         executable = shutil.which("vllm")
         assert master and executable, "Install the pinned real worker/Store image"
-        master_log = self.cleanup.enter_context(
-            (self.directory / "master.log").open("w", encoding="utf-8")
-        )
         command = [
             master,
             f"--rpc_port={rpc}",
@@ -225,15 +172,20 @@ class RealStorePair:
             "--kv_events_emit_object_key=true",
             "--logtostderr=true",
         ]
-        proc = subprocess.Popen(command, stdout=master_log, stderr=subprocess.STDOUT)
-        self.cleanup.callback(launch.terminate_process, proc)
+        master_process = launch_process(
+            command,
+            label="mooncake-master",
+            log_path=self.directory / "master.log",
+            log_prefix="mooncake",
+        )
+        self.cleanup.callback(master_process.stop)
         context = zmq.Context()
         self.cleanup.callback(context.term)
         self.master_feed = NativeFeed(context, self.events)
         self.cleanup.callback(self.master_feed.close)
 
         def master_ready():
-            assert proc.poll() is None, "Master exited; see master.log"
+            assert master_process.alive(), "Master exited; see master.log"
             try:
                 with socket.create_connection(("127.0.0.1", rpc), timeout=0.2):
                     return True
@@ -298,7 +250,7 @@ class RealStorePair:
                 "--tokenizer-revision",
                 self.manifest[model]["revision"],
                 "--worker-extension-cls",
-                "tests.python.e2e.function.mooncake_store_real.worker_probe.StoreLayoutProbe",
+                "tests.python.e2e.function.mooncake_store.real_worker.StoreLayoutProbe",
                 "--tensor-parallel-size",
                 "1",
                 "--max-model-len",
@@ -419,30 +371,7 @@ class RealStorePair:
 
     def start_router(self):
         self.router_log = self.directory / f"router-{uuid4().hex[:8]}.log"
-        log = self.cleanup.enter_context(self.router_log.open("w", encoding="utf-8"))
         self.url = f"http://127.0.0.1:{self.ports[12]}"
-        command = [
-            *launch.router_launch_prefix(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.ports[12]),
-            "--policy",
-            "kv_aware",
-            "--worker-urls",
-            *self.urls,
-            "--router-temperature",
-            "0",
-            "--prometheus-host",
-            "127.0.0.1",
-            "--prometheus-port",
-            str(self.ports[13]),
-            "--mooncake-store-events",
-            self.events,
-            "--disable-retries",
-            "--log-level",
-            "debug",
-        ]
         # 0.30 uses the documented operator binding path. Read declarations
         # from the actual connector, independently of expected hit counts.
         configured = {}
@@ -461,34 +390,45 @@ class RealStorePair:
             }
         layout_path = self.directory / "operator-layout.json"
         layout_path.write_text(json.dumps(configured, indent=2))
-        command += ["--kv-hybrid-layout", str(layout_path)]
-        self.router = subprocess.Popen(
-            command,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env={
-                **os.environ,
-                "RUST_LOG": "vllm_router_rs=debug",
-                "RUST_LOG_STYLE": "never",
-            },
+        prefix = launch.router_launch_prefix()
+        command = router_cmd(
+            prefix[0],
+            host="127.0.0.1",
+            port=self.ports[12],
+            worker_urls=self.urls,
+            worker_startup_timeout_secs=120,
+            prometheus_host="127.0.0.1",
+            prometheus_port=self.ports[13],
+            policy="kv_aware",
+            router_temperature=0,
+            mooncake_store_events=self.events,
+            kv_hybrid_layout=str(layout_path),
+            disable_retries=True,
+            log_level="debug",
         )
-        self.cleanup.callback(launch.terminate_process, self.router)
-        launch.wait_router_health(self.url, timeout=180, proc=self.router)
+        command[1:1] = prefix[1:]
+        self.router = launch_router(
+            command,
+            router_url=self.url,
+            timeout=180,
+            log_path=self.router_log,
+            log_prefix="mooncake",
+            env={"RUST_LOG": "vllm_router_rs=debug", "RUST_LOG_STYLE": "never"},
+        )
+        self.cleanup.callback(self.router.stop)
         assert "worker-reported KV layout rejected" not in self.router_text(), (
             self.router_text()
         )
 
     def router_text(self):
-        return ANSI.sub(
+        return ANSI_ESCAPE.sub(
             "", self.router_log.read_text(encoding="utf-8", errors="replace")
         )
 
     def wait_local_clear(self, index, sequence):
         def applied():
             for line in self.router_text().splitlines():
-                if "sequence advanced" not in line:
-                    continue
-                fields = {k: v.strip('"') for k, v in FIELDS.findall(line)}
+                fields = _log_fields(line, _SEQUENCE_LOG)
                 if (
                     fields.get("source") == self.urls[index]
                     and int(fields.get("seq", "-1")) >= sequence
@@ -838,9 +778,7 @@ class RealStorePair:
 
             def credit():
                 for line in self.router_text()[log_start:].splitlines():
-                    if "KV prefix decision" not in line:
-                        continue
-                    fields = {k: v.strip('"') for k, v in FIELDS.findall(line)}
+                    fields = _log_fields(line, _DECISION_LOG)
                     if fields.get("worker") == self.urls[receiver] and fields.get(
                         "input_tokens"
                     ) == str(len(tokens)):
@@ -946,3 +884,44 @@ class RealStorePair:
 
     def close(self):
         self.cleanup.close()
+
+
+class StoreLayoutProbe:
+    """A read-only worker extension, called through the dev-only RPC endpoint."""
+
+    def mooncake_store_layout(self):
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+            MooncakeStoreConfig,
+        )
+
+        connector = get_kv_transfer_group()
+        assert type(connector).__name__ == "MooncakeStoreConnector", type(connector)
+        worker = connector.connector_worker
+        assert worker is not None and worker.lookup_server is not None
+        config = MooncakeStoreConfig.load_from_config()
+        groups = []
+        for db, prefixes, group in zip(
+            worker.token_dbs,
+            worker._lookup_key_prefixes,
+            worker._kv_cache_groups,
+            strict=True,
+        ):
+            if group.kv_cache_spec.prefix_cacheable:
+                groups.append(
+                    {
+                        "group_idx": db.metadata.group_id,
+                        "chunk_tokens": db.block_size,
+                        "object_prefixes": [prefix + "@" for prefix in prefixes],
+                    }
+                )
+        return {
+            "partial_hash_hits": worker.coord.enable_partial_hash_hits,
+            "access": {
+                "data_master": config.master_server_address,
+                "backend_id": config.master_server_address,
+                "tenant_id": config.tenant_id,
+                "allow_mixed_media": False,
+                "groups": groups,
+            },
+        }

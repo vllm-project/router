@@ -65,7 +65,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
-        timeout_in_minutes: 25
+        timeout_in_minutes: 30
         env:
           KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
@@ -99,6 +99,16 @@ steps:
                   pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
                     -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
                     --junitxml=/tmp/kv-reliability/gdb/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v -n 4 \
+                    -m "ready and cpu and not timing_sensitive" \
+                    --basetemp=/tmp/kv-reliability/mooncake \
+                    --junitxml=/tmp/kv-reliability/mooncake/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v \
+                    -m "ready and cpu and timing_sensitive" \
+                    --basetemp=/tmp/kv-reliability/mooncake-timing \
+                    --junitxml=/tmp/kv-reliability/mooncake-timing/junit.xml
         artifact_paths:
           - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
@@ -187,6 +197,48 @@ steps:
       - "/tmp/kv-aware-hybrid/**/*.log"
       - "/tmp/kv-aware-hybrid/results.xml"
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
+
+  - label: ":satellite: Mooncake Store smoke (2 L4 GPUs)"
+    key: "mooncake-store-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 45
+    source_file_dependencies:
+      - src/
+      - wit/
+      - Cargo.toml
+      - Cargo.lock
+      - py_src/
+      - docker/Dockerfile.ci
+      - .buildkite/ci_apt_packages.conf
+      - .buildkite/scripts/install_packages.sh
+      - tests/python/e2e/function/mooncake_store/
+      - tests/python/e2e/function/helpers/
+      - tests/python/e2e/acc/
+      - tests/python/helpers/
+      - pytest.ini
+      - pyproject.toml
+      - setup.py
+    mirror_hardwares: l4_2
+    command: |
+      bash <<'BASH'
+      set -euo pipefail
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      VLLM_ROUTER_BUILD_NO_RUST=1 python -m pip install --force-reinstall --no-deps --no-build-isolation .
+      export ROUTER_BIN=/usr/local/bin/vllm-router
+      python -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/mooncake_store \
+        -m 'ready and L4 and cuda and cards_2' \
+        --basetemp=/tmp/mooncake-store/pytest \
+        --junitxml=/tmp/mooncake-store/results.xml --durations=10 \
+        tests/python/e2e/function/mooncake_store/test_mooncake_store_real.py
+      BASH
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/mooncake-store/**/*.log"
+      - "/tmp/mooncake-store/**/*.json"
+      - "/tmp/mooncake-store/results.xml"
 
   # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"

@@ -10,7 +10,7 @@ import pytest
 from tests.python.e2e.acc.runtime import ResponseGate, wait_for
 from tests.python.e2e.function.mooncake_store.runtime import BLOCK, pool
 
-pytestmark = [pytest.mark.cpu]
+pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 def _hybrid_case(store_case, *, partial=False, block=16, chunk=16):

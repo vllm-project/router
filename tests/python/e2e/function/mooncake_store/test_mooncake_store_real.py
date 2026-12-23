@@ -3,6 +3,7 @@
 import pytest
 
 pytestmark = [
+    pytest.mark.ready,
     pytest.mark.L4,
     pytest.mark.cuda,
     pytest.mark.gpu,

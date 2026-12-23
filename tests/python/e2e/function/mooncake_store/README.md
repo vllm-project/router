@@ -1,146 +1,111 @@
-# Mooncake Store mock functional acceptance
+# Mooncake Store functional coverage
 
-These cases exercise a real Router process, cold HTTP worker mocks, and the
-Mooncake Master's three-frame ZMQ / MessagePack event protocol. They need no
-GPU, model download, vLLM engine, Mooncake server, or Python Router extension.
+One directory contains **65 CPU mock cases and two physical cases**, both in
+ready CI. Heavy vLLM imports and model downloads are lazy and GPU-only.
 
-Worker responses deliberately report **zero actual cached tokens** and never
-warm caches while serving requests. Assertions check Router credit and actual
-dispatch separately. They do not establish physical KV transfer or engine hits.
+## Files and existing helpers
 
-## Run and measure
+| File | Responsibility / reuse |
+| --- | --- |
+| `test_mooncake_store.py` | Grouped CPU assertions. |
+| `runtime.py` | Store events/credit; reuses `acc.runtime.Scenario`, `Worker`, `WorkerGateway`, `ResponseGate`, `wait_for`, `KvEventProxy` and `mock_worker.kv_store`. |
+| `test_mooncake_store_real.py` | Two physical checks, one worker per GPU. |
+| `real_worker.py` | Native Store inventory/checkpoints and output oracle; reuses `helpers.launch` for worker launch, health, leased ports and cleanup, `helpers.process` for Master/Router lifecycle and argv, `acc.runtime.wait_for`, shared log parsers and `kv_events.batch_events`. Includes the read-only layout probe. |
+| `conftest.py` | Mock/real fixtures; pinned downloads use `huggingface_hub.snapshot_download` and CI's existing HF cache/token setup. |
 
-Build the Router and install the existing CPU acceptance dependencies:
+No separate test image, download CLI or resource-monitoring framework is needed.
+Store-specific publication, inventory and checkpoint assertions remain here.
+
+## CPU scenarios
+
+| Group (cases) | Small scenarios / example |
+| --- | --- |
+| Discovery (13) | Automatic/manual access, disabled subscription, invalid/changing/first reports. Manual binding overrides discovery; RAM64 earns38. |
+| Placement (3) | Store vs GPU, overlap and load. RAM64 beats GPU32; overlapping GPU32+RAM64 earns51. |
+| Completeness (12) | Full/incomplete blocks, missing shards/chunks, hybrid checkpoints, joint/coarse/sliding boundaries. With16-token blocks,23/32-token inputs earn9; a33-token control earns19. |
+| Media (7) | RAM/disk/mixed shards, tier runs and independent copies. RAM64 earns38; disk64 earns19. |
+| Isolation (6) | Tenant, backend, DP rank, full/hybrid models and LoRA. Same-hash foreign attention/state cannot complete an own-model prefix. |
+| Invalidation (5) | Remove, scoped clear, GPU fallback, rebuild and batch order. GPU16+Store64 credit44 falls to local16. |
+| Recovery (16) | Framing/sequence faults, reconnect, ignored events, fresh gap writes, metrics, restart, late Master and final-binding TTL. Fresh writes rebuild credit after history loss. |
+| P/D (3) | Prefill choice, Mooncake Decode selection/reservation/release and paired NIXL behavior. Store-backed consecutive choices differ from cold rotation; NIXL keeps rotation. |
+
+Cold mocks report zero actual cached tokens. These checks establish routing and
+credit, not physical transfer. A control prefix in the following ordered batch
+fences Store changes. The two idle cases use a debug-only5-second TTL, retain
+`timing_sensitive` and wait0.5/7 seconds; production/release TTL remains60 seconds.
+
+## Physical checks: vLLM 0.30.0, L4 x 2
+
+| Case | Actual checks |
+| --- | --- |
+| `full-full-same-full-block` | Qwen3-0.6B A writes real KV; GPU-cold B restores. Final-token cap and3U+1 positive control. |
+| `hybrid-hybrid-same-incomplete-block` | Qwen3.5-0.8B restores attention/state; actual checkpoint deletion yields zero reuse; genuine engine writes rebuild restoration. |
+
+U is the LCM of reported hash/GPU-block/Store-chunk units. Full input is3U;
+hybrid input is3U+U/2. Genuine2U/3U/4U seeds plus a trailing token establish the
+native object inventory. Reuse requires all attention objects and an exact
+state checkpoint, capped before the final input token. RAM credit is floor(reuse x0.6).
+
+The 0.30 read-only worker extension queries native prefixes/chunks through
+`/collective_rpc` and cross-checks GPU groups/partial-hit behavior, then supplies
+`operator-layout.json` through `--kv-hybrid-layout`. Automatic Store discovery
+remains covered by mocks. Each pair owns a separate real Master/pool, tenant
+`default`; cleanup touches only test-owned processes/data.
+
+Probes assert exact Router credit, actual cached/external-hit tokens, successful
+load bytes, zero connector errors and exact text. Full Qwen3 uses invariant mode1
+and a cold baseline. Hybrid GDN rejects invariant mode: B independently warms
+2U+1 then3U+1 inputs and probes the target, requiring GPU cached counts0/2U/3U
+and **zero external hits/read bytes**. Positive restores match this equivalent
+GPU-checkpoint baseline; zero reuse matches cold execution. Both references and
+counters are retained. This does not claim general hybrid determinism or
+all-cold/restore equivalence. Native clear/publication fences remain enforced.
+
+## Run and ready CI
+
+Use the existing native debug build and mock requirements:
 
 ```bash
 cargo build --locked --bin vllm-router
 python -m pip install -r .buildkite/requirements/kv-reliability.txt
 export ROUTER_BIN="$PWD/target/debug/vllm-router"
-
-python -m pytest \
-  --confcutdir=tests/python/e2e/function/mooncake_store \
-  tests/python/e2e/function/mooncake_store -v \
-  --durations=0 --durations-min=0 \
-  --junitxml=mooncake-store-junit.xml
+python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+  tests/python/e2e/function/mooncake_store/test_mooncake_store.py \
+  -m 'ready and cpu and not timing_sensitive' -n4 --durations=10
+python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+  tests/python/e2e/function/mooncake_store/test_mooncake_store.py \
+  -m 'ready and cpu and timing_sensitive' --durations=10
 ```
 
-The isolated confcutdir avoids unrelated GPU and Python-extension fixtures.
-Each JUnit testcase time includes setup, call, and teardown; pytest's duration
-report also exposes the phases separately. Build and installation time are
-outside the measured pytest run.
+Ready's existing Python job runs those commands after its shared debug build,
+reusing `setup_kv_reliability.sh` and its artifact handling. The ready GPU step
+`mooncake-store-smoke` reuses `mirror_hardwares: l4_2` and the repository CI image
+(vLLM0.30.0 plus Mooncake CUDA13 0.3.14/system libraries). The job reinstalls the
+current worker-layout plugin without rebuilding Rust, then selects only:
 
-The latest measured run and every testcase duration are recorded in
-[TIMINGS.md](TIMINGS.md).
+```bash
+python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+  tests/python/e2e/function/mooncake_store/test_mooncake_store_real.py \
+  -m 'ready and L4 and cuda and cards_2' --durations=10
+```
 
-There is intentionally no CI pipeline edit or `ready` mark in this PR.
-Measure the scenarios first, then decide their CI placement. To measure the
-shorter cases separately, use `-m "not timing_sensitive"`; the two idle-lifetime
-cases use `timing_sensitive` and a debug-only 5-second test TTL.
+Models download automatically at fixed revisions using the existing HF cache.
+`MOONCAKE_REAL_MODEL_MANIFEST` can reuse pinned local snapshots for offline debug
+runs; CI does not require it. Workers use TP1, eager execution, context4096,
+1GiB KV and1GiB CPU Store each. A uses the first allocated GPU and B the second.
+TCP requires a real LAN interface, not loopback-only Docker. Selected physical
+cases fail if prerequisites are missing; there is no silent GPU/mock fallback.
 
-## Scenarios and examples
+CI retains JUnit, logs and `evidence.json` with actual layouts, pinned revisions,
+source/binary fingerprints, baseline counters, inventories and probe results.
+Cold model download/kernel compilation count toward CI runtime; warm-cache
+observations are not cold CI budgets. The pre-consolidation0.30 run passed65
+mocks in285.32s and two physical cases/five probes in203.90s on **two L20s** with
+warm compiler caches. That does not establish L4 execution/capacity. Current
+CI-command measurements and historical per-case results are recorded in the PR.
 
-Prompts normally contain 65 tokens with 16-token cache chunks. Unless a case
-explicitly changes load, candidates are idle. Expected integer Router credits
-are fixed from GPU / RAM / disk weights of 1 / 0.6 / 0.3.
-
-| Group | Small scenarios | Simple example and assertion |
-| --- | --- | --- |
-| Discovery | Reported access; subscription disabled; missing or invalid layout; operator precedence; access removal and return | Manual pool binding overrides a different automatic report. Manual-only bindings, first grants and changed pool reports retain local GPU credit and require fresh Store evidence. |
-| Placement | Cold GPU; GPU versus Store; overlap; active load | A's 64-token RAM prefix credits 38 versus B's 32-token GPU prefix. Downgrade A to disk and B wins. GPU 32 plus overlapping RAM 64 credits 51, without double counting. |
-| Completeness | Incomplete/full block request boundaries; missing shards; early/middle/late gaps; hybrid checkpoint; block-interior restore | A chunk with two required objects gives no complete credit until both arrive. Shard revocation, joint hybrid boundaries, coarse Store chunks and sliding-window tails must respect the actual restore contract. |
-| Media | RAM; disk; mixed shards with capability on/off; RAM after disk | Independent RAM/disk copies survive removal of the other medium. Four chunks `[disk, RAM, RAM, RAM]` credit 33; `[RAM, disk, disk, disk]` credit 24. |
-| Isolation | Backend; tenant; model object prefix; real two-rank DP; LoRA namespace | Only rank 0 has the target Store binding. On Store removal, rank 1's shorter GPU prefix wins. Adapter-only objects carrying base hashes must not credit base requests; held rank 0 makes rank 1's negative Store evidence explicit. |
-| Invalidation | Object removal; tenant clear; unrelated clear; local fallback | Delete Store coverage through token 64 and preserve the valid 16-token local prefix. Clearing another tenant or backend changes neither; new writes after clear and same-batch ordering rebuild the correct prefix. |
-| Recovery | Sequence gap; malformed/trailing bytes; disconnect/reconnect; Router restart; worker idle TTL | After losing event history, old objects get zero credit. New writes restore credit without a tenant clear. Local GPU hits survive stream resets. Fresh-instance replacement and the last shared binding determine idle retention; public coverage and gap metrics track transitions. |
-| P/D | Prefill choice; Decode Store tie-break; GPU reservation and release | Store credit changes Prefill selection; matching Decode Store objects leave NIXL-pull rotation unchanged. Cold equal-load Decode choices rotate; after Store writes, two consecutive drained requests select the Store-backed Decode, reserve the full logical context, and release it after completion. |
-
-The request-boundary checks use two classes: **incomplete block** (23 tokens)
-and **full blocks** (32 tokens), with a 16-token chunk size. Both start with
-the same two complete Store chunks. A 33-token control request first proves
-that both chunks earn 19 weighted tokens of credit. A 23-token request can
-reuse only the first 16-token chunk; a 32-token request must recompute its
-final token and also credits only the first chunk. Both boundary requests
-therefore earn 9 weighted tokens, without rounding up or counting the final
-block in full.
-
-The Decode Store selection case explicitly uses `--kv-connector mooncake`.
-NIXL pull intentionally gives the Prefill handoff precedence and excludes
-Decode Store credit. The cold control verifies rotating equal-load choices;
-two consecutive Store-backed choices then distinguish Store selection from
-that rotation. The case checks routing and logical GPU reservation only.
-
-## Real-worker coverage
-
-[REAL_SCENARIOS.md](REAL_SCENARIOS.md) maps the routing checks and the two retained
-[physical smoke cases](../mooncake_store_real/README.md): full/full same model
-with a full-block boundary/control, and hybrid/hybrid same model with incomplete
-input, checkpoint loss and recovery.
-
-One job allocates two L4 GPUs: A on the first allocated device, B on the second,
-TP=1 each. Each case starts its own real Master and vLLM engines. The broader
-different-model real matrix was removed to reduce startup cost. The 65 CPU
-cases retain routing-rule coverage; they do not replace physical transfer,
-actual tensor layout or generated-output checks.
-
-The full/hybrid model-prefix negative uses identical token hashes. For a hybrid
-receiver, foreign attention plus own state gets zero credit; own attention plus
-foreign state also gets zero. Complete own-model objects give 38, removal gives
-zero and genuine matching event writes rebuild 38.
-
-## Synchronization and limits
-
-Every Store update is followed by a separate batch containing a new control
-prefix owned by another mock worker/rank. A public request must observe that
-prefix's expected credit and destination before the test checks earlier changes,
-including removals. Using the next batch acknowledges all pool projections,
-regardless of the order in which the adapter visits them.
-This avoids fixed event-application sleeps, accidental cache warming, and
-single lucky selections on a cold tie.
-
-The mock Store has no replay service or inventory API. Restart tests therefore
-require new writes. Tests retain Router logs and request observations in pytest's
-temporary directory; use `--basetemp=/path/to/artifacts` to choose its location.
-
-Exact per-request regular credit and native local-event ACKs currently use
-centralized parsers in `runtime.py`, because there is no public endpoint for
-those observations. A missing log observation fails explicitly. Disconnect
-invalidation instead waits on public `stream_reset` and credit observations.
-Disabled subscription is checked with a bounded negative XPUB handshake poll.
-
-This Python suite does **not** exercise the exact interleaving where a pool is
-withdrawn between lookup and commit while local GPU hits remain valid.
-Related regression coverage is explicit:
-
-- The pool-specific Rust test
-  [`store_revocation_preserves_local_prefill_and_decode_occupancy`](../../../../../src/policies/kv_aware/tests/mooncake_store.rs)
-  checks Store-proof revocation, local fallback and occupancy.
-- The debugger-controlled native-worker tests
-  [`test_revocation_between_lookup_and_reservation` and `test_disconnect_between_credit_pin_and_commit`](../../acc/test_kv_credit_revalidation.py)
-  check lookup/reservation and pin/commit races. They do not substitute for a
-  pool-specific Python race test.
-
-The engine-plugin RPC retry and native gRPC discovery are also outside this
-suite. Real Mooncake restore, backend-version compatibility, generated-token
-correctness and inference performance require the matching real connector
-and topology.
-
-## Idle-lifetime measurement
-
-The `timing_sensitive` cases set
-`VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS=5` on the child Router.
-Only debug binaries read this bounded test override (1 through 60 seconds).
-An unset override preserves 60 seconds; release binaries never read it.
-
-The brief-detach case waits 0.5 seconds. The expired case waits 7 seconds
-while another worker still binds the pool, proving that retention outlives
-the configured test TTL while active. After the last detach, it polls the
-public visible-pool gauge for retirement within 10 seconds.
-A replacement worker is prepared before the last detach, so process startup
-does not consume the brief-retention window. It gets a fresh identity,
-publisher topic and URL.
-
-The supplied-instant Rust tests
-`configured_idle_ttl_controls_retirement_boundary` and
-`idle_pool_retirement_fences_only_the_expired_projection` verify the short
-boundary and the unchanged 60-second default without wall-clock waits.
-`-m "not timing_sensitive"` still excludes both process-level idle cases.
+The exact pool lookup-to-commit race remains outside this Python suite. Existing
+coverage is
+[`store_revocation_preserves_local_prefill_and_decode_occupancy`](../../../../../src/policies/kv_aware/tests/mooncake_store.rs)
+and native-worker [`test_kv_credit_revalidation.py`](../../acc/test_kv_credit_revalidation.py).
+Different-real-model interoperability remains outside the two physical checks.
