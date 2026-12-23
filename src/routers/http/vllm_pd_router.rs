@@ -56,6 +56,14 @@ type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
 
+fn decode_fit_single_sequence(request: &Value) -> bool {
+    ["n", "best_of"].into_iter().all(|field| {
+        request
+            .get(field)
+            .is_none_or(|value| value.as_u64() == Some(1))
+    })
+}
+
 /// Sessions actually started by this HTTP attempt; provisional workers own none.
 #[derive(Default)]
 struct RequestProfiling {

@@ -13,6 +13,7 @@ use crate::core::{
     Worker, WorkerRegistry, WorkerResult, WorkerType,
 };
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace};
+use crate::kv_pressure::{PressureMode, PressureStage};
 use crate::policies::WorkerTokenInputs;
 use crate::policies::{
     cache_aware_policy, kv_aware_ops, CacheAwarePolicy, LoadBalancingPolicy, PolicyRegistry,
@@ -131,7 +132,7 @@ pub(super) fn select_pd_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_receipt) = select_stage(
+    let prefill = select_stage(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -148,7 +149,7 @@ pub(super) fn select_pd_pair(
             ))
         });
     }
-    let (decode, decode_receipt) = if bind_decode {
+    let decode = if bind_decode {
         select_stage(
             loads,
             Stage::Decode,
@@ -163,19 +164,21 @@ pub(super) fn select_pd_pair(
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
-        (
-            provisional_decode(loads, &decode_endpoints, &decode_indices)?,
-            None,
-        )
+        PendingStageSelection {
+            decision: provisional_decode(loads, &decode_endpoints, &decode_indices)?,
+            cache_commit: None,
+            pressure_observation: None,
+            receipt: None,
+        }
     };
 
-    // Measure each stage during selection, but open spans only once the
-    // pair succeeds. Decode can still reject a tentative Prefill pick.
+    let (prefill, prefill_trace) = prefill.commit("prefill");
+    let (decode, decode_trace) = decode.commit("decode");
     Some(ObservedPdSelection {
         prefill,
         decode,
-        prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
-        decode_trace: decode_receipt.map(KvDecisionTrace::new),
+        prefill_trace: prefill_trace.map(KvDecisionTrace::new),
+        decode_trace: decode_trace.map(KvDecisionTrace::new),
     })
 }
 
@@ -248,6 +251,7 @@ struct PendingStageSelection<'a> {
     decision: StageDecision,
     cache_commit: Option<(&'a CacheAwarePolicy, PreparedCacheDecision<'static>)>,
     pressure_observation: Option<PressureObservation>,
+    receipt: Option<KvDecisionReceipt>,
 }
 
 struct PressureObservation {
@@ -296,7 +300,7 @@ impl PressureObservation {
 }
 
 impl PendingStageSelection<'_> {
-    fn commit(self, stage: &'static str) -> StageDecision {
+    fn commit(self, stage: &'static str) -> ObservedStageDecision {
         if let Some((policy, ticket)) = self.cache_commit {
             // The ticket keeps its originating projected worker and tree;
             // its index is local to that view, not the public worker pool.
@@ -307,7 +311,7 @@ impl PendingStageSelection<'_> {
         if let Some(shadow) = self.pressure_observation {
             shadow.publish();
         }
-        self.decision
+        (self.decision, self.receipt)
     }
 }
 
@@ -422,7 +426,7 @@ fn select_stage<'a>(
     indices: &[usize],
     policy: &'a dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<ObservedStageDecision> {
+) -> Option<PendingStageSelection<'a>> {
     let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
@@ -517,8 +521,8 @@ fn select_stage<'a>(
                     "kv_aware", "prefill", outcome,
                 );
                 projected[picked].record_policy_decision(policy.name());
-                return Some((
-                    StageDecision {
+                return Some(PendingStageSelection {
+                    decision: StageDecision {
                         worker_index: selected_indices[picked],
                         endpoint: endpoints[selected_indices[picked]].clone(),
                         score: Some(costs[picked]),
@@ -530,7 +534,9 @@ fn select_stage<'a>(
                         affinity_outcome: None,
                         affinity: None,
                     },
-                    decision_started.map(|started| {
+                    cache_commit: None,
+                    pressure_observation: None,
+                    receipt: decision_started.map(|started| {
                         KvDecisionReceipt::new(
                             KvDecisionStage::Prefill,
                             KvDecisionOutcome::from_reason(input.fallback_reason.unwrap_or(
@@ -548,7 +554,7 @@ fn select_stage<'a>(
                             started,
                         )
                     }),
-                ));
+                });
             }
             // pick_prefill refused the candidates (non-finite or misaligned
             // costs): degrade to policy selection, never fail the request.
@@ -758,37 +764,25 @@ fn select_stage<'a>(
     let selected_tokens = selected_input
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
-    // Preserve the existing StageDecision/metric fallback vocabulary. Receipts
-    // separately describe why a complete pool estimate could not be used.
-    let fallback_reason = if stage == Stage::Prefill && kv_aware {
-        Some(if unknown_backlog {
-            "unknown_prefill_backlog"
-        } else {
-            projected
-                .iter()
-                .find_map(|worker| {
-                    context
-                        .prefill_inputs
-                        .and_then(|inputs| inputs.get(worker.base_url()))
-                        .and_then(|input| input.fallback_reason)
+    Some(PendingStageSelection {
+        decision: StageDecision {
+            fallback_reason: if stage == Stage::Prefill && kv_aware {
+                Some(if unknown_backlog {
+                    "unknown_prefill_backlog"
+                } else {
+                    projected
+                        .iter()
+                        .find_map(|worker| {
+                            context
+                                .prefill_inputs
+                                .and_then(|inputs| inputs.get(worker.base_url()))
+                                .and_then(|input| input.fallback_reason)
+                        })
+                        .unwrap_or("unverified_effective_tokens")
                 })
-                .unwrap_or("unverified_effective_tokens")
-        })
-    } else {
-        None
-    };
-    let receipt_fallback = if stage == Stage::Prefill && kv_aware {
-        Some(if unknown_backlog {
-            "unknown_prefill_backlog"
-        } else {
-            prefill_fallback
-        })
-    } else {
-        None
-    };
-    Some((
-        StageDecision {
-            fallback_reason,
+            } else {
+                None
+            },
             credited_prefix_tokens: selected_tokens.map(|_| 0),
             worker_index,
             endpoint: endpoints[worker_index].clone(),
@@ -813,21 +807,31 @@ fn select_stage<'a>(
             affinity_outcome,
             affinity: affinity_binding,
         },
-        decision_started.map(|started| {
+        cache_commit,
+        pressure_observation,
+        receipt: decision_started.map(|started| {
             KvDecisionReceipt::new(
                 if stage == Stage::Prefill {
                     KvDecisionStage::Prefill
                 } else {
                     KvDecisionStage::Decode
                 },
-                KvDecisionOutcome::from_reason(receipt_fallback.unwrap_or(decision_outcome)),
+                KvDecisionOutcome::from_reason(if stage == Stage::Prefill && kv_aware {
+                    if unknown_backlog {
+                        "unknown_prefill_backlog"
+                    } else {
+                        prefill_fallback
+                    }
+                } else {
+                    decision_outcome
+                }),
                 worker_index,
                 None,
                 selected_tokens,
                 started,
             )
         }),
-    ))
+    })
 }
 
 /// Worker whose [`Worker::load`] reports a sampled occupancy instead of the

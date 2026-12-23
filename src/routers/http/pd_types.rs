@@ -508,6 +508,9 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
+        if self.track_decode_dispatch {
+            prune_idle_decode_dispatches(&mut loads);
+        }
         let (decision, receipt) = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
