@@ -1376,6 +1376,7 @@ impl VllmPDRouter {
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     /// The stage pins with this request's key. A request without a key is
     /// placed by policy.
     fn stage_session<'a>(&'a self, key: Option<&'a str>) -> Option<StageSession<'a>> {
@@ -4647,23 +4648,6 @@ mod tests {
                 .collect()
         };
 
-        let context = PdRequestContext {
-            worker_pairs: None,
-            prefill_inputs: None,
-            model_id: Some("m"),
-            legacy_policy_input: Some("hello"),
-            session: router.stage_session(Some("framework_header|s1:lead|m")),
-            prefill_cache: None,
-            decode_cache: None,
-            headers: None,
-            affinity_key: None,
-            lora_name: None,
-            cache_salt: None,
-            prefill_pricing: None,
-            decode_pricing: None,
-            route: "/v1/completions",
-            probe: false,
-        };
         let pin = &router.policy_registry.stage_pins().decode;
         let sessions = || -> usize {
             decode
@@ -4676,8 +4660,21 @@ mod tests {
             let prepared =
                 cache.prepare_cache_selection(&decode, &tokens(turn), Some("m"), None, None);
             let context = PdRequestContext {
+                worker_pairs: None,
+                prefill_inputs: None,
+                model_id: Some("m"),
+                legacy_policy_input: Some("hello"),
+                session: router.stage_session(Some("framework_header|s1:lead|m")),
+                prefill_cache: None,
                 decode_cache: Some(prepared.as_ref().unwrap()),
-                ..context
+                headers: None,
+                affinity_key: None,
+                lora_name: None,
+                cache_salt: None,
+                prefill_pricing: None,
+                decode_pricing: None,
+                route: "/v1/completions",
+                probe: false,
             };
             let (selection, attempt) = router
                 .pd_router

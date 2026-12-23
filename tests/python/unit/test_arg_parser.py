@@ -296,11 +296,12 @@ class TestSessionAffinityArgs:
 
     @pytest.mark.parametrize("stage", ["prefill", "decode"])
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
-    def test_stage_ttl_is_bounded(self, stage, ttl):
+    @pytest.mark.parametrize("static_pd", [True, False])
+    def test_stage_ttl_is_bounded(self, stage, ttl, static_pd):
         field = f"{stage}_session_affinity_ttl_secs"
         options = {field: ttl}
         RouterArgs(**options)._validate_router_args()
-        pd = RouterArgs(vllm_pd_disaggregation=True, enable_igw=True, **options)
+        pd = RouterArgs(vllm_pd_disaggregation=static_pd, enable_igw=True, **options)
         pd._validate_router_args()
         pd.session_affinity = "hard"
         with pytest.raises(ValueError, match=field):
