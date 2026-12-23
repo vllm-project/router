@@ -741,6 +741,11 @@ impl CacheAwarePolicy {
         Self::least_loaded(workers, healthy).map(|idx| (idx, false))
     }
 
+    fn record_worker_selection(worker: &dyn Worker) {
+        worker.increment_processed();
+        worker.record_processed_policy_decision("cache_aware");
+    }
+
     fn record_selection(workers: &[Arc<dyn Worker>], idx: usize) {
         workers[idx].increment_processed();
         workers[idx].record_processed_policy_decision("cache_aware");
