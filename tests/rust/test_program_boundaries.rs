@@ -20,6 +20,19 @@ fn identity(pool: &str, name: &str) -> ProgramIdentity {
     .unwrap()
 }
 
+fn identity_with_output_budget(pool: &str, name: &str, output: usize) -> ProgramIdentity {
+    ProgramIdentity::from_request(
+        None,
+        Some(&json!({"vllm_xargs":{"agentic_context":{
+            "program_id":name, "expected_resume":true,
+            "expected_output_length":output
+        }}})),
+        Some(pool),
+    )
+    .unwrap()
+    .unwrap()
+}
+
 fn targets() -> [ProgramTarget; 2] {
     ["b", "a"].map(|name| ProgramTarget {
         id: name.into(),
@@ -671,7 +684,7 @@ async fn checkpoint_pending_credit_remains_claimable_after_live_repricing() {
 }
 
 #[tokio::test]
-async fn compacted_return_releases_exact_charge_on_shared_rank() {
+async fn compacted_return_resets_shared_rank_ledger_on_removal() {
     let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
     let [rank, _] = targets();
     let ranks = [rank];
@@ -706,4 +719,246 @@ async fn compacted_return_releases_exact_charge_on_shared_rank() {
     assert_eq!(delta(), 0.0);
     scheduler.complete(&second, true, true, Some(100), None);
     assert_eq!(delta(), 0.0);
+}
+
+#[tokio::test]
+async fn shared_rank_removal_rebases_sample_before_admitting_other_programs() {
+    for global_queue in [false, true] {
+        let mut config = ProgramSchedulerConfig {
+            global_queue,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let removed = scheduler
+            .acquire(
+                identity("removed", "a"),
+                ContextTokens::estimated(1_000),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let remaining = scheduler
+            .acquire(
+                identity("remaining", "b"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let sample = |kv_cache_usage, running_requests| BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(kv_cache_usage),
+            running_requests: Some(running_requests),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        };
+        let epoch = scheduler.begin_observation(&ranks);
+        // Native occupancy covers both prompts, but not their output budgets.
+        scheduler.apply_observations(epoch, [sample(0.11, 2)]);
+        assert_eq!(usage(&scheduler), 1_100);
+
+        let stale_epoch = scheduler.begin_observation(&ranks);
+        scheduler.sync_targets("removed", &[]);
+        assert_eq!(usage(&scheduler), 200);
+        assert!(!scheduler.diagnostics().ranks[0].observation_fresh);
+        scheduler.apply_observations(stale_epoch, [sample(0.11, 2)]);
+        assert_eq!(usage(&scheduler), 200);
+
+        let mut competitor = Box::pin(scheduler.acquire(
+            identity("remaining", "competitor"),
+            ContextTokens::estimated(9_850),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut competitor).is_pending());
+        scheduler.complete(&removed, true, true, Some(1_000), None);
+        assert_eq!(usage(&scheduler), 200);
+
+        // A sample taken against the new membership can resume accounting.
+        let epoch = scheduler.begin_observation(&ranks);
+        scheduler.apply_observations(epoch, [sample(0.02, 1)]);
+        assert_eq!(usage(&scheduler), 200);
+        assert!(scheduler.diagnostics().ranks[0].observation_fresh);
+        assert!(futures::poll!(&mut competitor).is_pending());
+
+        scheduler.complete(&remaining, true, true, Some(100), None);
+        let competitor = competitor.await.unwrap();
+        assert_eq!(usage(&scheduler), 9_950);
+        scheduler.complete(&competitor, true, true, Some(9_850), None);
+        assert_eq!(usage(&scheduler), 0);
+    }
+}
+
+#[tokio::test]
+async fn shared_pd_rank_removal_requires_a_new_native_sample() {
+    for pd_exclusive_capacity_accounting in [false, true] {
+        let mut config = ProgramSchedulerConfig {
+            pd_mode: true,
+            pd_exclusive_capacity_accounting,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        scheduler.sync_targets("removed", &ranks);
+        scheduler.sync_targets("remaining", &ranks);
+        let sample = || BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.0),
+            running_requests: Some(0),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        };
+        scheduler.apply_observations(scheduler.begin_observation(&ranks), [sample()]);
+        let removed = scheduler
+            .acquire(
+                identity("removed", "a"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let remaining = scheduler
+            .acquire(
+                identity("remaining", "b"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let stale_epoch = scheduler.begin_observation(&ranks);
+        scheduler.sync_targets("removed", &[]);
+        assert!(!scheduler.dispatch_is_current(&removed));
+        assert!(scheduler.dispatch_is_current(&remaining));
+        assert!(!scheduler.diagnostics().ranks[0].observation_fresh);
+
+        let mut competitor = Box::pin(scheduler.acquire(
+            identity("remaining", "competitor"),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut competitor).is_pending());
+        scheduler.apply_observations(stale_epoch, [sample()]);
+        scheduler.tick();
+        assert!(futures::poll!(&mut competitor).is_pending());
+
+        scheduler.apply_observations(scheduler.begin_observation(&ranks), [sample()]);
+        scheduler.tick();
+        let competitor = competitor.await.unwrap();
+        assert!(scheduler.dispatch_is_current(&remaining));
+        scheduler.complete(&removed, true, true, None, None);
+        scheduler.complete(&remaining, true, true, None, None);
+        scheduler.complete(&competitor, true, true, None, None);
+        assert_eq!(usage(&scheduler), 0);
+    }
+}
+
+#[tokio::test]
+async fn overlapping_turns_with_different_budgets_keep_attempt_fences() {
+    for finish_first in [false, true] {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let turn = |output| identity_with_output_budget("pool", "overlap", output);
+        let first = scheduler
+            .acquire(turn(900), ContextTokens::estimated(100), &ranks, None)
+            .await
+            .unwrap();
+        let second = scheduler
+            .acquire(turn(10), ContextTokens::estimated(2_000), &ranks, None)
+            .await
+            .unwrap();
+        assert_eq!(first.target_id, second.target_id);
+        assert!(scheduler.dispatch_is_current(&first));
+        assert!(scheduler.dispatch_is_current(&second));
+        let (finished, live) = if finish_first {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        scheduler.complete(finished, true, false, None, None);
+        assert!(!scheduler.dispatch_is_current(finished));
+        assert!(scheduler.dispatch_is_current(live));
+        let before_duplicate = usage(&scheduler);
+        scheduler.complete(finished, true, true, Some(9_000), None);
+        assert!(scheduler.dispatch_is_current(live));
+        assert_eq!(usage(&scheduler), before_duplicate);
+        scheduler.complete(live, true, true, None, None);
+        assert!(!scheduler.dispatch_is_current(live));
+        assert_eq!(usage(&scheduler), 0);
+    }
+}
+
+#[tokio::test]
+async fn settling_overlapping_turns_after_sample_preserves_other_program_usage() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    let remaining = scheduler
+        .acquire(
+            legacy_identity("remaining", false),
+            ContextTokens::estimated(400),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let turn = |output| {
+        scheduler.acquire(
+            identity_with_output_budget("pool", "overlap", output),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+    };
+    let first = turn(900).await.unwrap();
+    let second = turn(10).await.unwrap();
+
+    // If the engine has not yet started the requests, the legacy sample
+    // estimator uses their current private budgets (500 + 110).
+    let epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(
+        epoch,
+        [BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.0),
+            running_requests: Some(0),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    assert_eq!(usage(&scheduler), 610);
+    scheduler.complete(&first, true, false, Some(100), None);
+    scheduler.complete(&second, true, true, Some(100), None);
+    assert_eq!(usage(&scheduler), 500);
+
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(9_500),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    scheduler.complete(&remaining, true, true, Some(400), None);
+    let competitor = competitor.await.unwrap();
+    assert_eq!(usage(&scheduler), 9_600);
+    scheduler.complete(&competitor, true, true, Some(9_500), None);
+    assert_eq!(usage(&scheduler), 0);
 }

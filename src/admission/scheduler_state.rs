@@ -55,8 +55,6 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) step_id: u64,
     pub(crate) home_target: Option<String>,
     pub(crate) last_target: Option<String>,
-    /// Actual amount charged on the current placement, independent of its historical budget.
-    pub(super) charged_tokens: f64,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
@@ -118,7 +116,6 @@ impl ProgramDecisionState {
             profile_version: None,
             step_id: 0,
             last_target: home_target.clone(),
-            charged_tokens: 0.0,
             home_target,
             context,
             output_token_reservation: None,

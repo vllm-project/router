@@ -242,16 +242,10 @@ impl Admission {
             return false;
         }
         let runtime_after = state.runtime.view(dispatch.program());
-        let remaining_output = state.runtime.active_output_budget(
-            dispatch.program(),
-            self.config.progress_ttl.decode_buffer_tokens,
-        );
-        let next_output_reservation = remaining_output.or_else(|| {
-            state
-                .runtime
-                .front_request_hints(dispatch.program())
-                .and_then(|h| h.expected_output_tokens)
-        });
+        let next_output_reservation = state
+            .runtime
+            .front_request_hints(dispatch.program())
+            .and_then(|h| h.expected_output_tokens);
 
         // A retained successor continues the same reasoning placement. Match
         // the historical Router behavior by cancelling a deferred capacity
@@ -606,9 +600,8 @@ impl Admission {
         {
             let accounted_tokens_after = state.decisions[dispatch.program()]
                 .private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-            Self::adjust_placement_usage(
+            Self::adjust_usage(
                 &mut state,
-                dispatch.program(),
                 &target_id,
                 accounted_tokens_after - accounted_tokens_before,
             );
@@ -756,10 +749,18 @@ impl Admission {
             .runtime
             .view(program)
             .filter(|runtime| runtime.state == ProgramState::Active)
-            .and_then(|runtime| runtime.placement);
+            .and_then(|runtime| runtime.placement)
+            .and_then(|target_id| {
+                state.decisions.get(program).map(|decision| {
+                    (
+                        target_id,
+                        decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens),
+                    )
+                })
+            });
         if state.runtime.release_idle(program, now) {
-            if let Some(target_id) = active_relief {
-                Self::retire_placement_usage(state, program, &target_id);
+            if let Some((target_id, tokens)) = active_relief {
+                Self::adjust_usage(state, &target_id, -tokens);
             }
             state.decisions.remove(program);
             state.bindings.release_program(program);

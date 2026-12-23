@@ -321,12 +321,7 @@ impl<'a> Arrival<'a> {
                     && (current_tokens > previous_tokens
                         || (ledger.config.pd_mode && current_tokens < previous_tokens))
                 {
-                    Admission::adjust_placement_usage(
-                        state,
-                        &reference,
-                        &placement,
-                        current_tokens - previous_tokens,
-                    );
+                    Admission::adjust_usage(state, &placement, current_tokens - previous_tokens);
                 }
             } else {
                 let target_id = state
@@ -552,7 +547,7 @@ impl Admission {
                 .and_then(|decision| decision.last_target.clone()),
         ) {
             if before.state == ProgramState::Active && after.state == ProgramState::Paused {
-                Self::retire_placement_usage(&mut state, handle.program(), &target_id);
+                Self::adjust_usage(&mut state, &target_id, -tokens);
                 if let Some(decision) = state.decisions.get_mut(handle.program()) {
                     let now = Instant::now();
                     decision.paused_at = Some(now);
@@ -565,12 +560,7 @@ impl Admission {
                 && before.state == ProgramState::Active
                 && after.state == ProgramState::Active
             {
-                Self::adjust_placement_usage(
-                    &mut state,
-                    handle.program(),
-                    &target_id,
-                    next_tokens - tokens,
-                );
+                Self::adjust_usage(&mut state, &target_id, next_tokens - tokens);
             }
         }
         let program = handle.program();
@@ -1097,7 +1087,7 @@ impl Admission {
             decision.force_resume_pool_remaining_rounds = 0.0;
             decision.force_resume_request_throughput_per_second = 0.0;
         }
-        Self::adjust_placement_usage(state, program, target_id, tokens);
+        Self::adjust_usage(state, target_id, tokens);
         for queue in state.rank_queues.values_mut() {
             queue.retain(|queued| queued != program);
         }
@@ -1165,7 +1155,7 @@ impl Admission {
         let Some(tokens) = state
             .decisions
             .get(program)
-            .map(|decision| decision.charged_tokens)
+            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
         else {
             return false;
         };
@@ -1181,7 +1171,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::retire_placement_usage(state, program, &target_id);
+        Self::adjust_usage(state, &target_id, -tokens);
         info!(
             event = "program_pause",
             program = %program.redacted_id(),

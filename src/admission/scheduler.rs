@@ -800,38 +800,6 @@ impl Admission {
         self.config.max_active_programs_per_target
     }
 
-    /// Record the legacy budget delta against the exact placement charge.
-    pub(super) fn adjust_placement_usage(
-        state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
-        target: &str,
-        delta: f64,
-    ) {
-        let decision = state
-            .decisions
-            .get_mut(program)
-            .expect("placed Program has decision state");
-        let previous = decision.charged_tokens;
-        decision.charged_tokens = (previous + delta).max(0.0);
-        let actual_delta = decision.charged_tokens - previous;
-        Self::adjust_usage(state, target, actual_delta);
-    }
-
-    /// Retire the actual charge exactly once. A removed rank is already gone.
-    pub(super) fn retire_placement_usage(
-        state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
-        target: &str,
-    ) {
-        let Some(decision) = state.decisions.get_mut(program) else {
-            return;
-        };
-        let charge = std::mem::take(&mut decision.charged_tokens);
-        if let Some(rank) = state.observations.get_mut(target) {
-            rank.active_program_token_delta -= charge;
-        }
-    }
-
     pub(super) fn adjust_usage(
         state: &mut ProgramSchedulerState,
         target_id: &str,

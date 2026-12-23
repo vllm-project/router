@@ -149,7 +149,7 @@ impl Admission {
                 }
                 let after = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                 if let Some(target) = placement {
-                    Self::adjust_placement_usage(state, &program, &target, after - before);
+                    Self::adjust_usage(state, &target, after - before);
                 }
             }
             state.runtime.notify_front(&program);

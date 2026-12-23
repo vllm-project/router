@@ -8,7 +8,7 @@ use super::{
     ContextTokens, ProgramDispatch, ProgramIdentity, ProgramRef, ProgramRequestHandle,
     ProgramRequestHints, ProgramState, ProgramStatus, ProgramUsageObservation,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// Mutable protocol-neutral Program runtime owned by ProgramScheduler.
@@ -68,7 +68,7 @@ impl ProgramRuntime {
                     placement_start_request_pending: false,
                     context,
                     in_flight_requests: 0,
-                    active_attempts: HashMap::new(),
+                    active_attempts: HashSet::new(),
                 },
             );
             reference
@@ -135,9 +135,7 @@ impl ProgramRuntime {
             .next_attempt_id
             .checked_add(1)
             .expect("Program attempt ID exhausted");
-        program
-            .active_attempts
-            .insert(self.next_attempt_id, request.hints.expected_output_tokens);
+        program.active_attempts.insert(self.next_attempt_id);
         program.in_flight_requests = program.in_flight_requests.saturating_add(1);
         Some(ProgramDispatch::new(
             self.next_attempt_id,
@@ -165,8 +163,8 @@ impl ProgramRuntime {
         }
         self.next_attempt_id = self.next_attempt_id.checked_add(1)?;
         let program = self.programs.get_mut(&RuntimeKey::from(old.program()))?;
-        let budget = program.active_attempts.remove(&old.attempt_id())?;
-        program.active_attempts.insert(self.next_attempt_id, budget);
+        program.active_attempts.remove(&old.attempt_id());
+        program.active_attempts.insert(self.next_attempt_id);
         let mut replacement = ProgramDispatch::new(
             self.next_attempt_id,
             old.program().clone(),
@@ -195,7 +193,7 @@ impl ProgramRuntime {
                 p.reference == *dispatch.program()
                     && p.placement.as_deref() == Some(dispatch.target_id.as_str())
                     && p.placement_epoch == dispatch.placement_epoch()
-                    && p.active_attempts.contains_key(&dispatch.attempt_id())
+                    && p.active_attempts.contains(&dispatch.attempt_id())
             })
     }
 
@@ -212,10 +210,7 @@ impl ProgramRuntime {
         if &program.reference != dispatch.program()
             || program.placement_epoch != dispatch.placement_epoch()
             || program.in_flight_requests == 0
-            || program
-                .active_attempts
-                .remove(&dispatch.attempt_id())
-                .is_none()
+            || !program.active_attempts.remove(&dispatch.attempt_id())
         {
             return false;
         }
@@ -391,22 +386,6 @@ impl ProgramRuntime {
             .and_then(|program| program.placement.as_deref())
     }
 
-    /// Overlapping regular turns share one logical reservation. Its output
-    /// component must cover each live attempt, even if the newest one is small.
-    pub(super) fn active_output_budget(
-        &self,
-        program: &ProgramRef,
-        default: usize,
-    ) -> Option<usize> {
-        self.programs
-            .get(&RuntimeKey::from(program))
-            .filter(|p| p.reference == *program)?
-            .active_attempts
-            .values()
-            .map(|hint| hint.unwrap_or(default))
-            .max()
-    }
-
     /// Number of requests currently retained in RequestPool.
     pub fn retained_request_count(&self) -> usize {
         self.request_pool.len()
@@ -535,9 +514,7 @@ struct RuntimeProgram {
     placement_start_request_pending: bool,
     context: ContextTokens,
     in_flight_requests: usize,
-    // Retain per-attempt demand so out-of-order completions cannot erase a
-    // different live turn's estimate on the same logical seat.
-    active_attempts: HashMap<u64, Option<usize>>,
+    active_attempts: HashSet<u64>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

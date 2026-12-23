@@ -1,7 +1,8 @@
 //! Target discovery and recovery of invalidated generations.
 //! One topology update may invalidate homes in multiple model pools.
 use super::{
-    transaction::AdmissionTransaction, Admission, ProgramIdentity, ProgramRef, ProgramTarget,
+    scheduler_state::RankObservationState, transaction::AdmissionTransaction, Admission,
+    ProgramIdentity, ProgramRef, ProgramTarget,
 };
 use crate::metrics::RouterMetrics;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,12 +82,17 @@ impl AdmissionTransaction<'_> {
             .collect::<Vec<_>>();
         for target_id in &removed {
             state.bindings.remove_from_pool(model_pool, target_id);
-            // Other models can still share this rank's queue and observations.
+            // Preserve the shared rank's queue and factors, but reset its
+            // capacity sample and ledger baseline. Aggregate native occupancy
+            // cannot identify a removed model's Program reservations.
             if state
                 .model_targets
                 .values()
                 .any(|pool| pool.contains(target_id))
             {
+                state
+                    .observations
+                    .insert(target_id.clone(), RankObservationState::default());
                 continue;
             }
             state.rank_queues.remove(target_id);
@@ -132,15 +138,7 @@ impl AdmissionTransaction<'_> {
     pub(crate) fn detach(&mut self, item: &Rebinding, removed: &[String]) {
         let state = &mut *self.state;
         let program = &item.program;
-        let previous = state.runtime.placement(program).map(str::to_owned);
         let placement_invalidated = state.runtime.invalidate_placement(program, removed);
-        if placement_invalidated {
-            // A rank still served by another model keeps its last observation.
-            // Invalidation fences the old completion, so retire this charge here.
-            if let Some(target) = previous.as_deref() {
-                Admission::retire_placement_usage(state, program, target);
-            }
-        }
         if item.target_disappeared {
             if let Some(target) = state
                 .decisions
