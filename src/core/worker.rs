@@ -63,11 +63,22 @@ pub(crate) async fn fetch_worker_load(
     base_url: &str,
     api_key: Option<&str>,
 ) -> Option<isize> {
+    fetch_worker_load_with_auth(client, base_url, |request| {
+        worker_http_auth(request, api_key)
+    })
+    .await
+}
+
+pub(crate) async fn fetch_worker_load_with_auth(
+    client: &reqwest::Client,
+    base_url: &str,
+    authorize: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> Option<isize> {
     // Normalize like the cache flush path so a configured trailing slash
     // does not produce `//get_load`.
     let base_url = base_url.trim_end_matches('/');
     let url = format!("{base_url}/get_load");
-    let request = worker_get(client, &url, api_key);
+    let request = authorize(client.get(&url));
     let response = match crate::otel_http::send_request(request).await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => {

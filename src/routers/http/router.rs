@@ -16,7 +16,8 @@ use crate::backend::{
 };
 use crate::config::types::RetryConfig;
 use crate::core::worker::{
-    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+    fetch_worker_load, fetch_worker_load_with_auth, flush_worker_cache, worker_get,
+    UNLABELED_WORKER_MODEL_ID,
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
@@ -654,6 +655,9 @@ impl StartupBudget {
 
 impl Drop for Router {
     fn drop(&mut self) {
+        if let Some(task) = &self._load_monitor_handle {
+            task.abort();
+        }
         if let Some(task) = &self.kv_reconcile_handle {
             task.abort();
         }
@@ -900,20 +904,18 @@ impl Router {
 
         // Check if default policy is power_of_two for load monitoring
         let load_monitor_handle = if default_policy.name() == "power_of_two" {
-            let monitor_urls = worker_urls.clone();
+            let registry = Arc::clone(&ctx.worker_registry);
             let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
-            let monitor_api_key = ctx.router_config.api_key.clone();
 
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
-                    monitor_urls,
+                    registry,
                     tx,
                     monitor_interval,
                     policy_clone,
                     client_clone,
-                    monitor_api_key,
                 )
                 .await;
             })))
@@ -3746,36 +3748,62 @@ impl Router {
 
     // Background task to monitor worker loads
     async fn monitor_worker_loads(
-        worker_urls: Vec<String>,
+        registry: Arc<WorkerRegistry>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
         interval_secs: u64,
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
-        api_key: Option<String>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
         loop {
             interval.tick().await;
 
-            let mut loads = HashMap::new();
-            for url in &worker_urls {
-                if let Some(load) =
-                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
-                {
-                    loads.insert(url.clone(), load);
+            // Discovery can start with no workers. Snapshot each round without
+            // holding registry locks across HTTP requests.
+            let mut samples = Vec::new();
+            for worker in registry.get_by_type(&WorkerType::Regular) {
+                if crate::backend::is_grpc_url(worker.url()) {
+                    continue;
+                }
+                // API registrations can share this registry without inheriting
+                // credentials from workers configured at startup.
+                let load = fetch_worker_load_with_auth(&client, worker.base_url(), |request| {
+                    worker.authorize_http_probe(request)
+                })
+                .await;
+                if let Some(load) = load {
+                    samples.push((worker, load));
                 }
             }
 
-            // An empty poll clears the last samples so selection uses local load.
-            policy.update_loads(&loads);
+            // A URL may have been reused while another probe was pending.
+            samples.retain(|(worker, _)| {
+                registry
+                    .get_by_url(worker.url())
+                    .is_some_and(|current| Arc::ptr_eq(&current, worker))
+            });
+
+            // Publish even on total failure: rejected credentials and stale
+            // samples must fall back to current local in-flight counts.
+            let loads = samples
+                .iter()
+                .map(|(w, load)| (w.url().to_owned(), *load))
+                .collect();
+            if let Some(p2) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::PowerOfTwoPolicy>()
+            {
+                p2.update_registered_loads(&samples);
+            } else {
+                policy.update_loads(&loads);
+            }
             if tx.send(loads).is_err() {
                 break;
             }
         }
     }
 
-    // Static version of get_worker_load for use in monitoring task
     async fn get_worker_load_static(
         client: &reqwest::Client,
         worker_url: &str,
@@ -8404,6 +8432,200 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn power_of_two_probes_use_only_the_registration_credential() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use crate::routers::router_manager::RouterManager;
+
+        let (bound, bound_server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
+        let (unbound, unbound_server, mut calls) = start_admin_auth_mock_server(None).await;
+        let config = RouterConfig {
+            api_key: Some("worker-key".into()),
+            enable_igw: true,
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![bound.clone()]).await;
+        let manager = RouterManager::new(
+            ctx.router_config.clone(),
+            ctx.client.clone(),
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+        );
+        WorkerManagement::add_worker(&manager, &unbound)
+            .await
+            .unwrap();
+
+        // The shared registry contains both a configured worker and an API
+        // registration that must not inherit the configured worker's key.
+        let mut loads = router._worker_loads.as_ref().clone();
+        let probes = tokio::time::timeout(
+            Duration::from_secs(5),
+            calls.wait_for(|log| log.iter().any(|(path, _)| path == "/get_load")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            probes
+                .iter()
+                .all(|(path, status)| path != "/get_load" || *status == StatusCode::OK),
+            "{probes:?}"
+        );
+        drop(probes);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            loads.wait_for(|m| m.get(&bound) == Some(&7) && m.get(&unbound) == Some(&7)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        bound_server.abort();
+        unbound_server.abort();
+    }
+
+    #[tokio::test]
+    async fn power_of_two_tracks_workers_added_and_removed_after_startup() {
+        use crate::config::{PolicyConfig, RouterConfig};
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_load",
+                get(|| async { Json(serde_json::json!({"load": 7})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = RouterConfig {
+            policy: PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, _ctx) = start_router(config, vec![]).await;
+        let mut loads = router._worker_loads.as_ref().clone();
+        router.add_worker(&url).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            loads.wait_for(|m| m.get(&url) == Some(&7)),
+        )
+        .await
+        .expect("new worker missing from load samples")
+        .unwrap();
+
+        // Keep the backend reachable so a stale startup list cannot pass this test.
+        router.remove_worker(&url);
+        tokio::time::timeout(Duration::from_secs(5), loads.wait_for(HashMap::is_empty))
+            .await
+            .expect("removed worker still present in load samples")
+            .unwrap();
+        let monitor = router._load_monitor_handle.as_ref().unwrap().clone();
+        drop(router);
+        let handle = Arc::try_unwrap(monitor).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("load monitor outlived its router");
+        assert!(result.unwrap_err().is_cancelled());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn power_of_two_does_not_charge_a_replacement_for_a_published_load() {
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/get_load",
+            get(|| async { Json(serde_json::json!({"load": 7})) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let original: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        registry.register(original.clone());
+        let peer: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular));
+        peer.increment_load();
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            registry.clone(),
+            tx,
+            60,
+            policy.clone(),
+            Client::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rx.borrow().get(&url), Some(&7));
+        assert_eq!(
+            policy.select_worker(&[original.clone(), peer.clone()], None),
+            Some(1)
+        );
+
+        // Replace the registration after publication, before the next sample.
+        let replacement: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        registry.register(replacement.clone());
+        assert_eq!(policy.select_worker(&[replacement, peer], None), Some(0));
+        assert!(!rx.has_changed().unwrap());
+        let old = Arc::downgrade(&original);
+        drop(original);
+        assert!(
+            old.upgrade().is_none(),
+            "the cache must not retain removed workers"
+        );
+        monitor.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn power_of_two_drops_a_sample_from_a_replaced_worker() {
+        use axum::routing::get;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)));
+        let replacement: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        let expected = replacement.clone();
+        let workers = registry.clone();
+        let app = axum::Router::new().route(
+            "/get_load",
+            get(move || {
+                workers.register(replacement.clone());
+                async { Json(serde_json::json!({"load": 7})) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(Router::monitor_worker_loads(
+            registry.clone(),
+            tx,
+            60,
+            Arc::new(crate::policies::PowerOfTwoPolicy::new()),
+            Client::new(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let current = registry.get_by_url(expected.url()).unwrap();
+        assert!(Arc::ptr_eq(&current, &expected));
+        assert!(rx.borrow().is_empty());
+        monitor.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_add_worker_rejects_mixed_scheme() {
         let router = create_test_regular_router();
         let err = router
@@ -11428,7 +11650,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // The background monitor uses get_worker_load_static directly.
         let slash_url = format!("{url}/");
         assert_eq!(
             Router::get_worker_load_static(&Client::new(), &slash_url, Some("worker-key")).await,
@@ -11483,6 +11704,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_poll_clears_stale_samples_after_rejected_key() {
+        assert_failed_load_poll_uses_local_load(StatusCode::UNAUTHORIZED).await;
+    }
+
+    #[tokio::test]
+    async fn test_load_poll_clears_stale_samples_after_server_error() {
+        assert_failed_load_poll_uses_local_load(StatusCode::INTERNAL_SERVER_ERROR).await;
+    }
+
+    async fn assert_failed_load_poll_uses_local_load(on_failure: StatusCode) {
         let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
         let app = axum::Router::new().route(
             "/get_load",
@@ -11493,7 +11723,7 @@ mod tests {
                     if authorized {
                         Ok(Json(serde_json::json!({"load": 4})))
                     } else {
-                        Err(StatusCode::UNAUTHORIZED)
+                        Err(on_failure)
                     }
                 }
             }),
@@ -11502,7 +11732,10 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let workers: Vec<Arc<dyn Worker>> = vec![
-            Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+            Arc::new(
+                BasicWorker::new(url.clone(), WorkerType::Regular)
+                    .with_worker_api_key(Some(Arc::from("worker-key"))),
+            ),
             Arc::new(BasicWorker::new("http://peer".into(), WorkerType::Regular)),
         ];
         // A positive report plus the local load favors the peer before the
@@ -11513,13 +11746,14 @@ mod tests {
         let policy: Arc<dyn LoadBalancingPolicy> =
             Arc::new(crate::policies::PowerOfTwoPolicy::new());
         let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(workers[0].clone());
         let monitor = tokio::spawn(Router::monitor_worker_loads(
-            vec![url.clone()],
+            registry,
             tx,
             1,
             policy.clone(),
             Client::new(),
-            Some("worker-key".into()),
         ));
 
         tokio::time::timeout(Duration::from_secs(3), monitored.changed())
