@@ -16,12 +16,13 @@ use crate::backend::{
 };
 use crate::config::types::RetryConfig;
 use crate::core::worker::{
-    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+    fetch_worker_load, flush_worker_cache, http_health_result, worker_get, worker_health_url,
+    UNLABELED_WORKER_MODEL_ID,
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
-    is_retryable_status, worker::worker_health_url, BasicWorker, CircuitBreakerConfig,
-    DPAwareWorker, HealthConfig, RetryExecutor, Worker, WorkerRegistry, WorkerType,
+    is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
+    RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::inferred_lora_name;
@@ -3440,14 +3441,9 @@ impl Router {
                 .await
             } else {
                 let health_url = worker_health_url(&base, &self.health_config.endpoint);
-                let target = || health_diagnostic_target(&health_url);
                 let request = worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout));
-                match otel_http::send_request(request).await {
-                    Ok(res) if res.status().is_success() => Ok(()),
-                    Ok(res) => Err(format!("HTTP health {}: status {}", target(), res.status())),
-                    Err(error) => Err(format!("HTTP health {}: {}", target(), error.without_url())),
-                }
+                http_health_result(&health_url, otel_http::send_request(request).await)
             };
 
             match health_result {

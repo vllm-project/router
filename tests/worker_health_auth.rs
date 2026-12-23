@@ -156,26 +156,69 @@ async fn dp_worker_periodic_health_uses_prefixed_endpoint_with_userinfo() {
     worker.check_health_async().await.unwrap();
 }
 
-/// Dynamic IGW registration accepts arbitrary destinations, so it must not forward the shared router credential.
-#[tokio::test]
-async fn igw_registered_workers_do_not_forward_router_credentials() {
-    let key = Some("worker-key");
-    let ctx = context(key, 1, "/health");
+fn igw_context(key: Option<&str>, endpoint: &str) -> (Arc<AppContext>, RouterManager) {
+    let ctx = context(key, 1, endpoint);
     let manager = RouterManager::new(
         ctx.router_config.clone(),
         ctx.client.clone(),
         ctx.worker_registry.clone(),
         ctx.policy_registry.clone(),
     );
+    (ctx, manager)
+}
+
+fn igw_registration(url: &str, role: &str) -> WorkerConfigRequest {
+    serde_json::from_value(serde_json::json!({
+        "url": url,
+        "model_id": "test-model",
+        "worker_type": role
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn igw_periodic_health_failure_redacts_private_url_components() {
+    // Close the connection before sending a response to trigger a transport error.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://probe-user:probe-pass@{addr}/prefix");
+    let (ctx, manager) = igw_context(None, "/readyz?probe_token=private#details");
+    manager
+        .add_worker(igw_registration(&url, "regular"))
+        .await
+        .unwrap();
+    let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+    tokio::spawn(async move {
+        drop(listener.accept().await.unwrap());
+    });
+    let error = worker.check_health_async().await.unwrap_err().to_string();
+
+    for private in [
+        "probe_token",
+        "private",
+        "details",
+        "probe-user",
+        "probe-pass",
+    ] {
+        assert!(!error.contains(private), "{error}");
+    }
+    assert!(
+        error.contains(&format!("http://{addr}/prefix/readyz")),
+        "{error}"
+    );
+}
+
+/// Dynamic IGW registration accepts arbitrary destinations, so it must not forward the shared router credential.
+#[tokio::test]
+async fn igw_registered_workers_do_not_forward_router_credentials() {
+    let key = Some("worker-key");
+    let (ctx, manager) = igw_context(key, "/health");
     for role in ["regular", "prefill", "decode"] {
         let server = HealthServer::new(key, "/health").await;
-        let config: WorkerConfigRequest = serde_json::from_value(serde_json::json!({
-            "url": server.url,
-            "model_id": "test-model",
-            "worker_type": role
-        }))
-        .unwrap();
-        manager.add_worker(config).await.unwrap();
+        manager
+            .add_worker(igw_registration(&server.url, role))
+            .await
+            .unwrap();
         let worker = ctx.worker_registry.get_by_url(&server.url).unwrap();
         assert!(worker.check_health_async().await.is_err());
         server.assert_requests(None);

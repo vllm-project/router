@@ -1,5 +1,6 @@
 use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
+use crate::backend::health::health_diagnostic_target;
 use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
@@ -128,7 +129,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
             .enable_all()
             .build()
             .map_err(|e| WorkerError::HealthCheckFailed {
-                url: self.url().to_string(),
+                url: health_worker_label(self.url()),
                 reason: format!("Failed to create runtime: {}", e),
             })?
             .block_on(self.check_health_async())
@@ -391,6 +392,24 @@ impl From<&crate::config::HealthCheckConfig> for HealthConfig {
 pub(crate) fn worker_health_url(base_url: &str, endpoint: &str) -> String {
     let base = base_url.trim_end_matches('/');
     format!("{base}/{}", endpoint.trim_start_matches('/'))
+}
+
+// Strip the rank before parsing a worker ID so host:port@rank isn't read as userinfo.
+fn health_worker_label(worker_url: &str) -> String {
+    health_diagnostic_target(crate::backend::strip_dp_suffix(worker_url))
+}
+
+/// Registration and periodic probes report the same sanitized target on failure.
+pub(crate) fn http_health_result(
+    health_url: &str,
+    response: reqwest::Result<reqwest::Response>,
+) -> Result<(), String> {
+    let target = || health_diagnostic_target(health_url);
+    match response {
+        Ok(res) if res.status().is_success() => Ok(()),
+        Ok(res) => Err(format!("HTTP health {}: status {}", target(), res.status())),
+        Err(error) => Err(format!("HTTP health {}: {}", target(), error.without_url())),
+    }
 }
 
 /// Metadata associated with a worker
@@ -774,16 +793,12 @@ impl Worker for BasicWorker {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
                 // Use the shared client with a custom timeout for this request
-                match self
+                let response = self
                     .authorize_http_probe(WORKER_CLIENT.get(&health_url))
                     .timeout(timeout)
                     .send()
-                    .await
-                {
-                    Ok(response) if response.status().is_success() => Ok(()),
-                    Ok(response) => Err(format!("HTTP health status {}", response.status())),
-                    Err(error) => Err(error.to_string()),
-                }
+                    .await;
+                http_health_result(&health_url, response)
             }
             ConnectionMode::Grpc => {
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
@@ -813,6 +828,7 @@ impl Worker for BasicWorker {
             }
             Err(reason) => {
                 // Health check failed
+                let url = health_worker_label(self.url());
                 self.consecutive_successes.store(0, Ordering::Release);
                 let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
 
@@ -821,13 +837,13 @@ impl Worker for BasicWorker {
                     && failures >= self.metadata.health_config.failure_threshold as usize
                 {
                     // Logged once per transition; a rejected key shows as 401.
-                    tracing::warn!("Worker {} marked unhealthy: {}", self.metadata.url, reason);
+                    tracing::warn!("Worker {} marked unhealthy: {}", url, reason);
                     self.set_healthy(false);
                     self.consecutive_failures.store(0, Ordering::Release);
                 }
 
                 Err(WorkerError::HealthCheckFailed {
-                    url: self.metadata.url.clone(),
+                    url,
                     reason: format!("{} (consecutive failures: {})", reason, failures),
                 })
             }
@@ -1344,22 +1360,26 @@ pub fn start_health_checker(
 
             // Perform health checks concurrently
             let health_checks = workers_to_check.iter().map(|worker| {
-                let worker_url = worker.url().to_string();
                 let was_healthy = worker.is_healthy();
 
                 async move {
+                    let worker_url = || health_worker_label(worker.url());
                     match worker.check_health_async().await {
                         Ok(_) => {
                             if !was_healthy {
-                                tracing::info!("Worker {} is now healthy", worker_url);
+                                tracing::info!("Worker {} is now healthy", worker_url());
                             }
                         }
                         Err(e) => {
                             if was_healthy {
-                                tracing::warn!("Worker {} health check failed: {}", worker_url, e);
+                                tracing::warn!(
+                                    "Worker {} health check failed: {}",
+                                    worker_url(),
+                                    e
+                                );
                             } else {
                                 // Worker was already unhealthy, log at debug level
-                                tracing::debug!("Worker {} remains unhealthy: {}", worker_url, e);
+                                tracing::debug!("Worker {} remains unhealthy: {}", worker_url(), e);
                             }
                         }
                     }
