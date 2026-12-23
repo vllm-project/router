@@ -23,7 +23,7 @@ use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
     RequestHashCache, SourceBinding, TierMatch,
 };
-use crate::policies::{RegistrationCurrent, TieredMatchProvider};
+use crate::kv_index::{RankOwner, TieredMatchProvider};
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const OPTIONAL_METADATA_BUDGET: Duration = CONTROL_TIMEOUT.checked_div(4).unwrap();
@@ -37,7 +37,7 @@ pub(crate) struct WorkerRegistration {
     pub(crate) revision: u64,
     pub(crate) info: Option<WorkerKvInfo>,
     pub(crate) provider: Option<Arc<dyn TieredMatchProvider>>,
-    pub(crate) current: Option<Arc<dyn RegistrationCurrent>>,
+    pub(crate) current: Option<Arc<dyn RankOwner>>,
 }
 
 impl WorkerRegistration {
@@ -54,7 +54,7 @@ impl WorkerRegistration {
             // Dispatch can reach an incompatible rank even if just one subscriber survived.
             current: owner
                 .filter(|worker| worker.single_publisher)
-                .map(|worker| worker.provider.clone() as Arc<dyn RegistrationCurrent>),
+                .map(|worker| worker.provider.clone() as Arc<dyn RankOwner>),
         }
     }
 }
@@ -150,7 +150,7 @@ pub(super) enum SourceAction {
 
 pub(super) enum RankRead {
     Local,
-    History,
+    RequireLayout,
     WithPool,
 }
 
@@ -227,7 +227,8 @@ impl WorkerLifecycle {
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<(T, Option<WorkerLayoutGrant>)> {
         let allow_cold_local = matches!(access, RankRead::WithPool);
-        let retain_grant = allow_cold_local || (self.layout && matches!(access, RankRead::History));
+        let retain_grant =
+            allow_cold_local || (self.layout && matches!(access, RankRead::RequireLayout));
         for _ in 0..2 {
             let generation = rank.control.generation();
             let (initial, grant) = {
@@ -276,8 +277,8 @@ impl WorkerLifecycle {
             .layout
             .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
         // Only the accepted attempt can publish evidence for the reservation.
-        let access = if cache.pin_history_layout {
-            RankRead::History
+        let access = if cache.require_layout_for_pinning {
+            RankRead::RequireLayout
         } else {
             RankRead::Local
         };
@@ -497,7 +498,7 @@ impl LayoutWorkerProvider {
     }
 }
 
-impl RegistrationCurrent for LayoutWorkerProvider {
+impl RankOwner for LayoutWorkerProvider {
     fn current(&self, rank: u32) -> bool {
         if !self.indexes.contains_key(&rank) {
             return false;
@@ -589,7 +590,7 @@ impl TieredMatchProvider for LayoutWorkerProvider {
                 return crate::kv_index::MatchLookup::default();
             };
             let hits = local.map_or_else(Vec::new, |hit| {
-                let local_grant = cache.pin_history_layout.then(|| grant.clone());
+                let local_grant = cache.require_layout_for_pinning.then(|| grant.clone());
                 hit.publish(index, cache, local_grant)
             });
             return index.append_pool_matches(hits, pool, grant, cache);

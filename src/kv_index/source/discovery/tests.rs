@@ -123,7 +123,7 @@ use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust
 use super::*;
 use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
 use crate::kv_index::wire::KVEvent;
-use crate::policies::RegistrationCurrent;
+use crate::kv_index::RankOwner;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -3222,14 +3222,14 @@ fn placement_evidence_comes_from_the_accepted_retry() {
         let mut cache = RequestHashCache::for_single_target();
         cache.placement = Some(Vec::new());
         cache.track_misses = true;
-        cache.pin_history_layout = true;
+        cache.require_layout_for_pinning = true;
         lifecycle.match_rank(&source, &mut cache, |cache| {
             source.lookup_placement(&[99; 33], 16, None, 0, cache)
         });
         let proofs = cache.placement.unwrap();
         assert_eq!(proofs.len(), 1);
         assert!(!proofs[0].is_pool());
-        assert!(PlacementEvidence::try_pin_history(proofs.iter()).is_ok());
+        assert!(PlacementEvidence::try_pin_require_layout(proofs.iter()).is_ok());
         // A later successful probe cannot extend the deadline of a captured layout.
         let past = Instant::now() - Duration::from_secs(6);
         lifecycle.state.lock().verified_at = past;
@@ -3238,13 +3238,13 @@ fn placement_evidence_comes_from_the_accepted_retry() {
             let mut delayed = RequestHashCache::for_single_target();
             delayed.placement = Some(Vec::new());
             delayed.track_misses = true;
-            delayed.pin_history_layout = true;
+            delayed.require_layout_for_pinning = true;
             let (hit, grant) = lifecycle
                 .read_rank(
                     &source,
                     None,
                     || past,
-                    RankRead::History,
+                    RankRead::RequireLayout,
                     || source.lookup_placement(&ids, 16, None, 0, &mut delayed),
                 )
                 .unwrap();
@@ -3273,7 +3273,7 @@ fn placement_evidence_comes_from_the_accepted_retry() {
             assert!(PlacementEvidence::try_pin_all(evidence.iter()).is_ok());
             assert!(
                 matches!(
-                    PlacementEvidence::try_pin_history(evidence.iter()),
+                    PlacementEvidence::try_pin_require_layout(evidence.iter()),
                     Err(PlacementPinError::Revoked)
                 ),
                 "expired local layout: {token}"
@@ -3282,7 +3282,7 @@ fn placement_evidence_comes_from_the_accepted_retry() {
         }
         assert!(lifecycle.expire_if_needed());
         assert!(matches!(
-            PlacementEvidence::try_pin_history(proofs.iter()),
+            PlacementEvidence::try_pin_require_layout(proofs.iter()),
             Err(PlacementPinError::Revoked)
         ));
         assert_eq!(

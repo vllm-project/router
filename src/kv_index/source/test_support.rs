@@ -5,16 +5,16 @@ use std::sync::Arc;
 use super::events::mooncake_store::PoolSource;
 use super::events::wire::{BlockRemoved, BlockStored, ExternalBlockHash, KVEvent, KVEventBatch};
 use crate::kv_index::storage::source_transaction::StreamPhase;
+use crate::kv_index::RankOwner;
 use crate::kv_index::{
     CacheGroup, GroupRule, PoolAccess, PoolGroup, RoutableTarget, SourceBinding,
 };
-use crate::policies::RegistrationCurrent;
 
 /// A live single-rank owner for fixtures with no supervisor lifecycle.
-pub(crate) fn current_registration() -> Arc<dyn RegistrationCurrent> {
+pub(crate) fn current_registration() -> Arc<dyn RankOwner> {
     struct Current;
 
-    impl RegistrationCurrent for Current {
+    impl RankOwner for Current {
         fn current(&self, rank: u32) -> bool {
             rank == 0
         }

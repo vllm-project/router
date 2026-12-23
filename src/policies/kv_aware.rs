@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -27,66 +27,8 @@ use crate::request_identity::StableIdentity;
 pub use crate::kv_index::TieredMatchProvider;
 
 mod history;
-mod store;
-pub(crate) use store::HistoryObservation;
-use store::{CompletionHistory, HistoryHit, PREFIX_TOKENS};
-
-/// Confirms that a rank still belongs to the owner captured at registration.
-/// Temporary loss of placement trust does not end that registration.
-pub(crate) trait RegistrationCurrent: Send + Sync {
-    /// Perform a short, synchronous check. The policy may hold selection or
-    /// reservation locks or a targets read guard when calling this method.
-    /// A short provider lifecycle mutex is allowed, but implementations must
-    /// not reenter the policy, perform blocking I/O, or wait for external async
-    /// work. Keep lock acquisition ordered from consumer to provider: never
-    /// call the consumer while holding the provider lock.
-    fn current(&self, rank: u32) -> bool;
-}
-
-/// Registrations captured before input preparation. A retry must not attach
-/// their tokens to another Worker object or a replacement at the same address.
-pub(crate) struct CompletionHistoryRequest {
-    // The weak reference keeps the allocation address unique across retries,
-    // without keeping the Worker alive. The ID also fences re-registration.
-    registrations: HashMap<usize, (u64, Weak<dyn Worker>)>,
-    pub(crate) direct_ids: bool,
-}
-
-impl CompletionHistoryRequest {
-    pub(crate) fn capture(
-        policy: &dyn LoadBalancingPolicy,
-        workers: impl FnOnce() -> Vec<Arc<dyn Worker>>,
-        model: &str,
-    ) -> Option<Self> {
-        Some(kv_aware_policy(policy)?.capture_history_registrations(&workers(), model))
-    }
-
-    fn registration_id(&self, worker: &dyn Worker, binding: &RegisteredBinding) -> Option<u64> {
-        let history = binding.history.as_ref()?;
-        let (id, _) = self.registrations.get(&history.worker.as_ptr().addr())?;
-        (*id == history.id && binding.is_history_worker(worker)).then_some(history.id)
-    }
-
-    // A retry can reuse a URL-keyed render after both the Worker and its
-    // registration changed. That render cannot prove zero for another hint.
-    // Re-registering the same Worker does not change who prepared the input.
-    fn owns_input(&self, binding: &RegisteredBinding, tokens: KvRequestTokens<'_>) -> bool {
-        self.direct_ids
-            || matches!(tokens, KvRequestTokens::Shared(_))
-            || binding.history.as_ref().is_some_and(|current| {
-                self.registrations
-                    .contains_key(&current.worker.as_ptr().addr())
-            })
-    }
-}
-
-impl HistoryObservation {
-    pub(crate) fn commit(self, policy: &dyn LoadBalancingPolicy, worker: &dyn Worker) {
-        if let Some(policy) = kv_aware_policy(policy) {
-            policy.observe_completion_milestone(worker, self);
-        }
-    }
-}
+use history::{CompletionHistory, HistoryRegistration};
+pub(crate) use history::{CompletionHistoryRequest, HistoryObservation};
 
 /// Exact prompt sequences rendered by each HTTP backend. DP ranks share their
 /// base URL's input; separate prompts in a batch never form one prefix chain.
@@ -1388,27 +1330,6 @@ struct EmptyMatchProvider;
 
 impl TieredMatchProvider for EmptyMatchProvider {}
 
-struct HistoryRegistration {
-    id: u64,
-    // Keep this allocation's address from being recycled.
-    worker: Weak<dyn Worker>,
-    current: Arc<dyn RegistrationCurrent>,
-}
-
-impl HistoryRegistration {
-    fn new(worker: &Arc<dyn Worker>, current: Arc<dyn RegistrationCurrent>) -> Self {
-        // Process-wide and never reused, including on re-registration of the same Worker.
-        static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
-        Self {
-            id: NEXT_REGISTRATION
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                .expect("registration identity exhausted"),
-            worker: Arc::downgrade(worker),
-            current,
-        }
-    }
-}
-
 struct TargetBinding {
     target: RoutableTarget,
     // Cache evidence follows the publisher. Load and affinity follow the local slot.
@@ -1431,21 +1352,6 @@ impl std::ops::Deref for RegisteredBinding {
     type Target = TargetBinding;
     fn deref(&self) -> &TargetBinding {
         &self.binding
-    }
-}
-
-impl RegisteredBinding {
-    fn is_history_worker(&self, worker: &dyn Worker) -> bool {
-        self.history.as_ref().is_some_and(|history| {
-            std::ptr::addr_eq(history.worker.as_ptr(), worker)
-                && self.history_registration_current()
-        })
-    }
-
-    fn history_registration_current(&self) -> bool {
-        self.history
-            .as_ref()
-            .is_some_and(|history| history.current.current(self.index_target.dp_rank))
     }
 }
 
@@ -1684,8 +1590,6 @@ impl SelectionPlan {
     }
 }
 
-type HistoryCandidate<'a> = (u64, &'a [u32], Option<HistoryHit>);
-
 /// Registered `kv_aware` policy. Discovery binds each worker target to the
 /// placement provider for its cache identity.
 pub struct KvAwarePolicy {
@@ -1907,95 +1811,6 @@ impl KvAwarePolicy {
         Some(PdWorkPrices { workers, evidence })
     }
 
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn observed_completion_prefix(&self, worker: &dyn Worker, ids: &[u32]) -> usize {
-        let now = Instant::now();
-        let Some(store) = self.completion_history.get() else {
-            return 0;
-        };
-        let Some((registration_id, block_size)) = self
-            .targets
-            .get(worker.url())
-            .filter(|b| b.is_history_worker(worker))
-            .and_then(|b| Some((b.history.as_ref()?.id, b.block_size)))
-        else {
-            return 0;
-        };
-        store
-            .match_prefix(registration_id, ids, block_size, now)
-            .map_or(0, |hit| hit.len_at(now))
-    }
-
-    /// Register the actual Worker and its owner atomically with its generation.
-    pub(crate) fn register_history_worker(
-        &self,
-        worker: &Arc<dyn Worker>,
-        info: Option<&WorkerKvInfo>,
-        matches: Option<Arc<dyn TieredMatchProvider>>,
-        current: Option<Arc<dyn RegistrationCurrent>>,
-    ) {
-        let history = current.and_then(|owner| {
-            let [rank] = info?.ranks.as_slice() else {
-                return None;
-            };
-            Some((*rank, HistoryRegistration::new(worker, owner)))
-        });
-        self.register_worker_slot(worker.as_ref(), info, matches, history);
-    }
-
-    pub(crate) fn capture_history_registrations(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        requested_model: &str,
-    ) -> CompletionHistoryRequest {
-        let registrations = workers
-            .iter()
-            .filter_map(|worker| {
-                let b = self.targets.get(worker.url())?;
-                let history = b.history.as_ref()?;
-                (worker.worker_type() == crate::core::WorkerType::Regular
-                    && worker.dp_rank().is_none()
-                    && b.target.dp_rank == 0
-                    && b.is_history_worker(worker.as_ref())
-                    && requested_model != worker.base_url()
-                    && requested_model != worker.url()
-                    && b.cache_key.as_ref()?.model.as_ref() == requested_model)
-                    .then(|| {
-                        (
-                            history.worker.as_ptr().addr(),
-                            (history.id, history.worker.clone()),
-                        )
-                    })
-            })
-            .collect();
-        self.completion_history.get_or_init(Default::default);
-        CompletionHistoryRequest {
-            registrations,
-            direct_ids: false,
-        }
-    }
-
-    pub(crate) fn observe_completion_milestone(
-        &self,
-        worker: &dyn Worker,
-        observation: HistoryObservation,
-    ) {
-        // Keep this read guard through publication so replacement either
-        // removes this insertion or makes its old registration fail the check.
-        let Some(binding) = self.targets.get(worker.url()) else {
-            return;
-        };
-        let Some(store) = self.completion_history.get() else {
-            return;
-        };
-        if binding.history.as_ref().map(|history| history.id) == Some(observation.registration_id)
-            && binding.is_history_worker(worker)
-        {
-            store.insert(observation, binding.block_size, Instant::now());
-        }
-    }
-
     pub fn new(params: CostParams) -> Self {
         let slots = Arc::new(InMemorySlotManager::new());
         let mut policy = Self::with_components(
@@ -2129,13 +1944,6 @@ impl KvAwarePolicy {
         );
         if let Some(old) = old {
             self.remove_target_history(&old);
-        }
-    }
-
-    fn remove_target_history(&self, binding: &RegisteredBinding) {
-        if let (Some(registration), Some(store)) = (&binding.history, self.completion_history.get())
-        {
-            store.remove_registration(registration.id);
         }
     }
 
@@ -2763,42 +2571,6 @@ impl KvAwarePolicy {
         None
     }
 
-    fn history_candidates<'a>(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        input: QualifiedKvInput<'a>,
-        plan: &SelectionPlan,
-        request: &CompletionHistoryRequest,
-    ) -> Vec<Option<HistoryCandidate<'a>>> {
-        // Keep positions aligned with the plan. Only a single qualified,
-        // backend-rendered prompt can establish history.
-        plan.healthy
-            .iter()
-            .zip(&plan.bindings)
-            .map(|(&index, binding)| {
-                if !input.allows_credit(index, workers.len()) {
-                    return None;
-                }
-                let worker = workers[index].as_ref();
-                if input.tokens.image_for(worker).is_some() {
-                    return None;
-                }
-                let ids = input.tokens.prompts_for(worker).single()?;
-                let block = binding.block_size as usize;
-                let len = ids.len().min(PREFIX_TOKENS).checked_div(block)? * block;
-                if len == 0 {
-                    return None;
-                }
-                let ids = &ids[..len];
-                let registration_id = request.registration_id(worker, binding.registered()?)?;
-                let hit = self.completion_history.get().and_then(|store| {
-                    store.match_prefix(registration_id, ids, binding.block_size, Instant::now())
-                });
-                Some((registration_id, ids, hit))
-            })
-            .collect()
-    }
-
     /// Position of a record's target among the plan's healthy bindings while
     /// its registration generation is still current.
     fn affinity_position(&self, plan: &SelectionPlan, record: &AffinityRecord) -> Option<usize> {
@@ -3025,7 +2797,7 @@ impl KvAwarePolicy {
                 PredictionShape::Unavailable
             };
             query_cache.hashes.track_misses = track_single;
-            query_cache.hashes.pin_history_layout = history_evidence_needed;
+            query_cache.hashes.require_layout_for_pinning = history_evidence_needed;
             if has_tokens {
                 for ids in prompts.iter() {
                     total_input = total_input.saturating_add(ids.len());
@@ -3662,6 +3434,7 @@ impl KvAwareOps for KvAwarePolicy {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use crate::kv_index::RankOwner;
     mod mooncake_store;
 
     use super::*;
@@ -5746,7 +5519,7 @@ mod tests {
                     .matches_with_cache(tokens, block, lora, rank, cache)
             }
         }
-        impl RegistrationCurrent for RetiringProvider {
+        impl RankOwner for RetiringProvider {
             fn current(&self, rank: u32) -> bool {
                 rank == 0 && self.current.load(Ordering::Acquire)
             }
@@ -8096,7 +7869,15 @@ mod tests {
                     metrics::with_local_recorder(&recorder, || {
                         let request = history_enabled.then(|| {
                             let request = history_request(&policy, &workers, "model");
-                            assert_eq!(request.registrations.len(), workers.len(), "{case}");
+                            assert!(
+                                workers.iter().all(|w| request
+                                    .registration_id(
+                                        w.as_ref(),
+                                        &policy.targets.get(w.url()).unwrap()
+                                    )
+                                    .is_some()),
+                                "{case}"
+                            );
                             request
                         });
                         select_with_kv_observation_and_history(
@@ -8275,7 +8056,7 @@ mod tests {
     #[test]
     fn shared_publisher_id_does_not_merge_http_origin_load() {
         struct Publisher(u32, SourceBinding);
-        impl RegistrationCurrent for Publisher {
+        impl RankOwner for Publisher {
             fn current(&self, rank: u32) -> bool {
                 rank == self.0
             }

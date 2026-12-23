@@ -43,8 +43,7 @@ pub use kv_aware::{
 pub(crate) use kv_aware::{
     register_kv_target_for_policy, select_with_kv_observation,
     select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
-    ObservedKvSelection, QualifiedKvInput, RegistrationCurrent, SelectionIdentity,
-    ValidatedWorkPrices,
+    ObservedKvSelection, QualifiedKvInput, SelectionIdentity, ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;

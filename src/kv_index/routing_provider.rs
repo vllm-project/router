@@ -18,6 +18,18 @@ use std::time::Instant;
 use foldhash::fast::RandomState;
 use smallvec::SmallVec;
 
+/// Confirms that a rank still belongs to the owner captured at registration.
+/// Temporary loss of placement trust does not end that registration.
+pub(crate) trait RankOwner: Send + Sync {
+    /// Perform a short, synchronous check. The policy may hold selection or
+    /// reservation locks or a targets read guard when calling this method.
+    /// A short provider lifecycle mutex is allowed, but implementations must
+    /// not reenter the policy, perform blocking I/O, or wait for external async
+    /// work. Keep lock acquisition ordered from consumer to provider: never
+    /// call the consumer while holding the provider lock.
+    fn current(&self, rank: u32) -> bool;
+}
+
 /// Read-only placement provider for the routing policy.
 ///
 /// Hashes prompts using the verified source contract and reports the prefix
@@ -279,10 +291,10 @@ impl PlacementEvidence {
     }
 
     // Local pricing and prediction do not depend on a shared Store grant.
-    // History must additionally validate the layout of every feasible rank.
-    fn revoked_for(&self, history: bool) -> bool {
+    // Callers can additionally require a fresh layout for local evidence.
+    fn revoked_for(&self, require_layout: bool) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
-            || (history || self.is_pool())
+            || (require_layout || self.is_pool())
                 && self
                     .layout_grant
                     .as_ref()
@@ -296,7 +308,7 @@ impl PlacementEvidence {
         Self::pin(evidence, false)
     }
 
-    pub(crate) fn try_pin_history<'a>(
+    pub(crate) fn try_pin_require_layout<'a>(
         evidence: impl Iterator<Item = &'a Self>,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         Self::pin(evidence, true)
@@ -304,7 +316,7 @@ impl PlacementEvidence {
 
     fn pin<'a>(
         evidence: impl Iterator<Item = &'a Self>,
-        history: bool,
+        require_layout: bool,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         let mut pins = SmallVec::new();
         for proof in evidence {
@@ -313,7 +325,7 @@ impl PlacementEvidence {
                 .version
                 .try_read()
                 .ok_or(PlacementPinError::Busy)?;
-            if proof.revoked_for(history) {
+            if proof.revoked_for(require_layout) {
                 return Err(PlacementPinError::Revoked);
             }
             pins.push(guard);
@@ -381,7 +393,7 @@ impl SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> Option<PlacementMatch> {
-        // Events, ownership and history are bound to one rank. A hit computed
+        // Events and ownership are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
         if block_size == 0 || dp_rank != self.target.dp_rank {
@@ -470,8 +482,8 @@ pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
     pub(crate) allow_pool: bool,
     pub(crate) track_misses: bool,
-    /// Retain the accepted layout deadline for a zero-credit history decision.
-    pub(crate) pin_history_layout: bool,
+    /// Retain the accepted layout deadline for callers that require it at pin time.
+    pub(crate) require_layout_for_pinning: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.
