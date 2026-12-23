@@ -211,11 +211,8 @@ For stock vLLM with single-group full attention, enable [KV events](#set-the-eve
 on D with its own ports and topic. No worker patch or middleware is required.
 Router sends the full request directly to D without `kv_transfer_params`.
 The thresholds apply to Router's estimate. If cached blocks are evicted before
-execution, D may recompute the entire prompt.
-
-Workers that advertise `nixl_pull_local_prefill: true` still receive
-`max_local_prefill_tokens` and can reject the request before execution for one
-P→D retry. An explicit `false` disables bypass for that worker.
+execution, D may recompute the entire prompt. Once Router dispatches to D,
+it returns D's result without retrying through P.
 
 Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`

@@ -714,12 +714,7 @@ impl KvIndexSupervisor {
                 if provider.lifecycle.expire_if_needed() {
                     invalidate(&handles);
                 }
-                if let Some((_, capability)) = &observed_layout {
-                    if let Some(descriptor) = provider.lifecycle.state.lock().descriptor.as_mut() {
-                        descriptor.server_info.nixl_pull_local_prefill = *capability;
-                    }
-                }
-                if let (Some(mooncake), Some((observed, _))) = (&mooncake, observed_layout) {
+                if let (Some(mooncake), Some(observed)) = (&mooncake, observed_layout) {
                     if let Some(installed) = installed.upgrade() {
                         mooncake.refresh(&installed, &worker, &provider, &capability, &observed);
                     }

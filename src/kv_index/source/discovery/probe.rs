@@ -29,7 +29,7 @@ pub(super) struct RegistrationProbe {
 
 #[derive(PartialEq)]
 pub(super) struct WorkerDescriptor {
-    pub(super) server_info: ServerInfo,
+    server_info: ServerInfo,
     sources: Option<KvEventSourcesResponse>,
     model_id: Result<Option<String>, String>,
     hybrid: Option<CacheCapabilities>,
@@ -175,7 +175,7 @@ impl KvIndexSupervisor {
                         .await;
                 sources.is_ok_and(|sources| {
                     sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
-                }) && layout.ok().flatten().is_some_and(|(layout, _)| {
+                }) && layout.ok().flatten().is_some_and(|layout| {
                     matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
                 }) && get_grpc_server_info_with_auth(url, api_key.as_deref(), CONTROL_TIMEOUT)
                     .await
@@ -426,9 +426,6 @@ pub(super) async fn fetch_kv_event_sources(
     })
 }
 
-/// A cache layout and the worker's optional local prefill capability.
-pub(super) type NativeLayout = (CacheCapabilities, Option<bool>);
-
 /// Read the source list and its automatically published cache contract.
 pub(super) async fn fetch_native_sources(
     client: &reqwest::Client,
@@ -437,7 +434,7 @@ pub(super) async fn fetch_native_sources(
     timeout: Duration,
 ) -> (
     Result<KvEventSourcesResponse, SourcesUnavailable>,
-    Result<Option<NativeLayout>, String>,
+    Result<Option<CacheCapabilities>, String>,
 ) {
     if crate::backend::is_grpc_url(worker_url) {
         let response = match get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout).await
@@ -482,7 +479,7 @@ async fn fetch_http_layout(
     worker_url: &str,
     api_key: Option<&str>,
     attempt_timeout: Duration,
-) -> Result<Option<NativeLayout>, String> {
+) -> Result<Option<CacheCapabilities>, String> {
     let url = format!(
         "{}/kv_routing_capabilities",
         worker_url.trim_end_matches('/')
@@ -516,7 +513,7 @@ async fn fetch_http_layout(
 }
 
 /// Invalid or incompatible declarations are distinct from an absent endpoint.
-fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> {
+fn parse_native_layout(body: serde_json::Value) -> Result<CacheCapabilities, String> {
     let ranks = body
         .get("ranks")
         .and_then(serde_json::Value::as_array)
@@ -531,10 +528,6 @@ fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> 
     let reports_partial_hits = ranks
         .iter()
         .all(|rank| rank.get("partial_hash_hits").is_some());
-    // Only an absent field selects stock behavior. Malformed values opt out.
-    let local_prefill = body
-        .get("nixl_pull_local_prefill")
-        .map(|flag| flag.as_bool().unwrap_or(false));
     let mut capability: CacheCapabilities =
         serde_json::from_value(body).map_err(|e| format!("kv_routing_capabilities parse: {e}"))?;
     if !capability.is_plain_full_attention() && !reports_partial_hits {
@@ -548,7 +541,7 @@ fn parse_native_layout(body: serde_json::Value) -> Result<NativeLayout, String> 
         return Err("worker did not declare the number of KV groups".into());
     }
     capability.ranks.sort_unstable_by_key(|rank| rank.rank);
-    Ok((capability, local_prefill))
+    Ok(capability)
 }
 
 fn grpc_sources_unavailable(worker_url: &str, status: tonic::Status) -> SourcesUnavailable {

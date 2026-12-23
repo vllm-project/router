@@ -149,37 +149,18 @@ mod test_pd_routing {
         uri: Uri,
         Json(body): Json<Value>,
     ) -> Response {
-        let params = &body["kv_transfer_params"];
-        if params["remote_engine_id"] == "P" {
+        if body["kv_transfer_params"]["remote_engine_id"] == "P" {
             let bound = uri.path().starts_with("/bound/");
             calls.stages.lock().push(if bound { "bound" } else { "D" });
             return Json(json!({"choices": []})).into_response();
         }
         assert_eq!(uri.path(), "/d/v1/completions");
         let user = body["user"].as_str().unwrap();
-        let stage = if body.get("kv_transfer_params").is_none() {
-            assert_eq!(body["prompt"], completion(user)["prompt"]);
-            assert!(body.get("max_local_prefill_tokens").is_none());
-            "stock"
-        } else {
-            // 0.56 * 50 rounds above 28. Strictly less than 56% means at most 27.
-            assert_eq!(params["do_remote_prefill"], false);
-            assert_eq!(params["do_remote_decode"], false);
-            let limit = params["max_local_prefill_tokens"].as_u64().unwrap();
-            assert!(matches!(limit, 27 | 49));
-            if limit == 49 {
-                "busy"
-            } else {
-                "local"
-            }
-        };
-        calls.stages.lock().push(stage);
+        assert!(body.get("kv_transfer_params").is_none());
+        assert_eq!(body["prompt"], completion(user)["prompt"]);
+        assert_eq!(body["max_tokens"], 8);
+        calls.stages.lock().push("local");
         match user {
-            "tagged" => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                [("x-vllm-error-code", "local_prefill_limit_exceeded")],
-            )
-                .into_response(),
             "limited" => Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("retry-after", "7")
@@ -189,7 +170,7 @@ mod test_pd_routing {
                     Result<bytes::Bytes, std::io::Error>,
                 >()))
                 .unwrap(),
-            "untagged" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+            "invalid" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
             "live" | "broken" => {
                 // Deliver headers first, then finish or abort the upstream body.
                 let broken = user == "broken";
@@ -211,14 +192,15 @@ mod test_pd_routing {
     }
 
     fn completion(user: &str) -> Value {
-        json!({"model":"mock-model", "prompt": (0..50).collect::<Vec<_>>(), "user": user,
+        let len = if user == "long" { 100 } else { 50 };
+        json!({"model":"mock-model", "prompt": (0..len).collect::<Vec<_>>(), "user": user,
               "max_tokens":8, "n": if matches!(user, "probe" | "hold") { 2 } else { 1 }})
     }
 
     enum Case {
         Stock,
         Affinity,
-        Refusal,
+        Errors,
         LiveBody,
         Replacement(u16),
         Load(&'static [&'static str]),
@@ -236,10 +218,6 @@ mod test_pd_routing {
             "topic":TOPIC, "enable_kv_cache_events":true,
         }});
         let calls = Arc::new(MockCalls::default());
-        let mut layout = json!(publisher.layout("mock-model", 16));
-        layout["nixl_pull_local_prefill"] = json!(true);
-        let caps = Arc::new(Mutex::new(layout));
-        let report = caps.clone();
         let expected = (!matches!(case, Case::Replacement(_))).then_some("Bearer probe-key");
         let check_auth = move |headers: &HeaderMap| {
             let auth = headers.get("authorization").map(|v| v.to_str().unwrap());
@@ -259,7 +237,6 @@ mod test_pd_routing {
                 "scheduler_config":{"max_num_batched_tokens":32}
             }}))
         };
-        let capabilities = move || async move { Json(report.lock().clone()) };
         let models = Json(json!({"data":[{"id":"mock-model"}]}));
         let app = pd_app(post(bypass_decode), false)
             .route("/bound/v1/completions", post(bypass_decode))
@@ -271,7 +248,8 @@ mod test_pd_routing {
             let metrics = r#"vllm:cache_config_info{block_size="16",prefix_caching_hash_algo="sha256_cbor",engine="0"} 1"#;
             app.route("/d/metrics", get(metrics))
         } else {
-            app.route("/d/kv_routing_capabilities", get(capabilities))
+            let layout = Json(publisher.layout("mock-model", 16));
+            app.route("/d/kv_routing_capabilities", get(layout))
                 .route("/p/server_info", get(info))
                 .route("/d/server_info", get(info))
         }
@@ -280,8 +258,8 @@ mod test_pd_routing {
         let config = PdPrefillBypassConfig {
             policy: Some(policy),
             p_busy_token_ratio: Some(0.8),
+            max_tokens: if stock { 19 } else { 2048 },
             max_ratio: 0.56,
-            ..Default::default()
         };
         let feature = config.prepare(&context.router_config).unwrap().unwrap();
         feature.install(router.as_ref()).unwrap();
@@ -324,21 +302,24 @@ mod test_pd_routing {
             assert_eq!(send(completion("warm")).await.status(), StatusCode::OK);
             assert_eq!(take(), ["P", "D"]);
             warm().await;
-            wait_for("warm", &["stock"]).await;
+            wait_for("warm", &["local"]).await;
+            // 32 cached tokens leave exactly the exclusive limit of 19.
+            let mut at_limit = completion("warm");
+            at_limit["prompt"].as_array_mut().unwrap().push(json!(50));
+            assert_eq!(send(at_limit).await.status(), StatusCode::OK);
+            assert_eq!(take(), ["P", "D"]);
             let mut cold = completion("warm");
             cold["prompt"][0] = json!(1234);
             assert_eq!(send(cold).await.status(), StatusCode::OK);
             assert_eq!(take(), ["P", "D"]);
-            for user in ["tagged", "untagged"] {
-                let refused = send(completion(user)).await;
-                assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
-                assert_eq!(take(), ["stock"]);
-            }
         } else if let Case::Load(after) = case {
             warm().await;
+            // With 68 of 100 tokens uncached, only a busy P can trigger bypass.
+            assert_eq!(send(completion("long")).await.status(), StatusCode::OK);
+            assert_eq!(take(), ["P", "D"]);
             // Hold a 50-token request on P against its 32-token budget.
             let (held, ()) = tokio::join!(send(completion("hold")), async {
-                wait_for("warm", &["busy"]).await;
+                wait_for("long", &["local"]).await;
                 let p = &registry.get_prefill_workers()[0];
                 let new_p = BasicWorker::new(p.url().to_owned(), p.worker_type());
                 registry.register(Arc::new(new_p));
@@ -359,7 +340,7 @@ mod test_pd_routing {
                     assert_eq!(send(request).await.status(), StatusCode::OK);
                 }
                 assert_eq!(take(), ["P", "bound", "P", "bound", "local"]);
-            } else if matches!(case, Case::Refusal) {
+            } else if matches!(case, Case::Errors) {
                 let mut multi = completion("warm");
                 multi["extra_body"] = json!({"n": 2});
                 assert_eq!(send(multi).await.status(), StatusCode::OK);
@@ -383,21 +364,10 @@ mod test_pd_routing {
                     .await
                     .expect("bypass must not wait for a stalled text error");
                 }
-                let refused = send(completion("untagged")).await;
-                assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+                let invalid = send(completion("invalid")).await;
+                assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
                 assert_eq!(take(), ["local"]);
                 assert_eq!(decode.load(), 0);
-                assert_eq!(send(completion("tagged")).await.status(), StatusCode::OK);
-                assert_eq!(take(), ["local", "P", "D"]);
-                caps.lock()["nixl_pull_local_prefill"] = json!(false);
-                wait_for("warm", &["P", "D"]).await;
-                caps.lock()
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("nixl_pull_local_prefill");
-                wait_for("warm", &["stock"]).await;
-                caps.lock()["nixl_pull_local_prefill"] = json!(true);
-                wait_for("warm", &["local"]).await;
             } else {
                 let metric = "vllm_router_pd_prefill_bypass_total";
                 let outcome = |result: &str| format!(r#"{metric}{{result="{result}"}} 1"#);
@@ -441,7 +411,7 @@ mod test_pd_routing {
 
     #[tokio::test]
     async fn http_pd_bypass_checks_short_suffix() {
-        for case in [Case::Affinity, Case::Refusal, Case::LiveBody] {
+        for case in [Case::Affinity, Case::Errors, Case::LiveBody] {
             check_bypass(Policy::ShortSuffix, case).await;
         }
     }
