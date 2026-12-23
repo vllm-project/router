@@ -294,6 +294,27 @@ impl CacheAwarePolicy {
         self.select_prepared(workers, prepared.as_ref(), stage)
     }
 
+    /// Record a prompt on a worker that was chosen without a cache decision,
+    /// such as a session pin. Inserts the keys `select_prepared` would insert.
+    pub fn record_prompt(
+        &self,
+        worker: &Arc<dyn Worker>,
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) {
+        if let Some(prepared) = self.prepare_selection(
+            std::slice::from_ref(worker),
+            tokens,
+            model_id,
+            lora_name,
+            cache_salt,
+        ) {
+            prepared.record_selected(worker.url());
+        }
+    }
+
     pub(crate) fn prepare_selection(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -949,6 +970,46 @@ mod tests {
                 assert!(tree.get_tenant_char_count()[worker.url()] <= config.max_tree_size);
             }
         }
+    }
+
+    #[test]
+    fn record_prompt_leaves_the_prefix_on_a_worker_chosen_elsewhere() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let prompt: Arc<[Vec<u32>]> = Arc::from(vec![vec![7; 64]]);
+        let inputs = workers
+            .iter()
+            .map(|worker| (worker.base_url().to_owned(), prompt.clone()))
+            .collect();
+        policy.record_prompt(
+            &workers[1],
+            KvRequestTokens::PerWorker(&inputs),
+            Some("model-a"),
+            None,
+            None,
+        );
+        workers[1].increment_load();
+        assert_eq!(
+            policy.select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                Some("model-a"),
+                None,
+                None,
+                "prefill"
+            ),
+            Some(1)
+        );
     }
 
     #[test]

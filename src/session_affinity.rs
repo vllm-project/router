@@ -227,11 +227,16 @@ impl SessionAffinity {
     /// `policy_name`. Policies that already pin, or that own the key, keep
     /// their own placement and get `None`.
     pub fn for_policy(&self, policy_name: &str) -> Option<&Self> {
-        let keeps_own_placement = matches!(
+        (self.enabled && Self::applies(policy_name)).then_some(self)
+    }
+
+    /// Whether a pin may sit in front of `policy_name`. Policies that already
+    /// pin, or that own the key, stay outside this module.
+    pub fn applies(policy_name: &str) -> bool {
+        !matches!(
             policy_name,
             "kv_aware" | "consistent_hash" | "rendezvous_hash" | "sticky_least_loaded"
-        );
-        (self.enabled && !keeps_own_placement).then_some(self)
+        )
     }
 
     /// Route one request through the pin, with `policy` behind it.
@@ -703,6 +708,7 @@ mod tests {
             "rendezvous_hash",
             "sticky_least_loaded",
         ] {
+            assert!(!SessionAffinity::applies(policy), "{policy}");
             assert!(hard.for_policy(policy).is_none(), "{policy}");
         }
         for policy in [
@@ -712,6 +718,7 @@ mod tests {
             "power_of_two",
             "cache_aware",
         ] {
+            assert!(SessionAffinity::applies(policy), "{policy}");
             assert!(hard.for_policy(policy).is_some(), "{policy}");
             assert!(off.for_policy(policy).is_none(), "{policy}");
         }
