@@ -224,8 +224,27 @@ fn inferred_full_revokes_credit_on_an_incompatible_root_or_event_shape() {
             case == "root",
             "{case}: {scrape}"
         );
+        assert_eq!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_kv_index_errors_total{kind="hash_contract"} 1"#),
+            case == "root",
+            "{case}: {scrape}"
+        );
         if case == "root" {
+            use crate::policies::TieredMatchProvider;
             assert!(!scrape.contains(r#"status="invalid_block""#), "{scrape}");
+            index.begin_replay(0);
+            let mut suffix = first.clone();
+            suffix.parent_block_hash = Some(ExternalBlockHash::Bytes(vec![7; 32]));
+            index
+                .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(suffix)]))
+                .unwrap();
+            assert!(index.hash_contract_failed(0));
+            index
+                .apply_batch(1, &event_batch(vec![KVEvent::BlockStored(first.clone())]))
+                .unwrap();
+            assert!(!index.hash_contract_failed(0));
         }
     }
 }
@@ -1735,6 +1754,28 @@ fn checkpoint_event_may_cover_the_whole_cached_chunk() {
     assert_eq!(empty_checkpoints.reusable_tokens(&tokens, usize::MAX), 0);
     assert_eq!(empty_checkpoints.apply_batch(1, &batch(6, 1)), Ok(()));
     assert_eq!(empty_checkpoints.reusable_tokens(&tokens, usize::MAX), 1920);
+}
+
+#[test]
+fn empty_checkpoint_cannot_clear_a_hash_rejection() {
+    use crate::policies::TieredMatchProvider;
+
+    let index = fresh_index(16);
+    let tokens = prompt();
+    let empty = gpu_store(0, "mamba", 528, &tokens[..528], &[]);
+    let mut bad = empty.clone();
+    bad.extra_keys = None;
+    bad.block_hashes.push(ExternalBlockHash::Int(7));
+    let batch = |store| event_batch(vec![KVEvent::BlockStored(store)]);
+    assert_eq!(
+        index.apply_batch(0, &batch(bad)),
+        Err(SourceError::IntBlockHashes)
+    );
+    index.begin_empty(0);
+    index.apply_batch(0, &batch(empty)).unwrap();
+    assert!(index.hash_contract_failed(0));
+    index.apply_batch(1, &qwen_batch()).unwrap();
+    assert!(!index.hash_contract_failed(0));
 }
 
 #[test]

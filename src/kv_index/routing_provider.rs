@@ -121,6 +121,12 @@ pub trait TieredMatchProvider: Send + Sync {
         false
     }
 
+    /// Unresolved publisher hash rejection for diagnostics only.
+    #[doc(hidden)]
+    fn hash_contract_failed(&self, _rank: u32) -> bool {
+        false
+    }
+
     #[doc(hidden)]
     fn shared_prefix_lookup(&self, _rank: u32) -> Option<SharedPrefixLookup> {
         None
@@ -404,6 +410,10 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
             .pages
             .get(&group)
             .is_some_and(|page| page.confirms_miss_for(&self.index, &self.owner))
+    }
+
+    fn hash_contract_failed(&self, rank: u32) -> bool {
+        rank == self.target.dp_rank && self.control.hash_contract_failed.load(Ordering::Relaxed)
     }
 
     fn shared_prefix_lookup(&self, rank: u32) -> Option<SharedPrefixLookup> {

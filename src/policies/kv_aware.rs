@@ -1395,6 +1395,12 @@ struct TargetBinding {
     block_size: u32,
 }
 
+impl TargetBinding {
+    fn hash_contract_failed(&self) -> bool {
+        self.matches.hash_contract_failed(self.index_target.dp_rank)
+    }
+}
+
 /// Registered workers share a snapshot. An unregistered fallback lives in the request.
 enum WorkerBinding {
     Registered(Arc<TargetBinding>),
@@ -2109,6 +2115,12 @@ impl KvAwarePolicy {
                     !matches.hits.is_empty(),
                     start.elapsed(),
                 );
+                if matches.hits.is_empty() {
+                    crate::metrics::RouterMetrics::record_kv_index_misses(
+                        binding.hash_contract_failed(),
+                        1,
+                    );
+                }
             }
             lookups.record(if hit_count != matches.hits.len() {
                 "unevidenced"
@@ -2782,13 +2794,18 @@ impl KvAwarePolicy {
         };
         if let Some(tokens) = shared_miss {
             let size = bindings.len();
-            let count = input.eligibility.map_or(size, |_| {
-                healthy
-                    .iter()
-                    .filter(|&&i| input.allows_credit(i, workers.len()))
-                    .count()
-            });
-            lookups.record_count("miss", count as u64);
+            // One shared probe can cover ranks with different rejection histories.
+            let mut count = 0;
+            let mut hash_failed = 0;
+            for (binding, &worker_index) in bindings.iter().zip(&healthy) {
+                if input.allows_credit(worker_index, workers.len()) {
+                    count += 1;
+                    hash_failed += u64::from(binding.hash_contract_failed());
+                }
+            }
+            crate::metrics::RouterMetrics::record_kv_index_misses(true, hash_failed);
+            crate::metrics::RouterMetrics::record_kv_index_misses(false, count - hash_failed);
+            lookups.record_count("miss", count);
             return Some(SelectionPlan {
                 healthy,
                 bindings,
@@ -4026,6 +4043,101 @@ mod tests {
     }
 
     #[test]
+    fn lookup_reports_only_the_rank_with_a_rejected_hash_contract() {
+        use crate::kv_index::{wire::ExternalBlockHash, SourceError};
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let metrics = recorder.handle();
+        let policy = KvAwarePolicy::default();
+        let domain = Arc::new(crate::kv_index::KvBlockIndexer::new());
+        let workers = decode_pool(&["http://a", "http://b", "http://excluded"]);
+        let indexes: Vec<_> = workers
+            .iter()
+            .map(|w| {
+                let target = target(w.url(), 0);
+                let index =
+                    Arc::new(full_binding(target.clone(), 16).with_shared_index(domain.clone()));
+                index.begin_empty(0);
+                policy.register_target_with_cache_identity(
+                    w.url(),
+                    target,
+                    CacheKey {
+                        model: "m".into(),
+                        block_size: 16,
+                    },
+                    index.clone(),
+                );
+                index
+            })
+            .collect();
+        let tokens = [42; 33];
+        let mut bad = full_store(&tokens[..16], 16, None);
+        bad.block_hashes[0] = ExternalBlockHash::Int(7);
+        assert_eq!(
+            indexes[0].apply_batch(0, &event_batch(vec![KVEvent::BlockStored(bad)])),
+            Err(SourceError::IntBlockHashes)
+        );
+        let lookup = |workers: &[Arc<dyn Worker>], tokens: &[u32]| {
+            policy
+                .prepare_selection(
+                    workers,
+                    QualifiedKvInput {
+                        tokens: KvRequestTokens::Shared(Some(tokens)),
+                        eligibility: Some(&[true, true, false][..workers.len()]),
+                        cache_read_fallback: None,
+                    },
+                    None,
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap()
+                .grouped
+        };
+        // One shared miss on two ranks, then one direct miss on the affected rank.
+        assert!(lookup(&workers, &tokens).iter().all(Vec::is_empty));
+        assert!(lookup(&workers[..1], &tokens)[0].is_empty());
+        let check = |ordinary, mismatched, misses| {
+            let text = metrics.render();
+            let series = text
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_kv_index_miss_reason_total{"))
+                .count();
+            assert_eq!(series, 2, "{text}");
+            for line in [
+                format!(r#"vllm_router_kv_index_requests_total{{result="miss"}} {misses}"#),
+                format!(
+                    r#"vllm_router_kv_index_miss_reason_total{{reason="no_match"}} {ordinary}"#
+                ),
+                format!(
+                    r#"vllm_router_kv_index_miss_reason_total{{reason="hash_mismatch"}} {mismatched}"#
+                ),
+                r#"vllm_router_kv_index_errors_total{kind="hash_contract"} 1"#.to_owned(),
+            ] {
+                assert!(
+                    text.lines().any(|seen| seen == line),
+                    "missing {line} in {text}"
+                );
+            }
+        };
+        check(1, 2, 2);
+        assert!(!metrics
+            .render()
+            .contains(r#"vllm_router_kv_index_requests_total{result="hit"}"#));
+
+        indexes[0].begin_empty(0);
+        assert!(lookup(&workers[..1], &tokens)[0].is_empty());
+        check(1, 3, 3);
+        warm_full(&indexes[0], 0, &tokens[..32]);
+        assert!(!lookup(&workers[..1], &tokens)[0].is_empty());
+        assert!(lookup(&workers[..1], &[8; 33])[0].is_empty());
+        check(2, 3, 4);
+        assert!(metrics
+            .render()
+            .contains(r#"vllm_router_kv_index_requests_total{result="hit"} 1"#));
+    }
+
+    #[test]
     fn shared_first_page_miss_skips_rank_matching_only_for_one_contract() {
         struct Counted(SourceBinding, AtomicUsize);
 
@@ -4897,6 +5009,15 @@ mod tests {
             assert!(handle.render().contains(&format!(
                 "vllm_router_kv_placement_lookups_total{{result=\"{label}\"}} {expected}"
             )));
+            let reason = r#"vllm_router_kv_index_miss_reason_total{reason="no_match"}"#;
+            let scrape = handle.render();
+            if keyed {
+                assert!(scrape
+                    .lines()
+                    .any(|line| line == format!("{reason} {expected}")));
+            } else {
+                assert!(!scrape.contains("vllm_router_kv_index_miss_reason_total"));
+            }
         }
     }
 
