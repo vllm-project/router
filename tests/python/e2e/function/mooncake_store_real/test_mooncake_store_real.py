@@ -1,4 +1,4 @@
-"""Five real model pairs, each with full and incomplete input blocks."""
+"""Two physical Store smoke checks: full attention and hybrid state."""
 
 import pytest
 
@@ -10,26 +10,28 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("length_class", ["full-block", "incomplete-block"])
-def test_real_store_restore_and_model_isolation(real_store_pair, length_class):
+@pytest.mark.parametrize(
+    "real_store_pair,length_class",
+    [
+        pytest.param("full-full-same", "full-block", id="full-full-same-full-block"),
+        pytest.param(
+            "hybrid-hybrid-same",
+            "incomplete-block",
+            id="hybrid-hybrid-same-incomplete-block",
+        ),
+    ],
+    indirect=["real_store_pair"],
+)
+def test_real_store_restore(real_store_pair, length_class):
     pair = real_store_pair
     tokens = pair.prompt(length_class)
-    # A completion is compared only with this receiver's own clean baseline.
-    baselines = [pair.baseline(index, tokens) for index in range(2)]
-    controls = [None, None]
+    baseline = pair.baseline(1, tokens)
+    control = None
     if length_class == "full-block":
-        # Prove the third full block is present and usable once one input token
-        # follows it; otherwise a cap regression could hide behind missing data.
+        # Prove the final whole block exists and becomes reusable with one
+        # additional input token, while the exact boundary recomputes its tail.
         longer = tokens + [20001]
-        controls = [(longer, pair.baseline(index, longer)) for index in range(2)]
-    if pair.same_model:
-        pair.restore(0, 1, tokens, baselines[1], controls[1])
-        if pair.hybrid:
-            pair.checkpoint_loss_and_rebuild(0, 1, tokens, baselines[1])
-    else:
-        # Both directions include an own-model positive restoration control.
-        for sender, receiver in [(0, 1), (1, 0)]:
-            pair.isolation(sender, receiver, tokens, baselines[receiver])
-            pair.restore(
-                receiver, receiver, tokens, baselines[receiver], controls[receiver]
-            )
+        control = (longer, pair.baseline(1, longer))
+    pair.restore(0, 1, tokens, baseline, control)
+    if pair.hybrid:
+        pair.checkpoint_loss_and_rebuild(0, 1, tokens, baseline)

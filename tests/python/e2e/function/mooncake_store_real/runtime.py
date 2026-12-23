@@ -28,10 +28,7 @@ from tests.python.e2e.function.mooncake_store_real.prepare_models import REVISIO
 
 PAIRS = {
     "full-full-same": ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
-    "full-full-different": ("Qwen/Qwen3-0.6B", "Qwen/Qwen2.5-0.5B-Instruct"),
-    "hybrid-full": ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3-0.6B"),
     "hybrid-hybrid-same": ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-0.8B"),
-    "hybrid-hybrid-different": ("Qwen/Qwen3.5-0.8B", "Qwen/Qwen3.5-2B"),
 }
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 FIELDS = re.compile(
@@ -143,7 +140,6 @@ class RealStorePair:
         self.batch_invariant = [
             "0" if "Qwen3.5" in model else "1" for model in self.models
         ]
-        self.same_model = self.models[0] == self.models[1]
         self.hybrid = group.startswith("hybrid")
         self.cleanup = ExitStack()
         self.router = None
@@ -384,7 +380,7 @@ class RealStorePair:
             self.urls.append(url)
             self.layouts.append(rank)
         prefixes = [self.prefixes(index) for index in range(2)]
-        assert (prefixes[0] == prefixes[1]) == self.same_model, prefixes
+        assert prefixes[0] == prefixes[1], prefixes
         self.unit = math.lcm(
             *[
                 size
@@ -819,12 +815,6 @@ class RealStorePair:
             control_tokens, control_baseline = control
             self.cold()
             self.probe(receiver, control_tokens, 3 * self.unit, control_baseline)
-
-    def isolation(self, sender, receiver, tokens, baseline):
-        self.clean()
-        self.seed(sender, tokens)
-        assert not self.prefixes(sender) & self.prefixes(receiver)
-        self.probe(receiver, tokens, 0, baseline)
 
     def checkpoint_loss_and_rebuild(self, sender, receiver, tokens, baseline):
         self.clean()

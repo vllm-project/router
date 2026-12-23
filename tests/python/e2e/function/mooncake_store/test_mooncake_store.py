@@ -399,13 +399,33 @@ class TestIsolation:
         case.barrier(case.objects(prompt, operation="removed"))
         case.expect(prompt, 32, worker=0, rank=1)
 
-    def test_model_object_prefix_is_part_of_store_identity(self, store_case):
-        case = store_case()
+    @pytest.mark.parametrize("hybrid", [False, True], ids=["full", "hybrid"])
+    def test_model_object_prefix_is_part_of_store_identity(self, store_case, hybrid):
+        case = _hybrid_case(store_case) if hybrid else store_case()
         prompt = case.new_prompt(65)
-        case.barrier(case.objects(prompt, access=pool(prefix="another-model")))
+        foreign = deepcopy(case.access)
+        for group in foreign["groups"]:
+            group["object_prefixes"] = [
+                "another-model@" + prefix for prefix in group["object_prefixes"]
+            ]
+        events = case.objects(prompt, access=foreign)
+        if hybrid:
+            events += case.objects(prompt, access=foreign, group=1)
+        case.barrier(events)
         case.expect(prompt, 0)
+        if hybrid:
+            checkpoint = case.objects(prompt, group=1)[-1]
+            # Own state cannot combine with another model's attention KV.
+            case.barrier([checkpoint])
+            case.expect(prompt, 0)
         case.barrier(case.objects(prompt))
         case.expect(prompt, 38, worker=0)
+        if hybrid:
+            # Own attention cannot combine with another model's state.
+            case.barrier([{**checkpoint, "event_type": "removed"}])
+            case.expect(prompt, 0)
+            case.barrier([checkpoint])
+            case.expect(prompt, 38, worker=0)
 
     def test_lora_store_objects_do_not_leak_into_base_requests(self, store_case):
         adapter = ("adapter-a", "test/adapter-a")
