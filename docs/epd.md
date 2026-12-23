@@ -56,8 +56,9 @@ Encoder failures are returned without submitting a partially prepared PD
 request. There is no automatic replay of EPD requests in this prototype.
 Abandoned Mooncake pushes receive best-effort cancellation over their existing
 ZMQ control channel; backend expiration remains the fallback if cancellation
-cannot reach the consumer. After a successful PD response header, the consumer
-owns request completion/abort cleanup.
+cannot reach the consumer. The consumer owns request completion/abort cleanup
+after a successful PD response header over HTTP, or after PD's first generated
+output over gRPC.
 
 ## Scope
 

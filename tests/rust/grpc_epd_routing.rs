@@ -442,7 +442,7 @@ async fn failed_encoder_rpc_aborts_its_engine_request() {
 }
 
 #[tokio::test]
-async fn empty_pool_accepts_only_grpc_workers() {
+async fn empty_pool_accepts_only_the_encoder_transport() {
     let encoder = MockVllmRsServer::spawn().await;
     let pd = MockVllmRsServer::spawn().await;
     // Healthy, so only its scheme can keep it out.
@@ -456,5 +456,13 @@ async fn empty_pool_accepts_only_grpc_workers() {
     let error = router.add_worker(&http_url).await.unwrap_err();
     assert!(error.contains("need a grpc:// worker"), "{error}");
     router.add_worker(&pd.grpc_url).await.unwrap();
+
+    let mut config = epd_config(&encoder, None);
+    config.epd.as_mut().unwrap().encoder_urls = vec![http_url];
+    let router = Router::new(vec![], &create_test_context(config))
+        .await
+        .unwrap();
+    let error = router.add_worker(&pd.grpc_url).await.unwrap_err();
+    assert!(error.contains("need an http(s):// worker"), "{error}");
     http.abort();
 }

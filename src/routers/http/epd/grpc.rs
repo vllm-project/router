@@ -73,16 +73,22 @@ struct Published {
 type GroupOutcome = (Vec<Option<Published>>, Map<String, Value>);
 
 impl EncoderStage {
-    /// Why `worker_url` cannot join this pool. gRPC encoders pair only with
-    /// gRPC workers, and a pool that starts empty has no scheme of its own yet.
+    /// Why `worker_url` cannot join this pool. Encoders and workers share one
+    /// transport, and a pool that starts empty has no scheme of its own yet.
     pub(in crate::routers::http) fn worker_scheme_error(&self, worker_url: &str) -> Option<String> {
-        let grpc = self
+        let encoders_grpc = self
             .config
             .encoder_urls
             .iter()
             .all(|url| crate::backend::is_grpc_url(url));
-        (grpc && !crate::backend::is_grpc_url(worker_url))
-            .then(|| format!("gRPC EPD encoders need a grpc:// worker, not {worker_url}"))
+        let expected = match (encoders_grpc, crate::backend::is_grpc_url(worker_url)) {
+            (true, false) => "a grpc://",
+            (false, true) => "an http(s)://",
+            _ => return None,
+        };
+        Some(format!(
+            "EPD encoders need {expected} worker, not {worker_url}"
+        ))
     }
 
     /// Whether the encoder stage must wait for the consumer to be selected:
