@@ -389,14 +389,10 @@ def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
     }
     for job in duplicate_jobs:
         assert " ".join(job["if"].split()) == (
-            'build.branch == pipeline.default_branch || '
+            "build.branch == pipeline.default_branch || "
             '!(build.pull_request.labels includes "ready")'
         )
-    step = next(
-        s
-        for s in cpu["steps"]
-        if s.get("key") == "l1-encode-perf-e2e"
-    )
+    step = next(s for s in cpu["steps"] if s.get("key") == "l1-encode-perf-e2e")
     assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
     assert "image-build" not in step["depends_on"]
     assert "if" not in step
