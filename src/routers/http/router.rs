@@ -3280,7 +3280,7 @@ impl Router {
                             }
                             let has_output = completion_output
                                 .as_mut()
-                                .is_some_and(|observer| observer.observe(&bytes));
+                                .is_some_and(|observer| observer.observe(Some(&bytes)));
                             let outgoing = match usage_stripper.as_mut() {
                                 Some(stripper) => match stripper.push(&bytes) {
                                     Ok(Some(bytes)) => bytes,
@@ -3328,6 +3328,15 @@ impl Router {
                     .and_then(SseUsageStripper::finish)
                 {
                     stream_succeeded = forward.send(tail).await == HandOff::Sent;
+                }
+                // A final bare CR at the wire limit was already forwarded.
+                if stream_succeeded
+                    && !forward.tx.is_closed()
+                    && completion_output
+                        .as_mut()
+                        .is_some_and(|observer| observer.observe(None))
+                {
+                    producer_load.begin_decode();
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
