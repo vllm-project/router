@@ -898,10 +898,13 @@ impl Router {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         let worker_loads = Arc::new(rx);
 
-        // Check if default policy is power_of_two for load monitoring
-        let load_monitor_handle = if default_policy.name() == "power_of_two" {
+        let load_monitor_handle = if let crate::config::PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        } = &ctx.router_config.policy
+        {
             let monitor_urls = worker_urls.clone();
-            let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
+            // Direct AppContext users can bypass configuration validation.
+            let monitor_interval = (*load_check_interval_secs).max(1);
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
             let monitor_api_key = ctx.router_config.api_key.clone();
@@ -11261,6 +11264,46 @@ mod tests {
         );
         let router = Router::new(worker_urls, &ctx).await.unwrap();
         (router, ctx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn power_of_two_polls_at_the_policy_interval_after_startup() {
+        use crate::config::{PolicyConfig, RouterConfig};
+
+        // An empty discovery registry still publishes a snapshot on each tick.
+        // Keep network I/O out of the paused clock so only the timer sets the pace.
+        for seconds in [1, 7] {
+            let config = RouterConfig {
+                policy: PolicyConfig::PowerOfTwo {
+                    load_check_interval_secs: seconds,
+                },
+                worker_startup_check_interval_secs: 30,
+                ..Default::default()
+            };
+            let (router, _ctx) = start_router(config, vec![]).await;
+            let mut loads = router._worker_loads.as_ref().clone();
+            let monitor = router._load_monitor_handle.as_ref().unwrap();
+
+            // The first tick is immediate. Time two successive periods.
+            tokio::time::timeout(Duration::from_millis(10), loads.changed())
+                .await
+                .expect("missing initial load sample")
+                .unwrap();
+            for _ in 0..2 {
+                let start = tokio::time::Instant::now();
+                let period = Duration::from_secs(seconds);
+                tokio::time::timeout(period + Duration::from_millis(10), loads.changed())
+                    .await
+                    .expect("late load sample")
+                    .unwrap();
+                assert!(
+                    start.elapsed().abs_diff(period) <= Duration::from_millis(1),
+                    "expected {period:?} between samples, got {:?}",
+                    start.elapsed()
+                );
+            }
+            monitor.abort();
+        }
     }
 
     /// Run the startup wait, add_worker, the periodic check and
