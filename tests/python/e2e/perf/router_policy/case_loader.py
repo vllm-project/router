@@ -45,6 +45,27 @@ _PATH_KEYS = (
 # CI image (docker/Dockerfile.ci): vllm-router is copied to /usr/local/bin.
 _ROUTER_BIN = "vllm-router"
 
+# The launcher supplies these arguments from the model, ports and worker roles.
+_LAUNCH_ARGS = {"binary", "host", "port"}
+_ROUTER_ARGS = _LAUNCH_ARGS | {
+    "worker_urls",
+    "prefill",
+    "decode",
+    "kv_connector",
+    "vllm_pd_disaggregation",
+    "prometheus_host",
+    "prometheus_port",
+}
+_WORKER_ARGS = _LAUNCH_ARGS | {
+    "model",
+    "served_model_name",
+    "grpc_port",
+    "handshake_port",
+    "kv_events_config",
+    "kv_transfer_config",
+    "cli",
+}
+
 
 def _abs_repo_path(raw: str, repo: Path) -> Path:
     text = raw.strip()
@@ -292,7 +313,9 @@ def resolve_runtime(case: dict[str, Any]) -> dict[str, Any]:
     )
 
     rt["router_binary"] = _ROUTER_BIN
-    rt["vllm_rs"] = _vllm_rs_bin()
+    rt["vllm_rs"] = (
+        "" if case.get("workers", {}).get("protocol") == "http" else _vllm_rs_bin()
+    )
 
     for key in _PATH_KEYS:
         val = str(rt.get(key, "") or "").strip()
@@ -347,6 +370,9 @@ class RouterPolicyCase:
     task_waves: bool
     per_worker: dict[str, Any]
     router: dict[str, Any]
+    kv_retention_ttl_seconds: float | None = None
+    # Only the paired test sets this. CLI options alone never change publication.
+    program_arm: str | None = None
 
 
 def concurrency_levels(case: dict[str, Any]) -> list[int]:
@@ -393,30 +419,42 @@ def load_router_policy_case(
     elif int(concurrency) not in levels:
         raise RuntimeError(f"{case_file}: concurrency {concurrency} not in {levels}")
     raw = case_at_concurrency(raw, int(concurrency))
-    runtime = resolve_runtime(raw)
     bench = raw.get("benchmark_params") or {}
     workers = raw.get("workers") or {}
+    per_worker = dict(workers.get("per_worker") or {})
     router = dict(raw.get("router_params") or {})
     case_id = str(raw["id"])
     policy = str(router.get("policy") or raw.get("router_policy") or raw["scenario"])
-    replay_path = str(runtime.get("replay_config_path") or "").strip()
-    trace_type = str(runtime.get("trace_type") or "tracelab")
-    agent_infer = str(runtime.get("agent_infer") or "").strip()
     worker_count = int(workers.get("count", 4))
     prefill_count = int(workers.get("prefill_count", 0))
     if not 0 <= prefill_count < worker_count:
         raise ValueError(
             f"{case_id}: invalid prefill_count {prefill_count} for {worker_count} workers"
         )
-    if prefill_count and (
-        router.get("protocol", "grpc") != "grpc"
-        or int((workers.get("per_worker") or {}).get("cpu_kv_bytes", 0))
+    protocol = router.get("protocol", "grpc")
+    if workers.get("protocol", "grpc") != protocol or protocol not in {"http", "grpc"}:
+        raise ValueError(f"{case_id}: worker and router protocols must match")
+    if protocol == "http" and policy != "cache_aware":
+        raise ValueError(f"{case_id}: HTTP replay supports cache_aware only")
+    if router.get("enable_program_scheduling") and protocol != "http":
+        raise ValueError(f"{case_id}: Program replay requires HTTP")
+    if prefill_count and int(per_worker.get("cpu_kv_bytes", 0)):
+        raise ValueError(f"{case_id}: PD requires GPU KV transfer")
+    for section, options, reserved in (
+        ("router_params", router, _ROUTER_ARGS),
+        ("workers.per_worker", per_worker, _WORKER_ARGS),
     ):
-        raise ValueError(f"{case_id}: PD requires gRPC and GPU KV transfer")
+        for key in options:
+            if not key.isidentifier() or key in reserved:
+                raise ValueError(f"{case_id}: invalid or reserved {section}.{key}")
     task_stagger = float(bench.get("task_stagger", 0))
     task_waves = bool(bench.get("task_waves", False))
     if task_waves and task_stagger > 0:
         raise ValueError(f"{case_id}: task_waves and task_stagger cannot be combined")
+    runtime = resolve_runtime(raw)
+    replay_path = str(runtime.get("replay_config_path") or "").strip()
+    trace_type = str(runtime.get("trace_type") or "tracelab")
+    agent_infer = str(runtime.get("agent_infer") or "").strip()
     return RouterPolicyCase(
         path=case_file,
         id=case_id,
@@ -451,7 +489,8 @@ def load_router_policy_case(
         idle_secs=int(bench.get("idle_secs", 120)),
         task_stagger=task_stagger,
         task_waves=task_waves,
-        per_worker=dict(workers.get("per_worker") or {}),
+        kv_retention_ttl_seconds=bench.get("kv_retention_ttl_seconds"),
+        per_worker=per_worker,
         router=router,
     )
 

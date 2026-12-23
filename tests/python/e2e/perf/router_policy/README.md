@@ -1,5 +1,8 @@
 # router_policy — TraceLab and AgentX cold replay, router policy × concurrency
 
+The [Program scheduling tests](#agentx-program-scheduling) use paired HTTP replays.
+The following gRPC policy matrix runs independently.
+
 Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params.max-concurrency` is `[8]` for merged and PD cases. Pytest collects one cell per scenario, such as `pd_merge_cache_aware/c8` or `pd_disagg_cache_aware/c8`.
 
 - **`runtime`** — paths **relative to vllm-router repo root** where applicable. **`MODEL`** overrides `runtime.model`. **`AGENTX_PYTHON`** (or `PYTHON`) overrides the pytest interpreter. The CI image runs `vllm-router` from `PATH` (`/usr/local/bin`) and `vllm-rs` from the installed `vllm` package.
@@ -21,7 +24,103 @@ Workers, the router, and benchmark replay use [`helpers/process.py`](../../../he
 The suite supplies per-case environment overrides; the shared launcher inherits
 the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
-## Run
+For both protocols, put ordinary CLI options in `router_params` and
+`workers.per_worker`. The launcher converts underscores to hyphens, emits
+`true` as a bare flag, omits `false` and `null`, and serializes a nested
+object as one JSON argument. For example, `"balance_abs_threshold": 5`
+becomes `--balance-abs-threshold 5`. A list supplies multiple values for one
+flag. With `vllm-rs`, per-worker engine options follow `--`.
+
+Set `workers.protocol` and `router_params.protocol` to the same value.
+The launcher uses the protocol and `workers.prefill_count` to build worker
+URLs and P/D roles. It also owns listener ports, KV event endpoints and KV
+transfer configuration. The suite translates `cpu_kv_bytes` to CPU offload
+settings and maps the `kv_aware_aff` label to the `kv_aware` policy.
+
+## AgentX Program scheduling
+
+Run the same two pairs as the Buildkite nightly job
+`router-program-scheduling-perf-e2e` in the CI image on four L4s.
+
+```bash
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_program_scheduling.py
+```
+
+Use `-k pd_merge` or `-k pd_disagg` to run one pair. Each starts fresh workers
+and a fresh router for the request-level `cache_aware` baseline and again
+for Program scheduling. Both use Python `vllm serve` 0.30.0 over HTTP with
+Qwen/Qwen3-4B-Instruct-2507 in BF16, TP1, eager execution, prefix caching,
+a 40,960-token context and 12 GiB of GPU KV per worker. Set `MODEL` to a local
+snapshot of the same model for offline runs.
+
+| Configuration | Workers | Concurrent sessions | Waves |
+| --- | --- | ---: | ---: |
+| [Merged](program/pd_merge.json) | 4 independent HTTP workers | 16 | 1 |
+| [Disaggregated](program/pd_disagg.json) | 2 Prefill producers and 2 Decode consumers with NIXL | 8 | 2 |
+
+Both runs use `policy=cache_aware`. Each JSON describes the Program run.
+The baseline omits only `enable_program_scheduling` and
+`program_scheduling_config_json` from the Router options. The request hint
+comes from `benchmark_params.kv_retention_ttl_seconds` in both runs.
+
+The [pinned AgentX windows](data/README.md#serial-agentx-windows-for-program-scheduling)
+contain 16 programs with eight sequential requests each. Their average prompt
+length is 33,840.5 tokens. The concurrent working set is about 1.55 times
+the corresponding KV pool (four merged ranks or two Decode ranks). This
+deliberately tests eviction pressure. The measured 12 GiB pool has 87,376
+token slots per rank with 16-token blocks. The scheduler uses 95% of that
+capacity in merged mode and the full Decode capacity in PD mode. Both use
+`least_program_count` and admit at most two active Programs per target.
+Two maximum-length requests fit in that budget.
+
+AgentInfer 0.2.0 sends token IDs to `/v1/completions` with a stable Program
+identity per actor. Both arms compress trace gaps by a factor of 100 and
+send the same explicit 0.5 s retention hint, clearing it and setting
+`expected_resume=false` on the last turn. This tests request-hinted
+retention and admission. PD uses the standard cold P→D path with
+`pd.explicit_ttl` and no engine overlay. No automatic TTL fit is required.
+
+Each topology must reduce **both mean session JCT and replay makespan by
+at least 5%** against its own baseline. JCT includes router queueing.
+Makespan spans the earliest request start through the last completion,
+excluding process startup and shutdown. Both arms must finish all 16
+tasks and 128 requests with matching plan fingerprints, order and exact
+token counts. Every request must use the intended routing path. The test
+checks positive armed TTL on the Program arm and actual external KV transfer
+on both PD arms. The prompt hit rate uses the deltas of
+`vllm:prompt_tokens_cached_total` and `vllm:prompt_tokens_total` over Prefill
+workers only (all workers for merged).
+
+See `run/perf/router_policy/c*-pd_*_agentx-*/pair-*/` under
+`tests/python/e2e` for the two calibration files, engine and router logs,
+Prometheus snapshots and `reduction_pct.json`. Positive reductions mean
+faster completion. Inspect TTFT p95 alongside JCT, since admission can
+delay a program's first turn. Only passing pairs publish both measurements
+to `results/perf/router_policy/`. The `arm` and `router_policy` fields label
+the results as `cache_aware` or `program_scheduling`. The `failed` count
+includes timed-out requests, which are also counted in `timeouts`.
+Running these cases on H20 reproduces the
+KV budget only. Kernel speed, total device memory and transfer costs differ
+from L4.
+
+### Selecting the concurrency
+
+Two cold pairs on four H20s with that KV budget gave the following ranges
+against `cache_aware`. These are observations for this trace subset. The
+L4 job computes its own paired reductions on every run.
+
+| Layout | Mean session JCT reduction | Makespan reduction | TTFT p95 change |
+| --- | ---: | ---: | ---: |
+| Merged, 16 sessions | 72.8–73.3% | 65.2–67.9% | 3.9–6.6% lower |
+| 2P2D, 8 sessions | 63.2–63.5% | 51.4–53.5% | 19.9–33.6% higher |
+
+Admission delayed some first turns in both layouts, increasing TTFT p99.
+In the second 2P2D run, continuation TTFT p95 fell from 19.23 s to 6.91 s
+while first-turn TTFT p95 rose from 15.85 s to 53.24 s. At six concurrent
+sessions a separate 2P2D pair reduced mean session JCT by 18.9% but reduced
+makespan by only 0.3%, below the CI threshold.
+
+## Run the gRPC policy matrix
 
 ```bash
 export MODEL=Qwen/Qwen3-4B-Instruct-2507   # or local model dir
@@ -81,7 +180,7 @@ report startup time. In `calibration.json`, `wall_seconds` includes startup
 and cleanup, while `makespan_seconds` is the measured request window.
 The 180-minute PD budget is provisional until measured on the four-L4 lane.
 
-All six scenarios use the same vLLM 0.30.0 KV-event contract described in the
+The gRPC scenarios use the same vLLM 0.30.0 KV-event contract described in the
 [KV-aware worker requirements](https://github.com/vllm-project/router/blob/main/docs/load_balancing/kv_aware.md#worker-requirements).
 Each case sets `workers.per_worker.prefix_caching_hash_algo` to `sha256_cbor`;
 the launcher passes `--prefix-caching-hash-algo sha256_cbor` after the `vllm-rs`
@@ -108,7 +207,7 @@ GPU replay jobs, selecting merged and disaggregated c8 cells separately.
 
 ## Results schema
 
-Each case filename and its JSON `id` use the same scenario name. The loader keeps
+Each gRPC case filename and its JSON `id` use the same scenario name. The loader keeps
 that name in `scenario` and adds concurrency to the run-directory ID so concurrent
 cells have separate output files.
 
@@ -247,8 +346,12 @@ use four co-located GPUs per job.
 - `router-policy-pd-disagg-perf-e2e` selects `pd_disagg and c8` and runs
   `cache_aware` and `kv_aware` sequentially in one `l4_4` job.
   The two scenarios share a 180-minute timeout and artifact upload. The
-  timeout remains a budget; total runtime needs measurement on the actual
-  four-L4 lane. Failures in either router policy job fail the Buildkite build.
+  timeout remains provisional until measured on four L4s.
+- `router-program-scheduling-perf-e2e` runs the two [HTTP Program
+  comparisons](#agentx-program-scheduling) sequentially on `l4_4` with a
+  shared 150-minute timeout.
+
+### gRPC policy jobs
 
 The PD cases use two prefill workers and two decode workers, each on its own
 GPU, with Rust gRPC frontends and NIXL KV transfer. Set `workers.prefill_count`

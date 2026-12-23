@@ -8,8 +8,8 @@ Flow:
   5. Wait until router passes HTTP /health.
   6. Run agentinfer replay bench against the router.
 
-Merged cases use the TraceLab 8-session / 28-request subset.
-Disaggregated cases replay 16 AgentX sessions in two eight-session waves.
+The gRPC policy matrix uses TraceLab for merged and AgentX for split workers.
+HTTP Program comparisons replay the same 16 serial AgentX sessions in both layouts.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
@@ -60,6 +60,7 @@ from tests.python.helpers.process import (
     reserve_port,
     router_cmd,
     vllm_rs_serve_cmd,
+    vllm_serve_cmd,
 )
 
 
@@ -242,55 +243,48 @@ def allocate_ports(run: RouterPolicyStack) -> None:
     release_all_port_holders(run.kv_port_holders)
     release_all_port_holders(run.handshake_port_holders)
     release_all_port_holders(run.nixl_port_holders)
-    holders: list[socket.socket | None] = []
-    kv_holders: list[socket.socket | None] = []
     n = run.case.worker_count
-
-    def reserve() -> int:
-        return reserve_port(holders)
-
-    alloc: dict[str, Any] = {
-        name: [reserve() for _ in range(n)] for name in ["http", "grpc"]
-    }
-    alloc["router"] = reserve()
-    alloc["metrics"] = reserve()
+    holders = run.port_holders
+    alloc: dict[str, Any] = {"http": [reserve_port(holders) for _ in range(n)]}
+    if run.case.router.get("protocol") == "http":
+        # The shared release helpers expect one gRPC slot per worker.
+        holders.extend([None] * n)
+    else:
+        alloc["grpc"] = [reserve_port(holders) for _ in range(n)]
+    alloc["router"] = reserve_port(holders)
+    alloc["metrics"] = reserve_port(holders)
     if run.case.prefill_count:
         alloc["nixl_side"] = [reserve_port(run.nixl_port_holders) for _ in range(n)]
-    kv_pub: list[int] = []
-    kv_replay: list[int] = []
-    for _ in range(n):
-        kv_pub.append(_reserve_worker_port(kv_holders))
-        kv_replay.append(_reserve_worker_port(kv_holders))
-    alloc["kv_pub"] = kv_pub
-    alloc["kv_replay"] = kv_replay
-    # Parallel vLLM frontends can pick the same temporary port before binding it.
-    alloc["handshake"] = [
-        _reserve_worker_port(run.handshake_port_holders) for _ in range(n)
-    ]
-    run.port_holders = holders
-    run.kv_port_holders = kv_holders
+    if "grpc" in alloc:
+        alloc["kv_pub"], alloc["kv_replay"] = [], []
+        for _ in range(n):
+            alloc["kv_pub"].append(_reserve_worker_port(run.kv_port_holders))
+            alloc["kv_replay"].append(_reserve_worker_port(run.kv_port_holders))
+        # Parallel vLLM frontends can otherwise pick the same temporary port.
+        alloc["handshake"] = [
+            _reserve_worker_port(run.handshake_port_holders) for _ in range(n)
+        ]
     run.ports = alloc
 
 
 def engine_command(run: RouterPolicyStack, i: int):
     pw = run.case.per_worker
     ports = run.ports
-    cpu_bytes = int(pw.get("cpu_kv_bytes", 0))
-    # GiB for --kv-offloading-size. cpu_kv_bytes == 0 leaves host offload off.
+    # Merge the suite defaults before adding per-process endpoints and roles.
     engine: dict[str, Any] = {
-        "tensor_parallel_size": pw.get("tensor_parallel_size", 1),
-        "block_size": pw.get("block_size"),
-        "max_model_len": pw.get("max_model_len", 262144),
-        "max_num_seqs": pw.get("max_num_seqs", 16),
-        "max_num_batched_tokens": pw.get("max_num_batched_tokens", 32768),
+        "tensor_parallel_size": 1,
+        "max_model_len": 262144,
+        "max_num_seqs": 16,
+        "max_num_batched_tokens": 32768,
         "enable_prefix_caching": True,
-        "prefix_caching_hash_algo": pw.get("prefix_caching_hash_algo", "sha256_cbor"),
-        "dtype": pw.get("dtype", "bfloat16"),
-        "gpu_memory_utilization": pw.get("gpu_memory_utilization"),
-        "kv_cache_metrics": bool(pw.get("kv_cache_metrics")),
-        "kv_cache_metrics_sample": pw.get("kv_cache_metrics_sample"),
-        "kv_cache_memory_bytes": pw.get("kv_cache_memory_bytes", 107374182400),
+        "prefix_caching_hash_algo": "sha256_cbor",
+        "dtype": "bfloat16",
+        "kv_cache_memory_bytes": 107374182400,
+        "safetensors_load_strategy": "prefetch",
+        **pw,
     }
+    # CPU offload is a suite setting, not a vLLM CLI flag.
+    cpu_bytes = int(engine.pop("cpu_kv_bytes", 0))
     if cpu_bytes > 0:
         engine["kv_offloading_backend"] = "native"
         engine["kv_offloading_size"] = f"{cpu_bytes / (1024**3):g}"
@@ -310,7 +304,18 @@ def engine_command(run: RouterPolicyStack, i: int):
             "kv_role": "kv_producer" if i < run.case.prefill_count else "kv_consumer",
         }
         engine["disable_hybrid_kv_cache_manager"] = True
-    engine["safetensors_load_strategy"] = "prefetch"
+    if run.case.router.get("protocol") == "http":
+        # Stock Python vLLM serves HTTP P/D with NIXL. These cache_aware
+        # comparisons need no KV event publisher or gRPC discovery endpoint.
+        engine.setdefault("enable_prompt_tokens_details", True)
+        return vllm_serve_cmd(
+            "vllm",
+            run.case.model,
+            host="127.0.0.1",
+            port=ports["http"][i],
+            served_model_name=run.case.served_model_name,
+            **engine,
+        )
     engine["kv_events_config"] = {
         "enable_kv_cache_events": True,
         "publisher": "zmq",
@@ -346,6 +351,8 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
             release_worker_port_holders(run.port_holders, i, case.worker_count)
             _release_kv_port_holders(run, i)
             worker_env = run.env | {"CUDA_VISIBLE_DEVICES": run.gpus[i]}
+            if case.router.get("protocol") == "http":
+                worker_env["VLLM_USE_RUST_FRONTEND"] = "0"
             if case.prefill_count:
                 run.nixl_port_holders[i].close()
                 run.nixl_port_holders[i] = None
@@ -359,8 +366,9 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
             Path(str(worker_log) + ".command.json").write_text(
                 json.dumps(worker_cmd, indent=2), encoding="utf-8"
             )
-            run.handshake_port_holders[i].close()
-            run.handshake_port_holders[i] = None
+            if run.handshake_port_holders:
+                run.handshake_port_holders[i].close()
+                run.handshake_port_holders[i] = None
             worker = launch_worker(
                 worker_cmd,
                 label=f"engine{i}",
@@ -388,16 +396,18 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
 
 
 def router_command(run: RouterPolicyStack):
-    rp = run.case.router
+    params = {
+        "worker_startup_timeout_secs": 60,
+        "worker_startup_check_interval": 1,
+        "policy": run.case.policy,
+        **run.case.router,
+    }
     ports = run.ports
-    policy = str(rp.get("policy", run.case.policy))
-    # kv_aware_aff is this suite's label for kv_aware plus the affinity TTL flag.
-    # Every other JSON policy is passed through unchanged.
-    router_policy = "kv_aware" if policy == "kv_aware_aff" else policy
-    scheme = str(rp.get("protocol", "grpc"))
-    url_key = "grpc" if scheme == "grpc" else "http"
-    ttl = rp.get("kv_aware_session_affinity_ttl_secs")
-    urls = [f"{scheme}://127.0.0.1:{port}" for port in ports[url_key]]
+    # Protocol selects worker endpoints. kv_aware_aff is a suite policy alias.
+    scheme = params.pop("protocol", "grpc")
+    if params["policy"] == "kv_aware_aff":
+        params["policy"] = "kv_aware"
+    urls = [f"{scheme}://127.0.0.1:{port}" for port in ports[scheme]]
     prefill_count = run.case.prefill_count
     cmd = router_cmd(
         run.case.router_bin,
@@ -406,22 +416,9 @@ def router_command(run: RouterPolicyStack):
         worker_urls=urls if not prefill_count else None,
         vllm_pd_disaggregation=bool(prefill_count),
         kv_connector="nixl" if prefill_count else None,
-        worker_startup_timeout_secs=int(rp.get("worker_startup_timeout_secs", 60)),
         prometheus_host="127.0.0.1",
         prometheus_port=ports["metrics"],
-        policy=router_policy,
-        worker_startup_check_interval=1,
-        router_temperature=rp.get("router_temperature", 0),
-        kv_penalty_host=rp.get("kv_penalty_host", 0.8),
-        kv_penalty_external=rp.get("kv_penalty_external", 0.6),
-        kv_penalty_disk=rp.get("kv_penalty_disk", 0.3),
-        cache_threshold=rp.get("cache_threshold", 0.3),
-        balance_abs_threshold=rp.get("balance_abs_threshold", 64),
-        balance_rel_threshold=rp.get("balance_rel_threshold", 1.5),
-        max_tree_size=rp.get("max_tree_size") or None,
-        kv_aware_session_affinity_ttl_secs=(
-            ttl if ttl and policy == "kv_aware_aff" else None
-        ),
+        **params,
     )
 
     if prefill_count:
@@ -562,52 +559,12 @@ def _grpc_kv_endpoints(port: int) -> list[str]:
         channel.close()
 
 
-def _http_kv_endpoints(port: int) -> list[str]:
-    url = f"http://127.0.0.1:{port}/kv_event_sources"
-    try:
-        response = httpx.get(url, timeout=5.0)
-        response.raise_for_status()
-        body = response.json()
-    except (httpx.HTTPError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"{url} unavailable: {exc}") from exc
-    found: list[str] = []
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            for key, child in node.items():
-                if (
-                    key in {"endpoint", "replay_endpoint"}
-                    and isinstance(child, str)
-                    and child
-                ):
-                    found.append(child)
-                else:
-                    walk(child)
-        elif isinstance(node, list):
-            for child in node:
-                walk(child)
-
-    walk(body)
-    return found
-
-
 def _require_resolved_kv_events(run: RouterPolicyStack) -> None:
-    """Fail if a worker still advertises a KV event port of 0.
+    """Check the bound ZMQ endpoints advertised by each gRPC worker."""
 
-    gRPC workers (this suite) publish the bound address on
-    ``Control.GetKvEventSources``. Their OpenAI HTTP port answers 404 for
-    ``/kv_event_sources``.
-    """
-
-    ports = run.ports
-    scheme = str(run.case.router.get("protocol", "grpc"))
-    for i in range(run.case.worker_count):
-        if scheme == "grpc":
-            label = f"engine{i} grpc://127.0.0.1:{ports['grpc'][i]} GetKvEventSources"
-            endpoints = _grpc_kv_endpoints(ports["grpc"][i])
-        else:
-            label = f"engine{i} http://127.0.0.1:{ports['http'][i]}/kv_event_sources"
-            endpoints = _http_kv_endpoints(ports["http"][i])
+    for i, port in enumerate(run.ports.get("grpc", [])):
+        label = f"engine{i} grpc://127.0.0.1:{port} GetKvEventSources"
+        endpoints = _grpc_kv_endpoints(port)
         if not endpoints:
             raise RuntimeError(f"{label} returned no KV event endpoints")
         unresolved = [item for item in endpoints if _endpoint_uses_port_zero(item)]
@@ -679,18 +636,11 @@ def run_router_policy_cell(
     return run.out
 
 
-def _run_cell(
-    run: RouterPolicyStack,
-    *,
-    replay_validator: ReplayValidator,
-    baseline: BaselineAttempt | None,
-) -> None:
-    case = run.case
-    settle = float(os.environ.get("AGENTX_PORT_SETTLE_SEC", "2"))
-    if settle > 0:
-        time.sleep(settle)
-    allocate_ports(run)
-    ports = run.ports
+def _write_replay_entry(run: RouterPolicyStack) -> Path:
+    # Include identical hints in both arms. Never inherit a hint in other cells.
+    run.env["AGENTX_RETENTION_SECONDS"] = (
+        str(run.case.kv_retention_ttl_seconds) if run.case.program_arm else ""
+    )
     entry = run.out / "replay_entry.py"
     entry.write_text(
         """import asyncio
@@ -714,6 +664,24 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
         self.upstream = saved
 
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
+
+if os.environ.get("AGENTX_RETENTION_SECONDS"):
+    import json
+
+    _retention_seconds = float(os.environ["AGENTX_RETENTION_SECONDS"])
+    _body = ReplayTransport._body
+
+    def _with_retention(self, task, node, prompt):
+        body = _body(self, task, node, prompt)
+        context = json.loads(body["vllm_xargs"]["agentic_context"])
+        # The pinned AgentX windows have exactly one serial actor per task.
+        more = node.runtime_request_id != task.requests[-1].runtime_request_id
+        context["expected_resume"] = more
+        context["kv_retention_ttl_seconds"] = _retention_seconds if more else 0.0
+        body["vllm_xargs"]["agentic_context"] = json.dumps(context)
+        return body
+
+    ReplayTransport._body = _with_retention
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
 if os.environ.get("AGENTX_TASK_WAVES") == "1":
@@ -744,6 +712,22 @@ elif _delay > 0:
 raise SystemExit(main(["vllm", *sys.argv[1:]]))
 """
     )
+    return entry
+
+
+def _run_cell(
+    run: RouterPolicyStack,
+    *,
+    replay_validator: ReplayValidator,
+    baseline: BaselineAttempt | None,
+) -> None:
+    case = run.case
+    settle = float(os.environ.get("AGENTX_PORT_SETTLE_SEC", "2"))
+    if settle > 0:
+        time.sleep(settle)
+    allocate_ports(run)
+    ports = run.ports
+    entry = _write_replay_entry(run)
     config = runtime_config(run)
     (run.out / "ports.json").write_text(json.dumps(ports, indent=2))
 
