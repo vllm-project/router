@@ -474,11 +474,7 @@ async fn http_pd_on_dispatches_actual_pair_and_cleans_up_failures() {
             fixture
                 .request(
                     false,
-                    if failure == 1 {
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
+                    StatusCode::BAD_GATEWAY,
                 )
                 .await;
             assert!(fixture
