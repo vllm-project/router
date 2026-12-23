@@ -81,8 +81,6 @@ impl RequestPool {
     }
 
     /// Return the front request only when `handle` still names that request.
-    #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn front(&self, handle: &ProgramRequestHandle) -> Option<&PendingProgramRequest> {
         self.requests
             .get(handle.program())
@@ -150,6 +148,13 @@ impl RequestPool {
         self.requests.get(program).map_or(0, VecDeque::len)
     }
 
+    pub(crate) fn front_arrived_at(&self, program: &ProgramRef) -> Option<Instant> {
+        self.requests
+            .get(program)?
+            .front()
+            .map(|request| request.arrived_at)
+    }
+
     /// Request-scoped scheduling hints for the Program's front request.
     pub(crate) fn front_hints(&self, program: &ProgramRef) -> Option<&ProgramRequestHints> {
         self.requests
@@ -195,7 +200,7 @@ impl RequestPool {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ContextTokens as CT;
+    use crate::program_core::ContextTokens as CT;
 
     fn program(generation: u64) -> ProgramRef {
         ProgramRef::new("model".into(), "program".into(), generation)
