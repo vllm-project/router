@@ -41,7 +41,7 @@ pub async fn discover_dp_size(
     // /metrics sits outside vLLM's authenticated path prefixes.
     let metrics_url = format!("{}/metrics", base_url.trim_end_matches('/'));
 
-    let body = match client.get(&metrics_url).send().await {
+    let body = match crate::otel_http::send_request(client.get(&metrics_url)).await {
         Ok(response) if response.status().is_success() => response.text().await.ok(),
         Ok(response) => {
             warn!(

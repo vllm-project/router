@@ -40,7 +40,7 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 | --- | --- | --- | --- |
 | `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), L1 prefix-encoding perf on 1× L4 with Qwen3-0.6B (`ROCM_ONLY != 1`, 24 waves), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), CPU L1 prefix-encoding perf with the shared Qwen3-4B tokenizer and Rust gRPC mock (8 selected on/off waves; no GPU or image-build dependency), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -86,7 +86,7 @@ authorizes repositories granted to that account.
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
-CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+CPU steps keep `medium_cpu_queue_premerge` inline. The two premerge builds call Docker through `scripts/build-premerge.sh` to select a dependency image. Nightly builds and CPU tests use the Docker plugin. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
 ### Mock KV reliability acceptance
 
@@ -94,8 +94,10 @@ The existing `Python Tests` jobs in ready and nightly run the general CPU
 Python tests and mock KV reliability acceptance sequentially in one job. The
 25-minute limit includes dependency installation, compilation, and all tests.
 The general tests remain serial because some use fixed ports. A PR labeled
-`ready` skips the duplicate nightly CPU group; scheduled default-branch nightly
-builds run it.
+`ready` skips the three duplicate nightly CPU jobs; scheduled default-branch
+nightly builds run them. The nightly `CPU Test` group also contains the separate
+L1 encoding performance job, which still runs when a PR has both `ready` and
+`nightly-test`.
 
 The general Python setup downloads this build's release Router. After those
 tests, `prepare_kv_reliability` installs the mock dependencies and sets
@@ -490,6 +492,31 @@ skip thin LTO and raise `codegen-units` to 16 for faster CI turnaround.
 Nightly builds (triggered by `NIGHTLY=1` or the `nightly-test` label)
 keep the repository release profile so that perf baselines match the
 published binary. Only one variant of each pair runs per build.
+
+PRs and default-branch premerge builds use `router-rust-deps-<key>` in both
+jobs. Its key covers the Rust image tag, Cargo manifest, lockfile, `.cargo/config.toml`,
+dependency Dockerfile, package list and installer. The image contains the
+Cargo registry, Git dependencies and precompiled release dependencies.
+The wheel job copies the checkout's Cargo config into the container's
+Cargo home so the temporary source distribution uses the same static
+PCRE2 setting as the dependency image and CLI build.
+The two jobs get private writable copies of `/opt/router-target`. Cargo
+can rebuild crates with different features for the Python extension.
+Both jobs build the actual checkout and upload the usual artifacts.
+
+Only the default branch's non-PR Rust job seeds the cache. It pulls an
+existing image and builds one locally only when Buildx reports the exact
+reference as missing. A failed lookup or 30-second timeout skips creation.
+If building or publishing the image fails, the job logs a warning and
+requests a Buildkite warning annotation. The job can still use a locally
+built image after publication fails. Application build failures fail CI.
+
+PRs and the parallel wheel job only pull. A failed pull falls back to the
+ordinary Rust image, so the wheel job can run cold during the first seed.
+To verify reuse, check the default-branch Rust job for a successful push,
+then check a fresh PR agent with the same key for `Building rust with` or
+`Building wheel with` followed by the full public ECR reference. Compare
+Cargo's `Compiling` lines against a cold build.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
 

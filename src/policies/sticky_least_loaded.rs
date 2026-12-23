@@ -30,11 +30,10 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use super::get_healthy_worker_indices;
-use super::hash_key;
-use super::ConsistentHashPolicy;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
+use crate::routing_key;
 
 /// Default session expiration (2 hours), per the design spec.
 pub const DEFAULT_SESSION_EXPIRATION_SECS: u64 = 7200;
@@ -165,7 +164,7 @@ impl StickyLeastLoadedPolicy {
             if count != min_count {
                 continue;
             }
-            let weight = ConsistentHashPolicy::fbi_hash(&format!("{}:{}", tie_break_key, url));
+            let weight = routing_key::fbi_hash(&format!("{}:{}", tie_break_key, url));
             match best {
                 Some((_, best_weight)) if best_weight >= weight => {}
                 _ => best = Some((*idx, weight)),
@@ -216,7 +215,7 @@ impl LoadBalancingPolicy for StickyLeastLoadedPolicy {
             .map(|&idx| (idx, workers[idx].url().to_string()))
             .collect();
 
-        let session_id = hash_key::extract_session_id(request_text, headers);
+        let session_id = routing_key::extract_session_id(request_text, headers);
         let now = Instant::now();
 
         let mut state = self.state.lock().unwrap();
