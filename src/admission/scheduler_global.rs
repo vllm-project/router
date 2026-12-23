@@ -3,14 +3,14 @@
 //! Every cycle exhausts feasible cache-affine local resumes before considering
 //! relocation. Initial Program binding is never rerun by this module.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_admission::RankAdmissionPlan;
 use super::scheduler_state::ProgramSchedulerState;
 use super::{ProgramRef, ProgramState, ProgramStatus};
 use std::time::Instant;
 
-impl ProgramScheduler {
-    pub(crate) fn schedule_global_waiting(
+impl Admission {
+    pub(super) fn schedule_global_waiting(
         &self,
         state: &mut ProgramSchedulerState,
         now: Instant,
@@ -52,7 +52,7 @@ impl ProgramScheduler {
         model_pool: &str,
         now: Instant,
     ) -> Vec<ProgramRef> {
-        let mut queued = self.global_reasoning_waiters(state, model_pool);
+        let mut queued = self.global_reasoning_waiters(state, model_pool, now);
         self.order_resume_candidates(state, &mut queued, now);
         queued
     }
@@ -66,7 +66,7 @@ impl ProgramScheduler {
         now: Instant,
     ) -> Vec<ProgramRef> {
         let mut queued = self
-            .global_reasoning_waiters(state, model_pool)
+            .global_reasoning_waiters(state, model_pool, now)
             .into_iter()
             .filter(|program| {
                 state
@@ -83,6 +83,7 @@ impl ProgramScheduler {
         &self,
         state: &ProgramSchedulerState,
         model_pool: &str,
+        now: Instant,
     ) -> Vec<ProgramRef> {
         state
             .global_queues
@@ -90,11 +91,12 @@ impl ProgramScheduler {
             .into_iter()
             .flatten()
             .filter(|program| {
-                state.runtime.view(program).is_some_and(|runtime| {
-                    runtime.state == ProgramState::Paused
-                        && runtime.status == ProgramStatus::Reasoning
-                        && runtime.waiting_requests > 0
-                })
+                self.head_within_timeout(state, program, now)
+                    && state.runtime.view(program).is_some_and(|runtime| {
+                        runtime.state == ProgramState::Paused
+                            && runtime.status == ProgramStatus::Reasoning
+                            && runtime.waiting_requests > 0
+                    })
             })
             .cloned()
             .collect()
@@ -113,7 +115,7 @@ impl ProgramScheduler {
         let candidates = targets
             .iter()
             .filter(|target| target.as_str() != source_target)
-            .filter(|target| !self.destination_has_local_waiter(state, program, target))
+            .filter(|target| !self.destination_has_local_waiter(state, program, target, now))
             .filter(|target| self.cross_rank_candidate_is_mature(state, program, target, now))
             .filter(|_| self.source_has_resume_pressure(state, program, now))
             .filter(|target| self.destination_has_context_headroom(state, program, target, now))
@@ -161,6 +163,7 @@ impl ProgramScheduler {
         state: &ProgramSchedulerState,
         candidate: &ProgramRef,
         destination: &str,
+        now: Instant,
     ) -> bool {
         state
             .global_queues
@@ -169,6 +172,7 @@ impl ProgramScheduler {
             .flatten()
             .any(|program| {
                 program != candidate
+                    && self.head_within_timeout(state, program, now)
                     && state.runtime.view(program).is_some_and(|runtime| {
                         runtime.state == ProgramState::Paused
                             && runtime.status == ProgramStatus::Reasoning
@@ -236,7 +240,7 @@ impl ProgramScheduler {
         let Some(source) = state.decisions[candidate].last_target.as_deref() else {
             return 0;
         };
-        self.global_reasoning_waiters(state, candidate.model_pool())
+        self.global_reasoning_waiters(state, candidate.model_pool(), now)
             .into_iter()
             .filter(|program| program != candidate)
             .filter(|program| {
@@ -291,10 +295,11 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::scheduler_state::ProgramPauseReason;
-    use crate::program_scheduling::{
+    use crate::admission::scheduler_state::ProgramPauseReason;
+    use crate::program_core::{
         ProgramIdentity, ProgramResumeOrder, ProgramSchedulerConfig, ProgramTarget,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -331,11 +336,11 @@ mod tests {
         ];
         scheduler.sync_targets("model", &targets);
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let identity = identity("p");
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
@@ -343,7 +348,7 @@ mod tests {
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
             None,
         );
@@ -353,6 +358,7 @@ mod tests {
             .or_default()
             .push_back(handle.program().clone());
         assert!(scheduler
+            .test_ledger()
             .select_cross_rank_admission(&state, handle.program(), now)
             .is_none());
     }
@@ -379,7 +385,7 @@ mod tests {
         ];
         scheduler.sync_targets("model", &targets);
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let mut programs = Vec::new();
         for (name, finished_at, queued_at) in [
             ("recent", now, now + Duration::from_secs(1)),
@@ -388,7 +394,7 @@ mod tests {
             let identity = identity(name);
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
@@ -396,7 +402,7 @@ mod tests {
                 &mut state,
                 &identity,
                 handle.program().clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
                 None,
             );
@@ -412,8 +418,12 @@ mod tests {
                 .push_back(handle.program().clone());
             programs.push(handle.program().clone());
         }
-        let local = scheduler.global_local_resume_order(&state, "model", now);
-        let cross = scheduler.global_cross_rank_order(&state, "model", now);
+        let local = scheduler
+            .test_ledger()
+            .global_local_resume_order(&state, "model", now);
+        let cross = scheduler
+            .test_ledger()
+            .global_cross_rank_order(&state, "model", now);
         assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
         assert_eq!(cross, vec![programs[1].clone(), programs[0].clone()]);
     }
@@ -439,13 +449,13 @@ mod tests {
         ];
         scheduler.sync_targets("model", &targets);
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let mut programs = Vec::new();
         for (index, name) in ["first", "second"].into_iter().enumerate() {
             let identity = identity(name);
             let handle = state.runtime.retain_request(
                 &identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 None,
                 now,
             );
@@ -453,7 +463,7 @@ mod tests {
                 &mut state,
                 &identity,
                 handle.program().clone(),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 now,
                 None,
             );
@@ -468,8 +478,12 @@ mod tests {
                 .push_back(handle.program().clone());
             programs.push(handle.program().clone());
         }
-        let local = scheduler.global_local_resume_order(&state, "model", now);
-        let cross = scheduler.global_cross_rank_order(&state, "model", now);
+        let local = scheduler
+            .test_ledger()
+            .global_local_resume_order(&state, "model", now);
+        let cross = scheduler
+            .test_ledger()
+            .global_cross_rank_order(&state, "model", now);
         assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
         assert_eq!(cross, vec![programs[0].clone(), programs[1].clone()]);
     }

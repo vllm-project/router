@@ -33,10 +33,9 @@ use crate::policies::{
     kv_aware_ops, select_with_kv_observation, AffinityKey, KvRequestSlot, LoadBalancingPolicy,
     ObservedKvSelection, PolicyRegistry, QualifiedKvInput,
 };
-use crate::program_scheduling::{
-    ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramScheduler,
-    ProgramSchedulerConfig, ProgramTarget, ScheduleError, TokenFacts,
-    VllmMetricsObservationProvider,
+use crate::program_core::{
+    ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
+    ProgramTarget, ScheduleError, TokenFacts, VllmMetricsObservationProvider,
 };
 use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
@@ -47,6 +46,7 @@ use crate::protocols::spec::{
 use crate::request_identity::{resolve_affinity_identity, IdentityFields};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
+use crate::routers::program::ProgramScheduler;
 use crate::routers::{RouterTrait, WorkerManagement};
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::body::to_bytes;
@@ -2001,7 +2001,7 @@ impl Router {
             return request_headers;
         };
         let mut map = request_headers.unwrap_or_default();
-        if crate::policies::hash_key::extract_hash_key_from_headers(&map).is_none() {
+        if crate::routing_key::extract_hash_key_from_headers(&map).is_none() {
             map.insert("x-user-id".to_string(), key.to_string());
         }
         Some(map)
@@ -7882,17 +7882,14 @@ mod tests {
 
     async fn settlement_scheduler(
         estimated_tokens: usize,
-    ) -> (
-        Arc<ProgramScheduler>,
-        crate::program_scheduling::ProgramDispatch,
-    ) {
+    ) -> (Arc<ProgramScheduler>, crate::program_core::ProgramDispatch) {
         let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
-        let target = crate::program_scheduling::ProgramTarget {
+        let target = crate::program_core::ProgramTarget {
             id: "rank-0".into(),
             base_url: "http://rank-0".into(),
             dp_rank: Some(0),
         };
-        let identity = crate::program_scheduling::ProgramIdentity::from_request(
+        let identity = crate::program_core::ProgramIdentity::from_request(
             None,
             Some(&serde_json::json!({
                 "vllm_xargs": {"agentic_context": {
@@ -7907,7 +7904,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(estimated_tokens),
+                crate::program_core::ContextTokens::estimated(estimated_tokens),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -7918,7 +7915,7 @@ mod tests {
 
     fn program_completion(
         scheduler: &Arc<ProgramScheduler>,
-        dispatch: crate::program_scheduling::ProgramDispatch,
+        dispatch: crate::program_core::ProgramDispatch,
     ) -> ProgramCompletion {
         let estimator = Arc::new(crate::token_estimator::MomentumTokenEstimator::default());
         let (_, calibration) = estimator.estimate(
@@ -9583,7 +9580,7 @@ mod tests {
     async fn malformed_identity_is_not_forwarded_on_the_exact_text_path() {
         let mut router = create_test_regular_router();
         let config = ProgramSchedulerConfig {
-            token_count_mode: crate::program_scheduling::TokenCountMode::Shadow,
+            token_count_mode: crate::program_core::TokenCountMode::Shadow,
             exact_text_endpoints: vec!["/v1/chat/completions".to_string()],
             ..ProgramSchedulerConfig::default()
         };
@@ -10008,6 +10005,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -10051,6 +10049,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -10085,6 +10084,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
         );
@@ -10105,6 +10105,7 @@ mod tests {
                     Some(r#"{"prompt": "test"}"#),
                     None,
                     KvRequestTokens::Shared(None),
+                    None,
                     None,
                     None,
                     None,
@@ -10139,6 +10140,7 @@ mod tests {
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
                 KvRequestTokens::Shared(None),
+                None,
                 None,
                 None,
                 None,
@@ -11127,7 +11129,7 @@ mod tests {
         let mut router = router_pointing_at(address);
         router.frontend.pin_test_token_ids(vec![1; 10]);
         router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-            token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
+            token_count_mode: crate::program_core::TokenCountMode::Exact,
             exact_text_endpoints: vec!["/v1/chat/completions".into()],
             ..Default::default()
         })));
@@ -11542,7 +11544,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_filter_preserves_stream_framing_across_token_modes() {
-        use crate::program_scheduling::TokenCountMode;
+        use crate::program_core::TokenCountMode;
         for mode in [
             None,
             Some(TokenCountMode::Estimated),
@@ -11635,7 +11637,7 @@ mod tests {
 
     #[tokio::test]
     async fn grpc_token_verification_uses_only_engine_prompt_info() {
-        use crate::program_scheduling::{
+        use crate::program_core::{
             ArrivalTokenFacts, TokenCountMode, TokenFacts, TokenizerFingerprint,
         };
         for prompt_info in [None, Some(10), Some(12)] {
@@ -11655,7 +11657,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-            let target = crate::program_scheduling::ProgramTarget {
+            let target = crate::program_core::ProgramTarget {
                 id: "rank-0".into(),
                 base_url: "grpc://worker".into(),
                 dp_rank: None,
@@ -11698,7 +11700,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_counts_leave_http_kv_inputs_on_engine_preparation() {
-        use crate::program_scheduling::TokenCountMode;
+        use crate::program_core::TokenCountMode;
         for mode in [
             TokenCountMode::Estimated,
             TokenCountMode::Shadow,
@@ -11748,7 +11750,7 @@ mod tests {
 
     #[tokio::test]
     async fn exact_counting_preserves_dp_and_public_headers() {
-        use crate::program_scheduling::TokenCountMode;
+        use crate::program_core::TokenCountMode;
         for mode in [
             None,
             Some(TokenCountMode::Estimated),
@@ -11795,7 +11797,7 @@ mod tests {
             if exact {
                 Arc::get_mut(&mut fixture.router).unwrap().program_scheduler =
                     Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-                        token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
+                        token_count_mode: crate::program_core::TokenCountMode::Exact,
                         ..Default::default()
                     })));
             }
@@ -11838,7 +11840,7 @@ mod tests {
         use crate::kv_index::observation::test_helpers::has_outcome;
         use crate::kv_index::source::test_support::{full_binding, warm_full};
         use crate::kv_index::{CacheKey, RoutableTarget};
-        use crate::program_scheduling::TokenCountMode;
+        use crate::program_core::TokenCountMode;
 
         for encoded in [false, true] {
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -11848,7 +11850,7 @@ mod tests {
             let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
                 token_count_mode: TokenCountMode::Exact,
                 token_count_verification_settlements: 1,
-                enable_key: crate::program_scheduling::ProgramSchedulingEnableKey::Auto,
+                enable_key: crate::program_core::ProgramSchedulingEnableKey::Auto,
                 ..Default::default()
             }));
             Arc::get_mut(&mut fixture.router).unwrap().program_scheduler = Some(scheduler.clone());
@@ -12038,7 +12040,7 @@ mod tests {
             let mut fixture = completion_response_fixture().await;
             Arc::get_mut(&mut fixture.router).unwrap().program_scheduler =
                 Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-                    token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
+                    token_count_mode: crate::program_core::TokenCountMode::Exact,
                     ..Default::default()
                 })));
             let request: CompletionRequest = serde_json::from_value(serde_json::json!({
@@ -12123,7 +12125,7 @@ mod tests {
             if exact {
                 router.program_scheduler =
                     Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-                        token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
+                        token_count_mode: crate::program_core::TokenCountMode::Exact,
                         exact_text_endpoints: vec!["/v1/chat/completions".into()],
                         ..Default::default()
                     })));
