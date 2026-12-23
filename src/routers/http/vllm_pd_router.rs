@@ -1314,7 +1314,7 @@ impl PdRuntime {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
         let (base_url, bootstrap_addr) =
             VllmPDRouter::mooncake_prefill_target(url, bootstrap_port)?;
-        let dp_engine_ids = VllmPDRouter::query_mooncake_bootstrap_with_retries(
+        let mut dp_engine_ids = VllmPDRouter::query_mooncake_bootstrap_with_retries(
             &self.http_client,
             &bootstrap_addr,
             MOONCAKE_RUNTIME_BOOTSTRAP_RETRIES,
@@ -1323,6 +1323,10 @@ impl PdRuntime {
             true,
         )
         .await?;
+        // Keep only the ranks this add is publishing: the reply can include
+        // sibling ranks whose entries may have been refreshed while this
+        // unguarded query was in flight.
+        dp_engine_ids.retain(|rank, _| expected_dp_ranks.contains(rank));
         Ok(MooncakeRegistration {
             bootstrap_port,
             base_url,
@@ -3738,14 +3742,14 @@ mod tests {
         );
         assert!(router
             .runtime
-            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
             .is_some());
 
         // Removing the prefill evicts its bootstrap info...
         router.remove_prefill_server(&worker_url).await.unwrap();
         assert!(router
             .runtime
-            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
             .is_none());
         assert!(router
             .runtime
@@ -3759,7 +3763,7 @@ mod tests {
             .unwrap();
         assert!(router
             .runtime
-            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
             .is_some());
     }
 
@@ -4344,7 +4348,8 @@ mod tests {
                 .runtime
                 .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
                 .map(|(_, engine)| engine),
-            Some("fresh-0".to_string())
+            Some("engine-0".to_string()),
+            "the replacement's registration publishes only its own rank"
         );
         assert_eq!(
             router
@@ -4448,6 +4453,88 @@ mod tests {
             .build_decode_kv_transfer_params(&live_rank0, None, Some("xfer-1"), None)
             .expect("live rank 0 must keep its transfer metadata");
         assert_eq!(params["remote_engine_id"], "engine-0");
+    }
+
+    #[tokio::test]
+    async fn mooncake_stale_rank_reply_does_not_overwrite_fresh_sibling_registration() {
+        // Review follow-up: a rank-0 query reply can carry a stale sibling
+        // rank-1 ID and runs outside the lifecycle guard. While that query is
+        // in flight rank 1 publishes its fresh ID; merging the whole reply
+        // would then overwrite the fresh sibling entry.
+        let worker_url = spawn_mock_prefill_worker_dp2().await;
+        let rank0 = format!("{worker_url}@0");
+        let rank1 = format!("{worker_url}@1");
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let (_, bootstrap_port, _) = spawn_mooncake_bootstrap_with(move |n| {
+            let mut gate = gate_rx.clone();
+            async move {
+                if n == 0 {
+                    while !*gate.borrow() {
+                        if gate.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"0": {"engine_id": "engine-0"}, "1": {"engine_id": "old-1"}}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"1": {"engine_id": "fresh-1"}}"#.to_string(),
+                    )
+                }
+            }
+        })
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        let router = Arc::new(router);
+
+        // Rank 0's add parks in its bootstrap query; its reply contains a
+        // stale sibling rank-1 ID.
+        let add_router = router.clone();
+        let rank0_add = tokio::spawn(async move {
+            add_router
+                .add_prefill_server(rank0, Some(bootstrap_port))
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Rank 1 is added and publishes its fresh engine ID meanwhile.
+        router
+            .add_prefill_server(rank1, Some(bootstrap_port))
+            .await
+            .unwrap();
+        assert_eq!(
+            router
+                .runtime
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("fresh-1".to_string())
+        );
+
+        // Releasing rank 0's query must not overwrite rank 1's fresh ID.
+        gate_tx.send(true).unwrap();
+        rank0_add.await.unwrap();
+        assert_eq!(
+            router
+                .runtime
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .map(|(_, engine)| engine),
+            Some("engine-0".to_string())
+        );
+        assert_eq!(
+            router
+                .runtime
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(1))
+                .map(|(_, engine)| engine),
+            Some("fresh-1".to_string()),
+            "stale rank-1 ID from rank 0's reply must not overwrite fresh-1"
+        );
     }
 
     #[tokio::test]
