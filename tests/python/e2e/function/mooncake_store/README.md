@@ -20,31 +20,31 @@ Store-specific publication, inventory and checkpoint assertions remain here.
 
 | Group (cases) | Small scenarios / example |
 | --- | --- |
-| Discovery (13) | Automatic/manual access, disabled subscription, invalid/changing/first reports. Manual binding overrides discovery; RAM64 earns38. |
-| Placement (3) | Store vs GPU, overlap and load. RAM64 beats GPU32; overlapping GPU32+RAM64 earns51. |
-| Completeness (12) | Full/incomplete blocks, missing shards/chunks, hybrid checkpoints, joint/coarse/sliding boundaries. With16-token blocks,23/32-token inputs earn9; a33-token control earns19. |
-| Media (7) | RAM/disk/mixed shards, tier runs and independent copies. RAM64 earns38; disk64 earns19. |
+| Discovery (13) | Automatic/manual access, disabled subscription, invalid/changing/first reports. Manual binding overrides discovery; RAM 64 earns 38. |
+| Placement (3) | Store vs GPU, overlap and load. RAM 64 beats GPU 32; overlapping GPU 32+RAM 64 earns 51. |
+| Completeness (12) | Full/incomplete blocks, missing shards/chunks, hybrid checkpoints, joint/coarse/sliding boundaries. With 16-token blocks,23/32-token inputs earn 9; a33-token control earns 19. |
+| Media (7) | RAM/disk/mixed shards, tier runs and independent copies. RAM 64 earns 38; disk64 earns 19. |
 | Isolation (6) | Tenant, backend, DP rank, full/hybrid models and LoRA. Same-hash foreign attention/state cannot complete an own-model prefix. |
-| Invalidation (5) | Remove, scoped clear, GPU fallback, rebuild and batch order. GPU16+Store64 credit44 falls to local16. |
+| Invalidation (5) | Remove, scoped clear, GPU fallback, rebuild and batch order. GPU 16+Store 64 credit 44 falls to local 16. |
 | Recovery (16) | Framing/sequence faults, reconnect, ignored events, fresh gap writes, metrics, restart, late Master and final-binding TTL. Fresh writes rebuild credit after history loss. |
 | P/D (3) | Prefill choice, Mooncake Decode selection/reservation/release and paired NIXL behavior. Store-backed consecutive choices differ from cold rotation; NIXL keeps rotation. |
 
 Cold mocks report zero actual cached tokens. These checks establish routing and
 credit, not physical transfer. A control prefix in the following ordered batch
-fences Store changes. The two idle cases use a debug-only5-second TTL, retain
-`timing_sensitive` and wait0.5/7 seconds; production/release TTL remains60 seconds.
+fences Store changes. The two idle cases use a debug-only 5-second TTL, retain
+`timing_sensitive` and wait 0.5/7 seconds; production/release TTL remains 60 seconds.
 
 ## Physical checks: vLLM 0.30.0, L4 x 2
 
 | Case | Actual checks |
 | --- | --- |
-| `full-full-same-full-block` | Qwen3-0.6B A writes real KV; GPU-cold B restores. Final-token cap and3U+1 positive control. |
+| `full-full-same-full-block` | Qwen3-0.6B A writes real KV; GPU-cold B restores. Final-token cap and 3U+1 positive control. |
 | `hybrid-hybrid-same-incomplete-block` | Qwen3.5-0.8B restores attention/state; actual checkpoint deletion yields zero reuse; genuine engine writes rebuild restoration. |
 
-U is the LCM of reported hash/GPU-block/Store-chunk units. Full input is3U;
-hybrid input is3U+U/2. Genuine2U/3U/4U seeds plus a trailing token establish the
+U is the LCM of reported hash/GPU-block/Store-chunk units. Full input is 3U;
+hybrid input is 3U+U/2. Genuine 2U/3U/4U seeds plus a trailing token establish the
 native object inventory. Reuse requires all attention objects and an exact
-state checkpoint, capped before the final input token. RAM credit is floor(reuse x0.6).
+state checkpoint, capped before the final input token. RAM credit is floor(reuse x 0.6).
 
 The 0.30 read-only worker extension queries native prefixes/chunks through
 `/collective_rpc` and cross-checks GPU groups/partial-hit behavior, then supplies
@@ -53,9 +53,9 @@ remains covered by mocks. Each pair owns a separate real Master/pool, tenant
 `default`; cleanup touches only test-owned processes/data.
 
 Probes assert exact Router credit, actual cached/external-hit tokens, successful
-load bytes, zero connector errors and exact text. Full Qwen3 uses invariant mode1
+load bytes, zero connector errors and exact text. Full Qwen3 uses invariant mode 1
 and a cold baseline. Hybrid GDN rejects invariant mode: B independently warms
-2U+1 then3U+1 inputs and probes the target, requiring GPU cached counts0/2U/3U
+2U+1 then 3U+1 inputs and probes the target, requiring GPU cached counts 0/2U/3U
 and **zero external hits/read bytes**. Positive restores match this equivalent
 GPU-checkpoint baseline; zero reuse matches cold execution. Both references and
 counters are retained. This does not claim general hybrid determinism or
@@ -80,7 +80,7 @@ python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
 Ready's existing Python job runs those commands after its shared debug build,
 reusing `setup_kv_reliability.sh` and its artifact handling. The ready GPU step
 `mooncake-store-smoke` reuses `mirror_hardwares: l4_2` and the repository CI image
-(vLLM0.30.0 plus Mooncake CUDA13 0.3.14/system libraries). The job reinstalls the
+(vLLM 0.30.0 plus Mooncake CUDA13 0.3.14/system libraries). The job reinstalls the
 current worker-layout plugin without rebuilding Rust, then selects only:
 
 ```bash
@@ -91,18 +91,26 @@ python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
 
 Models download automatically at fixed revisions using the existing HF cache.
 `MOONCAKE_REAL_MODEL_MANIFEST` can reuse pinned local snapshots for offline debug
-runs; CI does not require it. Workers use TP1, eager execution, context4096,
-1GiB KV and1GiB CPU Store each. A uses the first allocated GPU and B the second.
+runs; CI does not require it. Workers use TP1, eager execution, context 4096,
+1 GiB KV and 1 GiB CPU Store each. A uses the first allocated GPU and B the second.
 TCP requires a real LAN interface, not loopback-only Docker. Selected physical
 cases fail if prerequisites are missing; there is no silent GPU/mock fallback.
 
 CI retains JUnit, logs and `evidence.json` with actual layouts, pinned revisions,
 source/binary fingerprints, baseline counters, inventories and probe results.
 Cold model download/kernel compilation count toward CI runtime; warm-cache
-observations are not cold CI budgets. The pre-consolidation0.30 run passed65
-mocks in285.32s and two physical cases/five probes in203.90s on **two L20s** with
-warm compiler caches. That does not establish L4 execution/capacity. Current
-CI-command measurements and historical per-case results are recorded in the PR.
+observations are not cold CI budgets.
+
+The consolidated 0.30 validation passed 63 ordinary mock cases with four pytest
+workers in **70.14 s**, two serial TTL cases in **25.77 s**, and two physical
+cases/five probes in **211.84 s**. All 123 existing pipeline regression tests
+passed, including the added job filtering and CPU failure/artifact cases.
+Automatic model preparation was exercised against cached pinned snapshots
+without a manual manifest. Runtime validation used a native **debug Router** on
+two L20 GPUs with warm compiler caches; the actual L4 release CI job, fresh model
+downloads, cold image preparation and the full existing CPU job remain unmeasured.
+The two CPU session times are not a measured whole-job wall time. The PR retains
+per-case durations and the numerical-control evidence.
 
 The exact pool lookup-to-commit race remains outside this Python suite. Existing
 coverage is
