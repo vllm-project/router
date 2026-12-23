@@ -573,8 +573,10 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    let message = format!("grpc GenerateStream: {}", status.message());
-                    return (grpc_status_code(&status), axum::Extension(status), message)
+                    return (
+                        grpc_status_code(&status),
+                        format!("grpc GenerateStream: {}", status.message()),
+                    )
                         .into_response();
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -978,13 +980,10 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     let mut first_output_seen = false;
-    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                // Even a progress-only frame rules out retrying a refusal.
-                received_message = true;
                 if progress_only(&msg, on_progress.as_ref()) {
                     continue;
                 }
@@ -1037,12 +1036,9 @@ async fn collect_openai(
                     return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
                         .into_response();
                 }
-                let message = format!("grpc stream: {}", status.message());
-                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    (!received_message).then_some(axum::Extension(status)),
-                    message,
+                    format!("grpc stream: {}", status.message()),
                 )
                     .into_response();
             }
