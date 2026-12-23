@@ -101,12 +101,12 @@ steps:
                     --junitxml=/tmp/kv-reliability/gdb/junit.xml
                   pytest --confcutdir=tests/python/e2e/function/mooncake_store \
                     tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v -n 4 \
-                    -m "ready and cpu and not timing_sensitive" \
+                    -m "ready and cpu" -k "not test_last_worker_detach_retains_only_within_idle_ttl" \
                     --basetemp=/tmp/kv-reliability/mooncake \
                     --junitxml=/tmp/kv-reliability/mooncake/junit.xml
                   pytest --confcutdir=tests/python/e2e/function/mooncake_store \
                     tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v \
-                    -m "ready and cpu and timing_sensitive" \
+                    -m "ready and cpu" -k "test_last_worker_detach_retains_only_within_idle_ttl" \
                     --basetemp=/tmp/kv-reliability/mooncake-timing \
                     --junitxml=/tmp/kv-reliability/mooncake-timing/junit.xml
         artifact_paths:

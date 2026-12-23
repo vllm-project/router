@@ -31,8 +31,10 @@ Store-specific publication, inventory and checkpoint assertions remain here.
 
 Cold mocks report zero actual cached tokens. These checks establish routing and
 credit, not physical transfer. A control prefix in the following ordered batch
-fences Store changes. The two idle cases use a debug-only 5-second TTL, retain
-`timing_sensitive` and wait 0.5/7 seconds; production/release TTL remains 60 seconds.
+fences Store changes. The two idle cases use a debug-only 5-second TTL and wait
+0.5/7 seconds; production/release TTL remains 60 seconds. The suite uses only
+standard ready/hardware marks. CI selects the two serial TTL cases by function
+name with `-k`, without an additional timing marker.
 
 ## Physical checks: vLLM 0.30.0, L4 x 2
 
@@ -71,10 +73,10 @@ python -m pip install -r .buildkite/requirements/kv-reliability.txt
 export ROUTER_BIN="$PWD/target/debug/vllm-router"
 python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
   tests/python/e2e/function/mooncake_store/test_mooncake_store.py \
-  -m 'ready and cpu and not timing_sensitive' -n4 --durations=10
+  -m 'ready and cpu' -k 'not test_last_worker_detach_retains_only_within_idle_ttl' -n4 --durations=10
 python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
   tests/python/e2e/function/mooncake_store/test_mooncake_store.py \
-  -m 'ready and cpu and timing_sensitive' --durations=10
+  -m 'ready and cpu' -k 'test_last_worker_detach_retains_only_within_idle_ttl' --durations=10
 ```
 
 Ready's existing Python job runs those commands after its shared debug build,

@@ -655,7 +655,6 @@ class TestRecovery:
         case.barrier(case.objects(prompt))
         case.expect(prompt, 38, worker=0)
 
-    @pytest.mark.timing_sensitive
     @pytest.mark.parametrize(
         "expired", [False, True], ids=["brief-detach", "expired-detach"]
     )

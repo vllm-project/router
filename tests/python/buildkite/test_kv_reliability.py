@@ -132,8 +132,8 @@ case "$*" in
   *'not requires_gdb and not timing_sensitive'*) phase=release ;;
   *'timing_sensitive and not requires_gdb'*) phase=timing ;;
   *'-m requires_gdb'*) phase=gdb ;;
-  *'ready and cpu and not timing_sensitive'*) phase=mooncake ;;
-  *'ready and cpu and timing_sensitive'*) phase=mooncake-timing ;;
+  *'-k not test_last_worker_detach_retains_only_within_idle_ttl'*) phase=mooncake ;;
+  *'-k test_last_worker_detach_retains_only_within_idle_ttl'*) phase=mooncake-timing ;;
   *) exit 98 ;;
 esac
 printf 'router:%s:%s\n' "$phase" "$ROUTER_BIN" >> "$ACC_TRACE"
@@ -269,10 +269,11 @@ if [ "$ACC_FAILURE_STAGE:$phase" = mooncake_timing_tests:mooncake-timing ]; then
     )
     assert len(mooncake_calls) == mooncake_count
     for index, args in enumerate(mooncake_calls):
-        selector = "ready and cpu and " + (
-            "not timing_sensitive" if index == 0 else "timing_sensitive"
+        assert args[args.index("-m") + 1] == "ready and cpu"
+        test_name = "test_last_worker_detach_retains_only_within_idle_ttl"
+        assert args[args.index("-k") + 1] == (
+            f"not {test_name}" if index == 0 else test_name
         )
-        assert args[args.index("-m") + 1] == selector
         assert "--confcutdir=tests/python/e2e/function/mooncake_store" in args
         assert ("-n" in args) == (index == 0)
         if index == 0:
