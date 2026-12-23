@@ -1,5 +1,6 @@
 // Request-scoped profiling for vLLM PD workers.
 use super::dp_utils;
+use crate::otel_http;
 use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -218,7 +219,7 @@ async fn start_profile(
 ) -> ProfilingStartOutcome {
     let (base_url, _) = dp_utils::parse_worker_url(worker_url);
     let url = format!("{}/start_profile", base_url);
-    match client.post(&url).timeout(timeout).send().await {
+    match otel_http::send_request(client.post(&url).timeout(timeout)).await {
         Ok(res) if res.status().is_success() => {
             info!("Started profiling on {}", base_url);
             ProfilingStartOutcome::Accepted
@@ -254,7 +255,7 @@ async fn start_profile(
 async fn stop_profile(client: &reqwest::Client, worker_url: &str) -> bool {
     let (base_url, _) = dp_utils::parse_worker_url(worker_url);
     let url = format!("{}/stop_profile", base_url);
-    match client.post(&url).timeout(PROFILING_TIMEOUT).send().await {
+    match otel_http::send_request(client.post(&url).timeout(PROFILING_TIMEOUT)).await {
         Ok(res) if res.status().is_success() => {
             info!("Stopped profiling on {}", base_url);
             true
