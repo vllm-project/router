@@ -1966,6 +1966,14 @@ impl KvAwarePolicy {
         self.targets.contains_key(worker_url)
     }
 
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn index_target_for_worker(&self, worker: &dyn Worker) -> Option<RoutableTarget> {
+        self.targets
+            .get(worker.url())
+            .map(|entry| entry.index_target.clone())
+    }
+
     pub fn slot_manager(&self) -> Option<Arc<dyn SlotManager>> {
         self.slot_manager.clone()
     }

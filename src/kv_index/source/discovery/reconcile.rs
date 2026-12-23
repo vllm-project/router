@@ -11,7 +11,7 @@ use super::{
     events_enabled, resolve_endpoint, split_worker_rank, worker_host, KvEventSourceEntry,
     KvIndexSupervisor, SourcesProbe, WorkerDiscovery,
 };
-use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
+use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker, WorkerRegistry};
 use crate::kv_index::CacheCapabilities;
 
 impl KvIndexSupervisor {
@@ -116,55 +116,101 @@ impl KvIndexSupervisor {
             .lock()
             .iter()
             .map(|(url, lifecycle)| {
-                let state = lifecycle.state.lock();
-                let provider = state
-                    .info
-                    .as_ref()
-                    .and_then(|_| workers.get(url))
-                    .filter(|worker| Arc::ptr_eq(&worker.active, &lifecycle.active))
-                    .map(|worker| {
-                        worker.provider.clone() as Arc<dyn crate::policies::TieredMatchProvider>
-                    });
                 (
                     url.clone(),
-                    WorkerRegistration {
-                        revision: state.revision,
-                        info: state.info.clone(),
-                        provider,
-                    },
+                    Self::read_worker_registration(workers.get(url), lifecycle),
                 )
             })
             .collect()
     }
 
-    /// Reconcile one pool outside its request path, sharing registration and trust.
+    pub(crate) fn worker_registration(&self, url: &str) -> Option<WorkerRegistration> {
+        let workers = self.installed.workers.lock();
+        let lifecycles = self.lifecycles.lock();
+        let lifecycle = lifecycles.get(url)?;
+        Some(Self::read_worker_registration(workers.get(url), lifecycle))
+    }
+
+    fn read_worker_registration(
+        worker: Option<&super::WorkerSubs>,
+        lifecycle: &WorkerLifecycle,
+    ) -> WorkerRegistration {
+        let state = lifecycle.state.lock();
+        let provider = worker
+            .filter(|worker| state.info.is_some() && Arc::ptr_eq(&worker.active, &lifecycle.active))
+            .map(|worker| worker.provider.clone() as Arc<dyn crate::policies::TieredMatchProvider>);
+        WorkerRegistration {
+            revision: state.revision,
+            info: state.info.clone(),
+            provider,
+        }
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) async fn refresh_workers(
         &self,
         bases: &HashSet<String>,
         plain_only: &HashSet<String>,
         prefill_bases: &HashSet<String>,
     ) -> HashMap<String, WorkerRegistration> {
-        let _refresh = self.refresh_lock.lock().await;
-        let removed: Vec<_> = self
-            .lifecycles
-            .lock()
-            .iter()
-            .filter(|(base, lifecycle)| {
-                !bases.contains(*base)
-                    || (plain_only.contains(*base)
-                        && lifecycle
-                            .state
-                            .lock()
-                            .descriptor
-                            .as_ref()
-                            .is_some_and(super::probe::WorkerDescriptor::has_nonplain_layout))
-            })
-            .map(|(base, _)| base.clone())
-            .collect();
-        for base in removed {
-            self.on_worker_removed(&base);
+        self.refresh_pd_workers(bases, plain_only, prefill_bases, None, |_| unreachable!())
+            .await
+    }
+
+    /// Restrict a refresh snapshot to bases that are still live and have not
+    /// changed worker incarnation. Callers hold the registry topology lock.
+    pub(crate) fn current_pd_source_bases(
+        registry: &WorkerRegistry,
+        bases: &HashSet<String>,
+        is_replaced: &impl Fn(&Arc<dyn Worker>) -> bool,
+    ) -> HashSet<String> {
+        let mut live = HashSet::new();
+        let mut replaced = HashSet::new();
+        for worker in registry
+            .get_prefill_workers()
+            .into_iter()
+            .chain(registry.get_decode_workers())
+        {
+            if bases.contains(worker.base_url()) {
+                if is_replaced(&worker) {
+                    replaced.insert(worker.base_url().to_owned());
+                } else {
+                    live.insert(worker.base_url().to_owned());
+                }
+            }
         }
-        let refresh: Vec<_> = {
+        live.retain(|base| !replaced.contains(base));
+        live
+    }
+
+    /// Reconcile P/D sources outside the request path.
+    pub(crate) async fn refresh_pd_workers(
+        &self,
+        bases: &HashSet<String>,
+        plain_only: &HashSet<String>,
+        prefill_bases: &HashSet<String>,
+        registry: Option<&WorkerRegistry>,
+        current_bases: impl Fn(&WorkerRegistry) -> HashSet<String>,
+    ) -> HashMap<String, WorkerRegistration> {
+        let _refresh = self.refresh_lock.lock().await;
+        let reconcile = |bases: &HashSet<String>| {
+            let removed: Vec<_> =
+                self.lifecycles
+                    .lock()
+                    .iter()
+                    .filter(|(base, lifecycle)| {
+                        !bases.contains(*base)
+                            || (plain_only.contains(*base)
+                                && lifecycle.state.lock().descriptor.as_ref().is_some_and(
+                                    super::probe::WorkerDescriptor::has_nonplain_layout,
+                                ))
+                    })
+                    .map(|(base, _)| base.clone())
+                    .collect();
+            for base in removed {
+                self.on_worker_removed(&base);
+            }
             let workers = self.installed.workers.lock();
             bases
                 .iter()
@@ -180,6 +226,12 @@ impl KvIndexSupervisor {
                     })
                 })
                 .collect()
+        };
+        // Reconcile removal and stage probes against the same live topology.
+        // A stale snapshot must neither retain nor allocate a source.
+        let refresh = match registry {
+            Some(registry) => registry.with_topology_lock(|| reconcile(&current_bases(registry))),
+            None => reconcile(bases),
         };
         self.refresh_registrations(refresh, plain_only, prefill_bases)
             .await;

@@ -263,7 +263,7 @@ impl VllmPDRouter {
     ) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
-        let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
+        let pinned = self.prefill_pinned_to_provisional(prefill, None);
         if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
         }

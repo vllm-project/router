@@ -5,7 +5,10 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{
+    BasicWorker, CircuitBreakerConfig, DPAwareWorker, Worker, WorkerFactory, WorkerRegistry,
+    WorkerType,
+};
 use crate::policies::kv_aware_ops;
 use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
@@ -17,6 +20,7 @@ use crate::protocols::worker_spec::{
     WorkerStats, WorkerTypeStats,
 };
 use crate::routers::http::completion_route::{is_full_report, reject_full_report};
+use crate::routers::http::dp_utils;
 use crate::routers::{RouterTrait, WorkerManagement};
 use async_trait::async_trait;
 use axum::{
@@ -53,6 +57,14 @@ pub struct RouterManager {
     /// Policy registry for managing model-to-policy mappings
     policy_registry: Arc<crate::policies::PolicyRegistry>,
 
+    /// Keep management API topology changes and policy notifications in order.
+    /// Never held during backend discovery or across an await.
+    worker_mutation: parking_lot::Mutex<()>,
+
+    /// One-shot scheduling point after registry publication, before invalidation.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    pub(crate) after_worker_registration: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
     /// All routers managed by this manager
     /// RouterId examples: "http-regular", "http-pd"
     routers: Arc<DashMap<RouterId, Arc<dyn RouterTrait>>>,
@@ -78,6 +90,9 @@ impl RouterManager {
         Self {
             worker_registry,
             policy_registry,
+            worker_mutation: parking_lot::Mutex::new(()),
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            after_worker_registration: parking_lot::Mutex::new(None),
             routers: Arc::new(DashMap::new()),
             default_router: Arc::new(std::sync::RwLock::new(None)),
             client,
@@ -197,8 +212,27 @@ impl RouterManager {
         &self,
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        // This entry point builds BasicWorker, which never expands HTTP ranks.
-        if !matches!(config.worker_type.as_deref(), Some("prefill" | "decode")) {
+        let role = match config.worker_type.as_deref() {
+            Some("prefill") => WorkerType::Prefill {
+                bootstrap_port: config.bootstrap_port,
+            },
+            Some("decode") => WorkerType::Decode,
+            _ => WorkerType::Regular,
+        };
+        // A pinned P/D URL identifies one registration, not a separate backend.
+        let (endpoint, rank) = if role != WorkerType::Regular && config.url.contains('@') {
+            dp_utils::extract_dp_rank(&config.url)
+                .map(|(base, rank)| (base, Some(rank)))
+                .map_err(|error| WorkerErrorResponse {
+                    error,
+                    code: "INVALID_DP_RANK".into(),
+                })?
+        } else {
+            (config.url.as_str(), None)
+        };
+
+        // Regular registration builds BasicWorker, which never expands HTTP ranks.
+        if role == WorkerType::Regular {
             crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
                 WorkerErrorResponse {
                     error,
@@ -206,6 +240,7 @@ impl RouterManager {
                 }
             })?;
         }
+
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
@@ -214,7 +249,7 @@ impl RouterManager {
         let model_id = if let Some(model_id) = config.model_id {
             model_id
         } else {
-            match self.query_model_id(&config.url).await {
+            match self.query_model_id(endpoint).await {
                 Ok(model_id) => model_id,
                 Err(e) => {
                     warn!("Failed to discover model from {}: {}", config.url, e);
@@ -240,7 +275,7 @@ impl RouterManager {
             labels.extend(
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
-                    &config.url,
+                    endpoint,
                     None,
                     None,
                     Some(Default::default()),
@@ -257,58 +292,98 @@ impl RouterManager {
             labels.insert("cost".to_string(), cost.to_string());
         }
 
-        let worker = match config.worker_type.as_deref() {
-            Some("prefill") => WorkerFactory::create_prefill_with_labels(
-                config.url.clone(),
-                config.bootstrap_port,
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            Some("decode") => WorkerFactory::create_decode_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            // IGW registers one endpoint per group. Keep its size so canaries
-            // skip unpinned multi-rank workers.
-            _ => WorkerFactory::create_regular_with_labels_and_dp_size(
+        let worker_arc: Arc<dyn Worker> = if let Some(rank) = rank {
+            let size = dp_utils::discover_dp_size(
+                &self.client,
+                endpoint,
+                self.config.intra_node_data_parallel_size,
+            )
+            .await;
+            if rank >= size || config.url != format!("{endpoint}@{rank}") {
+                return Err(WorkerErrorResponse {
+                    error: format!("Invalid pinned worker {} for DP size {size}", config.url),
+                    code: "INVALID_DP_RANK".into(),
+                });
+            }
+            Arc::new(
+                DPAwareWorker::new(endpoint.to_owned(), rank, size, role)
+                    .with_labels(labels.clone()),
+            )
+        } else if role == WorkerType::Regular {
+            Arc::from(WorkerFactory::create_regular_with_labels_and_dp_size(
                 config.url.clone(),
                 labels.clone(),
                 CircuitBreakerConfig::default(),
                 self.config.intra_node_data_parallel_size,
-            ),
+            ))
+        } else {
+            Arc::new(BasicWorker::new(config.url.clone(), role).with_labels(labels.clone()))
         };
 
-        // Register worker
-        let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
-
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-        if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
-                .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                router.discover_kv_worker(worker_arc.base_url()).await;
-                router.register_kv_target(&worker_arc);
-            } else {
-                if let Some(kv) = kv_aware_ops(policy.as_ref()) {
-                    kv.register_worker(worker_arc.as_ref(), None, None);
-                }
-                let default = self.policy_registry.get_default_policy();
-                if !Arc::ptr_eq(&policy, &default) {
-                    if let Some(kv) = kv_aware_ops(default.as_ref()) {
-                        kv.register_worker(worker_arc.as_ref(), None, None);
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let regular = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        });
+        // Serialize the registry update and its policy notification. Discovery
+        // below can await, so release the mutation guard before it runs.
+        let (worker_id, policy) = {
+            let _mutation = self.worker_mutation.lock();
+            let policy_hint = labels.get("policy").map(String::as_str);
+            let (registration, policy) = self.worker_registry.register_with_notification(
+                worker_arc.clone(),
+                |worker, previous| {
+                    if let Some(previous) = previous {
+                        if previous.worker_type() == WorkerType::Regular {
+                            if let Some(router) = regular {
+                                router.begin_kv_replacement(previous, &worker_arc);
+                            }
+                            crate::routers::router::Router::unregister_kv_target(
+                                &self.policy_registry,
+                                previous,
+                            );
+                        }
                     }
+                    let policy = self.policy_registry.notify_consumer_registered(
+                        worker,
+                        previous,
+                        policy_hint,
+                    );
+                    if worker.worker_type() == WorkerType::Regular {
+                        // Publish a load-only binding with this registration.
+                        // This is also the final binding without a Regular Router.
+                        crate::routers::router::Router::attach_kv_provider(
+                            &self.policy_registry,
+                            worker,
+                            None,
+                            None,
+                        );
+                    }
+                    policy
+                },
+            );
+
+            #[cfg(all(test, feature = "cpu", feature = "ready"))]
+            {
+                let callback = self.after_worker_registration.lock().take();
+                if let Some(callback) = callback {
+                    callback();
                 }
+            }
+
+            if let Some(previous) = registration.previous.as_ref() {
+                self.invalidate_child_worker_state(previous.as_ref());
+            }
+            (registration.worker_id, policy)
+        };
+
+        if worker_arc.worker_type() == WorkerType::Regular {
+            if let Some(router) = regular {
+                router.complete_kv_registration(&worker_arc).await;
             }
         }
 
@@ -347,49 +422,90 @@ impl RouterManager {
         })
     }
 
-    /// Remove a worker from the registry
-    pub fn remove_worker_from_registry(
+    fn invalidate_child_worker_state(&self, worker: &dyn Worker) {
+        for router in self.routers.iter() {
+            router.value().invalidate_worker_state(worker);
+        }
+    }
+
+    fn retire_regular_source(&self, worker: &Arc<dyn Worker>) {
+        if worker.worker_type() != WorkerType::Regular {
+            return;
+        }
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.retire_kv_source(std::slice::from_ref(worker));
+        }
+    }
+
+    /// Remove an exact registration or the P/D ranks of a bare worker URL.
+    pub async fn remove_worker_from_registry(
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
-                    crate::routers::router::Router::unregister_kv_target(
-                        &self.policy_registry,
-                        worker.as_ref(),
-                    );
+        let removed = {
+            let _mutation = self.worker_mutation.lock();
+            let removed =
+                self.worker_registry
+                    .remove_worker_group_with_notification(url, |worker| {
+                        if worker.worker_type() == WorkerType::Regular {
+                            crate::routers::router::Router::unregister_kv_target(
+                                &self.policy_registry,
+                                worker,
+                            );
+                        }
+                        self.policy_registry.notify_consumer_removed(worker);
+                    });
+            if !removed.is_empty() {
+                for router in self.routers.iter() {
+                    router.value().invalidate_worker_removal(url, &removed);
                 }
             }
-            self.policy_registry.on_worker_removed(worker.model_id());
-            info!(
-                "Removed worker with URL {} for model {}",
-                url,
-                worker.model_id()
-            );
+            for worker in &removed {
+                self.retire_regular_source(worker);
+            }
+            removed
+        };
 
-            Ok(WorkerApiResponse {
-                success: true,
-                message: format!("Worker {} removed successfully", url),
-                worker: None,
-            })
-        } else {
-            Err(WorkerErrorResponse {
+        if removed.is_empty() {
+            return Err(WorkerErrorResponse {
                 error: format!("Worker with URL {} not found", url),
                 code: "WORKER_NOT_FOUND".to_string(),
-            })
+            });
         }
+
+        // Never hold the manager mutation lock or a DashMap guard across KV cleanup.
+        let pd = self
+            .routers
+            .get(&RouterId::new("http-pd".into()))
+            .map(|router| router.clone());
+        for worker in &removed {
+            if matches!(
+                worker.worker_type(),
+                WorkerType::Prefill { .. } | WorkerType::Decode
+            ) {
+                if let Some(router) = &pd {
+                    router.retire_pd_worker(worker).await;
+                }
+            }
+            info!(
+                "Removed worker with URL {} for model {}",
+                worker.url(),
+                worker.model_id()
+            );
+        }
+        Ok(WorkerApiResponse {
+            success: true,
+            message: format!("Worker {} removed successfully", url),
+            worker: None,
+        })
     }
 
     /// List all workers
@@ -598,8 +714,8 @@ impl WorkerManagement for RouterManager {
     }
 
     /// Remove a worker from the registry
-    fn remove_worker(&self, worker_url: &str) {
-        let _ = self.remove_worker_from_registry(worker_url);
+    async fn remove_worker(&self, worker_url: &str) -> bool {
+        self.remove_worker_from_registry(worker_url).await.is_ok()
     }
 
     /// Get all worker URLs from the registry
@@ -1061,6 +1177,130 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
+    async fn same_model_replacement_reseeds_cache_aware_model_and_role_trees() {
+        use crate::policies::{
+            CacheAwareCandidate, CacheAwarePolicy, PolicyFactory, PolicyRegistry,
+        };
+
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1024,
+        };
+        let workers = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(config.clone()));
+        let role_policy = PolicyFactory::create_from_config(&config, None);
+        policies.set_prefill_policy(role_policy.clone());
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            workers.clone(),
+            policies.clone(),
+        );
+        let url = "http://worker:8000";
+        let request = || WorkerConfigRequest {
+            url: url.into(),
+            model_id: Some("model".into()),
+            worker_type: Some("prefill".into()),
+            bootstrap_port: None,
+            priority: None,
+            cost: None,
+            labels: HashMap::from([("policy".into(), "cache_aware".into())]),
+        };
+        manager.add_worker(request()).await.unwrap();
+        let previous = workers.get_by_url(url).unwrap();
+        let model_policy = policies.get_policy("model").unwrap();
+        assert!(!Arc::ptr_eq(&model_policy, &role_policy));
+        let caches = [&model_policy, &role_policy]
+            .map(|policy| policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap());
+        // A request may have used an adapter name rather than the advertised model.
+        for cache in caches {
+            cache.add_worker(previous.as_ref());
+            cache.commit_placement("adapter", "old prefix", url);
+        }
+
+        manager.add_worker(request()).await.unwrap();
+        let replacement = workers.get_by_url(url).unwrap();
+        assert!(!Arc::ptr_eq(&previous, &replacement));
+        assert!(Arc::ptr_eq(
+            &model_policy,
+            &policies.get_policy("model").unwrap()
+        ));
+        assert_eq!(policies.get_worker_counts().get("model"), Some(&1));
+        for cache in caches {
+            assert!(cache.has_worker(replacement.as_ref()));
+            assert_eq!(
+                cache
+                    .evaluate_initial_placement(
+                        "adapter",
+                        "old prefix",
+                        &[CacheAwareCandidate {
+                            target_id: url,
+                            kv_pressure: 0.0
+                        }],
+                    )
+                    .unwrap()
+                    .match_rate,
+                0.0,
+                "the replacement must not inherit the retired backend's cache history",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_fallback_replaces_the_kv_binding_before_publication_returns() {
+        use crate::policies::{kv_aware_policy, PolicyRegistry};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        }));
+        let manager = RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            registry.clone(),
+            policies.clone(),
+        );
+        let url = "http://worker:8000";
+        let request = || {
+            serde_json::from_value::<WorkerConfigRequest>(serde_json::json!({
+                "url": url, "model_id": "model", "labels": {"served_model_aliases": ""},
+            }))
+            .unwrap()
+        };
+        manager.add_worker(request()).await.unwrap();
+        let previous = registry.get_by_url(url).unwrap();
+        let default = policies.get_default_policy();
+        kv_aware_ops(default.as_ref()).unwrap().register_worker(
+            previous.as_ref(),
+            Some(&crate::kv_index::WorkerKvInfo {
+                instance_id: "retired".into(),
+                ..Default::default()
+            }),
+            None,
+        );
+        *manager.after_worker_registration.lock() = Some(Box::new(move || {
+            let current = registry.get_by_url(url).unwrap();
+            assert!(!Arc::ptr_eq(&current, &previous));
+            let policy = kv_aware_policy(default.as_ref()).unwrap();
+            assert_eq!(
+                policy
+                    .target_for_worker(current.as_ref())
+                    .instance_id
+                    .as_ref(),
+                url
+            );
+        }));
+        manager.add_worker(request()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn alias_probe_only_runs_when_kv_policy_can_use_it() {
         let requests = Arc::new(AtomicUsize::new(0));
         let captured = requests.clone();
@@ -1127,6 +1367,42 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn manager_readiness_preserves_registered_router_contract() {
+        let config = RouterConfig {
+            enable_igw: true,
+            ..Default::default()
+        };
+        let context = Arc::new(
+            crate::server::AppContext::new(
+                config.clone(),
+                reqwest::Client::new(),
+                64,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        );
+        let manager = RouterManager::new(
+            config,
+            context.client.clone(),
+            context.worker_registry.clone(),
+            context.policy_registry.clone(),
+        );
+        assert_eq!(
+            manager.readiness().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let router = crate::routers::RouterFactory::create_regular_router(&[], &context)
+            .await
+            .unwrap();
+        assert_eq!(router.readiness().status(), StatusCode::SERVICE_UNAVAILABLE);
+        manager.register_router(RouterId::new("http-regular".into()), Arc::from(router));
+        // Keep IGW's existing registration-based readiness; Phase 1 does not
+        // introduce child-health readiness semantics for non-EPD deployments.
+        assert_eq!(manager.readiness().status(), StatusCode::OK);
     }
 
     fn manager_with_models(models: &[&str]) -> RouterManager {

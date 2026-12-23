@@ -1016,6 +1016,7 @@ async fn igw_registration_discovery_and_inference_omit_the_shared_api_key() {
 
     manager
         .remove_worker_from_registry(&server.grpc_url)
+        .await
         .unwrap();
     let registration =
         serde_json::from_value(json!({"url": server.grpc_url, "model_id": "mock-model"})).unwrap();

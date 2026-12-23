@@ -579,8 +579,7 @@ pub struct Router {
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     kv_index_supervisor: Option<Arc<crate::kv_index::KvIndexSupervisor>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
-    // Serialize rank publication with last-sibling retirement, never network probes.
-    kv_membership: Arc<Mutex<()>>,
+    pending_kv: Arc<PendingKvWorkers>,
     program_scheduler: Option<Arc<ProgramScheduler>>,
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
@@ -658,6 +657,35 @@ impl Drop for Router {
             task.abort();
         }
     }
+}
+
+// Accessed under the topology lock. A pending replacement neither owns a
+// shared source nor accepts publications for it until its own probe returns.
+#[derive(Debug, Default)]
+struct PendingKvWorkers(Mutex<HashMap<String, std::sync::Weak<dyn Worker>>>);
+
+impl PendingKvWorkers {
+    fn contains(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.0
+            .lock()
+            .get(worker.url())
+            .is_some_and(|pending| pending.ptr_eq(&Arc::downgrade(worker)))
+    }
+
+    fn remove(&self, worker: &Arc<dyn Worker>) {
+        let mut pending = self.0.lock();
+        if pending
+            .get(worker.url())
+            .is_some_and(|old| old.ptr_eq(&Arc::downgrade(worker)))
+        {
+            pending.remove(worker.url());
+        }
+    }
+}
+
+struct KvDiscoveryBinding {
+    info: crate::kv_index::WorkerKvInfo,
+    provider: Option<Arc<dyn crate::policies::TieredMatchProvider>>,
 }
 
 pub(crate) fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
@@ -852,36 +880,21 @@ impl Router {
                         .with_selected_worker_api_key(worker_api_key.clone()),
                 )
             };
-            ctx.worker_registry.register(worker_arc.clone());
-
-            if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
-                let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
-                    supervisor.match_provider_for_worker(worker_arc.base_url())
+            ctx.worker_registry
+                .register_with_notification(worker_arc, |worker, previous| {
+                    ctx.policy_registry
+                        .notify_consumer_registered(worker, previous, None);
+                    if let Some(kv_aware) = kv_aware_ops(default_policy.as_ref()) {
+                        let provider = kv_index_supervisor.as_ref().and_then(|supervisor| {
+                            supervisor.match_provider_for_worker(worker.base_url())
+                        });
+                        kv_aware.register_worker(
+                            worker,
+                            kv_worker_info.get(worker.base_url()).map(|(info, _)| info),
+                            provider,
+                        );
+                    }
                 });
-                kv_aware.register_worker(
-                    worker_arc.as_ref(),
-                    kv_worker_info
-                        .get(worker_arc.base_url())
-                        .map(|(info, _)| info),
-                    provider,
-                );
-            }
-
-            // Notify PolicyRegistry about the new worker
-            let model_id = worker_arc.model_id();
-            let policy = ctx.policy_registry.on_worker_added(model_id, None);
-
-            // If this is a cache-aware policy and it's the first worker for this model,
-            // initialize it with the worker
-            if policy.needs_cache_routing_key() {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    let worker_dyn: Arc<dyn Worker> = worker_arc.clone();
-                    cache_aware.init_workers(std::slice::from_ref(&worker_dyn));
-                }
-            }
         }
 
         if let Some(config) = &ctx.router_config.epd {
@@ -1050,9 +1063,9 @@ impl Router {
             }))
         });
 
-        let kv_membership = Arc::new(Mutex::new(()));
+        let pending_kv = Arc::new(PendingKvWorkers::default());
         let kv_reconcile_handle = kv_index_supervisor.as_ref().map(|supervisor| {
-            let membership = kv_membership.clone();
+            let pending_kv = pending_kv.clone();
             let supervisor = Arc::downgrade(supervisor);
             let workers = ctx.worker_registry.clone();
             let policies = ctx.policy_registry.clone();
@@ -1066,10 +1079,14 @@ impl Router {
                     if registrations.is_empty() {
                         continue;
                     }
-                    let _guard = membership.lock();
-                    Self::publish_kv_changes(&supervisor, &workers, &policies, |url| {
-                        registrations.contains_key(url)
-                    });
+
+                    Self::publish_kv_changes(
+                        &supervisor,
+                        &workers,
+                        &policies,
+                        &pending_kv,
+                        |url| registrations.contains_key(url),
+                    );
                 }
             })
         });
@@ -1104,7 +1121,7 @@ impl Router {
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
             kv_reconcile_handle,
-            kv_membership,
+            pending_kv,
             program_scheduler,
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
@@ -1120,21 +1137,35 @@ impl Router {
     pub(crate) async fn discover_kv_worker(
         &self,
         worker_url: &str,
-    ) -> Option<(
-        crate::kv_index::WorkerKvInfo,
-        Option<std::collections::HashSet<String>>,
-    )> {
+    ) -> Option<crate::kv_index::discovery::PendingWorkerDiscovery> {
         let supervisor = self.kv_index_supervisor.as_ref()?;
         let policy = self.policy_registry.get_default_policy();
         kv_aware_ops(policy.as_ref())?;
-        match supervisor.on_worker_added_with_models(worker_url).await {
-            Ok(info) => Some(info),
+        Some(supervisor.probe_worker_registration(worker_url).await)
+    }
+
+    // Call under the registry topology lock, once the target registration has
+    // been accepted. No result means no update: a newer source may already be bound.
+    fn install_kv_discovery(
+        &self,
+        base_url: &str,
+        pending: Option<crate::kv_index::discovery::PendingWorkerDiscovery>,
+    ) -> Option<KvDiscoveryBinding> {
+        let supervisor = self.kv_index_supervisor.as_ref()?;
+        match supervisor.install_worker_registration(base_url, pending?) {
+            Ok(info) if info.cache_key.is_some() => {
+                let registration = supervisor.worker_registration(base_url)?;
+                Some(KvDiscoveryBinding {
+                    info: registration.info?,
+                    provider: registration.provider,
+                })
+            }
+            Ok(info) => Some(KvDiscoveryBinding {
+                info,
+                provider: None,
+            }),
             Err(error) => {
-                warn!(
-                    worker_url,
-                    %error,
-                    "kv_aware discovery failed; worker will use load-only scoring"
-                );
+                warn!(base_url, %error, "kv_aware discovery was not installed; preserving the current worker binding");
                 None
             }
         }
@@ -1146,46 +1177,121 @@ impl Router {
         supervisor: &crate::kv_index::KvIndexSupervisor,
         workers: &WorkerRegistry,
         policies: &PolicyRegistry,
+        pending_kv: &PendingKvWorkers,
         changed: impl Fn(&str) -> bool,
     ) {
-        let current = supervisor.worker_registrations();
-        for worker in workers.get_by_type(&WorkerType::Regular) {
-            if !changed(worker.base_url()) {
+        workers.with_topology_lock(|| {
+            for worker in workers.get_by_type(&WorkerType::Regular) {
+                if !changed(worker.base_url()) || pending_kv.contains(&worker) {
+                    continue;
+                }
+                if let Some(registration) = supervisor.worker_registration(worker.base_url()) {
+                    Self::attach_kv_provider(
+                        policies,
+                        worker.as_ref(),
+                        registration.info.as_ref(),
+                        registration.provider,
+                    );
+                }
+            }
+        });
+    }
+
+    pub(crate) async fn complete_kv_registration(&self, worker: &Arc<dyn Worker>) {
+        // Cancellation at either probe must release only this Arc's publication fence.
+        struct PendingGuard<'a> {
+            router: &'a Router,
+            worker: &'a Arc<dyn Worker>,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.router.pending_kv.contains(self.worker) {
+                    self.router.worker_registry.with_topology_lock(|| {
+                        self.router.pending_kv.remove(self.worker);
+                    });
+                }
+            }
+        }
+        let _guard = PendingGuard {
+            router: self,
+            worker,
+        };
+        let pending = self.discover_kv_worker(worker.base_url()).await;
+        self.finish_kv_registration(worker, pending).await;
+    }
+
+    async fn finish_kv_registration(
+        &self,
+        worker: &Arc<dyn Worker>,
+        mut pending: Option<crate::kv_index::discovery::PendingWorkerDiscovery>,
+    ) {
+        let Some(supervisor) = &self.kv_index_supervisor else {
+            return;
+        };
+        loop {
+            let Some(probe) = pending else { return };
+            let retry = self.worker_registry.with_current_worker(worker, |current| {
+                let base = current.base_url();
+                if self.pending_kv.contains(worker) && supervisor.probe_source_changed(base, &probe)
+                {
+                    // The last old sibling retired this probe's lifecycle. Reuse
+                    // a concurrent winner or re-probe the now vacant base while
+                    // keeping this Arc fenced. Never retry an admission error.
+                    let Some(registration) = supervisor.worker_registration(base) else {
+                        return true;
+                    };
+                    self.attach_kv_base_locked(
+                        base,
+                        Some(worker),
+                        registration.info.as_ref(),
+                        registration.provider,
+                    );
+                } else if let Some(binding) = self.install_kv_discovery(base, Some(probe)) {
+                    self.attach_kv_base_locked(
+                        base,
+                        Some(worker),
+                        Some(&binding.info),
+                        binding.provider,
+                    );
+                }
+                self.pending_kv.remove(worker);
+                false
+            });
+            if retry != Some(true) {
+                return;
+            }
+            pending = self.discover_kv_worker(worker.base_url()).await;
+        }
+    }
+
+    // A successful discovery can replace the provider for the entire base.
+    // Under the topology lock, update every consumer except other pending Arcs.
+    fn attach_kv_base_locked(
+        &self,
+        base: &str,
+        completing: Option<&Arc<dyn Worker>>,
+        info: Option<&crate::kv_index::WorkerKvInfo>,
+        provider: Option<Arc<dyn crate::policies::TieredMatchProvider>>,
+    ) {
+        for worker in self.worker_registry.get_by_type(&WorkerType::Regular) {
+            if worker.base_url() != base {
                 continue;
             }
-            if let Some(registration) = current.get(worker.base_url()) {
-                Self::attach_kv_provider(
-                    policies,
-                    worker.as_ref(),
-                    registration.info.as_ref(),
-                    registration.provider.clone(),
-                );
+            if self.pending_kv.contains(&worker)
+                && !completing.is_some_and(|current| Arc::ptr_eq(current, &worker))
+            {
+                continue;
             }
+            Self::attach_kv_provider(
+                &self.policy_registry,
+                worker.as_ref(),
+                info,
+                provider.clone(),
+            );
         }
     }
 
-    pub(crate) fn register_kv_target(&self, worker: &Arc<dyn Worker>) {
-        let _membership = self.kv_membership.lock();
-        if !self
-            .worker_registry
-            .get_by_url(worker.url())
-            .is_some_and(|current| Arc::ptr_eq(&current, worker))
-        {
-            return;
-        }
-        let registration = self
-            .kv_index_supervisor
-            .as_ref()
-            .and_then(|s| s.worker_registrations().remove(worker.base_url()));
-        Self::attach_kv_provider(
-            &self.policy_registry,
-            worker.as_ref(),
-            registration.as_ref().and_then(|r| r.info.as_ref()),
-            registration.as_ref().and_then(|r| r.provider.clone()),
-        );
-    }
-
-    fn attach_kv_provider(
+    pub(crate) fn attach_kv_provider(
         policies: &PolicyRegistry,
         worker: &dyn Worker,
         info: Option<&crate::kv_index::WorkerKvInfo>,
@@ -1203,25 +1309,55 @@ impl Router {
         }
     }
 
-    pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
-        let Some(first) = removed.first() else { return };
-        let _membership = self.kv_membership.lock();
-        let base = first.base_url();
-        // A manager may remove one target while another rank still uses the
-        // same publisher. Retire the source only after its last regular target.
-        if !self
-            .worker_registry
-            .get_by_type(&WorkerType::Regular)
-            .iter()
-            .any(|worker| worker.base_url() == base)
-        {
-            if let Some(supervisor) = &self.kv_index_supervisor {
-                supervisor.on_worker_removed(base);
-            }
+    pub(crate) fn retire_kv_source(&self, removed: &[Arc<dyn Worker>]) {
+        if self.kv_index_supervisor.is_none() || removed.is_empty() {
+            return;
         }
-        for worker in removed {
-            if self.worker_registry.get_by_url(worker.url()).is_none() {
-                Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+        self.worker_registry.with_topology_lock(|| {
+            for worker in removed {
+                self.pending_kv.remove(worker);
+            }
+            self.retire_kv_sources_locked(removed.iter().map(|worker| worker.base_url()), None);
+        });
+    }
+
+    // Called from register_with_notification before the replacement is visible.
+    pub(crate) fn begin_kv_replacement(&self, previous: &dyn Worker, next: &Arc<dyn Worker>) {
+        if self.kv_index_supervisor.is_none() {
+            return;
+        }
+        self.retire_kv_sources_locked(std::iter::once(previous.base_url()), Some(previous.url()));
+        let mut pending = self.pending_kv.0.lock();
+        if next.worker_type() == WorkerType::Regular {
+            pending.insert(next.url().to_owned(), Arc::downgrade(next));
+        } else {
+            pending.remove(previous.url());
+        }
+    }
+
+    fn retire_kv_sources_locked<'a>(
+        &self,
+        removed: impl Iterator<Item = &'a str>,
+        replacing: Option<&str>,
+    ) {
+        let Some(supervisor) = &self.kv_index_supervisor else {
+            return;
+        };
+        // A BasicWorker can have an explicit @rank URL, while the
+        // direct Router installs one source at the base for all its ranks.
+        fn base_url(url: &str) -> &str {
+            dp_utils::extract_dp_rank(url).map_or(url, |(base, _)| base)
+        }
+        let sources: std::collections::HashSet<_> =
+            removed.flat_map(|url| [url, base_url(url)]).collect();
+        let live = self.worker_registry.get_by_type(&WorkerType::Regular);
+        for source in sources {
+            if !live.iter().any(|worker| {
+                Some(worker.url()) != replacing
+                    && (worker.base_url() == source || base_url(worker.base_url()) == source)
+                    && !self.pending_kv.contains(worker)
+            }) {
+                supervisor.on_worker_removed(source);
             }
         }
     }
@@ -3476,13 +3612,12 @@ impl Router {
                         )
                         .await
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
-                        let mut worker_added: bool = false;
+                        let mut added = false;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
                                 continue;
                             }
-                            info!("Added worker: {}", dp_url);
                             let (base_url, dp_rank) = dp_utils::parse_worker_url(dp_url);
                             let policy = self.policy_registry.get_default_policy();
                             let labels = if kv_aware_ops(policy.as_ref()).is_some() {
@@ -3503,9 +3638,11 @@ impl Router {
                                 .kv_index_supervisor
                                 .as_ref()
                                 .is_some_and(|s| s.match_provider_for_worker(&base).is_none());
-                            if discover {
-                                self.discover_kv_worker(&base).await;
-                            }
+                            let pending = if discover {
+                                self.discover_kv_worker(&base).await
+                            } else {
+                                None
+                            };
                             let new_worker = DPAwareWorker::new(
                                 base_url,
                                 dp_rank.unwrap_or(0),
@@ -3516,75 +3653,16 @@ impl Router {
                             .with_circuit_breaker_config(self.circuit_breaker_config.clone())
                             .with_health_config(self.health_config.clone())
                             .with_selected_worker_api_key(worker_api_key.clone());
-
-                            let _membership = self.kv_membership.lock();
-                            if self.worker_registry.get_by_url(dp_url).is_some() {
-                                continue;
-                            }
-                            // A sibling may have installed the registration during discovery.
-                            // Read metadata and provider together after the last await.
-                            let registration = self
-                                .kv_index_supervisor
-                                .as_ref()
-                                .and_then(|s| s.worker_registrations().remove(&base));
-                            // Removing the last rank also retires an in-flight probe.
-                            // Do not advertise a worker with no lifecycle to refresh it.
-                            if self.kv_index_supervisor.is_some() && registration.is_none() {
-                                return Err(format!("KV registration for {base} was removed during discovery; retry the add"));
-                            }
-                            let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                            self.worker_registry.register(worker_arc.clone());
-                            let attach = |worker: &dyn Worker| {
-                                Self::attach_kv_provider(
-                                    &self.policy_registry,
-                                    worker,
-                                    registration.as_ref().and_then(|r| r.info.as_ref()),
-                                    registration.as_ref().and_then(|r| r.provider.clone()),
-                                )
-                            };
-                            attach(worker_arc.as_ref());
-                            // A retry can restore a subscriber for earlier, load-only ranks.
-                            if discover
-                                && registration.as_ref().is_some_and(|r| r.provider.is_some())
-                            {
-                                for sibling in
-                                    self.worker_registry.get_by_type(&WorkerType::Regular)
-                                {
-                                    if sibling.base_url() == base
-                                        && sibling.url() != worker_arc.url()
-                                    {
-                                        attach(sibling.as_ref());
-                                    }
-                                }
-                            }
-
-                            // Notify PolicyRegistry about the new worker
-                            let model_id = worker_arc.model_id();
-                            let policy = self.policy_registry.on_worker_added(model_id, None);
-
-                            // If this is a cache-aware policy, update it with all workers for this model
-                            if policy.needs_cache_routing_key() {
-                                if let Some(cache_aware) = policy
-                                    .as_any()
-                                    .downcast_ref::<crate::policies::CacheAwarePolicy>(
-                                ) {
-                                    let model_workers =
-                                        self.worker_registry.get_by_model_fast(model_id);
-                                    cache_aware.init_workers(&model_workers);
-                                }
-                            }
-
-                            worker_added = true;
+                            added |= self.register_new_worker(Arc::new(new_worker), pending)?;
                         }
-                        if !worker_added {
+                        if !added {
                             return Err(format!("No worker added for {}", worker_url));
                         }
                     } else {
                         if self.worker_registry.get_by_url(worker_url).is_some() {
                             return Err(format!("Worker {} already exists", worker_url));
                         }
-                        let kv_info = self.discover_kv_worker(worker_url).await;
-                        info!("Added worker: {}", worker_url);
+                        let pending = self.discover_kv_worker(worker_url).await;
 
                         // The registered name is what the engine serves, so an
                         // adapter selected through `model` stays distinguishable
@@ -3592,10 +3670,10 @@ impl Router {
                         let policy = self.policy_registry.get_default_policy();
                         let labels = if kv_aware_ops(policy.as_ref()).is_some() {
                             let (_, dp_rank) = dp_utils::parse_worker_url(worker_url);
-                            let base_models = kv_info
+                            let base_models = pending
                                 .as_ref()
                                 .filter(|_| dp_rank.is_none())
-                                .and_then(|(_, models)| models.clone());
+                                .and_then(|pending| pending.base_models());
                             crate::kv_index::discovery::served_model_labels(
                                 &self.client,
                                 worker_url,
@@ -3614,25 +3692,8 @@ impl Router {
                                 .with_health_config(self.health_config.clone())
                                 .with_selected_worker_api_key(worker_api_key.clone());
 
-                        let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
-                        self.worker_registry.register(worker_arc.clone());
-                        self.register_kv_target(&worker_arc);
-
-                        // Notify PolicyRegistry about the new worker
-                        let model_id = worker_arc.model_id();
-                        let policy = self.policy_registry.on_worker_added(model_id, None);
-
-                        // If this is a cache-aware policy, add this worker to it
-                        if policy.needs_cache_routing_key() {
-                            if let Some(cache_aware) = policy
-                                .as_any()
-                                .downcast_ref::<crate::policies::CacheAwarePolicy>(
-                            ) {
-                                // Get all workers for this model
-                                let model_workers =
-                                    self.worker_registry.get_by_model_fast(model_id);
-                                cache_aware.init_workers(&model_workers);
-                            }
+                        if !self.register_new_worker(Arc::new(new_worker), pending)? {
+                            return Err(format!("Worker {} already exists", worker_url));
                         }
                     }
 
@@ -3658,86 +3719,120 @@ impl Router {
         }
     }
 
-    pub fn remove_worker(&self, worker_url: &str) {
-        if self.intra_node_data_parallel_size > 1 && dp_utils::extract_dp_rank(worker_url).is_err()
-        {
-            // remove dp-aware workers in a prefix-matching fashion
-            // without contacting the remote worker
-            let mut removed_workers = Vec::new();
-            let worker_url_prefix = format!("{}@", worker_url);
-
-            // Find and remove all workers with matching prefix
-            let all_workers = self.worker_registry.get_all();
-            for w in all_workers.iter() {
-                if w.url().starts_with(&worker_url_prefix) {
-                    let removed_url = w.url().to_string();
-                    // Get model_id before removing
-                    let model_id = w.model_id().to_string();
-
-                    if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
-                        self.frontend.remove_worker(&removed_url);
-                        info!("Removed worker: {}", removed_url);
-                        removed_workers.push(removed);
-
-                        // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
-                    } else {
-                        warn!("Worker {} not found, skipping removal", w.url());
-                    }
+    fn register_new_worker(
+        &self,
+        worker: Arc<dyn Worker>,
+        pending: Option<crate::kv_index::discovery::PendingWorkerDiscovery>,
+    ) -> Result<bool, String> {
+        self.worker_registry.try_register_vacant(
+            worker,
+            |worker| {
+                let base = worker.base_url();
+                let probed = pending.is_some();
+                let binding = self.install_kv_discovery(base, pending);
+                let Some(supervisor) = self
+                    .kv_index_supervisor
+                    .as_ref()
+                    .filter(|_| worker.dp_rank().is_some())
+                else {
+                    return Ok(binding);
+                };
+                // A sibling may have won discovery, or the last rank may have
+                // retired the lifecycle while this probe was in flight.
+                let registration = supervisor.worker_registration(base).ok_or_else(|| {
+                    format!(
+                        "KV registration for {base} was removed during discovery; retry the add"
+                    )
+                })?;
+                if probed && registration.provider.is_some() {
+                    self.attach_kv_base_locked(
+                        base,
+                        None,
+                        registration.info.as_ref(),
+                        registration.provider.clone(),
+                    );
                 }
-            }
+                Ok(registration.info.map(|info| KvDiscoveryBinding {
+                    info,
+                    provider: registration.provider,
+                }))
+            },
+            |worker, binding| {
+                self.policy_registry
+                    .notify_consumer_registered(worker, None, None);
+                Self::attach_kv_provider(
+                    &self.policy_registry,
+                    worker,
+                    binding.as_ref().map(|b| &b.info),
+                    binding.as_ref().and_then(|b| b.provider.clone()),
+                );
+                info!("Added worker: {}", worker.url());
+            },
+        )
+    }
 
-            RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-            self.remove_kv_workers(&removed_workers);
+    fn remove_and_notify(
+        &self,
+        url: &str,
+        predicate: impl FnOnce(&dyn Worker) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
+        self.worker_registry
+            .remove_by_url_if_with_notification(url, predicate, |removed| {
+                Self::unregister_kv_target(&self.policy_registry, removed);
+                self.policy_registry.notify_consumer_removed(removed);
+            })
+    }
 
-            // If any models are using cache aware policy, remove the workers from the tree
-            // Check each removed worker's model and get its policy
-            for removed in &removed_workers {
-                let dp_url = removed.url();
-                if let Some(worker) = self.worker_registry.get_by_url(dp_url) {
-                    let model_id = worker.model_id();
-                    if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                        if let Some(cache_aware) = policy
-                            .as_any()
-                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                        {
-                            cache_aware.remove_worker_by_url(dp_url);
-                            info!("Removed worker from cache-aware tree: {}", dp_url);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Get the worker first to extract model_id
-            let model_id = if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                worker.model_id().to_string()
-            } else {
-                warn!("Worker {} not found, skipping removal", worker_url);
-                return;
-            };
+    pub fn remove_worker(&self, worker_url: &str) -> bool {
+        self.remove_worker_with_rank_hook(worker_url, || {})
+    }
 
-            if let Some(removed) = self.worker_registry.remove_by_url(worker_url) {
-                self.frontend.remove_worker(worker_url);
-                info!("Removed worker: {}", worker_url);
-
-                // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
-
-                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-                self.remove_kv_workers(std::slice::from_ref(&removed));
-            }
-
-            // If the model is using cache aware policy, remove the worker from the tree
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+    fn remove_worker_with_rank_hook(
+        &self,
+        worker_url: &str,
+        mut after_rank_removal: impl FnMut(),
+    ) -> bool {
+        let mut removed_workers = Vec::new();
+        let expanded = self.intra_node_data_parallel_size > 1;
+        if let Some(removed) = self.remove_and_notify(worker_url, |worker| {
+            !expanded || worker.worker_type().is_consumer()
+        }) {
+            info!("Removed worker: {}", removed.url());
+            removed_workers.push(removed);
+        } else if expanded && !worker_url.contains('@') {
+            let worker_url_prefix = format!("{worker_url}@");
+            for worker in self.worker_registry.get_all() {
+                if worker.worker_type().is_consumer()
+                    && worker
+                        .url()
+                        .strip_prefix(&worker_url_prefix)
+                        .is_some_and(|rank| {
+                            !rank.is_empty() && rank.bytes().all(|byte| byte.is_ascii_digit())
+                        })
                 {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    info!("Removed worker from cache-aware tree: {}", worker_url);
+                    if let Some(removed) = self.remove_and_notify(worker.url(), |current| {
+                        std::ptr::addr_eq(current, worker.as_ref())
+                    }) {
+                        info!("Removed worker: {}", removed.url());
+                        removed_workers.push(removed);
+                        after_rank_removal();
+                    }
                 }
             }
         }
+        if removed_workers.is_empty() {
+            warn!("Worker {} not found, skipping removal", worker_url);
+        }
+
+        if let Some(removed) = removed_workers.first() {
+            self.frontend
+                .remove_worker_if_unused(&self.worker_registry, removed.url(), |role| {
+                    role == WorkerType::Regular
+                });
+        }
+        RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
+        self.retire_kv_source(&removed_workers);
+        !removed_workers.is_empty()
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
@@ -3826,8 +3921,17 @@ impl WorkerManagement for Router {
         Router::add_worker(self, worker_url).await
     }
 
-    fn remove_worker(&self, worker_url: &str) {
+    async fn remove_worker(&self, worker_url: &str) -> bool {
         Router::remove_worker(self, worker_url)
+    }
+
+    fn invalidate_worker_state(&self, worker: &dyn Worker) {
+        if worker.worker_type() == WorkerType::Regular {
+            self.frontend
+                .remove_worker_if_unused(&self.worker_registry, worker.url(), |role| {
+                    role == WorkerType::Regular
+                });
+        }
     }
 
     fn get_worker_urls(&self) -> Vec<String> {
@@ -5302,6 +5406,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manager_retires_regular_channel_only_after_last_rank() {
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        let config = crate::config::RouterConfig {
+            intra_node_data_parallel_size: 2,
+            enable_igw: true,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
+        );
+        let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
+        let manager = RouterManager::new(
+            ctx.router_config.clone(),
+            ctx.client.clone(),
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+        );
+        manager.register_router(RouterId::new("http-regular".into()), router.clone());
+        let base = "grpc://127.0.0.1:8123";
+        for rank in 0..2 {
+            manager
+                .add_worker(
+                    serde_json::from_value(serde_json::json!({
+                        "url": format!("{base}@{rank}"), "model_id": "m"
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        router.frontend.seed_test_channel(base);
+        manager
+            .remove_worker_from_registry(&format!("{base}@0"))
+            .await
+            .unwrap();
+        assert!(router.frontend.has_test_channel(base));
+        // A P/D registration uses a separate channel even at the same URI.
+        ctx.worker_registry
+            .register(Arc::new(crate::core::DPAwareWorker::new(
+                base.into(),
+                0,
+                2,
+                crate::core::WorkerType::Decode,
+            )));
+        manager
+            .remove_worker_from_registry(&format!("{base}@1"))
+            .await
+            .unwrap();
+        assert!(!router.frontend.has_test_channel(base));
+        assert!(ctx
+            .worker_registry
+            .remove_by_url(&format!("{base}@0"))
+            .is_some());
+
+        for (rank, role) in [(0, "prefill"), (1, "decode")] {
+            let url = format!("{base}@{rank}");
+            manager
+                .add_worker(
+                    serde_json::from_value(serde_json::json!({
+                        "url": url, "model_id": "m", "worker_type": role
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+            assert_eq!(worker.base_url(), base);
+            assert_eq!(worker.dp_rank(), Some(rank));
+            assert_eq!(worker.dp_size(), Some(2));
+            assert_eq!(worker.model_id(), "m");
+        }
+        manager.remove_worker_from_registry(base).await.unwrap();
+        assert!(ctx.worker_registry.get_all().is_empty());
+    }
+
+    #[tokio::test]
     async fn empty_router_retains_static_mapping_for_future_http_add_worker() {
         for managed in [false, true] {
             exercise_future_http_worker(managed).await;
@@ -5418,7 +5598,7 @@ mod tests {
             }
             publisher.send(topic, 2, &payload);
             wait_for_kv(|| !lookup().is_empty()).await;
-            manager.remove_worker_from_registry(&worker).unwrap();
+            manager.remove_worker_from_registry(&worker).await.unwrap();
             assert!(supervisor.match_provider_for_worker(&worker).is_none());
             assert!(lookup().is_empty());
             assert!(router.available_workers(Some("future-model")).is_empty());
@@ -5426,12 +5606,250 @@ mod tests {
             for policy in [&model, &default] {
                 assert_eq!(remaining(policy, target[0].as_ref()), 9);
             }
+            for role in ["prefill", "decode"] {
+                let mut request: WorkerConfigRequest = serde_json::from_value(json!({
+                    "url": worker, "model_id": "future-model"
+                }))
+                .unwrap();
+                manager.add_worker(request.clone()).await.unwrap();
+                assert!(supervisor.match_provider_for_worker(&worker).is_some());
+                request.worker_type = Some(role.into());
+                manager.add_worker(request).await.unwrap();
+                assert!(supervisor.worker_registration(&worker).is_none());
+                manager.remove_worker_from_registry(&worker).await.unwrap();
+            }
         }
         supervisor.shutdown();
         task.abort();
         drop(manager);
         drop(router);
         wait_for_kv(|| reconcile.is_finished()).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_kv_discovery_cannot_overwrite_newer_state_or_resurrect_a_removal() {
+        use crate::protocols::worker_spec::WorkerConfigRequest;
+        use crate::routers::router_manager::{RouterId, RouterManager};
+        use axum::{routing::get, Json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        enum Interleaving {
+            Replace,
+            Remove,
+            RefreshSameWorker,
+            WarmReplacement,
+            CancelReplacement,
+        }
+        use Interleaving::*;
+
+        for (managed, interleaving) in [
+            (false, Replace),
+            (true, Replace),
+            (true, Remove),
+            (true, RefreshSameWorker),
+            (true, WarmReplacement),
+            (true, CancelReplacement),
+        ] {
+            let started = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            let warm = matches!(interleaving, WarmReplacement | CancelReplacement);
+            let probes = Arc::new(AtomicUsize::new(0));
+            let publisher = NativePublisher::new();
+            let sources = publisher.sources(0, "kv/generation");
+            let layout = plain_native_layout("model", 0, 8, "kv/generation");
+            let app = axum::Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(serde_json::json!({"data": [{"id": "model"}]})) }),
+                )
+                .route(
+                    "/get_server_info",
+                    get({
+                        let (started, resume, probes) =
+                            (started.clone(), resume.clone(), probes.clone());
+                        move || {
+                            let (started, resume, probes) =
+                                (started.clone(), resume.clone(), probes.clone());
+                            async move {
+                                let probe = probes.fetch_add(1, Ordering::SeqCst);
+                                if probe == usize::from(warm) {
+                                    started.notify_one();
+                                    resume.notified().await;
+                                }
+                                Json(serde_json::json!({
+                                    "model_id": "model", "kv_block_size": 8,
+                                    "instance_id": if probe == 0 { "retired" } else { "current" },
+                                }))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/kv_event_sources",
+                    get(move || {
+                        let sources = sources.clone();
+                        async { Json(sources) }
+                    }),
+                )
+                .route(
+                    "/kv_routing_capabilities",
+                    get(move || {
+                        let layout = layout.clone();
+                        async { Json(layout) }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut router = create_test_kv_router();
+            let (supervisor, _signals) =
+                crate::kv_index::KvIndexSupervisor::new_http_full_attention(router.client.clone());
+            let supervisor = Arc::new(supervisor);
+            router.kv_index_supervisor = Some(supervisor.clone());
+            let router = Arc::new(router);
+            let manager = RouterManager::new(
+                Default::default(),
+                router.client.clone(),
+                router.worker_registry.clone(),
+                router.policy_registry.clone(),
+            );
+            manager.register_router(RouterId::new("http-regular".into()), router.clone());
+            let add = || async {
+                if managed {
+                    let request: WorkerConfigRequest = serde_json::from_value(serde_json::json!({
+                        "url": url, "model_id": "model", "labels": {"served_model_aliases": ""},
+                    }))
+                    .unwrap();
+                    manager
+                        .add_worker(request)
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.error)
+                } else {
+                    router.add_worker(&url).await.map(|_| ())
+                }
+            };
+            let prior = if warm {
+                use crate::kv_index::source::test_support::{event_payload, full_store};
+                use crate::kv_index::KVEvent;
+
+                add().await.unwrap();
+                let previous = router.worker_registry.get_by_url(&url).unwrap();
+                let provider = supervisor.match_provider_for_worker(&url).unwrap();
+                let topic = "kv/generation";
+                publisher.bootstrap(topic).await;
+                let store = full_store(&[1; 8], 8, None);
+                let payload = event_payload(1.0, &[KVEvent::BlockStored(store)], Some(0));
+                publisher.send(topic, 0, &payload);
+                wait_for_kv(|| !provider.matches(&[1; 9], 8, None, 0).is_empty()).await;
+
+                // Snapshot the changed URLs as a refresh would before publication.
+                let changed = supervisor.worker_registrations();
+                assert!(changed.contains_key(&url));
+                Some((previous, provider, changed))
+            } else {
+                None
+            };
+            let mut delayed = Box::pin(add());
+            tokio::select! {
+                _ = started.notified() => {},
+                result = &mut delayed => panic!("add completed before the discovery gate: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("discovery did not start"),
+            }
+            let old = router.worker_registry.get_by_url(&url);
+            assert_eq!(old.is_some(), managed);
+            let default = router.policy_registry.get_default_policy();
+            let policy = kv_aware_policy(default.as_ref()).unwrap();
+            if let Some((previous, provider, changed)) = prior {
+                let current = old.unwrap();
+                assert!(!Arc::ptr_eq(&previous, &current));
+                if matches!(interleaving, CancelReplacement) {
+                    assert!(router.pending_kv.contains(&current));
+                    drop(delayed);
+                    assert!(!router.pending_kv.contains(&current));
+                    resume.notify_one();
+                    server.abort();
+                    continue;
+                }
+                Router::publish_kv_changes(
+                    &supervisor,
+                    &router.worker_registry,
+                    &router.policy_registry,
+                    &router.pending_kv,
+                    |base| changed.contains_key(base),
+                );
+                assert_eq!(
+                    policy
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
+                        .instance_id
+                        .as_ref(),
+                    url
+                );
+                assert!(supervisor.worker_registration(&url).is_none());
+                assert!(provider.matches(&[1; 9], 8, None, 0).is_empty());
+                resume.notify_one();
+                delayed.await.unwrap();
+                assert_eq!(
+                    policy
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
+                        .instance_id
+                        .as_ref(),
+                    "current"
+                );
+            } else if matches!(interleaving, Remove) {
+                let old = old.unwrap();
+                manager.remove_worker_from_registry(&url).await.unwrap();
+                resume.notify_one();
+                delayed.await.unwrap();
+                assert!(router.worker_registry.get_by_url(&url).is_none());
+                assert!(supervisor.worker_registration(&url).is_none());
+                assert!(policy.index_target_for_worker(old.as_ref()).is_none());
+            } else {
+                let current = if matches!(interleaving, RefreshSameWorker) {
+                    // Publish a newer source and binding without replacing the Arc,
+                    // as reconciliation can do while the Manager probe is pending.
+                    let worker = old.unwrap();
+                    let newer = router.discover_kv_worker(&url).await;
+                    router.finish_kv_registration(&worker, newer).await;
+                    worker
+                } else {
+                    add().await.unwrap();
+                    router.worker_registry.get_by_url(&url).unwrap()
+                };
+                let provider = supervisor.match_provider_for_worker(&url).unwrap();
+                assert_eq!(
+                    policy
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
+                        .instance_id
+                        .as_ref(),
+                    "current"
+                );
+                resume.notify_one();
+                assert_eq!(delayed.await.is_ok(), managed);
+                assert!(Arc::ptr_eq(
+                    &router.worker_registry.get_by_url(&url).unwrap(),
+                    &current
+                ));
+                assert_eq!(
+                    policy
+                        .index_target_for_worker(current.as_ref())
+                        .unwrap()
+                        .instance_id
+                        .as_ref(),
+                    "current"
+                );
+                assert!(Arc::ptr_eq(
+                    &supervisor.match_provider_for_worker(&url).unwrap(),
+                    &provider
+                ));
+            }
+            server.abort();
+        }
     }
 
     #[test]
@@ -5549,7 +5967,13 @@ mod tests {
         check_pinned_adds(AddOrder::BackgroundRetry).await;
     }
 
+    #[tokio::test]
+    async fn rolling_rank_replacements_only_keep_the_source_for_discovered_siblings() {
+        check_pinned_adds(AddOrder::RollingReplacement).await;
+    }
+
     enum AddOrder {
+        RollingReplacement,
         BackgroundRetry,
         Sequential,
         Concurrent,
@@ -5694,11 +6118,11 @@ mod tests {
             router.add_worker(&one).await.unwrap();
             if !interrupted {
                 assert!(stale[&base].provider.is_none());
-                let _guard = router.kv_membership.lock();
                 Router::publish_kv_changes(
                     supervisor,
                     &ctx.worker_registry,
                     &ctx.policy_registry,
+                    &router.pending_kv,
                     |url| stale.contains_key(url),
                 );
             }
@@ -5717,7 +6141,7 @@ mod tests {
             })
             .await;
         }
-        if matches!(order, AddOrder::Sequential) {
+        if matches!(order, AddOrder::Sequential | AddOrder::RollingReplacement) {
             router.add_worker(&one).await.unwrap();
         }
         let policy = ctx.policy_registry.get_default_policy();
@@ -5738,6 +6162,78 @@ mod tests {
             receipt.slot.unwrap().release();
             worker.decrement_load();
         };
+        if matches!(order, AddOrder::RollingReplacement) {
+            // Manager rejects pinned HTTP URLs. Exercise the same pre-publication
+            // callback with real DP workers, whose supervisor key is the base.
+            let replace_rank = |rank| {
+                let next: Arc<dyn Worker> = Arc::new(DPAwareWorker::new(
+                    base.clone(),
+                    rank,
+                    2,
+                    WorkerType::Regular,
+                ));
+                ctx.worker_registry
+                    .register_with_notification(next.clone(), |worker, previous| {
+                        let old = previous.unwrap();
+                        assert_eq!(old.base_url(), base);
+                        router.begin_kv_replacement(old, &next);
+                        Router::unregister_kv_target(&ctx.policy_registry, old);
+                        ctx.policy_registry
+                            .notify_consumer_registered(worker, previous, None);
+                        Router::attach_kv_provider(&ctx.policy_registry, worker, None, None);
+                    });
+                next
+            };
+            let publish = || {
+                Router::publish_kv_changes(
+                    supervisor,
+                    &ctx.worker_registry,
+                    &ctx.policy_registry,
+                    &router.pending_kv,
+                    |url| url == base,
+                )
+            };
+            check(&zero, 1);
+            check(&one, 2);
+            let first = replace_rank(0);
+            publish();
+            assert!(Arc::ptr_eq(
+                &provider,
+                &supervisor.match_provider_for_worker(&base).unwrap()
+            ));
+            check(&one, 2);
+            assert_eq!(
+                kv.index_target_for_worker(first.as_ref())
+                    .unwrap()
+                    .instance_id
+                    .as_ref(),
+                base
+            );
+            let stale = router.discover_kv_worker(&base).await;
+            let second = replace_rank(1);
+            publish();
+            assert!(supervisor.worker_registration(&base).is_none());
+            assert!(provider.matches(&[2; 9], 8, None, 1).is_empty());
+            assert_eq!(
+                kv.index_target_for_worker(second.as_ref())
+                    .unwrap()
+                    .instance_id
+                    .as_ref(),
+                base
+            );
+            router.finish_kv_registration(&first, stale).await;
+            assert!(!router.pending_kv.contains(&first));
+            assert!(router.pending_kv.contains(&second));
+            assert_eq!(
+                kv.index_target_for_worker(first.as_ref())
+                    .unwrap()
+                    .instance_id
+                    .as_ref(),
+                "shared"
+            );
+            server.abort();
+            return;
+        }
         if background {
             check(&zero, 1);
             router.remove_worker(&zero);
@@ -5758,7 +6254,7 @@ mod tests {
         // Delayed removal cleanup must leave a replacement at the same URL bound.
         router.remove_worker(&one);
         router.add_worker(&one).await.unwrap();
-        router.remove_kv_workers(&[old]);
+        router.retire_kv_source(&[old]);
         check(&one, 2);
         router.remove_worker(&base);
         assert!(router.get_worker_urls().is_empty());
@@ -7971,19 +8467,11 @@ mod tests {
         assert_eq!(snapshot.ranks[0].programs[0].context_tokens, 177);
     }
 
-    fn create_test_regular_router() -> Router {
-        // Create registries
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(
-            crate::config::types::PolicyConfig::RoundRobin,
-        ));
-
-        // Register test workers
-        let worker1 = BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular);
-        let worker2 = BasicWorker::new("http://worker2:8080".to_string(), WorkerType::Regular);
-        worker_registry.register(Arc::new(worker1));
-        worker_registry.register(Arc::new(worker2));
-
+    fn test_router_with_registries(
+        worker_registry: Arc<WorkerRegistry>,
+        policy_registry: Arc<PolicyRegistry>,
+        intra_node_data_parallel_size: usize,
+    ) -> Router {
         let (_, rx) = tokio::sync::watch::channel(HashMap::new());
         Router {
             epd: None,
@@ -7991,7 +8479,7 @@ mod tests {
             policy_registry,
             worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
-            intra_node_data_parallel_size: 1,
+            intra_node_data_parallel_size,
             api_key: None,
             client: Client::new(),
             sse_forward_stall_timeout: Duration::from_secs(
@@ -8005,7 +8493,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Default::default(),
+            pending_kv: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -8013,6 +8501,275 @@ mod tests {
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
         }
+    }
+
+    fn create_test_regular_router() -> Router {
+        // Create registries
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+
+        // Register test workers
+        let worker1 = BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular);
+        let worker2 = BasicWorker::new("http://worker2:8080".to_string(), WorkerType::Regular);
+        worker_registry.register(Arc::new(worker1));
+        worker_registry.register(Arc::new(worker2));
+
+        test_router_with_registries(worker_registry, policy_registry, 1)
+    }
+
+    fn check_remove_worker_clears_cache_aware_placement_and_last_policy(dp_size: usize) {
+        let model = "cache-aware-model";
+        let base = "http://cache-worker:8080";
+        let labels = HashMap::from([("model_id".to_string(), model.to_string())]);
+        let urls: Vec<String> = (0..dp_size)
+            .map(|rank| {
+                if dp_size == 1 {
+                    base.to_string()
+                } else {
+                    format!("{base}@{rank}")
+                }
+            })
+            .collect();
+
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+
+        let mut policy = None;
+        for (rank, url) in urls.iter().enumerate() {
+            let worker: Arc<dyn Worker> = if dp_size == 1 {
+                Arc::new(
+                    BasicWorker::new(base.to_string(), WorkerType::Regular)
+                        .with_labels(labels.clone()),
+                )
+            } else {
+                Arc::new(
+                    DPAwareWorker::new(base.to_string(), rank, dp_size, WorkerType::Regular)
+                        .with_labels(labels.clone()),
+                )
+            };
+            assert_eq!(worker.url(), url.as_str());
+            worker_registry.register(worker);
+            // Count every rank so the model policy outlives the per-rank cleanup
+            // and is dropped exactly when the last worker is removed.
+            policy = Some(policy_registry.on_worker_added(model, Some("cache_aware")));
+        }
+        let policy = policy.expect("dp_size must be positive");
+        let cache_aware = policy
+            .as_any()
+            .downcast_ref::<crate::policies::CacheAwarePolicy>()
+            .expect("cache_aware hint must build a CacheAwarePolicy");
+
+        let text = "the quick brown fox jumps over the lazy dog";
+        for url in &urls {
+            cache_aware.commit_placement(model, text, url);
+            let candidates = [crate::policies::CacheAwareCandidate {
+                target_id: url.as_str(),
+                kv_pressure: 0.0,
+            }];
+            assert_eq!(
+                cache_aware
+                    .evaluate_initial_placement(model, text, &candidates)
+                    .expect("a candidate must be evaluated")
+                    .match_rate,
+                1.0,
+                "commit must pin {url} in the cache-aware tree"
+            );
+        }
+
+        let router =
+            test_router_with_registries(worker_registry.clone(), policy_registry.clone(), dp_size);
+        router.remove_worker(base);
+
+        for url in &urls {
+            let candidates = [crate::policies::CacheAwareCandidate {
+                target_id: url.as_str(),
+                kv_pressure: 0.0,
+            }];
+            assert_eq!(
+                cache_aware
+                    .evaluate_initial_placement(model, text, &candidates)
+                    .expect("a candidate must be evaluated")
+                    .match_rate,
+                0.0,
+                "remove_worker must evict {url} from the cache-aware tree"
+            );
+        }
+        assert!(
+            policy_registry.get_policy(model).is_none(),
+            "removing the last worker must drop the model policy mapping"
+        );
+        assert_eq!(policy_registry.get_worker_counts().get(model), None);
+        assert!(worker_registry.get_all().is_empty());
+    }
+
+    #[test]
+    fn remove_worker_clears_cache_aware_placement_and_last_policy() {
+        check_remove_worker_clears_cache_aware_placement_and_last_policy(1);
+    }
+
+    #[test]
+    fn dp_remove_worker_clears_cache_aware_placement_and_last_policy() {
+        check_remove_worker_clears_cache_aware_placement_and_last_policy(2);
+    }
+
+    #[tokio::test]
+    async fn regular_dp_delete_accepts_listed_rank_url() {
+        use crate::server::{build_app_with_request_tracing, AppContext, AppState};
+        use tower::ServiceExt;
+
+        let base = "http://worker:8000";
+        let context =
+            Arc::new(AppContext::new(Default::default(), Client::new(), 64, None, vec![]).unwrap());
+        let mut router = create_test_regular_router();
+        router.worker_registry = context.worker_registry.clone();
+        router.policy_registry = context.policy_registry.clone();
+        router.intra_node_data_parallel_size = 2;
+        for rank in 0..2 {
+            router.worker_registry.register_with_notification(
+                Arc::new(crate::core::DPAwareWorker::new(
+                    base.into(),
+                    rank,
+                    2,
+                    WorkerType::Regular,
+                )),
+                |worker, previous| {
+                    router
+                        .policy_registry
+                        .notify_consumer_registered(worker, previous, None)
+                },
+            );
+        }
+        let app = build_app_with_request_tracing(
+            Arc::new(AppState {
+                router: Arc::new(router),
+                context: context.clone(),
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            1024 * 1024,
+            vec![],
+            vec![],
+            false,
+            false,
+        );
+        let listed = app
+            .clone()
+            .oneshot(Request::get("/workers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed: serde_json::Value =
+            serde_json::from_slice(&to_bytes(listed.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let expected = format!("{base}@0");
+        let rank = listed["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|worker| worker["url"].as_str())
+            .find(|url| *url == expected.as_str())
+            .expect("rank 0 must be listed");
+        let delete = |url: &str| {
+            let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+            app.clone().oneshot(
+                Request::delete(format!("/workers/{encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(delete(rank).await.unwrap().status(), StatusCode::OK);
+        assert!(context.worker_registry.get_by_url(rank).is_none());
+        assert!(context
+            .worker_registry
+            .get_by_url(&format!("{base}@1"))
+            .is_some());
+        assert_eq!(delete(rank).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(delete(base).await.unwrap().status(), StatusCode::OK);
+        assert!(context.worker_registry.get_all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn regular_dp_removal_preserves_a_replaced_rank_and_its_kv_source() {
+        use axum::{routing::get, Json};
+
+        let mut router = create_test_kv_router();
+        router.intra_node_data_parallel_size = 2;
+        let publisher = NativePublisher::new();
+        let sources = publisher.sources(0, "kv/survivor");
+        let layout = plain_native_layout("model", 0, 8, "kv/survivor");
+        let app = axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/get_server_info",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "model_id": "model", "instance_id": "publisher", "kv_block_size": 8,
+                    }))
+                }),
+            )
+            .route(
+                "/kv_event_sources",
+                get(move || {
+                    let sources = sources.clone();
+                    async { Json(sources) }
+                }),
+            )
+            .route(
+                "/kv_routing_capabilities",
+                get(move || {
+                    let layout = layout.clone();
+                    async { Json(layout) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (supervisor, _signals) =
+            crate::kv_index::KvIndexSupervisor::new_http_full_attention(router.client.clone());
+        let supervisor = Arc::new(supervisor);
+        router.kv_index_supervisor = Some(supervisor.clone());
+        router.add_worker(&base).await.unwrap();
+        let provider = supervisor.match_provider_for_worker(&base).unwrap();
+
+        let mut replacement = None;
+        router.remove_worker_with_rank_hook(&base, || {
+            assert!(
+                replacement.is_none(),
+                "the second snapshotted rank must not be removed"
+            );
+            let mut remaining = router.worker_registry.get_all();
+            assert_eq!(remaining.len(), 1);
+            let previous = remaining.pop().unwrap();
+            // Simulate a replacement registered directly at the explicit rank URL.
+            let current: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                previous.url().to_owned(),
+                WorkerType::Regular,
+            ));
+            router.worker_registry.register_with_notification(
+                current.clone(),
+                |worker, previous| {
+                    router
+                        .policy_registry
+                        .notify_consumer_registered(worker, previous, None);
+                },
+            );
+            replacement = Some(current);
+        });
+        let replacement = replacement.unwrap();
+        let remaining = router.worker_registry.get_all();
+        assert_eq!(remaining.len(), 1);
+        assert!(Arc::ptr_eq(&remaining[0], &replacement));
+        assert!(Arc::ptr_eq(
+            &supervisor.match_provider_for_worker(&base).unwrap(),
+            &provider
+        ));
+        router.remove_worker(&base);
+        assert!(supervisor.match_provider_for_worker(&base).is_none());
+        server.abort();
     }
 
     fn create_test_grpc_router() -> Router {
@@ -8045,7 +8802,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Default::default(),
+            pending_kv: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
@@ -9932,7 +10689,7 @@ mod tests {
             _load_monitor_handle: None,
             kv_index_supervisor: None,
             kv_reconcile_handle: None,
-            kv_membership: Default::default(),
+            pending_kv: Default::default(),
             kv_aware_session_affinity_ttl_secs: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             program_scheduler: None,
