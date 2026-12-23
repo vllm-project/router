@@ -145,6 +145,7 @@ class RealStorePair:
         self.router = None
         self.observations = []
         self.seed_observations = []
+        self.baseline_observations = []
         self.session = self.cleanup.enter_context(requests.Session())
         self.session.trust_env = False
 
@@ -641,13 +642,44 @@ class RealStorePair:
 
     def baseline(self, index, tokens):
         self.clean()
-        before = self.counters(index)
-        result = self.completion(self.urls[index], index, tokens)
-        assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == 0, result
-        self.wait_accounted(index, before, len(tokens))
-        assert self.counters(index)["external_hits"] == before["external_hits"]
-        self.cold()
-        return result["choices"][0]["text"]
+
+        def gpu_completion(label, prompt, expected_cached):
+            before = self.counters(index)
+            result = self.completion(self.urls[index], index, prompt)
+            self.wait_accounted(index, before, len(prompt))
+            after = self.counters(index)
+            cached = result["usage"]["prompt_tokens_details"]["cached_tokens"]
+            self.baseline_observations.append(
+                {
+                    "phase": label,
+                    "prompt_tokens": len(prompt),
+                    "cached_tokens": cached,
+                    "expected_cached": expected_cached,
+                    "external_hit_delta": after["external_hits"]
+                    - before["external_hits"],
+                    "load_byte_delta": after["load_bytes"] - before["load_bytes"],
+                    "output": result["choices"][0]["text"],
+                }
+            )
+            self.write_evidence()
+            assert cached == expected_cached, result
+            assert after["external_hits"] == before["external_hits"], (before, after)
+            assert after["load_bytes"] == before["load_bytes"], (before, after)
+            return result["choices"][0]["text"]
+
+        cold = gpu_completion("cold", tokens, 0)
+        restored = cold
+        if self.hybrid:
+            # GDN has no batch-invariant mode. Match A's 2U -> 3U checkpoint
+            # computation using B's local GPU cache, without any Store reads.
+            # This is an independent numerical reference for the restored suffix.
+            assert 3 * self.unit < len(tokens) < 4 * self.unit
+            self.clean()
+            gpu_completion("gpu-2U", tokens[: 2 * self.unit + 1], 0)
+            gpu_completion("gpu-3U", tokens[: 3 * self.unit + 1], 2 * self.unit)
+            restored = gpu_completion("gpu-restored", tokens, 3 * self.unit)
+        self.clean()
+        return {"cold": cold, "restored": restored}
 
     def wait_accounted(self, index, before, count):
         wait(
@@ -791,7 +823,11 @@ class RealStorePair:
                 ],
                 "before": before,
                 "output": result["choices"][0]["text"],
-                "baseline_output": baseline,
+                "baseline_output": baseline["restored" if expected else "cold"],
+                "cold_baseline_output": baseline["cold"],
+                "baseline_kind": (
+                    "matched-gpu-checkpoint" if self.hybrid and expected else "cold"
+                ),
             }
             self.observations.append(observation)
             self.write_evidence()
@@ -831,7 +867,10 @@ class RealStorePair:
                 before,
                 after,
             )
-            assert result["choices"][0]["text"] == baseline, (result, baseline)
+            assert result["choices"][0]["text"] == observation["baseline_output"], (
+                result,
+                observation["baseline_output"],
+            )
         finally:
             self.post(f"{self.url}/add_worker", params={"url": self.urls[sender]})
 
@@ -901,6 +940,7 @@ class RealStorePair:
             "restore_unit": getattr(self, "unit", None),
             "observations": self.observations,
             "seed_observations": self.seed_observations,
+            "baseline_observations": self.baseline_observations,
         }
         (self.directory / "evidence.json").write_text(json.dumps(data, indent=2))
 
