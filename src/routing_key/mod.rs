@@ -1,10 +1,11 @@
-//! Shared hash key extraction for consistent hashing policies
-//!
-//! Extracts routing keys from HTTP headers and request bodies.
-//! Used by both ConsistentHashPolicy and RendezvousHashPolicy.
+//! Routing keys shared by Program placement and load balancing.
+//! A routing key may use request content even when no stable identity exists.
 
-use super::RequestHeaders;
-use crate::policies::ConsistentHashPolicy;
+mod fbi;
+pub(crate) use fbi::fbi_hash;
+
+use crate::request_identity::{framework_session_header, RequestHeaders};
+use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::debug;
@@ -18,6 +19,32 @@ pub(crate) const SESSION_HEADER_NAMES: &[&str] = &[
     "x-request-id",
     "x-trace-id",
 ];
+
+/// Framework sessions take priority for Program placement. If absent, use
+/// the ordinary routing key, which can also use user headers or request content.
+pub(crate) fn consistent_hash_request_key(
+    headers: Option<&HeaderMap>,
+    request: Option<&Value>,
+) -> String {
+    if let Some(headers) = headers {
+        if let Some((name, value)) = framework_session_header(headers) {
+            return format!("header:{name}:{value}");
+        }
+        // The legacy map kept the last text value for each repeated header.
+        // Look up just the routing headers, leaving unrelated values borrowed.
+        if let Some(key) = header_key(|name| {
+            headers
+                .get_all(name)
+                .iter()
+                .rev()
+                .find_map(|value| value.to_str().ok())
+        }) {
+            return key;
+        }
+    }
+    let request_text = request.and_then(|request| serde_json::to_string(request).ok());
+    extract_hash_key(request_text.as_deref(), None)
+}
 
 /// Extract hash key with priority: HTTP headers > body fields > request content hash
 ///
@@ -47,7 +74,7 @@ pub(crate) fn extract_hash_key(
     // 3. Final fallback: hash of request body
     let text = request_text.unwrap_or("");
     if text.len() > 100 {
-        format!("request_hash:{:016x}", ConsistentHashPolicy::fbi_hash(text))
+        format!("request_hash:{:016x}", fbi_hash(text))
     } else {
         format!("request:{}", text)
     }
@@ -78,12 +105,8 @@ pub(crate) fn extract_session_id(
     headers: Option<&RequestHeaders>,
 ) -> Option<String> {
     if let Some(hdrs) = headers {
-        for header_name in SESSION_HEADER_NAMES {
-            if let Some(value) = hdrs.get(*header_name) {
-                if !value.is_empty() {
-                    return Some(value.clone());
-                }
-            }
+        if let Some((_, value)) = session_header(|name| hdrs.get(name).map(String::as_str)) {
+            return Some(value.to_owned());
         }
     }
 
@@ -120,18 +143,23 @@ fn session_id_value(value: Option<&Value>) -> Option<String> {
 
 /// Extract hash key from HTTP headers
 pub(crate) fn extract_hash_key_from_headers(headers: &RequestHeaders) -> Option<String> {
-    for header_name in SESSION_HEADER_NAMES {
-        if let Some(value) = headers.get(*header_name) {
-            if !value.is_empty() {
-                debug!(
-                    "Hash key extraction: found session key in header '{}': {}",
-                    header_name, value
-                );
-                return Some(format!("header:{}:{}", header_name, value));
-            }
-        }
-    }
-    None
+    header_key(|name| headers.get(name).map(String::as_str))
+}
+
+fn session_header<'a>(lookup: impl Fn(&str) -> Option<&'a str>) -> Option<(&'static str, &'a str)> {
+    SESSION_HEADER_NAMES.iter().find_map(|&name| {
+        let value = lookup(name)?;
+        (!value.is_empty()).then_some((name, value))
+    })
+}
+
+fn header_key<'a>(lookup: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let (name, value) = session_header(lookup)?;
+    debug!(
+        "Hash key extraction: found session key in header '{}': {}",
+        name, value
+    );
+    Some(format!("header:{name}:{value}"))
 }
 
 /// Extract hash key from request body fields

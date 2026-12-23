@@ -1058,6 +1058,23 @@ pub enum HistoryBackend {
     None,
 }
 
+/// MoRI-IO transfer mode, provided by static peers or service registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoriIOTransferMode {
+    Read,
+    Write,
+}
+
+impl MoriIOTransferMode {
+    pub(crate) fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "READ" => Some(MoriIOTransferMode::Read),
+            "WRITE" => Some(MoriIOTransferMode::Write),
+            _ => None,
+        }
+    }
+}
+
 /// KV connector type for PD disaggregation
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]

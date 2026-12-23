@@ -47,6 +47,7 @@ regular refresh resumes while the descriptor remains available.
 | Event hashes | Set `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` to publish the full 32-byte hashes. |
 | KV events | Enable events with `--kv-events-config`. Keep incremental reporting and replay enabled so Router can track cache changes and recover missed events. |
 | HTTP text and chat | KV scoring uses the worker's render endpoint. Add `--enable-scale-out` if required. Simple text completions can use `/tokenize`. Router can score explicit prompt token IDs directly. |
+| Colocated gRPC (optional) | Prefill progress requires the Rust frontend. Expected minimum versions are vLLM Router 0.2.0 and vLLM 0.37.0. Add `--enable-prefill-progress` to `vllm serve` or after `--` in `vllm-rs serve`. Without reports, Router keeps its initial estimate. |
 
 Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery with HTTP workers](#automatic-layout-discovery-for-hybrid-attention) or [a layout file with native gRPC workers](#manual-configuration).
 
@@ -203,11 +204,33 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 | `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
 | `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
 
-- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
-- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+- **D** must be idle and have a verified cached prefix for a single text request (`n=1`). All policies require an estimate below `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. If unavailable, `busy_prefill` uses P→D and the combined policy uses only the short-suffix check.
 
-Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
-Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+For stock vLLM with single-group full attention, enable [KV events](#set-the-event-ports)
+on D with its own ports and topic. No worker patch or middleware is required.
+Router sends the full request directly to D without `kv_transfer_params`.
+The thresholds apply to Router's estimate. If cached blocks are evicted before
+execution, D may recompute the entire prompt. Once Router dispatches to D,
+it returns D's result without retrying through P.
+
+Use automatic D event discovery on gRPC from vLLM 0.30.0 and HTTP from 0.31.0.
+On **HTTP vLLM 0.30.0**, D has no `/kv_event_sources` endpoint. For single-group
+full attention, add these Router flags using D's URL, reachable event ports,
+current topic, served model ID and block size.
+
+```bash
+--pd-kv-events "$D_URL=tcp://127.0.0.1:5557" \
+--kv-event-replay-source "$D_URL=tcp://127.0.0.1:5558" \
+--kv-event-topic "$D_URL=$KV_TOPIC" \
+--kv-event-model "$SERVED_MODEL" --kv-event-block-size 16
+```
+
+Use a fresh topic for each D start and restart Router with the updated topic.
+HTTP 0.30.0 cannot report a change of publisher. A live address alone does
+not enable bypass. Static gRPC sources, static hybrid layouts, EPD and IGW
+are unsupported for bypass.
+
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
 workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
 Use static URLs if probes require authentication.
@@ -387,6 +410,10 @@ The `vllm_router_kv_predicted_cached_tokens` and `vllm_router_kv_actual_cached_t
 The prediction estimates total local and external reuse from the device prefix plus its longest indexed continuation, counting overlap once.
 Hybrid layouts use their restore rules. A prediction, including zero, requires valid placement evidence at admission. Transfer discounts affect only routing cost.
 
+If a miss observed during lookup expires before admission, Router can still
+use independently verified hits to price the request. It withholds the
+prediction, even for a positive hit, because the total reuse may have changed.
+
 Set `stream_options.include_usage=true` for streaming and use an engine that reports total cached tokens.
 SSE samples count only after a clean EOF without an error or abort. Multi-prompt requests need aggregate usage, which the current contract does not provide.
 
@@ -406,6 +433,42 @@ Use `vllm_router_kv_route_outcomes_total` to see which attempts contributed to t
 | `oversized_json`, `oversized_sse_frame`, `incomplete_sse_frame` | The response or frame exceeded the observation limit, or the stream ended mid-frame. |
 | `request_error`, `response_error`, `attempt_cancelled` | Dispatch failed, handling the response failed, or the attempt was dropped before recording a result. |
 | `request_rejected`, `backend_error` | The HTTP response reported a client error or another unsuccessful status. |
+
+### Per-request decision receipts
+
+With [OpenTelemetry enabled](../cli_reference.md), each supported inference
+`kv_aware` selection emits a `kv_route` span with these nine application fields:
+
+| Field | Meaning |
+| --- | --- |
+| `policy` | `kv_aware`. |
+| `stage` | `regular`, `prefill`, or `decode`. |
+| `outcome` | A bounded selection or fallback reason. |
+| `credited_tokens` | Estimated Prefill work avoided, after commit validation; not worker-reported cache reuse. |
+| `new_prefill_tokens` | Remaining Prefill work when known; unavailable for Decode. |
+| `limiting_group` | Unavailable until the provider exposes the limiting cache group. |
+| `target_index` | Zero-based index in the worker slice entering selection. Native P/D indexes that slice before projecting eligible workers. Deferred Decode can use a filtered slice, including a single worker for bypass. Program and regular routing index their candidate slices. |
+| `source_state` | `unavailable` until the provider exposes authoritative recovery state. |
+| `overhead_micros` | Local selection-call time; excludes earlier preparation and network rendering. |
+
+A numeric field with insufficient evidence is JSON `null` in
+`KvDecisionReceipt` and `unavailable` in the span. A verified miss has
+numeric zero credit. A zero-weight tier can also yield zero credit for a
+real hit. Only a verified prefix miss produces `no_reusable_prefix`, and
+a session pin keeps its `sticky_hit` reason even at zero credit.
+For a batch, every prompt must have usable evidence.
+If Store access expires, a local hit for one prompt cannot establish credit
+for the whole batch. Integers above `i64::MAX` appear as decimal strings in OTel.
+
+In native P/D, a rejected pair emits no decision spans. Each admitted
+KV-aware stage has its own `kv_route` span. Look for
+`prefill_dispatch` under the Prefill decision and `decode_dispatch` under
+the Decode decision. Both dispatch spans cover their HTTP sends, including
+when the stages run concurrently. A failed Prefill can end the request before Decode.
+An accepted Prefill bypass sends only a Decode request, so no
+`prefill_dispatch` is expected for that attempt.
+A transport span alone does not imply a routing decision. For example,
+some health checks use the same HTTP client without selecting a KV target.
 
 ## Troubleshooting
 

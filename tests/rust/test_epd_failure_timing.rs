@@ -75,24 +75,27 @@ mod consumer_2xx_with_stalled_or_invalid_body {
     /// is never called.
     #[tokio::test]
     async fn sequential_e_p_d() {
-        for (mode, error) in [
+        const PROTOCOL: &str = "Upstream prefill response did not satisfy the required protocol.";
+        const TRANSPORT: &str = "Unable to communicate with the upstream prefill service.";
+        for (mode, status, error) in [
             (
                 Mode::StallBodyInvalidJson,
-                "Failed to parse prefill response as JSON",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
             ),
-            (Mode::StallBodyWithoutKv, "refusing metadata-only decode"),
-            (Mode::BreakBody, "Failed to read response body"),
+            (
+                Mode::StallBodyWithoutKv,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
+            ),
+            (Mode::BreakBody, StatusCode::BAD_GATEWAY, TRANSPORT),
         ] {
             let (mut rig, client) = p_body_stalled(Path::SplitPdSequential, mode).await;
             // While P's body stalls, D waits.
             rig.decode.expect_no_request();
             rig.consumer.release();
             let response = answer(client).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client] {mode:?}"
-            );
+            assert_eq!(response.status(), status, "[client] {mode:?}");
             let text = text(response).await;
             assert!(text.contains(error), "[client] {text}");
             rig.expect_cancel().await;
@@ -143,12 +146,12 @@ mod consumer_2xx_with_stalled_or_invalid_body {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "[client] P's read error, although D answered"
             );
             let text = text(response).await;
             assert!(
-                text.contains("Failed to read response body"),
+                text.contains("Unable to communicate with the upstream prefill service."),
                 "[client] {text}"
             );
             rig.expect_cancel().await;
@@ -243,11 +246,14 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P has used the embeddings, and the guard was disarmed before D
             // was sent: no EC cancel. What happens to P's KV is a separate
             // question.
@@ -267,8 +273,10 @@ mod decode_disconnect {
             rig.decode.wait_requests(1).await;
             rig.decode.release();
             let response = answer(client).await;
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-            assert!(text(response).await.contains("Decode request failed"));
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(text(response)
+                .await
+                .contains("Unable to communicate with the upstream decode service."));
             rig.consumer.expect_open(1);
             rig.expect_no_cancel().await;
             rig.consumer.release();
@@ -300,11 +308,14 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P answered 2xx, so the guard was disarmed after the join.
             rig.expect_no_cancel().await;
         }
