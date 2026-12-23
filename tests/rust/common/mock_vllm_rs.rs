@@ -25,7 +25,9 @@ use vllm_router_rs::backend::pb::{
     control_server::{Control, ControlServer},
     finish_info, generate_request,
     inference_server::{Inference, InferenceServer},
-    FinishInfo, GenerateRequest, GenerateResponse, PromptInfo, SequenceOutput, TokenIds,
+    kv_cache_parameters::KvTransferParamsEncoding::{KvTransferParams, KvTransferParamsJson},
+    FinishInfo, GenerateRequest, GenerateResponse, PrefillProgress, PromptInfo, SequenceOutput,
+    TokenIds,
 };
 
 #[derive(Clone, Default)]
@@ -105,8 +107,6 @@ pub struct MockVllmRs {
     pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
-    /// Gate each generated frame after prompt info and stream headers.
-    pub output_gate: Option<HoldGate>,
     /// Credential gate applied to Health, Inference and Control RPCs.
     /// Default accepts everything.
     pub authorization: AuthorizationCheck,
@@ -115,6 +115,10 @@ pub struct MockVllmRs {
     pub server_info: pb::ServerInfo,
     pub served_model_name: String,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Remaining prefill tokens to stream before the output frames.
+    pub progress: Vec<u64>,
+    /// Hold the output until the test has observed the progress frames.
+    pub progress_gate: Option<HoldGate>,
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -177,8 +181,9 @@ impl Default for MockVllmRs {
             aborted_finishes_remaining: Arc::new(AtomicUsize::new(0)),
             aborts: Arc::new(Mutex::new(Vec::new())),
             abort_gate: None,
+            progress: Vec::new(),
+            progress_gate: None,
             hold: None,
-            output_gate: None,
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
             server_info: pb::ServerInfo {
@@ -368,6 +373,7 @@ impl Inference for MockVllmRs {
             }
         }
         Ok(Response::new(GenerateResponse {
+            prefill_progress: None,
             prompt_info,
             outputs: Some(SequenceOutput {
                 index: 0,
@@ -416,10 +422,12 @@ impl Inference for MockVllmRs {
                     request_id: req.request_id,
                     max_new_tokens: stopping.max_new_tokens,
                     min_new_tokens: stopping.min_new_tokens,
-                    kv_transfer_params: req
-                        .kv
-                        .and_then(|kv| kv.kv_transfer_params)
-                        .map(|params| proto_struct_to_json(&params)),
+                    kv_transfer_params: req.kv.and_then(|kv| kv.kv_transfer_params_encoding).map(
+                        |params| match params {
+                            KvTransferParams(s) => proto_struct_to_json(&s),
+                            KvTransferParamsJson(s) => serde_json::from_str(&s).unwrap(),
+                        },
+                    ),
                     unary: false,
                     dp_rank,
                     authorization,
@@ -453,7 +461,8 @@ impl Inference for MockVllmRs {
             .as_ref()
             .map(|params| json_to_proto_struct(params).expect("JSON object"));
         let reply_delay = self.reply_delay;
-        let output_gate = self.output_gate.clone();
+        let progress = self.progress.clone();
+        let progress_gate = self.progress_gate.clone();
         let cancelled = self.cancelled.clone();
         let fail_stream = self
             .stream_failures_remaining
@@ -476,8 +485,26 @@ impl Inference for MockVllmRs {
                     return;
                 }
             }
+            for remaining in progress {
+                let _ = tx
+                    .send(Ok(GenerateResponse {
+                        prefill_progress: Some(PrefillProgress {
+                            remaining_prefill_tokens: remaining,
+                        }),
+                        prompt_info: None,
+                        outputs: None,
+                    }))
+                    .await;
+            }
+            if let Some(gate) = progress_gate {
+                tokio::select! {
+                    _ = gate.wait() => {}
+                    _ = tx.closed() => return,
+                }
+            }
             let _ = tx
                 .send(Ok(GenerateResponse {
+                    prefill_progress: None,
                     prompt_info: Some(PromptInfo {
                         num_prompt_tokens: n_prompt,
                         ..Default::default()
@@ -493,15 +520,6 @@ impl Inference for MockVllmRs {
             let total: u32 = frames.iter().map(|(_, ids)| ids.len() as u32).sum();
             let mut finish_kv = finish_kv;
             for (index, (text, token_ids)) in frames.into_iter().enumerate() {
-                if let Some(gate) = &output_gate {
-                    tokio::select! {
-                        _ = gate.wait() => {}
-                        _ = tx.closed() => {
-                            cancelled.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
                 let finish_info = (index == last).then(|| FinishInfo {
                     num_output_tokens: total,
                     finish_reason: finish_reason as i32,
@@ -510,6 +528,7 @@ impl Inference for MockVllmRs {
                 });
                 let sent = tx
                     .send(Ok(GenerateResponse {
+                        prefill_progress: None,
                         prompt_info: None,
                         outputs: Some(SequenceOutput {
                             index: 0,
@@ -603,6 +622,10 @@ macro_rules! mock_control {
 }
 
 mock_control! {
+    shutdown(ShutdownRequest) -> ShutdownResponse;
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse;
+    start_profile(StartProfileRequest) -> StartProfileResponse;
+    stop_profile(StopProfileRequest) -> StopProfileResponse;
     load_lora(LoadLoraRequest) -> LoadLoraResponse;
     unload_lora(UnloadLoraRequest) -> UnloadLoraResponse;
     list_loras(ListLorasRequest) -> ListLorasResponse;

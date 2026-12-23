@@ -83,7 +83,7 @@ impl HistoryRegistration {
         static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
         Self {
             id: NEXT_REGISTRATION
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("registration identity exhausted"),
             worker: Arc::downgrade(worker),
             current,
@@ -351,78 +351,48 @@ mod tests {
 
     use super::*;
 
+    #[track_caller]
+    fn check(
+        ordinary: usize,
+        credit: &[Option<bool>],
+        lengths: &[(usize, usize)],
+        expected: (usize, &str),
+    ) {
+        assert_eq!(
+            prefer(ordinary, credit.iter().copied(), lengths.iter().copied()),
+            expected
+        );
+    }
+
     #[test]
     fn completion_history_keeps_ordinary_with_equal_positive_overlap() {
-        for (name, ordinary, candidates, expected) in [
-            (
-                "equal_first",
-                0,
-                vec![(0, 32), (1, 32)],
-                (0, "eligible_ordinary"),
-            ),
-            (
-                "equal_second",
-                1,
-                vec![(0, 32), (1, 32)],
-                (1, "eligible_ordinary"),
-            ),
-            (
-                "longest",
-                1,
-                vec![(0, 16), (1, 32), (2, 0)],
-                (1, "eligible_ordinary"),
-            ),
-            (
-                "strictly_better",
-                0,
-                vec![(0, 16), (1, 32)],
-                (1, "override"),
-            ),
-        ] {
-            let actual = prefer(
+        let zero = Some(false);
+        for ordinary in [0, 1] {
+            check(
                 ordinary,
-                candidates.iter().map(|_| Some(false)),
-                candidates.iter().copied(),
+                &[zero; 2],
+                &[(0, 32), (1, 32)],
+                (ordinary, "eligible_ordinary"),
             );
-            assert_eq!(actual, expected, "{name}");
         }
+        check(
+            1,
+            &[zero; 3],
+            &[(0, 16), (1, 32), (2, 0)],
+            (1, "eligible_ordinary"),
+        );
+        check(0, &[zero; 2], &[(0, 16), (1, 32)], (1, "override"));
     }
 
     #[test]
     fn completion_history_preference_never_treats_unknown_as_zero() {
-        for (name, credits, candidates, expected) in [
-            (
-                "zero",
-                vec![Some(false), Some(false)],
-                vec![(0, 0), (1, 32)],
-                (1, "override"),
-            ),
-            (
-                "unknown",
-                vec![Some(false), None],
-                vec![(0, 0), (1, 32)],
-                (0, "missing_evidence"),
-            ),
-            (
-                "positive_outside_tie",
-                vec![Some(false), Some(false), Some(true)],
-                vec![(0, 0), (1, 32)],
-                (0, "positive_credit"),
-            ),
-            ("singleton", vec![Some(false)], vec![(1, 32)], (0, "no_tie")),
-            (
-                "no_overlap",
-                vec![Some(false), Some(false)],
-                vec![(0, 0), (1, 0)],
-                (0, "no_overlap"),
-            ),
-        ] {
-            assert_eq!(
-                prefer(0, credits.into_iter(), candidates.into_iter()),
-                expected,
-                "{name}"
-            );
-        }
+        let zero = Some(false);
+        let tie = &[(0, 0), (1, 32)];
+        check(0, &[zero; 2], tie, (1, "override"));
+        check(0, &[zero, None], tie, (0, "missing_evidence"));
+        check(0, &[zero, zero, Some(true)], tie, (0, "positive_credit"));
+        check(0, &[zero], &[(1, 32)], (0, "no_tie"));
+        check(0, &[zero; 2], &[(0, 0), (1, 0)], (0, "no_overlap"));
     }
 
     #[test]
@@ -443,35 +413,11 @@ mod tests {
         ));
         provider.begin_empty(0);
         for (case, model, ranks, current, expected) in [
-            (
-                "eligible",
-                "model",
-                vec![0],
-                Some(current_registration()),
-                true,
-            ),
-            (
-                "url_identity",
-                "http://w",
-                vec![0],
-                Some(current_registration()),
-                false,
-            ),
-            (
-                "multiple_ranks",
-                "model",
-                vec![0, 1],
-                Some(current_registration()),
-                false,
-            ),
-            (
-                "unknown_ranks",
-                "model",
-                vec![],
-                Some(current_registration()),
-                false,
-            ),
-            ("no_owner", "model", vec![0], None, false),
+            ("eligible", "model", vec![0], true, true),
+            ("url_identity", "http://w", vec![0], true, false),
+            ("multiple_ranks", "model", vec![0, 1], true, false),
+            ("unknown_ranks", "model", vec![], true, false),
+            ("no_owner", "model", vec![0], false, false),
         ] {
             kv.register_history_worker(
                 &worker,
@@ -484,7 +430,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Some(provider.clone()),
-                current,
+                current.then(current_registration),
             );
             let captured = kv.capture_history_registrations(std::slice::from_ref(&worker), model);
             assert_eq!(

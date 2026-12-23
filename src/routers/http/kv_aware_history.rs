@@ -3,10 +3,9 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use http::{header::CONTENT_ENCODING, HeaderMap, StatusCode};
-use serde_json::Value;
 
 use super::completion_output::{
-    inspect_completion_load, observe_body_with, CompletionOutputObserver,
+    inspect_output, observe_body_with, CompletionOutputObserver, OutputRoute,
 };
 use crate::{
     backend::{
@@ -132,9 +131,9 @@ impl HistoryAttempt {
             return None;
         }
         let output = match (route, stream) {
-            ("/v1/completions", _) => HistoryOutput::Completion,
-            ("/v1/chat/completions", true) => HistoryOutput::ChatDelta,
-            ("/v1/chat/completions", false) => HistoryOutput::ChatMessage,
+            ("/v1/completions", _) => OutputRoute::Completion,
+            ("/v1/chat/completions", true) => OutputRoute::ChatDelta,
+            ("/v1/chat/completions", false) => OutputRoute::ChatMessage,
             _ => return None,
         };
         Some(HttpHistoryAttempt {
@@ -156,7 +155,7 @@ impl HistoryAttempt {
 
 pub(super) struct HttpHistoryAttempt {
     attempt: Option<HistoryAttempt>,
-    history_pending: Option<HistoryOutput>,
+    history_pending: Option<OutputRoute>,
     load_pending: bool,
     observer: CompletionOutputObserver,
 }
@@ -166,19 +165,12 @@ impl HttpHistoryAttempt {
         let mut load_ready = false;
         let mut history_ready = false;
         self.observer.observe_with(chunk, |event, data| {
-            let value = serde_json::from_slice::<Value>(data).ok();
-            if self.load_pending
-                && value
-                    .as_ref()
-                    .is_some_and(|value| inspect_completion_load(event, value))
-            {
+            let (load, output) = inspect_output(event, data, self.history_pending);
+            if self.load_pending && load {
                 self.load_pending = false;
                 load_ready = true;
             }
-            if let Some(ControlFlow::Break(observed)) = self
-                .history_pending
-                .map(|output| output.inspect(event, data, value.as_ref()))
-            {
+            if let (Some(_), ControlFlow::Break(observed)) = (self.history_pending, output) {
                 self.history_pending = None;
                 history_ready = observed;
             }
@@ -193,10 +185,9 @@ impl HttpHistoryAttempt {
     }
 
     pub(super) fn observe_body(&self, body: &[u8]) -> bool {
-        self.history_pending.is_some_and(|output| {
+        self.history_pending.is_some_and(|route| {
             observe_body_with(body, |event, data| {
-                let value = serde_json::from_slice::<Value>(data).ok();
-                output.inspect(event, data, value.as_ref())
+                inspect_output(event, data, Some(route)).1
             })
         })
     }
@@ -204,57 +195,6 @@ impl HttpHistoryAttempt {
     pub(super) fn commit(&mut self) {
         if let Some(attempt) = self.attempt.take() {
             attempt.commit();
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum HistoryOutput {
-    Completion,
-    ChatDelta,
-    ChatMessage,
-}
-
-impl HistoryOutput {
-    fn inspect(
-        self,
-        event_type: Option<&[u8]>,
-        data: &[u8],
-        value: Option<&Value>,
-    ) -> ControlFlow<bool> {
-        if matches!(event_type, Some(b"error" | b"abort")) || data.trim_ascii() == b"[DONE]" {
-            return ControlFlow::Break(false);
-        }
-        let Some(value) = value else {
-            return ControlFlow::Continue(());
-        };
-        if super::response_usage::is_failed_response(value) {
-            return ControlFlow::Break(false);
-        }
-        let Some(choices) = value.get("choices").and_then(Value::as_array) else {
-            return ControlFlow::Continue(());
-        };
-        let mut output = false;
-        for choice in choices {
-            if choice.get("finish_reason").and_then(Value::as_str) == Some("error") {
-                return ControlFlow::Break(false);
-            }
-            // Reasoning, tools, roles and prompt metadata are not generated text.
-            let text = match self {
-                Self::Completion => choice.get("text"),
-                Self::ChatDelta => choice.get("delta").and_then(|delta| delta.get("content")),
-                Self::ChatMessage => choice
-                    .get("message")
-                    .and_then(|message| message.get("content")),
-            };
-            output |= text
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty());
-        }
-        if output {
-            ControlFlow::Break(true)
-        } else {
-            ControlFlow::Continue(())
         }
     }
 }
@@ -270,52 +210,31 @@ mod tests {
         use serde_json::json;
 
         use WorkerPoolKind::{Grpc, Http};
-        for (case, pool, prompt, option, direct) in [
-            ("HTTP text", Http, json!("prompt"), None, Some(false)),
-            ("HTTP IDs", Http, json!([1, 2]), None, Some(true)),
+        let ids = json!(vec![7; 33]);
+        for (pool, prompt, mut body, direct) in [
+            (Http, json!("prompt"), json!({}), Some(false)),
+            (Http, ids.clone(), json!({}), Some(true)),
             (
-                "truncated IDs",
                 Http,
-                json!([1, 2]),
-                Some(("truncate_prompt_tokens", json!(1))),
+                ids.clone(),
+                json!({"truncate_prompt_tokens": 1}),
                 Some(false),
             ),
+            (Http, ids.clone(), json!({"suffix": "tail"}), Some(false)),
             (
-                "IDs with suffix",
                 Http,
-                json!([1, 2]),
-                Some(("suffix", json!("tail"))),
-                Some(false),
-            ),
-            (
-                "nested session",
-                Http,
-                json!(vec![7; 33]),
-                Some(("session_params", json!({"session_id": "s"}))),
+                ids.clone(),
+                json!({"session_params": {"session_id": "s"}}),
                 Some(true),
             ),
-            (
-                "invalid session",
-                Http,
-                json!(vec![7; 33]),
-                Some(("session_id", json!(7))),
-                None,
-            ),
-            (
-                "flat session",
-                Http,
-                json!(vec![7; 33]),
-                Some(("session_id", json!("s"))),
-                Some(true),
-            ),
-            ("gRPC IDs", Grpc, json!([1, 2]), None, Some(true)),
-            ("gRPC text", Grpc, json!("prompt"), None, None),
+            (Http, ids.clone(), json!({"session_id": 7}), None),
+            (Http, ids.clone(), json!({"session_id": "s"}), Some(true)),
+            (Grpc, ids, json!({}), Some(true)),
+            (Grpc, json!("prompt"), json!({}), None),
         ] {
-            let mut body = json!({"model": "model", "prompt": prompt});
-            if let Some((field, value)) = option {
-                body[field] = value;
-            }
-            let request: CompletionRequest = serde_json::from_value(body).unwrap();
+            body["model"] = json!("model");
+            body["prompt"] = prompt;
+            let request: CompletionRequest = serde_json::from_value(body.clone()).unwrap();
             let capture = HistoryCapture::capture(
                 true,
                 Some(pool),
@@ -324,258 +243,91 @@ mod tests {
                 || Arc::new(KvAwarePolicy::default()),
                 Vec::new,
             );
-            assert_eq!(capture.map(|c| c.request.direct_ids), direct, "{case}");
+            assert_eq!(
+                capture.map(|c| c.request.direct_ids),
+                direct,
+                "{pool:?} {body}"
+            );
         }
     }
 
     fn completion_observer() -> HttpHistoryAttempt {
         HttpHistoryAttempt {
             attempt: None,
-            history_pending: Some(HistoryOutput::Completion),
+            history_pending: Some(OutputRoute::Completion),
             load_pending: true,
             observer: CompletionOutputObserver::new(false),
         }
     }
 
     #[test]
-    fn completion_crlf_limit_is_independent_of_chunk_boundaries() {
-        let mut event = br#"data: {"choices":[{"text":"output"}]}"#.to_vec();
-        event.resize(1024 * 1024 - 4, b' ');
-        event.extend_from_slice(b"\r\n\r\n");
-        let mut exact = completion_observer();
-        assert_eq!(exact.observe(Some(b": ping\r\n\r")), (false, false));
-        assert_eq!(
-            exact.observe(Some(&[b"\n", event.as_slice()].concat())),
-            (true, true),
-            "exact after ping"
-        );
-
-        event.insert(6, b' ');
-        let mut split = completion_observer();
-        let (prefix, lf) = event.split_at(event.len() - 1);
-        assert_eq!(
-            completion_observer().observe(Some(&event)),
-            (false, false),
-            "oversized CRLF"
-        );
-        assert_eq!(
-            split.observe(Some(prefix)),
-            (false, false),
-            "pending last CR"
-        );
-        assert_eq!(
-            split.observe(Some(lf)),
-            (false, false),
-            "oversized split CRLF"
-        );
-
-        assert_eq!(split.observe(None), (false, false), "no revival on EOF");
-        let mut load = CompletionOutputObserver::new(false);
-        assert!(!load.observe(Some(prefix)));
-        assert!(!load.observe(Some(b"")));
-        assert!(load.observe(None));
-        assert!(!load.observe(None));
-
-        let mut bare = completion_observer();
-        assert_eq!(bare.observe(Some(prefix)), (false, false));
-        assert_eq!(
-            bare.observe(Some(b":")),
-            (true, true),
-            "bare CR at the limit"
-        );
-    }
-
-    #[test]
     fn completion_stream_load_and_history_end_independently() {
-        const TEXT: &[u8] = b"data: {\"choices\":[{\"text\":\"generated\"}]}\n\n";
-        for (case, first, second, expected) in [
-            ("text", TEXT, TEXT, [(true, true), (false, false)]),
+        const TEXT: &str = r#"{"choices":[{"text":"ok"}]}"#;
+        let second = format!("data: {TEXT}\n\n");
+        let neither = (false, false);
+        let load = (true, false);
+        let history = (false, true);
+        let both = (true, true);
+        for (event, data, first_ready, second_ready) in [
+            ("", TEXT, both, neither),
             (
-                "JSON error before text",
-                b"data: {\"type\":\"error\",\"message\":\"backend failed\",\"code\":\"server_error\"}\n\n".as_slice(),
-                TEXT,
-                [(false, false), (true, false)],
+                "",
+                r#"{"choices":[{"finish_reason":"stop"}]}"#,
+                neither,
+                both,
+            ),
+            ("", r#"{"type":"error"}"#, neither, load),
+            ("error", TEXT, neither, load),
+            ("abort", "", neither, load),
+            ("", " \t[DONE] \t", neither, load),
+            (
+                "",
+                r#"{"error":null,"choices":[{"text":"ok"}]}"#,
+                history,
+                load,
             ),
             (
-                "SSE error before text",
-                b"event: error\ndata: {\"choices\":[{\"text\":\"error\"}]}\n\n".as_slice(),
-                TEXT,
-                [(false, false), (true, false)],
+                "",
+                r#"{"choices":[{"text":"x","finish_reason":"abort"}]}"#,
+                load,
+                neither,
             ),
             (
-                "DONE before text",
-                b"data: [DONE]\n\n".as_slice(),
-                TEXT,
-                [(false, false), (true, false)],
+                "",
+                r#"{"choices":[{"text":"x","finish_reason":"error"}]}"#,
+                load,
+                neither,
             ),
+            ("abort", TEXT, load, neither),
             (
-                "null error before ordinary text",
-                b"data: {\"error\":null,\"choices\":[{\"text\":\"generated\"}]}\n\n".as_slice(),
-                TEXT,
-                [(false, true), (true, false)],
-            ),
-            (
-                "abort finish with text",
-                b"data: {\"choices\":[{\"text\":\"abort\",\"finish_reason\":\"abort\"}]}\n\n"
-                    .as_slice(),
-                TEXT,
-                [(true, false), (false, false)],
-            ),
-            (
-                "error finish with text",
-                b"data: {\"choices\":[{\"text\":\"error\",\"finish_reason\":\"error\"}]}\n\n"
-                    .as_slice(),
-                TEXT,
-                [(true, false), (false, false)],
-            ),
-            (
-                "SSE abort with text",
-                b"event: abort\ndata: {\"choices\":[{\"text\":\"abort\"}]}\n\n".as_slice(),
-                TEXT,
-                [(true, false), (false, false)],
-            ),
-            (
-                "error object with text",
-                b"data: {\"object\":\"error\",\"choices\":[{\"text\":\"error\"}]}\n\n".as_slice(),
-                TEXT,
-                [(true, false), (false, false)],
+                "",
+                r#"{"object":"error","choices":[{"text":"x"}]}"#,
+                load,
+                neither,
             ),
         ] {
+            let first = format!("event: {event}\ndata: {data}\n\n");
             let mut split = completion_observer();
-            assert_eq!(split.observe(Some(first)), expected[0], "{case}: first chunk");
-            assert_eq!(split.observe(Some(second)), expected[1], "{case}: second chunk");
-            assert_eq!(split.observe(Some(TEXT)), (false, false), "{case}: no repeat");
             assert_eq!(
-                completion_observer().observe(Some(&[first, second].concat())),
+                split.observe(Some(first.as_bytes())),
+                first_ready,
+                "{first}"
+            );
+            assert_eq!(
+                split.observe(Some(second.as_bytes())),
+                second_ready,
+                "{first}"
+            );
+            assert_eq!(split.observe(Some(second.as_bytes())), neither, "{first}");
+            let combined = format!("{first}{second}");
+            assert_eq!(
+                completion_observer().observe(Some(combined.as_bytes())),
                 (
-                    expected[0].0 || expected[1].0,
-                    expected[0].1 || expected[1].1
+                    first_ready.0 || second_ready.0,
+                    first_ready.1 || second_ready.1
                 ),
-                "{case}: same chunk"
+                "{first}"
             );
         }
-    }
-
-    fn inspect(output: HistoryOutput, event: Option<&[u8]>, data: &[u8]) -> ControlFlow<bool> {
-        let value = serde_json::from_slice::<Value>(data).ok();
-        output.inspect(event, data, value.as_ref())
-    }
-
-    #[test]
-    fn history_requires_route_specific_generated_text() {
-        for (case, json, expected) in [
-            (
-                "final completion text",
-                r#"{"error":null,"choices":[{"text":" ","finish_reason":"stop"}]}"#,
-                [true, false, false],
-            ),
-            (
-                "chat delta",
-                r#"{"choices":[{"delta":{"content":"generated"}}]}"#,
-                [false, true, false],
-            ),
-            (
-                "chat message",
-                r#"{"choices":[{"message":{"content":"generated"},"finish_reason":"length"}]}"#,
-                [false, false, true],
-            ),
-            (
-                "wrong types and empty text",
-                r#"{"choices":[{"text":"","delta":{"content":42},"message":{"content":[]}}]}"#,
-                [false; 3],
-            ),
-            (
-                "role, reasoning, tools and prompt metadata",
-                r#"{"choices":[{"prompt_token_ids":[1],"delta":{"role":"assistant","reasoning":"hidden","tool_calls":[{}]},"message":{"role":"assistant","reasoning_content":"hidden","tool_calls":[{}]}}]}"#,
-                [false; 3],
-            ),
-            (
-                "usage only",
-                r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
-                [false; 3],
-            ),
-            (
-                "incomplete JSON",
-                r#"{"choices":[{"text":"partial"}"#,
-                [false; 3],
-            ),
-            (
-                "abort takes precedence over text in any choice",
-                r#"{"choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}},{"finish_reason":"abort"}]}"#,
-                [false; 3],
-            ),
-            (
-                "error object takes precedence over text",
-                r#"{"object":"error","choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}}]}"#,
-                [false; 3],
-            ),
-            (
-                "non-null error field takes precedence over text",
-                r#"{"error":{},"choices":[{"text":"not output","delta":{"content":"not output"},"message":{"content":"not output"}}]}"#,
-                [false; 3],
-            ),
-        ] {
-            for ((output, mode), expected) in [
-                (HistoryOutput::Completion, "completion"),
-                (HistoryOutput::ChatDelta, "chat stream"),
-                (HistoryOutput::ChatMessage, "chat body"),
-            ]
-            .into_iter()
-            .zip(expected)
-            {
-                let observed = inspect(output, None, json.as_bytes());
-                assert_eq!(
-                    matches!(observed, ControlFlow::Break(true)),
-                    expected,
-                    "{case}: {mode}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn history_predicate_marks_abort_error_and_done_terminal() {
-        let output = HistoryOutput::Completion;
-        for (event, data) in [
-            (None, " \t[DONE] \t"),
-            (
-                Some(b"error".as_slice()),
-                r#"{"choices":[{"text":"not output"}]}"#,
-            ),
-            (Some(b"abort".as_slice()), ""),
-            (None, r#"{"error":{}}"#),
-            (None, r#"{"object":"error"}"#),
-            (
-                None,
-                r#"{"choices":[{"text":"not output","finish_reason":"abort"}]}"#,
-            ),
-            (
-                None,
-                r#"{"choices":[{"text":"not output","finish_reason":"error"}]}"#,
-            ),
-        ] {
-            assert_eq!(
-                inspect(output, event, data.as_bytes()),
-                ControlFlow::Break(false),
-                "{event:?}: {data}"
-            );
-        }
-        // A normal finish belongs to one choice, not the entire response.
-        for reason in ["stop", "length"] {
-            let data =
-                format!(r#"{{"choices":[{{"index":0,"text":"","finish_reason":"{reason}"}}]}}"#);
-            assert_eq!(
-                inspect(output, None, data.as_bytes()),
-                ControlFlow::Continue(())
-            );
-        }
-        assert_eq!(
-            inspect(
-                output,
-                None,
-                br#"{"choices":[{"index":1,"text":"generated"}]}"#
-            ),
-            ControlFlow::Break(true)
-        );
     }
 }

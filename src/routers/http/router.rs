@@ -24,6 +24,7 @@ use crate::core::{
     is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
     RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::{
     discovery::{inferred_lora_name, WorkerRegistration},
     observation::{KvRouteAttempt, UnavailableReason},
@@ -41,6 +42,7 @@ use crate::program_scheduling::{
     ProgramSchedulerConfig, ProgramTarget, ScheduleError, TokenFacts,
     VllmMetricsObservationProvider,
 };
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest, GenerationRequest,
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
@@ -72,7 +74,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument, Span};
 
 /// Number of upstream body chunks the Router is willing to hold on behalf of a
 /// client that is not reading.
@@ -392,7 +394,10 @@ impl RequestLoadGuard {
 
     fn from_selection(
         worker: Arc<dyn Worker>,
-        receipt: Option<ObservedKvSelection>,
+        receipt: Option<(
+            crate::policies::KvSelectionReceipt,
+            Option<crate::kv_index::KvRoutePrediction>,
+        )>,
         tracked: bool,
     ) -> Self {
         let tracked = tracked || receipt.is_some();
@@ -538,6 +543,7 @@ struct TypedDispatch<'a> {
     route: &'a str,
     worker_url: &'a str,
     is_stream: bool,
+    worker_key_overrides_auth: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
     prepared: Option<crate::backend::PreparedRequest>,
@@ -548,11 +554,14 @@ struct TypedDispatch<'a> {
 }
 
 // Typed KV dispatch binds history to this attempt. Raw dispatch carries
-// only the original receipt and prediction.
+// the ordinary receipt, prediction and trace.
 struct SelectedWorker<Kv = (ObservedKvSelection, Option<HistoryAttempt>)> {
     worker: Arc<dyn Worker>,
     kv_receipt: Option<Kv>,
 }
+
+/// Lowercase name of the header that carries the router-selected DP rank.
+const DP_RANK_HEADER: &str = "x-data-parallel-rank";
 
 /// Regular router that uses injected load balancing policies
 #[derive(Debug)]
@@ -1253,6 +1262,10 @@ impl Router {
         let Some(supervisor) = &self.kv_index_supervisor else {
             return;
         };
+        // A fresh base has no publisher or in-flight probe to retire.
+        if supervisor.worker_admission(base).is_none() {
+            return;
+        }
         if !self
             .worker_registry
             .get_by_type(&WorkerType::Regular)
@@ -1903,7 +1916,7 @@ impl Router {
             self.api_key.as_deref(),
         );
 
-        let response = match request_builder.send().await {
+        let response = match otel_http::send_request(request_builder).await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1962,7 +1975,7 @@ impl Router {
                     // value so the worker sees exactly one rank (ours).
                     if name_lc != "content-type"
                         && name_lc != "content-length"
-                        && !(dp_rank.is_some() && name_lc == "x-data-parallel-rank")
+                        && !(dp_rank.is_some() && name_lc == DP_RANK_HEADER)
                         && !header_utils::TRACE_HEADER_NAMES.contains(&name_lc.as_str())
                     {
                         request_builder = request_builder.header(name, value);
@@ -2035,6 +2048,24 @@ impl Router {
             Some(model) => self.policy_registry.get_policy_or_default(model),
             None => self.policy_registry.get_default_policy(),
         }
+    }
+
+    /// Add a body level session key (for example Anthropic
+    /// `metadata.user_id`) to the policy view of the headers, only when no
+    /// session header is present. Headers always win, and nothing is added
+    /// to the headers forwarded to the worker.
+    fn apply_session_key(
+        request_headers: Option<crate::policies::RequestHeaders>,
+        session_key: Option<&str>,
+    ) -> Option<crate::policies::RequestHeaders> {
+        let Some(key) = session_key else {
+            return request_headers;
+        };
+        let mut map = request_headers.unwrap_or_default();
+        if crate::routing_key::extract_hash_key_from_headers(&map).is_none() {
+            map.insert("x-user-id".to_string(), key.to_string());
+        }
+        Some(map)
     }
 
     fn available_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
@@ -2179,7 +2210,10 @@ impl Router {
         Some(worker)
     }
 
-    /// Select worker for a specific model considering circuit breaker state
+    /// Select worker for a specific model considering circuit breaker state.
+    /// `body_session_key` is a body level key for header keyed policies (for
+    /// example Anthropic `metadata.user_id`); `affinity_key` is KV-aware
+    /// session affinity; `session_key` is the session module's pin key.
     #[allow(clippy::too_many_arguments)]
     fn select_worker_for_model(
         &self,
@@ -2192,6 +2226,7 @@ impl Router {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
         affinity_key: Option<&AffinityKey>,
+        body_session_key: Option<&str>,
         excluded_workers: &[String],
         session_key: Option<&str>,
     ) -> Option<SelectedWorker> {
@@ -2203,7 +2238,7 @@ impl Router {
         if kv_aware_ops(policy.as_ref()).is_some() {
             // The policy sees the full list: a retry exclusion must not
             // rewrite a still-valid binding.
-            let (receipt, prediction, observation) = select_with_kv_observation_and_history(
+            let (receipt, prediction, observation, trace) = select_with_kv_observation_and_history(
                 policy.as_ref(),
                 available,
                 input,
@@ -2226,12 +2261,13 @@ impl Router {
             });
             return Some(SelectedWorker {
                 worker,
-                kv_receipt: Some(((receipt, prediction), attempt)),
+                kv_receipt: Some(((receipt, prediction, trace), attempt)),
             });
         }
 
         // Convert headers for policies that need them (e.g., consistent_hash)
-        let request_headers = Self::headers_to_request_headers(headers);
+        let request_headers =
+            Self::apply_session_key(Self::headers_to_request_headers(headers), body_session_key);
 
         let affinity = self.policy_registry.session_affinity();
         if affinity.is_enabled() && crate::session_affinity::SessionAffinity::applies(policy.name())
@@ -2283,7 +2319,7 @@ impl Router {
         route: &str,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_prepared_request(headers, typed_req, route, model_id, None)
+        self.route_prepared_request(headers, typed_req, route, model_id, None, false)
             .await
     }
 
@@ -2295,6 +2331,7 @@ impl Router {
         route: &str,
         model_id: Option<&str>,
         raw_body: Option<axum::body::Bytes>,
+        worker_key_overrides_auth: bool,
     ) -> Response {
         if self.kv_index_supervisor.is_some() {
             // Check the bytes actually forwarded by the raw completion path.
@@ -2496,13 +2533,9 @@ impl Router {
                 None
             }
         };
-        let text = match (pool, typed_req.grpc_request()) {
-            (
-                Some(crate::backend::WorkerPoolKind::Grpc),
-                Some(GrpcRequestRef::Completion(completion)),
-            ) if route == "/v1/completions" => completion.extract_text_for_grpc_routing(),
-            _ => typed_req.extract_text_for_routing(),
-        };
+        // Built on first use: only the policies that route on text read it, and for
+        // /v1/messages it is the whole conversation.
+        let text = std::sync::OnceLock::new();
         let text = &text;
         let prepared = &prepared;
         let injected_body = &injected_body;
@@ -2693,7 +2726,11 @@ impl Router {
                         select_with_kv_observation(
                             policy.as_ref(),
                             std::slice::from_ref(&worker),
-                            QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
+                            QualifiedKvInput {
+                                tokens: request_tokens,
+                                eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
+                            },
                             lora_name,
                             cache_salt,
                             affinity_key.as_ref(),
@@ -2714,17 +2751,33 @@ impl Router {
                     self.select_worker_for_model(
                         model_id,
                         &workers,
-                        Some(if policy.needs_cache_routing_key() {
-                            cache_key.get_or_init(|| typed_req.extract_cache_routing_key())
+                        // Only policies that read the text pay for building it.
+                        if policy.needs_cache_routing_key() {
+                            Some(cache_key.get_or_init(|| typed_req.extract_cache_routing_key()))
+                        } else if policy.needs_request_text() {
+                            Some(text.get_or_init(|| match (pool, typed_req.grpc_request()) {
+                                (
+                                    Some(crate::backend::WorkerPoolKind::Grpc),
+                                    Some(GrpcRequestRef::Completion(completion)),
+                                ) if route == "/v1/completions" => {
+                                    completion.extract_text_for_grpc_routing()
+                                }
+                                _ => typed_req.extract_text_for_routing(),
+                            }))
                         } else {
-                            text
-                        }),
+                            None
+                        },
                         headers,
-                        QualifiedKvInput { tokens: request_tokens, eligibility: eligibility.as_deref() },
+                        QualifiedKvInput {
+                            tokens: request_tokens,
+                            eligibility: eligibility.as_deref(),
+                            cache_read_fallback,
+                        },
                         history,
                         lora_name,
                         cache_salt,
                         affinity_key.as_ref(),
+                        typed_req.session_affinity_key(),
                         &excluded_workers,
                         session_key.as_deref(),
                     )
@@ -2743,13 +2796,18 @@ impl Router {
 
                 let (kv_receipt, history) = kv_receipt
                     .map_or((None, None), |(receipt, history)| (Some(receipt), history));
-                if let Some((receipt, _)) = &kv_receipt {
+                if let Some((receipt, _, _)) = &kv_receipt {
                     let input_tokens = match request_tokens {
                         KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
                         KvRequestTokens::PerWorker(_) => None,
                     };
                     debug!(attempt, worker_url = worker.url(), target = %receipt.decision.target.instance_id, rank = receipt.decision.target.dp_rank, new_prefill_tokens = receipt.new_prefill_tokens, input_known = input_tokens.is_some(), input_tokens, "KV request selected");
                 }
+                let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());
+                let kv_receipt = kv_receipt.map(|(receipt, prediction, _)| (receipt, prediction));
+                let dispatch_span = decision_trace.as_ref().map_or_else(Span::none, |trace| {
+                    trace.dispatch_span(KvDecisionStage::Regular)
+                });
                 let load = RequestLoadGuard::from_selection(
                     worker.clone(),
                     kv_receipt,
@@ -2764,6 +2822,7 @@ impl Router {
                             route,
                             worker_url: worker.url(),
                             is_stream,
+                            worker_key_overrides_auth,
                             completion,
                             load,
                             prepared: (*prepared).clone(),
@@ -2773,6 +2832,7 @@ impl Router {
                         },
                         program_completion.clone(),
                     )
+                    .instrument(dispatch_span)
                     .await;
 
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
@@ -2954,6 +3014,7 @@ impl Router {
             route,
             worker_url,
             is_stream,
+            worker_key_overrides_auth,
             completion,
             load,
             prepared,
@@ -2981,13 +3042,10 @@ impl Router {
                 )
                     .into_response();
             };
-            // Streaming load changes phase on the output frame. The one-shot
-            // callback must not release the outer guard before dispatch ends.
-            let decode_slot = if is_stream {
-                None
-            } else {
-                load.state.kv_slot.clone()
-            };
+            // Streams change phase at the output frame. Dropping either
+            // callback must not release the outer request load guard.
+            let slot = load.state.kv_slot.as_ref();
+            let decode_slot = slot.filter(|_| !is_stream).cloned();
             let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
                 Box::new(move || {
                     if let Some(slot) = decode_slot {
@@ -2998,12 +3056,22 @@ impl Router {
                     }
                 }) as crate::backend::grpc::FirstOutputCallback
             });
+            let on_progress = slot.cloned().map(|slot| {
+                Box::new(move |remaining| slot.apply_prefill_progress(remaining))
+                    as crate::backend::grpc::PrefillProgressCallback
+            });
             let engine_observer = program_completion
                 .as_ref()
                 .map(|completion| completion.engine_observer());
             let mut response = self
                 .frontend
-                .dispatch_with_first_output(worker_url, prepared, on_first_output, engine_observer)
+                .dispatch_with_callbacks(
+                    worker_url,
+                    prepared,
+                    on_first_output,
+                    on_progress,
+                    engine_observer,
+                )
                 .await;
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
@@ -3081,6 +3149,14 @@ impl Router {
         // Copy all headers from original request if provided, skipping
         // Content-Type/Content-Length (.json() sets them) and trace headers
         // (propagate_trace_headers below injects fresh context).
+        // sanitize_request_headers drops host and hop-by-hop headers. With
+        // worker_key_overrides_auth a configured worker api_key also wins
+        // over the client's Authorization, matching route_transparent.
+        let worker_key = if worker_key_overrides_auth {
+            self.api_key.as_deref()
+        } else {
+            None
+        };
         if let Some(headers) = headers {
             let forwarded = header_utils::sanitize_request_headers(headers);
             for (name, value) in &forwarded {
@@ -3090,10 +3166,18 @@ impl Router {
                     && !header_utils::TRACE_HEADER_NAMES
                         .iter()
                         .any(|&th| name.as_str().eq_ignore_ascii_case(th))
+                    && !(worker_key.is_some() && *name == http::header::AUTHORIZATION)
+                    // The router owns X-data-parallel-rank when it picked a
+                    // rank: reqwest appends and vLLM reads the first value,
+                    // so a client copy would override our choice.
+                    && !(extracted_dp_rank.is_some() && name.as_str() == DP_RANK_HEADER)
                 {
                     request_builder = request_builder.header(name, value);
                 }
             }
+        }
+        if let Some(key) = worker_key {
+            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
 
         // Add X-data-parallel-rank header for DP-aware routing
@@ -3187,7 +3271,12 @@ impl Router {
                 .into_response();
         }
 
-        if !is_stream {
+        // A worker can reject a streaming `/v1/messages` request with a plain
+        // json error before any sse is sent; pass that through with its own
+        // status, body and content type instead of proxying it as an event
+        // stream. Other routes keep streaming errors so completion load
+        // accounting holds until the body is done.
+        if !is_stream || (route == "/v1/messages" && !status.is_success()) {
             // For non-streaming requests, preserve headers
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
@@ -3212,6 +3301,9 @@ impl Router {
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
+                    response
+                        .extensions_mut()
+                        .insert(crate::routers::WorkerResponse);
                     response
                 }
                 Err(e) => {
@@ -3515,11 +3607,9 @@ impl Router {
                 .await
             } else {
                 let health_url = format!("{base}/health");
-                match worker_get(&client, &health_url, self.api_key.as_deref())
-                    .timeout(budget.probe(health_timeout))
-                    .send()
-                    .await
-                {
+                let request = worker_get(&client, &health_url, self.api_key.as_deref())
+                    .timeout(budget.probe(health_timeout));
+                match otel_http::send_request(request).await {
                     Ok(res) if res.status().is_success() => Ok(()),
                     Ok(res) => Err(format!("HTTP health status {}", res.status())),
                     Err(error) => Err(error.to_string()),
@@ -4082,7 +4172,7 @@ impl RouterTrait for Router {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_prepared_request(headers, body, "/v1/completions", model_id, None)
+        self.route_prepared_request(headers, body, "/v1/completions", model_id, None, false)
             .await
     }
 
@@ -4106,8 +4196,15 @@ impl RouterTrait for Router {
             drop(raw);
             None
         };
-        self.route_prepared_request(headers, body.as_ref(), "/v1/completions", model_id, raw)
-            .await
+        self.route_prepared_request(
+            headers,
+            body.as_ref(),
+            "/v1/completions",
+            model_id,
+            raw,
+            false,
+        )
+        .await
     }
 
     async fn route_responses(
@@ -4128,6 +4225,16 @@ impl RouterTrait for Router {
     async fn cancel_response(&self, headers: Option<&HeaderMap>, response_id: &str) -> Response {
         let endpoint = format!("v1/responses/{}/cancel", response_id);
         self.route_post_empty_request(headers, &endpoint).await
+    }
+
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        model_id: Option<&str>,
+    ) -> Response {
+        self.route_prepared_request(headers, body, "/v1/messages", model_id, None, true)
+            .await
     }
 
     async fn route_embeddings(
@@ -4423,6 +4530,7 @@ impl RouterTrait for Router {
                             QualifiedKvInput {
                                 tokens: request_tokens,
                                 eligibility: eligibility.as_deref(),
+                                cache_read_fallback,
                             },
                             lora_name,
                             cache_salt,
@@ -4473,6 +4581,7 @@ impl RouterTrait for Router {
                 QualifiedKvInput {
                     tokens: request_tokens,
                     eligibility: eligibility.as_deref(),
+                    cache_read_fallback,
                 },
                 lora_name,
                 cache_salt,
@@ -4529,6 +4638,8 @@ impl RouterTrait for Router {
         };
         let url = worker.endpoint_url(path);
 
+        let decision_trace = kv_receipt.as_ref().map(|(_, _, trace)| trace.clone());
+        let kv_receipt = kv_receipt.map(|(receipt, prediction, _)| (receipt, prediction));
         let load_tracked =
             policy.tracks_request_load() || program_completion.is_some() || kv_receipt.is_some();
         let load = load_tracked
@@ -4631,6 +4742,9 @@ impl RouterTrait for Router {
                 request_phase: Some("inference"),
             },
         )
+        .instrument(decision_trace.as_ref().map_or_else(Span::none, |trace| {
+            trace.dispatch_span(KvDecisionStage::Regular)
+        }))
         .await
         {
             Ok(response) => {
@@ -4862,7 +4976,7 @@ mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
     use crate::kv_index::KvRoutePrediction;
-    use crate::policies::{kv_aware_policy, KvAwarePolicy};
+    use crate::policies::{kv_aware_policy, KvAwarePolicy, LoadSample};
     use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
     use crate::routers::test_support::start_admin_auth_mock_server;
     use std::collections::HashMap;
@@ -4983,6 +5097,7 @@ mod tests {
     const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
         tokens: KvRequestTokens::Shared(None),
         eligibility: None,
+        cache_read_fallback: None,
     };
 
     #[tokio::test]
@@ -5223,38 +5338,34 @@ mod tests {
             .all(|(_, authorization)| authorization.is_none()));
     }
 
+    fn history_context(config: crate::config::RouterConfig) -> Arc<crate::server::AppContext> {
+        Arc::new(crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap())
+    }
+
     #[tokio::test]
     async fn completion_history_http_without_event_source_stays_ordinary() {
         use crate::config::RouterConfig;
-        use crate::policies::LoadSample;
-        use axum::routing::{get, post};
         use serde_json::json;
 
         let mut urls = Vec::new();
         let mut servers = Vec::new();
-        let instances = ["no-source-a", "no-source-b"];
-        for (index, instance) in instances.into_iter().enumerate() {
+        for (index, instance) in ["no-source-a", "no-source-b"].into_iter().enumerate() {
             // Model and block metadata are available, but /kv_event_sources is unsupported.
-            let app = axum::Router::new()
-                .route(
-                    "/v1/completions",
-                    post(move || async move {
-                        Json(json!({"worker": index, "choices": [{"text": "ok"}]}))
-                    }),
-                )
-                .route("/health", get(|| async { "ok" }))
-                .route(
-                    "/v1/models",
-                    get(|| async { Json(json!({"data": [{"id": "model"}]})) }),
-                )
-                .route(
-                    "/get_server_info",
-                    get(move || async move {
-                        Json(json!({
-                            "model_id": "model", "block_size": 16, "instance_id": instance
-                        }))
-                    }),
-                );
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+                match uri.path() {
+                    "/health" => StatusCode::OK.into_response(),
+                    "/v1/models" => Json(json!({"data": [{"id": "model"}]})).into_response(),
+                    "/get_server_info" => Json(json!({
+                        "model_id": "model", "block_size": 16, "instance_id": instance
+                    }))
+                    .into_response(),
+                    "/v1/completions" => Json(json!({
+                        "worker": index, "choices": [{"text": "ok"}]
+                    }))
+                    .into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            });
             let (url, server) = spawn_mock_http_worker(app).await;
             urls.push(url);
             servers.push(server);
@@ -5265,44 +5376,50 @@ mod tests {
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
-        let ctx = Arc::new(
-            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
-        );
+        let ctx = history_context(config);
         let router = Router::new(urls.clone(), &ctx).await.unwrap();
         assert!(router.kv_aware_completion_history);
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
         let request: CompletionRequest =
             serde_json::from_value(json!({"model": "model", "prompt": vec![42; 33]})).unwrap();
-        let model = request.get_model();
-        let model_id = model.filter(|model| router.worker_registry.has_model(model));
+        let model_id = request
+            .get_model()
+            .filter(|m| router.worker_registry.has_model(m));
         let workers = router.available_workers(model_id);
         assert_eq!(workers.len(), 2);
         let policy = router.policy_for_model(model_id);
-        assert_eq!(policy.name(), "kv_aware");
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        for url in &urls {
-            let registration = supervisor.worker_registration_for_worker(url).unwrap();
+        for worker in &workers {
+            let registration = supervisor
+                .worker_registration_for_worker(worker.url())
+                .unwrap();
             assert!(registration.provider.is_none() && registration.current.is_none());
-            assert!(supervisor.match_provider_for_worker(url).is_none());
-            let worker = router.worker_registry.get_by_url(url).unwrap();
-            assert_eq!(
-                kv.target_for_worker(worker.as_ref()).instance_id.as_ref(),
-                url.as_str()
-            );
+            assert!(supervisor.match_provider_for_worker(worker.url()).is_none());
+            let target = kv.target_for_worker(worker.as_ref());
+            assert_eq!(target.instance_id.as_ref(), worker.url());
         }
-        let slots = kv.slot_manager().unwrap();
+        let a = router.worker_registry.get_by_url(&urls[0]).unwrap();
+        let b = router.worker_registry.get_by_url(&urls[1]).unwrap();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _metrics = metrics::set_default_local_recorder(&recorder);
-        let assert_idle = || {
-            for worker in &workers {
-                assert_eq!(worker.load(), 0);
-                assert_eq!(
-                    slots.sample(&kv.target_for_worker(worker.as_ref())),
-                    LoadSample::default()
-                );
+        // First neither worker qualifies. Seed A on real output, then restore B.
+        for (seed, reason, count) in [
+            (false, "missing_evidence", 1),
+            (true, "no_tie", 1),
+            (false, "missing_evidence", 2),
+        ] {
+            if seed {
+                register_history_target(kv, &a, kv.target_for_worker(a.as_ref()), "model", 16);
             }
-        };
-        let assert_decisions = |reason: &str, count: u64| {
+            b.set_healthy(!seed);
+            let response = router.route_completion(None, &request, None).await;
+            let selected = selected_http_worker(response).await;
+            assert!(selected < 2);
+            if seed {
+                assert_eq!(selected, 0);
+                assert_eq!(kv.observed_completion_prefix(a.as_ref(), &[42; 33]), 32);
+            }
+            assert_history_idle(kv, &workers);
             let metrics = recorder.handle().render();
             assert!(
                 metrics.lines().any(|line| {
@@ -5313,28 +5430,7 @@ mod tests {
                 }),
                 "{metrics}"
             );
-        };
-        let dispatch = || async {
-            selected_http_worker(router.route_completion(None, &request, None).await).await
-        };
-        assert!(dispatch().await < 2);
-        assert_decisions("missing_evidence", 1);
-        assert_idle();
-
-        let a = router.worker_registry.get_by_url(&urls[0]).unwrap();
-        let b = router.worker_registry.get_by_url(&urls[1]).unwrap();
-        register_history_target(kv, &a, kv.target_for_worker(a.as_ref()), "model", 16);
-        b.set_healthy(false);
-        assert_eq!(dispatch().await, 0);
-        assert_eq!(kv.observed_completion_prefix(a.as_ref(), &[42; 33]), 32);
-        assert_decisions("no_tie", 1);
-        assert_idle();
-
-        // B lacks a source. A's real output must not override the ordinary pick.
-        b.set_healthy(true);
-        assert!(dispatch().await < 2);
-        assert_decisions("missing_evidence", 2);
-        assert_idle();
+        }
         let metrics = recorder.handle().render();
         assert!(
             !metrics.contains("reason=\"override\"")
@@ -5351,36 +5447,21 @@ mod tests {
 
     #[tokio::test]
     async fn regular_history_startup_respects_policy_temperature_and_opt_in() {
-        use crate::config::RouterConfig;
+        use crate::config::{PolicyConfig, RouterConfig};
+        let kv = test_kv_policy_config;
+        let hot = serde_json::from_value(serde_json::json!({
+            "type": "kv_aware", "router_temperature": 1.0
+        }))
+        .unwrap();
         for (policy, requested, program_configured, enabled) in [
-            (serde_json::json!({"type": "random"}), true, false, false),
-            (
-                serde_json::json!({"type": "kv_aware", "router_temperature": 1.0}),
-                true,
-                false,
-                false,
-            ),
-            (
-                serde_json::json!({"type": "kv_aware", "router_temperature": 0.0}),
-                false,
-                false,
-                false,
-            ),
-            (
-                serde_json::json!({"type": "kv_aware", "router_temperature": 0.0}),
-                true,
-                false,
-                true,
-            ),
-            (
-                serde_json::json!({"type": "kv_aware", "router_temperature": 0.0}),
-                true,
-                true,
-                false,
-            ),
+            (PolicyConfig::Random, true, false, false),
+            (hot, true, false, false),
+            (kv(), false, false, false),
+            (kv(), true, false, true),
+            (kv(), true, true, false),
         ] {
             let config = RouterConfig {
-                policy: serde_json::from_value(policy).unwrap(),
+                policy,
                 kv_aware_completion_history: requested,
                 program_scheduling: program_configured.then(Default::default),
                 ..Default::default()
@@ -5388,9 +5469,7 @@ mod tests {
             if program_configured {
                 assert_eq!(config.regular_history_support(), Err("program_scheduling"));
             }
-            let ctx = Arc::new(
-                crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
-            );
+            let ctx = history_context(config);
             let router = Router::new(vec![], &ctx).await.unwrap();
             assert_eq!(router.kv_aware_completion_history, enabled);
             assert!(
@@ -5614,9 +5693,7 @@ mod tests {
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
-        let ctx = Arc::new(
-            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
-        );
+        let ctx = history_context(config);
         let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
         router.kv_reconcile_handle.as_ref().unwrap().abort();
         let supervisor = router.kv_index_supervisor.as_ref().unwrap();
@@ -5751,9 +5828,7 @@ mod tests {
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
-        let ctx = Arc::new(
-            crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap(),
-        );
+        let ctx = history_context(config);
         let policy = ctx.policy_registry.get_default_policy();
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
         let slots = kv.slot_manager().unwrap();
@@ -5771,13 +5846,7 @@ mod tests {
                 axum::routing::post({
                     let (slots, target) = (slots.clone(), target.clone());
                     move || {
-                        assert_eq!(
-                            slots.sample(&target),
-                            crate::policies::LoadSample {
-                                active_prefill_tokens: 9,
-                                active_requests: 1,
-                            }
-                        );
+                        assert_eq!(slots.sample(&target), prefill_sample(9));
                         async { Json(json!({"choices": [{"text": "generated"}]})) }
                     }
                 }),
@@ -5899,42 +5968,29 @@ mod tests {
                 serde_json::from_value(json!({"model":"future-model","prompt":vec![77;9]}))
                     .unwrap();
             let registered = router.worker_registry.get_by_url(&worker).unwrap();
-            assert_eq!(
-                Arc::weak_count(&registered),
-                1,
-                "HTTP add-worker retains the history witness"
-            );
-            for refresh in [false, true] {
-                if refresh {
-                    let _guard = router.kv_membership.lock();
-                    Router::publish_kv_changes(
-                        supervisor,
-                        &ctx.worker_registry,
-                        &ctx.policy_registry,
-                        router.kv_aware_completion_history,
-                        |url| url == worker,
-                    );
-                    assert_eq!(
-                        kv.observed_completion_prefix(registered.as_ref(), &[77; 9]),
-                        0
-                    );
-                }
-                let response = router
-                    .route_typed_request(None, &req, "/v1/completions", None)
-                    .await;
+            assert_eq!(Arc::weak_count(&registered), 1);
+            let prefix = || kv.observed_completion_prefix(registered.as_ref(), &[77; 9]);
+            let dispatch = async |expected| {
+                assert_eq!(prefix(), 0);
+                let response = router.route_completion(None, &req, None).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                assert_eq!(
-                    kv.observed_completion_prefix(registered.as_ref(), &[77; 9]),
-                    8
-                );
-                assert_eq!(
-                    slots.sample(&target),
-                    crate::policies::LoadSample::default()
+                assert_eq!(prefix(), expected);
+                assert_eq!(slots.sample(&target), LoadSample::default());
+            };
+            dispatch(8).await;
+            {
+                let _guard = router.kv_membership.lock();
+                Router::publish_kv_changes(
+                    supervisor,
+                    &ctx.worker_registry,
+                    &ctx.policy_registry,
+                    router.kv_aware_completion_history,
+                    |url| url == worker,
                 );
             }
-            // Source retirement can precede replacement of the policy binding.
-            // The same live HTTP worker must remain routable without history.
+            dispatch(8).await;
+            // A retired source cannot contribute or learn while its HTTP worker remains live.
             supervisor.on_worker_removed(&worker);
             assert!(supervisor.match_provider_for_worker(&worker).is_none());
             assert!(lookup().is_empty());
@@ -5942,25 +5998,7 @@ mod tests {
                 &router.worker_registry.get_by_url(&worker).unwrap(),
                 &registered
             ));
-            assert_eq!(
-                kv.observed_completion_prefix(registered.as_ref(), &[77; 9]),
-                0,
-                "retired providers cannot retain a usable history hint"
-            );
-            let response = router
-                .route_typed_request(None, &req, "/v1/completions", None)
-                .await;
-            assert_eq!(response.status(), StatusCode::OK);
-            to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert_eq!(
-                kv.observed_completion_prefix(registered.as_ref(), &[77; 9]),
-                0,
-                "generated output must not train a retired provider"
-            );
-            assert_eq!(
-                slots.sample(&target),
-                crate::policies::LoadSample::default()
-            );
+            dispatch(0).await;
 
             // Reinstall the source to isolate registration across transports.
             let info = supervisor.on_worker_added(&worker).await.unwrap();
@@ -5987,12 +6025,12 @@ mod tests {
                 assert_eq!(Arc::weak_count(&grpc), 0, "{target}");
                 let candidates = std::slice::from_ref(&grpc);
                 let history = kv.capture_history_registrations(candidates, "future-model");
-                let (receipt, _, observation) = select_with_kv_observation_and_history(
+                let (receipt, _, observation, _) = select_with_kv_observation_and_history(
                     kv,
                     candidates,
                     QualifiedKvInput {
                         tokens: KvRequestTokens::Shared(Some(&[77; 9])),
-                        eligibility: None,
+                        ..NO_KV_INPUT
                     },
                     SelectionIdentity::default(),
                     &[],
@@ -6011,24 +6049,12 @@ mod tests {
                     Some((receipt, None)),
                     true,
                 ));
-                assert_eq!(grpc.load(), 0, "{target}");
-                assert_eq!(
-                    slots.sample(&kv.target_for_worker(grpc.as_ref())),
-                    crate::policies::LoadSample::default(),
-                    "{target}"
-                );
+                assert_history_idle(kv, candidates);
             }
             router.register_kv_target(&grpc, Some(&info));
-            assert_eq!(
-                Arc::weak_count(&grpc),
-                1,
-                "verified registration retains one history witness across transports"
-            );
-            assert_eq!(
-                Arc::weak_count(&registered),
-                0,
-                "the old HTTP registration was replaced"
-            );
+            // The verified gRPC registration replaces the HTTP witness.
+            assert_eq!(Arc::weak_count(&grpc), 1);
+            assert_eq!(Arc::weak_count(&registered), 0);
         }
         supervisor.shutdown();
         task.abort();
@@ -7333,6 +7359,7 @@ mod tests {
                     route: "/v1/chat/completions",
                     worker_url: &worker_url,
                     is_stream: false,
+                    worker_key_overrides_auth: false,
                     completion: None,
                     // No worker is tracked, so this dispatch does not count against
                     // a worker's load — the same state the old `load_incremented:
@@ -7401,11 +7428,8 @@ mod tests {
         render_available: bool,
         with_image: bool,
     ) -> HttpKvFixture {
-        use crate::kv_index::source::test_support::{
-            full_binding, warm_full, warm_test_image, TEST_IMAGE_HASH,
-        };
-        use crate::kv_index::{CacheKey, RoutableTarget};
-        use crate::policies::KvAwarePolicy;
+        use crate::kv_index::source::test_support::{warm_full, warm_test_image, TEST_IMAGE_HASH};
+        use crate::kv_index::RoutableTarget;
         use axum::{extract::OriginalUri, routing::post};
         let block_size = if with_image { 64 } else { 2 };
         let router = create_test_kv_router();
@@ -7492,22 +7516,7 @@ mod tests {
                 instance_id: Arc::from(format!("worker-{worker_index}")),
                 dp_rank: 0,
             };
-            let index = Arc::new(full_binding(target.clone(), block_size));
-            index.begin_empty(0);
-            policy.register_history_worker(
-                &worker,
-                Some(&crate::kv_index::WorkerKvInfo {
-                    instance_id: target.instance_id.to_string(),
-                    ranks: vec![0],
-                    cache_key: Some(CacheKey {
-                        model: Arc::from("model"),
-                        block_size,
-                    }),
-                    ..Default::default()
-                }),
-                Some(index.clone()),
-                Some(crate::kv_index::source::test_support::current_registration()),
-            );
+            let index = register_history_target(policy, &worker, target, "model", block_size);
             if worker_index == warm {
                 worker.increment_load();
                 if with_image {
@@ -7556,7 +7565,7 @@ mod tests {
         target: crate::kv_index::RoutableTarget,
         model: &str,
         block_size: u32,
-    ) {
+    ) -> Arc<crate::kv_index::SourceBinding> {
         use crate::kv_index::{source::test_support::full_binding, CacheKey};
         let binding = Arc::new(full_binding(target.clone(), block_size));
         binding.begin_empty(0);
@@ -7571,9 +7580,177 @@ mod tests {
                 }),
                 ..Default::default()
             }),
-            Some(binding),
+            Some(binding.clone()),
             Some(crate::kv_index::source::test_support::current_registration()),
         );
+        binding
+    }
+
+    fn assert_history_idle(kv: &KvAwarePolicy, workers: &[Arc<dyn Worker>]) {
+        let slots = kv.slot_manager().unwrap();
+        for worker in workers {
+            assert_eq!(worker.load(), 0);
+            assert_eq!(
+                slots.sample(&kv.target_for_worker(worker.as_ref())),
+                LoadSample::default()
+            );
+        }
+    }
+
+    /// `/v1/messages` prepares tokens through each worker's
+    /// `/v1/messages/render`, or `/tokenize` on the translated chat body when
+    /// render is not served. Repeated conversation prefixes then populate and
+    /// hit the cache aware tree instead of the least loaded fallback.
+    #[tokio::test]
+    async fn messages_cache_aware_routing_uses_prepared_prefixes() {
+        for render_available in [true, false] {
+            use axum::{extract::OriginalUri, routing::post};
+            let mut router = create_test_regular_router();
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            router.policy_registry = Arc::new(PolicyRegistry::new(
+                crate::config::PolicyConfig::CacheAware {
+                    cache_threshold: 0.5,
+                    balance_abs_threshold: 20,
+                    balance_rel_threshold: 10.0,
+                    eviction_interval_secs: 0,
+                    max_tree_size: 1 << 20,
+                },
+            ));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut servers = Vec::new();
+            let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+            for worker_index in 0..2usize {
+                let captured = calls.clone();
+                let app = axum::Router::new().fallback(post(
+                    move |OriginalUri(uri): OriginalUri, Json(body): Json<serde_json::Value>| {
+                        let captured = captured.clone();
+                        async move {
+                            let path = uri.path().to_string();
+                            captured
+                                .lock()
+                                .push((worker_index, path.clone(), body.clone()));
+                            if path == "/v1/messages/render" && !render_available {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            if path == "/tokenize" || path == "/v1/messages/render" {
+                                // One token per byte of the conversation text.
+                                let mut text = if path == "/tokenize" {
+                                    String::new()
+                                } else {
+                                    body["system"].to_string()
+                                };
+                                for m in body["messages"].as_array().unwrap() {
+                                    text.push_str(&format!("{}:{}|", m["role"], m["content"]));
+                                }
+                                let tokens: Vec<u32> = text.bytes().map(u32::from).collect();
+                                return Json(if path == "/tokenize" {
+                                    serde_json::json!({"tokens": tokens, "count": tokens.len()})
+                                } else {
+                                    serde_json::json!({"token_ids": tokens, "features": null})
+                                })
+                                .into_response();
+                            }
+                            Json(serde_json::json!({"worker": worker_index, "content": []}))
+                                .into_response()
+                        }
+                    },
+                ));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                servers.push(tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap()
+                }));
+                let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+                router.worker_registry.register(worker.clone());
+                workers.push(worker);
+            }
+            let policy = router.policy_registry.get_default_policy();
+            policy
+                .as_any()
+                .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                .unwrap()
+                .init_workers(&workers);
+            let system = "you are a careful assistant; ".repeat(8);
+            let first: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 8, "system": system,
+                "messages": [{"role": "user", "content": "first question"}],
+            }))
+            .unwrap();
+            let warm = selected_http_worker(router.route_messages(None, &first, None).await).await;
+            {
+                let calls = calls.lock();
+                let count = |path: &str| calls.iter().filter(|(_, p, _)| p == path).count();
+                assert_eq!(
+                    count("/v1/messages/render"),
+                    2,
+                    "each worker renders its own prompt"
+                );
+                if render_available {
+                    assert_eq!(count("/tokenize"), 0);
+                } else {
+                    let tokenize: Vec<_> =
+                        calls.iter().filter(|(_, p, _)| p == "/tokenize").collect();
+                    assert_eq!(tokenize.len(), 2);
+                    assert_eq!(
+                        tokenize[0].2["messages"],
+                        serde_json::json!([
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": "first question"},
+                        ])
+                    );
+                }
+            }
+            // Least loaded would now pick the other worker; only a cache hit on
+            // the shared prefix keeps the next turn on the warm worker.
+            for _ in 0..3 {
+                workers[warm].increment_load();
+            }
+            let second: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 8, "system": system,
+                "messages": [
+                    {"role": "user", "content": "first question"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                    {"role": "user", "content": "next"},
+                ],
+            }))
+            .unwrap();
+            assert_eq!(
+                selected_http_worker(router.route_messages(None, &second, None).await).await,
+                warm
+            );
+            // An unrelated conversation has no prefix credit and goes least loaded.
+            let other: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 8,
+                "messages": [{"role": "user", "content": "a different conversation entirely"}],
+            }))
+            .unwrap();
+            assert_eq!(
+                selected_http_worker(router.route_messages(None, &other, None).await).await,
+                1 - warm
+            );
+            // A text-only turn can still carry top-level tools. /tokenize cannot
+            // render their schemas, so without render the fallback is declined
+            // rather than giving different tool lists the same prepared prefix.
+            let tokenize_calls = || {
+                calls
+                    .lock()
+                    .iter()
+                    .filter(|(_, p, _)| p == "/tokenize")
+                    .count()
+            };
+            let before = tokenize_calls();
+            let with_tools: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 8, "system": system,
+                "messages": [{"role": "user", "content": "first question"}],
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+            }))
+            .unwrap();
+            selected_http_worker(router.route_messages(None, &with_tools, None).await).await;
+            assert_eq!(tokenize_calls(), before);
+            for server in servers {
+                server.abort();
+            }
+        }
     }
 
     #[tokio::test]
@@ -7668,30 +7845,29 @@ mod tests {
                 })
                 .sum()
         };
-        // The existing seed on worker 0 is unrelated to the actual Direct IDs.
         let mut f =
             http_kv_fixture([vec![vec![1, 2, 3, 4]], vec![vec![5, 6, 7, 8]]], 0, true).await;
         f.workers[0].decrement_load();
-        f.workers[0].set_healthy(false);
-        let ids = vec![42u32; 33];
-        let req: CompletionRequest =
-            serde_json::from_value(serde_json::json!({"model":"model","prompt":ids})).unwrap();
         let policy = f.router.policy_registry.get_default_policy();
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        // Same source, successful response and request with the option off/on.
-        for (enabled, prefix) in [(false, 0), (true, 32)] {
+        // Seed worker 1 via direct IDs. On the tie, echo may use the stored
+        // prefix but cannot extend it or discount the extra block.
+        for (enabled, echo, tokens, prefix) in [
+            (false, false, 33, 0),
+            (true, false, 33, 32),
+            (true, true, 35, 32),
+        ] {
             f.router.kv_aware_completion_history = enabled;
+            f.workers[0].set_healthy(echo);
+            let ids = vec![42u32; tokens];
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "model", "prompt": ids, "echo": echo
+            }))
+            .unwrap();
             let decisions = count("vllm_router_prefix_routing_decisions_total{");
-            let history_reasons = count("vllm_router_history_decisions_total{");
-            assert_eq!(
-                selected_http_worker(
-                    f.router
-                        .route_typed_request(None, &req, "/v1/completions", None)
-                        .await
-                )
-                .await,
-                1
-            );
+            let reasons = count("vllm_router_history_decisions_total{");
+            let response = f.router.route_completion(None, &request, None).await;
+            assert_eq!(selected_http_worker(response).await, 1);
             assert_eq!(
                 kv.observed_completion_prefix(f.workers[1].as_ref(), &ids),
                 prefix
@@ -7701,47 +7877,15 @@ mod tests {
                 1
             );
             assert_eq!(
-                count("vllm_router_history_decisions_total{") - history_reasons,
+                count("vllm_router_history_decisions_total{") - reasons,
                 u64::from(enabled)
             );
+            assert_history_idle(kv, &f.workers);
         }
-        f.workers[0].set_healthy(true);
-        // Echo sees the stored prefix for selection, but cannot extend it with
-        // the extra complete block in this request.
-        let echo_ids = vec![42u32; 35];
-        let echo: CompletionRequest = serde_json::from_value(
-            serde_json::json!({"model":"model","prompt":echo_ids,"echo":true}),
-        )
-        .unwrap();
-        let history_reasons = count("vllm_router_history_decisions_total{");
-        assert_eq!(
-            selected_http_worker(
-                f.router
-                    .route_typed_request(None, &echo, "/v1/completions", None)
-                    .await
-            )
-            .await,
-            1
-        );
-        assert_eq!(
-            kv.observed_completion_prefix(f.workers[1].as_ref(), &echo_ids),
-            32
-        );
-        assert_eq!(
-            count("vllm_router_history_decisions_total{") - history_reasons,
-            1
-        );
         assert_eq!(
             f.loads.lock().as_slice(),
-            &[33, 33, 35].map(|tokens| (
-                1,
-                crate::policies::LoadSample {
-                    active_prefill_tokens: tokens,
-                    active_requests: 1,
-                },
-            ))
+            &[33, 33, 35].map(|tokens| (1, prefill_sample(tokens)))
         );
-        assert!(f.workers.iter().all(|w| w.load() == 0));
         let metrics = handle.render();
         assert!(!metrics.contains("stage=\"regular_history\""));
         assert!(metrics.lines().any(|line| line
@@ -7759,25 +7903,26 @@ mod tests {
     async fn regular_history_uses_effective_inputs_across_http_routes() {
         use serde_json::json;
         use tower::ServiceExt;
-        let ids = vec![7; 33];
-        // Distinct rendered IDs per worker; the direct route uses the actual request IDs.
-        let mut f = http_kv_fixture([vec![vec![8; 33]], vec![ids.clone()]], usize::MAX, true).await;
+        const COMPLETION: &str = "/v1/completions";
+        const CHAT: &str = "/v1/chat/completions";
+        let chat = |field: &str, value| {
+            let mut body = json!({
+                "model":"model", "messages":[{"role":"user","content":"hello"}]
+            });
+            body[field] = value;
+            body
+        };
+        let completion = |stream: bool| json!({"model":"model","stream":stream,"prompt":"hello"});
+        // Both workers are eligible. Only the selected worker's rendered IDs may commit.
+        let ids = [vec![8; 33], vec![7; 33]];
+        let inputs = ids.clone().map(|tokens| vec![tokens]);
+        let mut f = http_kv_fixture(inputs, usize::MAX, true).await;
         f.router.kv_aware_completion_history = true;
         let router = Arc::new(std::mem::replace(&mut f.router, create_test_kv_router()));
-        let context = Arc::new(
-            crate::server::AppContext::new(
-                crate::config::RouterConfig::default(),
-                Client::new(),
-                10,
-                None,
-                vec![],
-            )
-            .unwrap(),
-        );
         let app = crate::server::build_app(
             Arc::new(crate::server::AppState {
                 router: router.clone(),
-                context,
+                context: history_context(Default::default()),
                 concurrency_queue_tx: None,
                 router_manager: None,
             }),
@@ -7788,125 +7933,54 @@ mod tests {
         );
         let policy = router.policy_registry.get_default_policy();
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        for (path, stream) in [
-            ("/v1/completions", false),
-            ("/v1/completions", true),
-            ("/v1/chat/completions", false),
-            ("/v1/chat/completions", true),
+        for (path, raw, prefix, charge) in [
+            (COMPLETION, completion(false), 32, 33),
+            (COMPLETION, completion(true), 32, 33),
+            (CHAT, chat("stream", json!(false)), 32, 33),
+            (CHAT, chat("stream", json!(true)), 32, 33),
+            (CHAT, chat("prompt_adapter_request", json!({"id":7})), 0, 0),
+            (CHAT, chat("lora_name", json!("adapter")), 0, 0),
+            (CHAT, chat("cache_salt", json!("tenant")), 0, 33),
+            (CHAT, chat("echo", json!(true)), 0, 33),
         ] {
             for w in &f.workers {
                 register_history_target(kv, w, kv.target_for_worker(w.as_ref()), "model", 16);
             }
-            for seed in [true, false] {
-                f.workers[0].set_healthy(!seed);
-                let raw = match path {
-                    "/v1/completions" => json!({"model":"model","stream":stream,"prompt":"hello"}),
-                    "/v1/chat/completions" => {
-                        json!({"model":"model","stream":stream,"messages":[{"role":"user","content":"hello"}]})
-                    }
-                    _ => unreachable!(),
-                };
-                let r = app
-                    .clone()
-                    .oneshot(
-                        Request::post(path)
-                            .header(CONTENT_TYPE, "application/json")
-                            .body(Body::from(raw.to_string()))
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(r.status(), StatusCode::OK, "{path} stream={stream}");
-                let bytes = axum::body::to_bytes(r.into_body(), 16384).await.unwrap();
-                if stream {
-                    let text = std::str::from_utf8(&bytes).unwrap();
-                    assert!(
-                        text.contains("\"worker\":1") && text.ends_with("data: [DONE]\n\n"),
-                        "{text}"
-                    );
-                } else {
-                    assert_eq!(
-                        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["worker"],
-                        1,
-                        "{path}"
-                    );
-                }
-                assert_eq!(
-                    kv.observed_completion_prefix(f.workers[1].as_ref(), &ids),
-                    32,
-                    "{path}"
-                );
-                assert_eq!(
-                    f.loads.lock().last().copied(),
-                    Some((
-                        1,
-                        crate::policies::LoadSample {
-                            active_prefill_tokens: 33,
-                            active_requests: 1
-                        }
-                    )),
-                    "{path}"
-                );
-                assert!(f.workers.iter().all(|w| w.load() == 0), "{path}");
-            }
-        }
-        // Exercise identity and echo gating on the real Chat caller.
-        f.workers[0].set_healthy(false);
-        for (field, value, expected_tokens) in [
-            ("prompt_adapter_request", json!({"id":7}), 0),
-            ("lora_name", json!("adapter"), 0),
-            ("cache_salt", json!("tenant"), 33),
-            ("echo", json!(true), 33),
-        ] {
-            for w in &f.workers {
-                register_history_target(kv, w, kv.target_for_worker(w.as_ref()), "model", 16);
-            }
-            let mut raw = json!({
-                "model":"model", "messages":[{"role":"user","content":"hello"}]
-            });
-            raw[field] = value;
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::post("/v1/chat/completions")
-                        .header(CONTENT_TYPE, "application/json")
-                        .body(Body::from(raw.to_string()))
-                        .unwrap(),
-                )
-                .await
+            let request = Request::post(path)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(raw.to_string()))
                 .unwrap();
-            assert_eq!(selected_http_worker(response).await, 1, "{field}");
-            // Typed forwarding includes defaults and retains the exact identity.
-            let expected =
-                serde_json::to_value(serde_json::from_value::<ChatCompletionRequest>(raw).unwrap())
-                    .unwrap();
-            assert_eq!(f.calls.lock().last().unwrap().2, expected, "{field}");
+            let response = app.clone().oneshot(request).await.unwrap();
+            let selected = selected_http_worker(response).await;
+            let worker = f.workers[selected].as_ref();
             assert_eq!(
-                kv.observed_completion_prefix(f.workers[1].as_ref(), &ids),
-                0,
-                "{field}"
+                kv.observed_completion_prefix(worker, &ids[selected]),
+                prefix,
+                "{raw}"
             );
+            let other = 1 - selected;
+            assert_eq!(kv.observed_completion_prefix(worker, &ids[other]), 0);
             assert_eq!(
                 f.loads.lock().last().copied(),
-                Some((
-                    1,
-                    crate::policies::LoadSample {
-                        active_prefill_tokens: expected_tokens,
-                        active_requests: 1,
-                    }
-                )),
-                "{field}"
+                Some((selected, prefill_sample(charge))),
+                "{raw}"
             );
-            for w in &f.workers {
-                assert_eq!(w.load(), 0, "{field}");
+            if prefix == 0 {
+                // Typed forwarding retains the exact identity, including defaults.
+                let typed: ChatCompletionRequest = serde_json::from_value(raw).unwrap();
                 assert_eq!(
-                    kv.slot_manager()
-                        .unwrap()
-                        .sample(&kv.target_for_worker(w.as_ref())),
-                    crate::policies::LoadSample::default(),
-                    "{field}"
+                    f.calls.lock().last().unwrap().2,
+                    serde_json::to_value(typed).unwrap()
                 );
             }
+            assert_history_idle(kv, &f.workers);
+        }
+    }
+
+    fn prefill_sample(active_prefill_tokens: u64) -> LoadSample {
+        LoadSample {
+            active_prefill_tokens,
+            active_requests: 1,
         }
     }
 
@@ -7927,11 +8001,77 @@ mod tests {
         f
     }
 
-    fn completion_history_request(id: u32, stream: bool, echo: bool) -> CompletionRequest {
-        serde_json::from_value(serde_json::json!({
-            "model": "model", "prompt": vec![id; 16], "stream": stream, "echo": echo
-        }))
-        .unwrap()
+    async fn history_timeout<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), future)
+            .await
+            .expect("history fixture timed out")
+    }
+
+    impl CompletionResponseFixture {
+        fn dispatch_history(
+            &self,
+            id: u32,
+            stream: bool,
+            echo: bool,
+        ) -> tokio::task::JoinHandle<Response> {
+            let router = self.router.clone();
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "model", "prompt": vec![id; 16], "stream": stream, "echo": echo
+            }))
+            .unwrap();
+            tokio::spawn(async move { router.route_completion(None, &request, None).await })
+        }
+
+        fn history_prefix(&self, id: u32) -> usize {
+            let policy = self.router.policy_registry.get_default_policy();
+            let kv = kv_aware_policy(policy.as_ref()).unwrap();
+            kv.observed_completion_prefix(self.worker.as_ref(), &[id; 16])
+        }
+
+        fn assert_load(&self, expected: LoadSample) {
+            let policy = self.router.policy_registry.get_default_policy();
+            let kv = kv_aware_policy(policy.as_ref()).unwrap();
+            let target = kv.target_for_worker(self.worker.as_ref());
+            assert_eq!(kv.slot_manager().unwrap().sample(&target), expected);
+            assert_eq!(self.worker.load(), expected.active_requests);
+        }
+
+        // Leave the upstream open after the headers and keepalive, with no generated text.
+        async fn open_history_stream(
+            &mut self,
+            id: u32,
+        ) -> (
+            tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, std::io::Error>>,
+            axum::body::BodyDataStream,
+        ) {
+            let dispatch = self.dispatch_history(id, true, false);
+            history_timeout(self.requests.recv()).await.unwrap();
+            assert_eq!(self.history_prefix(id), 0);
+            let (send, chunks) = tokio::sync::mpsc::unbounded_channel();
+            self.responses
+                .send(Response::new(Body::from_stream(
+                    UnboundedReceiverStream::new(chunks),
+                )))
+                .unwrap();
+            send.send(Ok(bytes::Bytes::from_static(HISTORY_TEST_KEEPALIVE)))
+                .unwrap();
+            let response = history_timeout(dispatch).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            let mut first = next_history_chunk(&mut body).await.unwrap();
+            if first.starts_with(b": router-stages ") {
+                first = next_history_chunk(&mut body).await.unwrap();
+            }
+            assert_eq!(first, HISTORY_TEST_KEEPALIVE);
+            assert_eq!(self.history_prefix(id), 0, "headers and keepalive");
+            (send, body)
+        }
+    }
+
+    async fn next_history_chunk(
+        body: &mut axum::body::BodyDataStream,
+    ) -> Result<bytes::Bytes, axum::Error> {
+        history_timeout(body.next()).await.unwrap()
     }
 
     const HISTORY_TEST_OUTPUT: &[u8] = b"data: {\"choices\":[{\"text\":\"generated\"}]}\n\n";
@@ -7953,99 +8093,16 @@ mod tests {
     async fn completion_history_observes_first_generated_output_before_eof() {
         use bytes::Bytes;
         let mut f = completion_history_response_fixture().await;
-        let policy = f.router.policy_registry.get_default_policy();
-        let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        let target = kv.target_for_worker(f.worker.as_ref());
-        let manager = kv.slot_manager().unwrap();
-        let dispatch = |id: u32| {
-            let router = f.router.clone();
-            tokio::spawn(async move {
-                router
-                    .route_completion(None, &completion_history_request(id, true, false), None)
-                    .await
-            })
-        };
-        let timeout = Duration::from_secs(5);
-        let held = dispatch(7);
-        tokio::time::timeout(timeout, f.requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            0
-        );
-        let (send, chunks) =
-            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-        f.responses
-            .send(Response::new(Body::from_stream(
-                UnboundedReceiverStream::new(chunks),
-            )))
-            .unwrap();
-        send.send(Ok(Bytes::from_static(HISTORY_TEST_KEEPALIVE)))
-            .unwrap();
-        let response = tokio::time::timeout(timeout, held).await.unwrap().unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            0,
-            "2xx headers without generated output must not train history"
-        );
-
-        let cancel = dispatch(9);
-        tokio::time::timeout(timeout, f.requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let keepalive_only = futures_util::stream::iter([Ok::<_, std::io::Error>(
-            Bytes::from_static(HISTORY_TEST_KEEPALIVE),
-        )])
-        .chain(futures_util::stream::pending());
-        f.responses
-            .send(Response::new(Body::from_stream(keepalive_only)))
-            .unwrap();
-        let cancelled = tokio::time::timeout(timeout, cancel)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(cancelled.status(), StatusCode::OK);
-        assert_eq!(
-            manager.sample(&target),
-            crate::policies::LoadSample {
-                active_prefill_tokens: 32,
-                active_requests: 2,
-            }
-        );
+        let (send, mut body) = f.open_history_stream(7).await;
+        let (_pending, cancelled) = f.open_history_stream(9).await;
+        f.assert_load(LoadSample {
+            active_prefill_tokens: 32,
+            active_requests: 2,
+        });
         drop(cancelled);
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[9; 16]),
-            0
-        );
-        assert_eq!(
-            manager.sample(&target),
-            crate::policies::LoadSample {
-                active_prefill_tokens: 16,
-                active_requests: 1,
-            }
-        );
-        assert_eq!(f.worker.load(), 1);
+        assert_eq!(f.history_prefix(9), 0);
+        f.assert_load(prefill_sample(16));
 
-        let mut body = response.into_body().into_data_stream();
-        let keepalive = tokio::time::timeout(timeout, body.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let keepalive = if keepalive.starts_with(b": router-stages ") {
-            tokio::time::timeout(timeout, body.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-        } else {
-            keepalive
-        };
-        assert_eq!(keepalive.as_ref(), HISTORY_TEST_KEEPALIVE);
         for (part, observed, prefill) in [
             (
                 b"data: {\"error\":null,\"choices\":[{\"text\":\"gen".as_slice(),
@@ -8062,44 +8119,18 @@ mod tests {
             ),
         ] {
             send.send(Ok(Bytes::from_static(part))).unwrap();
-            let forwarded = tokio::time::timeout(timeout, body.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
+            let forwarded = next_history_chunk(&mut body).await.unwrap();
             assert_eq!(forwarded.as_ref(), part);
-            // The upstream channel is still open; neither forwarding nor history waits for EOF.
-            assert_eq!(
-                kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-                observed,
-                "history after {part:?}"
-            );
-            assert_eq!(
-                manager.sample(&target),
-                crate::policies::LoadSample {
-                    active_prefill_tokens: prefill,
-                    active_requests: 1,
-                },
-                "load after {part:?}"
-            );
+            // Neither forwarding nor history waits for EOF.
+            assert_eq!(f.history_prefix(7), observed, "history after {part:?}");
+            f.assert_load(prefill_sample(prefill));
         }
         send.send(Err(std::io::Error::other("truncated test response")))
             .unwrap();
-        assert!(tokio::time::timeout(timeout, body.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err());
+        assert!(next_history_chunk(&mut body).await.is_err());
         drop(body);
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            16
-        );
-        assert_eq!(
-            manager.sample(&target),
-            crate::policies::LoadSample::default()
-        );
-        assert_eq!(f.worker.load(), 0);
+        assert_eq!(f.history_prefix(7), 16);
+        f.assert_load(LoadSample::default());
 
         // No next chunk: only a clean EOF rules out an over-limit final LF.
         let mut event = HISTORY_TEST_OUTPUT[..HISTORY_TEST_OUTPUT.len() - 2].to_vec();
@@ -8108,22 +8139,15 @@ mod tests {
         f.responses
             .send(Response::new(Body::from(event.clone())))
             .unwrap();
-        let response = tokio::time::timeout(timeout, dispatch(11))
+        let response = history_timeout(f.dispatch_history(11, true, false))
             .await
-            .unwrap()
             .unwrap();
         let forwarded = to_bytes(response.into_body(), event.len() + 1024)
             .await
             .unwrap();
         assert!(without_router_stages(&forwarded) == event);
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[11; 16]),
-            16
-        );
-        assert_eq!(
-            manager.sample(&target),
-            crate::policies::LoadSample::default()
-        );
+        assert_eq!(f.history_prefix(11), 16);
+        f.assert_load(LoadSample::default());
     }
 
     #[tokio::test]
@@ -8134,47 +8158,15 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _metrics = metrics::set_default_local_recorder(&recorder);
-        let f = completion_history_response_fixture().await;
-        let policy = f.router.policy_registry.get_default_policy();
-        let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        let (send, chunks) =
-            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let mut f = completion_history_response_fixture().await;
+        let (send, mut body) = f.open_history_stream(7).await;
         send.send(Ok(Bytes::from_static(HISTORY_TEST_OUTPUT)))
             .unwrap();
-        f.responses
-            .send(Response::new(Body::from_stream(
-                UnboundedReceiverStream::new(chunks),
-            )))
-            .unwrap();
-
-        let timeout = Duration::from_secs(5);
-        let request = completion_history_request(7, true, false);
-        let response = tokio::time::timeout(
-            timeout,
-            f.router
-                .route_typed_request(None, &request, "/v1/completions", None),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut body = response.into_body().into_data_stream();
-        let mut first = tokio::time::timeout(timeout, body.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if first.starts_with(b": router-stages ") {
-            first = tokio::time::timeout(timeout, body.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-        }
-        assert_eq!(first, HISTORY_TEST_OUTPUT);
         assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            16
+            next_history_chunk(&mut body).await.unwrap(),
+            HISTORY_TEST_OUTPUT
         );
+        assert_eq!(f.history_prefix(7), 16);
         assert!(!handle
             .render()
             .contains("vllm_router_kv_route_outcomes_total"));
@@ -8182,9 +8174,8 @@ mod tests {
         let tail = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\ndata: [DONE]\n\n";
         send.send(Ok(Bytes::from_static(tail))).unwrap();
         drop(send);
-        let remaining = tokio::time::timeout(timeout, to_bytes(Body::from_stream(body), 4096))
+        let remaining = history_timeout(to_bytes(Body::from_stream(body), 4096))
             .await
-            .unwrap()
             .unwrap();
         assert_eq!(remaining, tail.as_slice());
         let metrics = handle.render();
@@ -8216,102 +8207,73 @@ mod tests {
             .no_gzip()
             .build()
             .unwrap();
-        let policy = f.router.policy_registry.get_default_policy();
-        let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        let manager = kv.slot_manager().unwrap();
-        let target = kv.target_for_worker(f.worker.as_ref());
-        for (id, (case, status, stream, echo, encoding, before, after)) in [
-            (
-                "done after metadata",
-                StatusCode::OK,
-                true,
-                false,
-                None,
-                concat!(
-                    ": keepalive\n\n",
-                    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
-                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16}}\n\n",
-                    "data: [DONE]\n\n"
-                ).as_bytes(),
-                HISTORY_TEST_OUTPUT,
-            ),
-            (
-                "first abort with text",
-                StatusCode::OK,
-                true,
-                false,
-                None,
-                b"data: {\"choices\":[{\"text\":\"not generated\",\"finish_reason\":\"abort\"}]}\n\n".as_slice(),
-                HISTORY_TEST_OUTPUT,
-            ),
-            (
-                "first error",
-                StatusCode::OK,
-                true,
-                false,
-                None,
-                b"data: {\"error\":{\"message\":\"failed\"}}\n\n".as_slice(),
-                HISTORY_TEST_OUTPUT,
-            ),
-            ("echo", StatusCode::OK, true, true, None, HISTORY_TEST_OUTPUT, b""),
-            ("gzip", StatusCode::OK, true, false, Some("gzip"), GZIP_OUTPUT, b""),
-            (
-                "declared gzip with parseable SSE",
-                StatusCode::OK,
-                true,
-                false,
-                Some("gzip"),
-                HISTORY_TEST_OUTPUT,
-                b"",
-            ),
-            ("empty choices", StatusCode::OK, false, false, None, b"{\"choices\":[]}", b""),
-            (
-                "malformed JSON",
-                StatusCode::OK,
-                false,
-                false,
-                None,
-                b"{\"choices\":[{\"text\":\"partial\"}",
-                b"",
-            ),
-            (
-                "non-2xx with generated text",
-                StatusCode::BAD_REQUEST,
-                false,
-                false,
-                None,
-                br#"{"choices":[{"text":"generated"}]}"#,
-                b"",
-            ),
+        let terminal = |event: &[u8]| [event, HISTORY_TEST_OUTPUT].concat();
+        let done = concat!(
+            ": keepalive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":16}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let abort = b"data: {\"choices\":[{\"text\":\"x\",\"finish_reason\":\"abort\"}]}\n\n";
+        let error = b"data: {\"error\":{\"message\":\"failed\"}}\n\n";
+        let generated = br#"{"choices":[{"text":"generated"}]}"#;
+        let empty = br#"{"choices":[]}"#;
+        let malformed = br#"{"choices":[{"text":"partial"}"#;
+        let ok = StatusCode::OK;
+        let bad = StatusCode::BAD_REQUEST;
+        let gzip = Some("gzip");
+        let text = HISTORY_TEST_OUTPUT;
+        for (id, (case, status, stream, echo, encoding, data)) in [
+            ("done", ok, true, false, None, terminal(done.as_bytes())),
+            ("abort", ok, true, false, None, terminal(abort)),
+            ("error", ok, true, false, None, terminal(error)),
+            ("echo", ok, true, true, None, text.to_vec()),
+            ("gzip", ok, true, false, gzip, GZIP_OUTPUT.to_vec()),
+            ("declared gzip", ok, true, false, gzip, text.to_vec()),
+            ("empty choices", ok, false, false, None, empty.to_vec()),
+            ("malformed", ok, false, false, None, malformed.to_vec()),
+            ("non-2xx", bad, false, false, None, generated.to_vec()),
         ]
         .into_iter()
         .enumerate()
         {
             let id = id as u32 + 1;
-            let request = completion_history_request(id, stream, echo);
-            let upstream_bytes = [before, after].concat();
-            let content_type = if stream { "text/event-stream" } else { "application/json" };
+            let content_type = if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
             let mut upstream = Response::builder()
                 .status(status)
                 .header(CONTENT_TYPE, content_type);
             if let Some(encoding) = encoding {
                 upstream = upstream.header(http::header::CONTENT_ENCODING, encoding);
             }
-            f.responses.send(upstream.body(Body::from(upstream_bytes.clone())).unwrap()).unwrap();
-            let response = tokio::time::timeout(
-                Duration::from_secs(5),
-                f.router.route_completion(None, &request, None),
-            ).await.unwrap();
+            f.responses
+                .send(upstream.body(Body::from(data.clone())).unwrap())
+                .unwrap();
+            let response = history_timeout(f.dispatch_history(id, stream, echo))
+                .await
+                .unwrap();
             assert_eq!(response.status(), status, "{case}");
             assert_eq!(response.headers()[CONTENT_TYPE], content_type, "{case}");
-            assert_eq!(response.headers().get(http::header::CONTENT_ENCODING).map(|value| value.to_str().unwrap()), encoding, "{case}");
-            let forwarded = tokio::time::timeout(Duration::from_secs(5), to_bytes(response.into_body(), 4096)).await.unwrap().unwrap();
-            assert_eq!(without_router_stages(&forwarded), upstream_bytes, "{case}");
-            let sent: serde_json::Value = serde_json::from_slice(&f.requests.try_recv().unwrap()).unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(http::header::CONTENT_ENCODING)
+                    .map(|value| value.to_str().unwrap()),
+                encoding,
+                "{case}"
+            );
+            let forwarded = history_timeout(to_bytes(response.into_body(), 4096))
+                .await
+                .unwrap();
+            assert_eq!(without_router_stages(&forwarded), data, "{case}");
+            let sent: serde_json::Value =
+                serde_json::from_slice(&f.requests.try_recv().unwrap()).unwrap();
             assert_eq!(sent["echo"], echo, "{case}");
-            assert_eq!(kv.observed_completion_prefix(f.worker.as_ref(), &[id; 16]), 0, "{case}");
-            assert_eq!(manager.sample(&target), crate::policies::LoadSample::default(), "{case}");
-            assert_eq!(f.worker.load(), 0, "{case}");
+            assert_eq!(f.history_prefix(id), 0, "{case}");
+            f.assert_load(LoadSample::default());
         }
     }
 
@@ -8332,71 +8294,27 @@ mod tests {
         f.responses
             .send(Response::new(Body::from_stream(body)))
             .unwrap();
-        let router = f.router.clone();
-        let dispatch = tokio::spawn(async move {
-            router
-                .route_completion(None, &completion_history_request(7, false, false), None)
-                .await
-        });
-        let timeout = Duration::from_secs(5);
-        tokio::time::timeout(timeout, body_started)
-            .await
-            .unwrap()
-            .unwrap();
-        let policy = f.router.policy_registry.get_default_policy();
-        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let dispatch = f.dispatch_history(7, false, false);
+        history_timeout(body_started).await.unwrap();
+        assert_eq!(f.history_prefix(7), 0);
         assert!(!dispatch.is_finished(), "nonstream waits for the full body");
         close.send(()).unwrap();
-        let response = tokio::time::timeout(timeout, dispatch)
-            .await
-            .unwrap()
-            .unwrap();
+        let response = history_timeout(dispatch).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(to_bytes(response.into_body(), 4096)
             .await
             .unwrap()
             .starts_with(b"Failed to get response body:"));
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            0
-        );
-        assert_eq!(
-            kv.slot_manager()
-                .unwrap()
-                .sample(&kv.target_for_worker(f.worker.as_ref())),
-            crate::policies::LoadSample::default()
-        );
-        assert_eq!(f.worker.load(), 0);
+        assert_eq!(f.history_prefix(7), 0);
+        f.assert_load(LoadSample::default());
     }
 
     #[tokio::test]
     async fn completion_history_checks_worker_again_at_output() {
         use bytes::Bytes;
-        let f = completion_history_response_fixture().await;
-        let (send, chunks) =
-            tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-        f.responses
-            .send(Response::new(Body::from_stream(
-                UnboundedReceiverStream::new(chunks),
-            )))
-            .unwrap();
-        send.send(Ok(Bytes::from_static(HISTORY_TEST_KEEPALIVE)))
-            .unwrap();
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            f.router
-                .route_completion(None, &completion_history_request(7, true, false), None),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let policy = f.router.policy_registry.get_default_policy();
-        let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        let target = kv.target_for_worker(f.worker.as_ref());
-        assert_eq!(
-            kv.slot_manager().unwrap().sample(&target).active_requests,
-            1
-        );
+        let mut f = completion_history_response_fixture().await;
+        let (send, body) = f.open_history_stream(7).await;
+        f.assert_load(prefill_sample(16));
         // Keep the old policy binding while the registry has the new worker.
         // A commit using a worker saved at headers could still train that old binding.
         let registry = &f.router.worker_registry;
@@ -8412,28 +8330,18 @@ mod tests {
         send.send(Ok(Bytes::from_static(HISTORY_TEST_OUTPUT)))
             .unwrap();
         drop(send);
-        let forwarded =
-            tokio::time::timeout(Duration::from_secs(5), to_bytes(response.into_body(), 4096))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            without_router_stages(&forwarded),
-            [HISTORY_TEST_KEEPALIVE, HISTORY_TEST_OUTPUT].concat()
-        );
-        assert_eq!(
-            kv.observed_completion_prefix(f.worker.as_ref(), &[7; 16]),
-            0
-        );
+        let forwarded = history_timeout(to_bytes(Body::from_stream(body), 4096))
+            .await
+            .unwrap();
+        assert_eq!(forwarded, HISTORY_TEST_OUTPUT);
+        assert_eq!(f.history_prefix(7), 0);
+        let policy = f.router.policy_registry.get_default_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
         assert_eq!(
             kv.observed_completion_prefix(replacement.as_ref(), &[7; 16]),
             0
         );
-        assert_eq!(
-            kv.slot_manager().unwrap().sample(&target),
-            crate::policies::LoadSample::default()
-        );
-        assert_eq!(f.worker.load(), 0);
+        f.assert_load(LoadSample::default());
         assert_eq!(replacement.load(), 0);
     }
 
@@ -9806,6 +9714,77 @@ mod tests {
         server.abort();
     }
 
+    fn dp_router_pointing_at(address: std::net::SocketAddr, dp_rank: usize) -> Router {
+        let mut router = create_test_regular_router();
+        router.intra_node_data_parallel_size = 2;
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router
+            .worker_registry
+            .register(Arc::new(crate::core::DPAwareWorker::new(
+                format!("http://{address}"),
+                dp_rank,
+                2,
+                WorkerType::Regular,
+            )));
+        router
+    }
+
+    /// With DP size > 1 the router owns X-data-parallel-rank. reqwest appends
+    /// headers and vLLM reads the first value, so a client copy must not be
+    /// forwarded on the Messages typed-dispatch path.
+    #[tokio::test]
+    async fn messages_dp_rank_header_is_router_owned() {
+        let (address, server) = spawn_header_echo_backend().await;
+        let router = dp_router_pointing_at(address, 1);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-data-parallel-rank", "7".parse().unwrap());
+        headers.insert("x-session-id", "sticky-1".parse().unwrap());
+        let body: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+
+        let response = router.route_messages(Some(&headers), &body, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let echoed: HashMap<String, Vec<String>> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(echoed["x-data-parallel-rank"], vec!["1"], "{echoed:?}");
+        assert_eq!(echoed["x-session-id"], vec!["sticky-1"]);
+        server.abort();
+    }
+
+    /// The transparent EPD path forwards client headers too, so it applies the
+    /// same rule for the worker's DP rank.
+    #[tokio::test]
+    async fn transparent_epd_dp_rank_header_is_router_owned() {
+        let (address, server) = spawn_header_echo_backend().await;
+        let mut router = dp_router_pointing_at(address, 1);
+        router.epd = Some(super::super::epd::EncoderStage::new(
+            crate::config::EpdConfig {
+                encoder_urls: vec!["http://unused".into()],
+                consumer_zmq_addrs: Default::default(),
+            },
+        ));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-data-parallel-rank", "7".parse().unwrap());
+
+        let response = router
+            .route_transparent(
+                Some(&headers),
+                "/v1/responses",
+                &Method::POST,
+                serde_json::json!({"model": "m"}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let echoed: HashMap<String, Vec<String>> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(echoed["x-data-parallel-rank"], vec!["1"], "{echoed:?}");
+        server.abort();
+    }
+
     #[tokio::test]
     async fn transparent_epd_records_request_metrics() {
         use axum::{routing::post, Json};
@@ -10170,6 +10149,7 @@ mod tests {
                     route: "/v1/completions",
                     worker_url: worker.url(),
                     is_stream: true,
+                    worker_key_overrides_auth: false,
                     completion: Some(&completion),
                     load,
                     prepared: None,
@@ -10433,6 +10413,7 @@ mod tests {
                         route: "/v1/completions",
                         worker_url: fixture.worker.url(),
                         is_stream: true,
+                        worker_key_overrides_auth: false,
                         completion: Some(&completion),
                         load,
                         prepared: None,
@@ -11244,6 +11225,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     &[],
                     None,
                 )
@@ -11286,6 +11268,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &[],
                 None,
             )
@@ -11319,6 +11302,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             None,
         );
@@ -11339,6 +11323,7 @@ mod tests {
                     Some(r#"{"prompt": "test"}"#),
                     None,
                     NO_KV_INPUT,
+                    None,
                     None,
                     None,
                     None,
@@ -11372,6 +11357,7 @@ mod tests {
                 Some(r#"{"prompt": "test"}"#),
                 Some(&header_map),
                 NO_KV_INPUT,
+                None,
                 None,
                 None,
                 None,
@@ -12089,6 +12075,7 @@ mod tests {
                     prepared: None,
                     history: None,
                     request_body: None,
+                    worker_key_overrides_auth: false,
                     traffic: None,
                 },
                 None,
@@ -12243,6 +12230,7 @@ mod tests {
                         prepared: None,
                         history: None,
                         request_body: None,
+                        worker_key_overrides_auth: false,
                         traffic: None,
                     },
                     None,

@@ -1,4 +1,4 @@
-//! Bounded HTTP output observation and Completion load detection.
+//! Bounded HTTP output observation for Completion and Chat.
 
 use std::ops::ControlFlow;
 
@@ -41,12 +41,8 @@ impl CompletionOutputObserver {
 
     pub(super) fn observe(&mut self, chunk: Option<&[u8]>) -> bool {
         self.observe_with(chunk, |event_type, data| {
-            if event_type == Some(b"error".as_slice()) {
-                return ControlFlow::Continue(());
-            }
-            if serde_json::from_slice::<Value>(data)
-                .is_ok_and(|value| inspect_completion_load(event_type, &value))
-            {
+            let (load, _) = inspect_output(event_type, data, None);
+            if load {
                 ControlFlow::Break(true)
             } else {
                 ControlFlow::Continue(())
@@ -136,20 +132,56 @@ fn inspect_event(
     predicate(event_type, &data)
 }
 
-pub(super) fn inspect_completion_load(event_type: Option<&[u8]>, value: &Value) -> bool {
-    event_type != Some(b"error".as_slice())
-        && value.get("error").is_none()
-        && value
-            .get("choices")
-            .and_then(Value::as_array)
-            .is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
-                })
-            })
+#[derive(Clone, Copy)]
+pub(super) enum OutputRoute {
+    Completion,
+    ChatDelta,
+    ChatMessage,
+}
+
+/// Inspect once for Completion load and, optionally, route-specific generated text.
+/// Load ignores rejected events and keeps looking. A terminal event ends text
+/// observation even if another choice in the same event contains text.
+pub(super) fn inspect_output(
+    event_type: Option<&[u8]>,
+    data: &[u8],
+    route: Option<OutputRoute>,
+) -> (bool, ControlFlow<bool>) {
+    if event_type == Some(b"error".as_slice()) || data.trim_ascii() == b"[DONE]" {
+        return (false, ControlFlow::Break(false));
+    }
+    let mut terminal = event_type == Some(b"abort".as_slice());
+    let mut generated = false;
+    let mut load = false;
+    if let Ok(value) = serde_json::from_slice::<Value>(data) {
+        terminal |= route.is_some() && super::response_usage::is_failed_response(&value);
+        let choices = value.get("choices").and_then(Value::as_array);
+        for choice in choices.into_iter().flatten() {
+            let text = match route {
+                None | Some(OutputRoute::Completion) => choice.get("text"),
+                Some(OutputRoute::ChatDelta) => choice.get("delta").and_then(|v| v.get("content")),
+                Some(OutputRoute::ChatMessage) => {
+                    choice.get("message").and_then(|v| v.get("content"))
+                }
+            };
+            generated |= text.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if route.is_some() {
+                terminal |= choice.get("finish_reason").and_then(Value::as_str) == Some("error");
+            } else if generated {
+                break;
+            }
+        }
+        // Completion load rejects even an explicit null error field.
+        load = matches!(route, None | Some(OutputRoute::Completion))
+            && generated
+            && value.get("error").is_none();
+    }
+    let output = if terminal || generated {
+        ControlFlow::Break(generated && !terminal)
+    } else {
+        ControlFlow::Continue(())
+    };
+    (load, output)
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -157,52 +189,28 @@ pub(super) fn inspect_completion_load(event_type: Option<&[u8]>, value: &Value) 
 mod tests {
     use super::*;
 
-    fn observe_callback(observer: &mut CompletionOutputObserver, chunk: Option<&[u8]>) -> bool {
-        observer.observe_with(chunk, |event, data| {
-            assert!(event.is_none());
-            let expected = br#""text":"output""#;
-            if data.windows(expected.len()).any(|win| win == expected) {
-                ControlFlow::Break(true)
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-    }
-
     fn assert_output_at(event: &[u8], complete_at: usize) {
-        for (mode, observe) in [
-            (
-                "load",
-                CompletionOutputObserver::observe
-                    as fn(&mut CompletionOutputObserver, Option<&[u8]>) -> bool,
-            ),
-            ("callback", observe_callback),
-        ] {
-            for split in 0..=event.len() {
-                let mut observer = CompletionOutputObserver::new(false);
-                assert_eq!(
-                    observe(&mut observer, Some(&event[..split])),
-                    split >= complete_at,
-                    "{mode}, split {split}"
-                );
-                assert_eq!(
-                    observe(&mut observer, Some(&event[split..])),
-                    split < complete_at,
-                    "{mode}, split {split}"
-                );
-                assert!(
-                    !observe(&mut observer, Some(event)),
-                    "{mode}: repeated output"
-                );
-            }
+        for split in 0..=event.len() {
             let mut observer = CompletionOutputObserver::new(false);
-            for (index, byte) in event.iter().enumerate() {
-                assert_eq!(
-                    observe(&mut observer, Some(&[*byte])),
-                    index + 1 == complete_at,
-                    "{mode}, byte {index}"
-                );
-            }
+            assert_eq!(
+                observer.observe(Some(&event[..split])),
+                split >= complete_at,
+                "split {split}"
+            );
+            assert_eq!(
+                observer.observe(Some(&event[split..])),
+                split < complete_at,
+                "split {split}"
+            );
+            assert!(!observer.observe(Some(event)), "repeated output");
+        }
+        let mut observer = CompletionOutputObserver::new(false);
+        for (index, byte) in event.iter().enumerate() {
+            assert_eq!(
+                observer.observe(Some(&[*byte])),
+                index + 1 == complete_at,
+                "byte {index}"
+            );
         }
     }
 
@@ -283,6 +291,32 @@ mod tests {
     }
 
     #[test]
+    fn split_crlf_and_bare_cr_respect_the_event_budget() {
+        let mut event = br#"data: {"choices":[{"text":"output"}]}"#.to_vec();
+        event.resize(MAX_OBSERVABLE_BYTES - 4, b' ');
+        event.extend_from_slice(b"\r\n\r\n");
+        let mut exact = CompletionOutputObserver::new(false);
+        assert!(!exact.observe(Some(b": ping\r\n\r")));
+        assert!(exact.observe(Some(&[b"\n", event.as_slice()].concat())));
+
+        event.insert(6, b' ');
+        assert!(!CompletionOutputObserver::new(false).observe(Some(&event)));
+        let (prefix, lf) = event.split_at(event.len() - 1);
+        for (next, expected) in [
+            (Some(lf), false),
+            (Some(b":".as_slice()), true),
+            (None, true),
+        ] {
+            let mut observer = CompletionOutputObserver::new(false);
+            assert!(!observer.observe(Some(prefix)));
+            assert!(!observer.observe(Some(b"")));
+            assert_eq!(observer.observe(next), expected, "lookahead {next:?}");
+            assert!(!observer.observe(None));
+            assert_eq!(observer.event.capacity(), 0);
+        }
+    }
+
+    #[test]
     fn oversized_event_disables_detection_before_buffer_growth() {
         let pending = vec![b'x'; MAX_OBSERVABLE_BYTES];
         let mut observer = CompletionOutputObserver::new(false);
@@ -327,5 +361,62 @@ mod tests {
         assert!(!observe_body_with(&body, |_, _| panic!(
             "oversized body reached callback"
         )));
+    }
+
+    #[test]
+    fn generated_text_respects_route_and_terminal_precedence() {
+        use OutputRoute::{ChatDelta, ChatMessage, Completion};
+
+        let wait = ControlFlow::Continue(());
+        let text = ControlFlow::Break(true);
+        let stop = ControlFlow::Break(false);
+        for (json, expected) in [
+            (
+                r#"{"error":null,"choices":[{"text":" ","finish_reason":"stop"}]}"#,
+                [text, wait, wait],
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+                [wait, text, wait],
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"length"}]}"#,
+                [wait, wait, text],
+            ),
+            (
+                r#"{"choices":[{"text":"","delta":{"content":42},"message":{"content":[]}}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[{"prompt_token_ids":[1],"delta":{"role":"assistant","reasoning":"hidden","tool_calls":[{}]},"message":{"role":"assistant","reasoning_content":"hidden","tool_calls":[{}]}}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
+                [wait; 3],
+            ),
+            (r#"{"choices":[{"text":"partial"}"#, [wait; 3]),
+            (
+                r#"{"choices":[{"text":"","finish_reason":"stop"},{"finish_reason":"length"}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[{"text":"x"},{"finish_reason":"abort"}]}"#,
+                [stop; 3],
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"x"}},{"finish_reason":"error"}]}"#,
+                [stop; 3],
+            ),
+            (r#"{"object":"error","choices":[{"text":"x"}]}"#, [stop; 3]),
+            (
+                r#"{"error":{},"choices":[{"message":{"content":"x"}}]}"#,
+                [stop; 3],
+            ),
+        ] {
+            let actual = [Completion, ChatDelta, ChatMessage]
+                .map(|route| inspect_output(None, json.as_bytes(), Some(route)).1);
+            assert_eq!(actual, expected, "{json}");
+        }
     }
 }
