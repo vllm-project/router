@@ -256,7 +256,6 @@ impl Router {
         Ok(config::RouterConfig {
             epd: None,
             mode,
-            grpc_worker_metrics_port: self.grpc_worker_metrics_port,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
@@ -753,9 +752,14 @@ impl Router {
                 },
             };
             let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
-            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
-                .await
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            server::startup_with_grpc_worker_metrics(
+                config,
+                interval,
+                self.pd_prefill_bypass,
+                self.grpc_worker_metrics_port,
+            )
+            .await
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }

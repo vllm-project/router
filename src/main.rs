@@ -718,7 +718,6 @@ impl CliArgs {
                     reason: format!("Invalid --epd-config: {e}"),
                 })?,
             mode,
-            grpc_worker_metrics_port: self.grpc_worker_metrics_port,
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
@@ -948,7 +947,13 @@ Provide --worker-urls or PD flags as usual.",
     println!("DEBUG: Starting server startup function");
     runtime.block_on(async move {
         let interval = std::time::Duration::from_secs(cli_args.worker_canary_interval_secs);
-        let result = server::startup_with_prefill_bypass(server_config, interval, bypass).await;
+        let result = server::startup_with_grpc_worker_metrics(
+            server_config,
+            interval,
+            bypass,
+            cli_args.grpc_worker_metrics_port,
+        )
+        .await;
         // Shut down OTel while the Tokio runtime is still alive so the
         // BatchSpanProcessor can flush its final batch.
         if vllm_router_rs::otel_trace::is_otel_enabled() {

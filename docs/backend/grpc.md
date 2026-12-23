@@ -118,6 +118,11 @@ sample is valid for two polling intervals from the start of its scrape.
 Consecutive scrape failures produce a rate-limited warning with the endpoint
 and the reason.
 
+If you embed the router in a Rust application, `server::startup` leaves
+scraping off. To enable it, call `server::startup_with_grpc_worker_metrics`
+with the workers' HTTP metrics port as the last argument, for example
+`NonZeroU16::new(8000)`.
+
 Worker liveness on `grpc://` uses `grpc.health.v1` Check with an empty service
 name. `--health-check-endpoint` only applies to HTTP workers. The router runs
 that check in the background and remembers the result. A Rust gRPC worker does
