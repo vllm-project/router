@@ -86,7 +86,7 @@ authorizes repositories granted to that account.
 | `mi300_2` | `router_rocm_mi300_2`, same-host xGMI Docker devices |
 | `mi300_rdma` | `router_rocm_mi300_2` coordinator, no Docker plugin |
 
-CPU steps keep `medium_cpu_queue_premerge` inline. Their command lives in the Docker plugin, so they do not use a preset. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
+CPU steps keep `medium_cpu_queue_premerge` inline. The two premerge builds call Docker through `scripts/build-premerge.sh` to select a dependency image. Nightly builds and CPU tests use the Docker plugin. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
 ### Mock KV reliability acceptance
 
@@ -490,6 +490,31 @@ skip thin LTO and raise `codegen-units` to 16 for faster CI turnaround.
 Nightly builds (triggered by `NIGHTLY=1` or the `nightly-test` label)
 keep the repository release profile so that perf baselines match the
 published binary. Only one variant of each pair runs per build.
+
+PRs and default-branch premerge builds use `router-rust-deps-<key>` in both
+jobs. Its key covers the Rust image tag, Cargo manifest, lockfile, `.cargo/config.toml`,
+dependency Dockerfile, package list and installer. The image contains the
+Cargo registry, Git dependencies and precompiled release dependencies.
+The wheel job copies the checkout's Cargo config into the container's
+Cargo home so the temporary source distribution uses the same static
+PCRE2 setting as the dependency image and CLI build.
+The two jobs get private writable copies of `/opt/router-target`. Cargo
+can rebuild crates with different features for the Python extension.
+Both jobs build the actual checkout and upload the usual artifacts.
+
+Only the default branch's non-PR Rust job seeds the cache. It pulls an
+existing image and builds one locally only when Buildx reports the exact
+reference as missing. A failed lookup or 30-second timeout skips creation.
+If building or publishing the image fails, the job logs a warning and
+requests a Buildkite warning annotation. The job can still use a locally
+built image after publication fails. Application build failures fail CI.
+
+PRs and the parallel wheel job only pull. A failed pull falls back to the
+ordinary Rust image, so the wheel job can run cold during the first seed.
+To verify reuse, check the default-branch Rust job for a successful push,
+then check a fresh PR agent with the same key for `Building rust with` or
+`Building wheel with` followed by the full public ECR reference. Compare
+Cargo's `Compiling` lines against a cold build.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
 
