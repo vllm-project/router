@@ -554,6 +554,8 @@ fn next_prompt() -> Vec<u32> {
 }
 #[tokio::test]
 async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let p = engine(true, false, false).await;
     let d = engine(false, false, false).await;
     let r = router(&p, &d).await;
@@ -581,6 +583,15 @@ async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
     assert!(p.state.calls.lock().unwrap()[2]
         .pointer("/kv_transfer_params/remote_request_id")
         .is_none());
+    let scrape = recorder.handle().render();
+    // The initial lookup and rejected rewrite miss. Only the second turn reads remote KV.
+    for expected in [
+        r#"vllm_router_warm_remote_total{result="miss"} 2"#,
+        r#"vllm_router_warm_remote_total{result="hit"} 1"#,
+    ] {
+        assert!(scrape.lines().any(|line| line == expected), "{scrape}");
+    }
+    assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="invalidated"}"#));
 }
 #[tokio::test]
 async fn capability_probe_is_cached_across_turns() {
@@ -783,6 +794,8 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
 
 #[tokio::test]
 async fn warm_read_failure_retries_cold_without_reusing_source() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let p = engine(true, true, false).await;
     let d = engine(false, false, false).await;
     let r = router(&p, &d).await;
@@ -801,6 +814,15 @@ async fn warm_read_failure_retries_cold_without_reusing_source() {
     assert!(c
         .iter()
         .all(|call| call.get("min_tokens") == Some(&json!(1))));
+    let scrape = recorder.handle().render();
+    // One initial miss and one failed warm read. Its cold retry is not a third lookup.
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+        "{scrape}"
+    );
+    assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
 }
 #[tokio::test]
 async fn restart_at_same_url_invalidates_candidate() {
