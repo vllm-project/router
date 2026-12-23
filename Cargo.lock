@@ -7203,8 +7203,8 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.7.0"
-source = "git+https://github.com/vllm-project/vllm?tag=v0.36.0rc0#86057816a993ee69884bd171e6dc5def9497b5ac"
+version = "0.8.0"
+source = "git+https://github.com/vllm-project/vllm?rev=d1f09404cf1272932d6f2f8f00c2404b68b3a709#d1f09404cf1272932d6f2f8f00c2404b68b3a709"
 dependencies = [
  "prost 0.14.4",
  "prost-types",
@@ -7321,6 +7321,7 @@ dependencies = [
  "hf-hub 0.4.3",
  "http",
  "http-body-util",
+ "hyper",
  "k8s-openapi",
  "kube",
  "lazy_static",

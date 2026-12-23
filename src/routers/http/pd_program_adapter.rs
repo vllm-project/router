@@ -1,7 +1,7 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
-use super::program_adapter::ProgramCompletion;
+use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
@@ -536,8 +536,14 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode)),
-        None => Arc::new(BasicWorker::new(url, WorkerType::Decode).with_dp_size(size)),
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
+        None => Arc::new(
+            BasicWorker::new(url, WorkerType::Decode)
+                .with_dp_size(size)
+                .with_discovery_metrics(),
+        ),
     })
 }
 
@@ -650,21 +656,25 @@ pub(super) fn error_response(error: ScheduleError) -> Response {
 
 /// Transparently pass every byte; completion follows the entire D body, not P
 /// completion, headers, or the first output. Dropping it settles failure once.
+/// `route` picks the stream's terminal event: `[DONE]`, or `message_stop` for
+/// `/v1/messages`.
 pub(super) fn track_response(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
 ) -> Response {
-    track_response_inner(response, completion, streaming, None)
+    track_response_inner(response, completion, streaming, route, None)
 }
 
 pub(super) fn track_warm_remote_response(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
     warm_remote: PdResponseContext,
 ) -> Response {
-    track_response_inner(response, completion, streaming, Some(warm_remote))
+    track_response_inner(response, completion, streaming, route, Some(warm_remote))
 }
 
 /// Forward an upstream error response untouched. The Program turn is still
@@ -673,16 +683,23 @@ pub(super) fn track_forwarded_response(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
 ) -> Response {
-    track_response_inner(response, completion, streaming, None)
+    track_response_inner(response, completion, streaming, route, None)
 }
 
 fn track_response_inner(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
     warm_remote: Option<PdResponseContext>,
 ) -> Response {
+    let stream_end = if streaming {
+        StreamEnd::for_http_route(route)
+    } else {
+        StreamEnd::Eof
+    };
     let success_status = response.status().is_success();
     let buffer_limit = warm_remote
         .as_ref()
@@ -697,6 +714,7 @@ fn track_response_inner(
             warm_remote,
             completion,
             streaming,
+            stream_end,
             success_status,
             terminal: false,
             failed: false,
@@ -713,6 +731,9 @@ struct PdTrackedBody {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, axum::Error>> + Send>>,
     completion: ProgramCompletion,
     streaming: bool,
+    /// Terminal event the completion requires: `message_stop` for an
+    /// Anthropic stream, `[DONE]` for OpenAI routes.
+    stream_end: StreamEnd,
     success_status: bool,
     terminal: bool,
     failed: bool,
@@ -819,13 +840,20 @@ impl Stream for PdTrackedBody {
                         }
                     }
                 }
-                let success =
-                    self.success_status && !self.failed && (!self.streaming || self.terminal);
+                // An Anthropic stream has no `[DONE]`. Its `message_stop` is
+                // checked by the completion's SSE observer below, which frames
+                // events as a client does (blank line, CR/LF/CRLF endings).
+                let terminal =
+                    self.terminal || matches!(self.stream_end, StreamEnd::AnthropicMessageStop);
+                let success = self.success_status && !self.failed && (!self.streaming || terminal);
                 let completion = self.completion.clone();
                 if let Some(mut warm_remote) = self.warm_remote.take() {
                     warm_remote.finish(success, &completion);
                 }
-                self.completion.finish(success);
+                // The completion's own SSE observer checks the terminal event
+                // with full SSE framing (a `message_stop` needs its blank line).
+                let stream_end = self.stream_end;
+                self.completion.finish_http_stream(success, stream_end);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -867,6 +895,15 @@ mod tests {
             discovered_decode_instance_by_id(&services, 1, &selected_id),
             Some(("new-d:8000".into(), "new-zmq".into()))
         );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        worker.increment_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://new-d:8000"} 1"#));
     }
 
     #[tokio::test]
@@ -1102,7 +1139,7 @@ mod tests {
                     .map(|s| Ok::<_, std::io::Error>(Bytes::from(s))),
             )))
             .unwrap();
-        let response = track_response(response, completion, true);
+        let response = track_response(response, completion, true, "/v1/chat/completions");
         assert_eq!(
             scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
             1
@@ -1146,6 +1183,7 @@ mod tests {
                 ))),
                 completion,
                 true,
+                "/v1/chat/completions",
             );
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -1161,13 +1199,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_stream_settles_on_message_stop() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (body, route, expected_state) in [
+            // `/v1/messages` never sends `[DONE]`: `message_stop` ends it.
+            (format!("{start}{stop}"), "/v1/messages", "active"),
+            // A bare CR is a line ending too.
+            (
+                format!("{start}{stop}").replace('\n', "\r"),
+                "/v1/messages",
+                "active",
+            ),
+            // Truncated before `message_stop`.
+            (start.to_string(), "/v1/messages", "paused"),
+            // `[DONE]` is not Anthropic's terminal event.
+            (format!("{start}data: [DONE]\n\n"), "/v1/messages", "paused"),
+            // Other routes still need `[DONE]`.
+            (format!("{start}{stop}"), "/v1/chat/completions", "paused"),
+        ] {
+            let (scheduler, completion) = completion().await;
+            let response = track_response(Response::new(Body::from(body)), completion, true, route);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let program = &scheduler.diagnostics().ranks[0].programs[0];
+            assert_eq!(program.state, expected_state, "{route}");
+            assert_eq!(program.in_flight_requests, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn partial_sse_eof_and_error_events_are_failures() {
         for data in [
             "data: {\"choices\":[]}\n\n",
             "data: {\"error\":\"backend failed\"}\n\ndata: [DONE]\n\n",
         ] {
             let (scheduler, completion) = completion().await;
-            let response = track_response(Response::new(Body::from(data)), completion, true);
+            let response = track_response(
+                Response::new(Body::from(data)),
+                completion,
+                true,
+                "/v1/chat/completions",
+            );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -1187,6 +1261,7 @@ mod tests {
             Response::new(Body::from("data: [DONE]\n\n")),
             completion,
             true,
+            "/v1/chat/completions",
         );
         drop(response);
         // The final completion owner is a clone held here: release it to trigger Drop.
@@ -1212,6 +1287,7 @@ mod tests {
                     .unwrap(),
                 completion,
                 false,
+                "/v1/chat/completions",
             );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

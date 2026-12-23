@@ -7,6 +7,7 @@
 use crate::config::RouterConfig;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -434,6 +435,7 @@ impl RouterManager {
     /// Query model identity through OpenAI `/v1/models` or the gRPC control API.
     async fn query_model_id(&self, url: &str) -> Result<String, String> {
         if crate::backend::is_grpc_url(url) {
+            // IGW registration accepts caller-supplied URLs. Keep the shared worker key private.
             let info = crate::backend::get_grpc_model_info(url, Duration::from_secs(10)).await?;
             let model_id = if info.served_model_name.is_empty() {
                 info.model_id
@@ -446,10 +448,7 @@ impl RouterManager {
         }
 
         let models_url = format!("{}/v1/models", url.trim_end_matches('/'));
-        let response = self
-            .client
-            .get(&models_url)
-            .send()
+        let response = crate::otel_http::send_request(self.client.get(&models_url))
             .await
             .map_err(|error| format!("request to {models_url} failed: {error}"))?;
         if !response.status().is_success() {
@@ -606,6 +605,10 @@ impl WorkerManagement for RouterManager {
     /// Get all worker URLs from the registry
     fn get_worker_urls(&self) -> Vec<String> {
         self.worker_registry.get_all_urls()
+    }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
     }
 }
 
@@ -908,6 +911,27 @@ impl RouterTrait for RouterManager {
                 None => "No routers registered to handle this request".to_string(),
             };
             (StatusCode::NOT_FOUND, msg).into_response()
+        }
+    }
+
+    /// Route anthropic messages request
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let model_id = body.model.as_str();
+        let router = self.select_router_for_request(headers, Some(model_id));
+
+        if let Some(router) = router {
+            router.route_messages(headers, body, Some(model_id)).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Model '{}' not found or no router available", model_id),
+            )
+                .into_response()
         }
     }
 

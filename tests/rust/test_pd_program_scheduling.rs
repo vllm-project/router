@@ -18,12 +18,14 @@ use vllm_router_rs::{
 struct MockState {
     prefill: bool,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     body_gate: Option<Arc<tokio::sync::Semaphore>>,
     push: bool,
 }
 struct Mock {
     url: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -44,7 +46,9 @@ async fn mock_with_options(
 ) -> Mock {
     let dp_size = if body_gate.is_some() { 1 } else { 2 };
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let release_failure = Arc::new(tokio::sync::Notify::new());
     let state = MockState {
+        release_failure: release_failure.clone(),
         prefill,
         calls: calls.clone(),
         body_gate,
@@ -63,7 +67,12 @@ async fn mock_with_options(
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    Mock { url, calls, task }
+    Mock {
+        url,
+        calls,
+        task,
+        release_failure,
+    }
 }
 async fn generate(
     State(state): State<MockState>,
@@ -76,7 +85,20 @@ async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("none")
         .to_string();
+    let failed_phase = request.get("mock_error_phase").and_then(Value::as_str);
+    let fail = failed_phase == Some(if state.prefill { "prefill" } else { "decode" });
     state.calls.lock().unwrap().push((rank, request));
+    if fail {
+        if state.prefill && state.push {
+            state.release_failure.notified().await;
+        }
+        let status = if state.prefill {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        };
+        return (status, [("retry-after", "7")], "private worker diagnostic").into_response();
+    }
     let mut value = if state.prefill {
         json!({"kv_transfer_params":{"do_remote_prefill":true,"do_remote_decode":false,
             "remote_engine_id":"registered-prefill","remote_block_ids":[1]},
@@ -126,6 +148,75 @@ async fn prefill_slot_covers_full_p_body_but_not_decode_wait() {
 async fn concurrent_push_releases_p_slot_before_decode_headers() {
     check_prefill_slot(true).await;
 }
+
+#[tokio::test]
+async fn program_failures_preserve_phase_and_status_and_allow_readmission() {
+    for push in [false, true] {
+        for phase in ["prefill", "decode"] {
+            let p = mock_with_options(true, None, push).await;
+            let d = mock(false).await;
+            let router = router(&p, &d, true).await;
+            if push {
+                // Push identities are cached per rank. Exercise both before the failing turn.
+                for _ in 0..2 {
+                    let response = router
+                        .route_completion(None, &request(true), Some("test"))
+                        .await;
+                    assert!(response.status().is_success());
+                    axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap();
+                }
+                let mut ranks: Vec<_> = p
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(rank, _)| rank.clone())
+                    .collect();
+                ranks.sort();
+                assert_eq!(ranks, ["0", "1"]);
+            }
+            let mut value = serde_json::to_value(request(true)).unwrap();
+            value["mock_error_phase"] = json!(phase);
+            let failed = serde_json::from_value(value).unwrap();
+            let turn = router.route_completion(None, &failed, Some("test"));
+            let response = if push && phase == "prefill" {
+                let release = async {
+                    wait_calls(&p, 3).await;
+                    wait_calls(&d, 3).await;
+                    p.release_failure.notify_one();
+                };
+                tokio::join!(turn, release).0
+            } else {
+                turn.await
+            };
+            assert_eq!(
+                response.status().as_u16(),
+                if phase == "prefill" { 503 } else { 429 }
+            );
+            assert_eq!(response.headers()["retry-after"], "7");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(error["error"]["message"].as_str().unwrap().contains(phase));
+            assert!(!String::from_utf8_lossy(&bytes).contains("private worker diagnostic"));
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                router.route_completion(None, &request(true), Some("test")),
+            )
+            .await
+            .expect("failed Program turns must release admission state");
+            assert!(response.status().is_success());
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 async fn check_prefill_slot(push: bool) {
     let p_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let d_gate = Arc::new(tokio::sync::Semaphore::new(0));

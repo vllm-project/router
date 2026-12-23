@@ -23,9 +23,9 @@ BLOCK_SIZE=${BLOCK_SIZE:-128}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}
 ENGINE_READY_TIMEOUT=${ENGINE_READY_TIMEOUT:-1800}
 PREFILL_HTTP_PORT=${PREFILL_HTTP_PORT:-18420}
-PREFILL_GRPC_PORT=${PREFILL_GRPC_PORT:-55420}
+PREFILL_GRPC_PORT=${PREFILL_GRPC_PORT:-25420}
 DECODE_HTTP_PORT=${DECODE_HTTP_PORT:-18421}
-DECODE_GRPC_PORT=${DECODE_GRPC_PORT:-55421}
+DECODE_GRPC_PORT=${DECODE_GRPC_PORT:-25421}
 # vLLM adds the data-parallel rank to the side-channel port. Keep the ranges
 # apart and below Linux's default ephemeral range (32768-60999), so startup
 # connections do not consume a port before its NIXL listener is ready.

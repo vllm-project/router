@@ -1,16 +1,40 @@
-//! Age of the last frame received on the live SUB socket, including rejected events.
+//! Per-subscription liveness and recovery metrics. Both use the same bounded source slot.
 //! `recv` records `vllm_router_kv_batch_rejections_total{reason="invalid_envelope"}`
 //! once on receipt, before replay can recheck a buffered frame.
+use super::event_stream::{EventStream, StreamLease};
 use super::transport::live_sequence;
 use crate::metrics::RouterMetrics;
 use metrics::Gauge;
 use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
 // Reuse labels across worker churn. The high-water mark is the peak number
 // of simultaneous subscriptions rather than the number of worker URLs seen.
 static SOURCE_SLOTS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+struct StateGauges([(&'static str, Gauge); 4]);
+
+impl StateGauges {
+    fn new(slot: usize) -> Self {
+        Self(["cold", "exact", "degraded", "fallback"].map(|state| {
+            (state, metrics::gauge!("vllm_router_kv_source_state", "source" => slot.to_string(), "state" => state))
+        }))
+    }
+
+    fn set(&self, current: Option<&str>) {
+        for (state, gauge) in &self.0 {
+            gauge.set(if Some(*state) == current { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+impl Drop for StateGauges {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
 
 pub(super) struct SourceAge {
     slot: usize,
@@ -55,12 +79,18 @@ impl SourceAge {
         Ok(frames)
     }
 
-    pub(super) async fn report(&self) {
+    pub(super) async fn report(&self, binding: Option<(Arc<EventStream>, StreamLease)>) {
+        // Signal-only observers have no placement state. Drop the gauges before
+        // the borrowed age handle can return its slot to another subscription.
+        let recovery = binding.map(|(stream, lease)| (StateGauges::new(self.slot), stream, lease));
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
             self.update_gauge();
+            if let Some((gauges, stream, lease)) = &recovery {
+                gauges.set(stream.metric_state(*lease));
+            }
         }
     }
 
@@ -100,6 +130,7 @@ mod tests {
                         | "vllm_router_kv_batch_rejections_total"
                         | "vllm_router_kv_event_warnings_total"
                         | "vllm_router_kv_source_last_event_age_seconds"
+                        | "vllm_router_kv_source_state"
                 )
                 .then(|| key.to_owned())
             })
@@ -129,7 +160,15 @@ mod tests {
                 "vllm_router_kv_source_last_event_age_seconds{{source=\"{}\"}}",
                 source.slot
             ));
-            subscriptions.push(source);
+            let states = StateGauges::new(source.slot);
+            states.set(Some("cold"));
+            for state in ["cold", "exact", "degraded", "fallback"] {
+                expected.insert(format!(
+                    "vllm_router_kv_source_state{{source=\"{}\",state=\"{state}\"}}",
+                    source.slot
+                ));
+            }
+            subscriptions.push((states, source));
 
             let index = full_binding_with_adapter(
                 RoutableTarget {
@@ -147,8 +186,19 @@ mod tests {
                 .apply_batch(0, &event_batch(vec![remove, KVEvent::BlockStored(store)]))
                 .unwrap();
         }
-        assert_eq!(expected.len(), 503);
+        assert_eq!(expected.len(), 2503);
         assert_eq!(ingestion_series(&handle.render()), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_only_observer_reports_age_without_state() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let age = SourceAge::new("worker", 0, "inproc://observer");
+        let _ = tokio::time::timeout(Duration::from_millis(50), age.report(None)).await;
+        let scrape = recorder.handle().render();
+        assert!(scrape.contains("vllm_router_kv_source_last_event_age_seconds{"));
+        assert!(!scrape.contains("vllm_router_kv_source_state{"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -460,9 +460,14 @@ impl ProgramScheduler {
                 });
             }
             if completion_action == Some(CompletionAction::StartActingTtl) {
+                // Queueing and execution have advanced the clock since parsing.
+                // Expire an unrepresentable hint like a zero TTL, releasing the
+                // seat in this settlement and recording the effective duration.
+                let deadline = now.checked_add(acting_ttl).unwrap_or(now);
+                acting_ttl = deadline.duration_since(now);
                 decision.last_applied_acting_ttl = acting_ttl;
                 decision.acting_since = Some(now);
-                decision.ttl_deadline = Some(now + acting_ttl);
+                decision.ttl_deadline = Some(deadline);
                 RouterMetrics::record_agent_aware_armed_ttl(
                     &target_id,
                     if dispatch.request_hints().kv_retention_ttl.is_some() {

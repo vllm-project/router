@@ -577,11 +577,12 @@ fn mooncake_pool_can_use_a_trusted_rank_with_a_cold_local_stream() {
 
 #[tokio::test]
 async fn mooncake_pool_proof_expires_with_the_worker_layout() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
     use crate::kv_index::source::binding::SourceLease;
     use crate::kv_index::source::events::mooncake_store::MooncakeKvEventAdapter;
     use crate::kv_index::source::test_support::full_binding;
     use crate::kv_index::{PlacementEvidence, PlacementPinError, RequestHashCache, StorageTier};
-    use crate::policies::TieredMatchProvider;
+    use crate::policies::{KvAwareOps, KvAwarePolicy, PromptHashes, TieredMatchProvider};
 
     let context = Arc::new(zmq::Context::new());
     let publisher = context.socket(zmq::PUB).unwrap();
@@ -642,7 +643,9 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     };
     let current_proofs = || {
         let mut cache = cache();
-        let hits = provider.matches_with_cache(&tokens, 16, None, 0, &mut cache);
+        let observed = provider.observed_matches_with_cache(&tokens, 16, None, 0, &mut cache);
+        assert!(observed.available);
+        let hits = observed.matches.hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].tier, StorageTier::External);
         let proofs = cache.placement.unwrap();
@@ -650,6 +653,28 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
         assert!(proofs[0].is_pool());
         proofs
     };
+    let mut skipped = cache();
+    skipped.allow_pool = false;
+    assert!(
+        !provider
+            .observed_matches_with_cache(&tokens, 16, None, 0, &mut skipped)
+            .available
+    );
+    assert!(provider.shared_prefix_lookup(0).is_none());
+    let other = [13; 17];
+    let mut miss_cache = cache();
+    miss_cache.track_misses = true;
+    let miss = provider.observed_matches_with_cache(&other, 16, None, 0, &mut miss_cache);
+    assert!(
+        !miss.available,
+        "cold local stream cannot establish a combined zero"
+    );
+    assert!(miss.matches.hits.is_empty());
+    assert!(miss_cache
+        .placement
+        .unwrap()
+        .iter()
+        .any(PlacementEvidence::is_pool));
     let original = current_proofs();
     assert!(PlacementEvidence::try_pin_all(original.iter()).is_ok());
     let mut direct_cache = cache();
@@ -663,6 +688,11 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     // A delayed commit must reject the original deadline even before the monitor ticks.
     let past = Instant::now() - Duration::from_secs(6);
     lifecycle.state.lock().verified_at = past;
+    assert!(
+        !provider
+            .observed_matches_with_cache(&tokens, 16, None, 0, &mut cache())
+            .available
+    );
     let mut old_cache = cache();
     let (hits, grant) = lifecycle
         .read_rank_inner(
@@ -695,4 +725,44 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     assert_eq!(rank.control.generation(), 0);
     assert_eq!(pool.control.generation(), pool_generation);
     assert!(PlacementEvidence::try_pin_all(current_proofs().iter()).is_ok());
+
+    // A local miss is observation-only. Its revocation cannot reprice Store hits.
+    rank.begin_empty(0);
+    let policy = KvAwarePolicy::default();
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+        "http://worker".into(),
+        WorkerType::Regular,
+    ));
+    let rank = rank.clone();
+    policy.register_target_with_cache_identity(
+        worker.url(),
+        rank.target.clone(),
+        CacheKey {
+            model: "model".into(),
+            block_size: 16,
+        },
+        Arc::new(provider),
+    );
+    let prompts = [tokens.to_vec(), tokens.to_vec()];
+    let prices = policy
+        .prepare_prefill_prices(
+            &[(worker.as_ref(), &prompts, true)],
+            &mut PromptHashes::new(),
+        )
+        .unwrap();
+    let work = || {
+        prices
+            .validate(std::slice::from_ref(&worker))
+            .prefill_work(worker.url())
+            .unwrap()
+    };
+    let before = work();
+    assert_eq!(before.new_prefill_tokens, 16);
+    assert!(before.lookup_available);
+    rank.begin_empty(1);
+    let after = work();
+    assert_eq!(after.new_prefill_tokens, before.new_prefill_tokens);
+    assert!(!after.lookup_available);
+    let costs = [after.new_prefill_tokens as f64, 24.0];
+    assert_eq!(policy.pick_prefill(&costs, &[0, 0]), Some(0));
 }

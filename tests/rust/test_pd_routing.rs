@@ -170,6 +170,15 @@ mod test_pd_routing {
                 [("x-vllm-error-code", "local_prefill_limit_exceeded")],
             )
                 .into_response(),
+            "limited" => Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("retry-after", "7")
+                .header("retry-after-ms", "2200")
+                .header("content-type", "text/plain")
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >()))
+                .unwrap(),
             "untagged" => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
             "live" | "broken" => {
                 // Deliver headers first, then finish or abort the upstream body.
@@ -216,9 +225,19 @@ mod test_pd_routing {
         let caps = Arc::new(Mutex::new(layout));
         let report = caps.clone();
         let expected = (!matches!(case, Case::Replacement(_))).then_some("Bearer probe-key");
-        let info = move |headers: HeaderMap| async move {
+        let check_auth = move |headers: &HeaderMap| {
             let auth = headers.get("authorization").map(|v| v.to_str().unwrap());
             assert_eq!(auth, expected);
+        };
+        let describe = move |headers: HeaderMap| {
+            let sources = sources.clone();
+            async move {
+                check_auth(&headers);
+                Json(sources)
+            }
+        };
+        let info = move |headers: HeaderMap| async move {
+            check_auth(&headers);
             Json(json!({"vllm_config":{
                 "model_config":{"model":"mock-model"}, "cache_config":{"block_size":16},
                 "scheduler_config":{"max_num_batched_tokens":32}
@@ -229,7 +248,7 @@ mod test_pd_routing {
         let app = pd_app(post(bypass_decode), false)
             .route("/bound/v1/completions", post(bypass_decode))
             .route("/bound/health", get("ok"))
-            .route("/d/kv_event_sources", get(Json(sources)))
+            .route("/d/kv_event_sources", get(describe))
             .route("/d/v1/models", get(models))
             .route("/d/kv_routing_capabilities", get(capabilities))
             .route("/p/server_info", get(info))
@@ -308,6 +327,25 @@ mod test_pd_routing {
                 multi["extra_body"] = json!({"n": 2});
                 assert_eq!(send(multi).await.status(), StatusCode::OK);
                 assert_eq!(take(), ["P", "D"]);
+                for stream in [false, true] {
+                    let mut request = completion("limited");
+                    request["stream"] = json!(stream);
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        let response = send(request).await;
+                        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                        assert_eq!(response.headers()["retry-after"], "7");
+                        assert_eq!(response.headers()["retry-after-ms"], "2200");
+                        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                            .await
+                            .unwrap();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(body["error"]["type"], "rate_limit_error");
+                        assert_eq!(take(), ["local"]);
+                        assert_eq!(decode.load(), 0);
+                    })
+                    .await
+                    .expect("bypass must not wait for a stalled text error");
+                }
                 let refused = send(completion("untagged")).await;
                 assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
                 assert_eq!(take(), ["local"]);
@@ -507,11 +545,18 @@ mod test_pd_routing {
                     "path={path}, streaming={streaming}",
                 );
                 assert_eq!(response.headers()["retry-after"], "7");
-                assert_eq!(response.headers()["content-type"], "text/plain");
+                assert_eq!(response.headers()["content-type"], "application/json");
                 let bytes = axum::body::to_bytes(response.into_body(), 4096)
                     .await
                     .unwrap();
-                assert_eq!(bytes.as_ref(), b"decode is overloaded\n");
+                let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["error"]["type"], "rate_limit_error");
+                assert_eq!(error["error"]["code"], "429");
+                assert!(error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("decode"));
+                assert!(!std::str::from_utf8(&bytes).unwrap().contains("overloaded"));
             }
         }
         server.abort();
@@ -709,7 +754,7 @@ mod test_pd_routing {
             if model.starts_with("prefill-") {
                 assert_eq!(
                     serde_json::from_slice::<Value>(&bytes).unwrap(),
-                    json!({"error": "invalid sampling parameters"})
+                    json!({"error": {"message": format!("Upstream prefill request failed (HTTP {}).", status.as_u16()), "type": if status.as_u16() == 429 { "rate_limit_error" } else if status.is_client_error() { "invalid_request_error" } else { "server_error" }, "code": status.as_u16().to_string()}})
                 );
             }
             let seen = seen.lock().unwrap();
@@ -973,7 +1018,7 @@ mod test_pd_routing {
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({"error": "invalid sampling parameters"})
+            json!({"error": {"message": "Upstream prefill request failed (HTTP 422).", "type": "invalid_request_error", "code": "422"}})
         );
         server.abort();
     }
@@ -1073,6 +1118,8 @@ mod test_pd_routing {
                 kv_event_strict_recovery: false,
                 mooncake_store_events: None,
                 policy,
+                prefill_policy: None,
+                decode_policy: None,
                 host: "127.0.0.1".to_string(),
                 port: 3001,
                 max_payload_size: 1024 * 1024,
@@ -1083,6 +1130,7 @@ mod test_pd_routing {
                 worker_startup_check_interval_secs: 1,
                 intra_node_data_parallel_size: 1,
                 api_key: None,
+                allow_plaintext_grpc_worker_auth: false,
                 api_key_validation_urls: vec![],
                 discovery: None,
                 metrics: None,

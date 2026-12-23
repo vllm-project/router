@@ -56,6 +56,8 @@ class Router:
             policies. Default: False
         api_key: API key for authorization with workers. Required when using data parallel routing (intra_node_data_parallel_size > 1).
             Default: None
+        allow_plaintext_grpc_worker_auth: Allow the worker API key on configured plaintext
+            gRPC transports. Default: False
         log_dir: Directory to store log files. If None, logs are only output to console. Default: None
         log_level: Logging level. Options: 'debug', 'info', 'warning', 'error', 'critical'.
         service_discovery: Enable Kubernetes service discovery. When enabled, the router will
@@ -70,14 +72,15 @@ class Router:
             for prefill servers (PD mode only). Default: {}
         decode_selector: Dictionary mapping of label keys to values for Kubernetes pod selection
             for decode servers (PD mode only). Default: {}
-        prometheus_port: Port to expose Prometheus metrics. Default: None
-        prometheus_host: Host address to bind the Prometheus metrics server. Default: None
+        prometheus_port: Prometheus port. None uses 29000. The port must be positive.
+        prometheus_host: Prometheus bind address. None uses 127.0.0.1.
+        worker_metric_label: Label registered workers by "slot" (default) or "url".
         vllm_pd_disaggregation: Enable vLLM PD (Prefill-Decode) disaggregated mode. Default: False
         prefill_urls: List of (url, bootstrap_port) tuples for prefill servers (PD mode only)
         decode_urls: List of URLs for decode servers (PD mode only)
-        prefill_policy: Specific load balancing policy for prefill nodes (PD mode only).
+        prefill_policy: Prefill policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
-        decode_policy: Specific load balancing policy for decode nodes (PD mode only).
+        decode_policy: Decode policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
         router_temperature: Softmax temperature for kv_aware. Default: 0.0
         kv_penalty_host: Host-tier transfer credit for kv_aware. Default: 0.8

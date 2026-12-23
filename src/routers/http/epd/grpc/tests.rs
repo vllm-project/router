@@ -175,6 +175,7 @@ fn reply(
     params: Value,
 ) -> pb::GenerateResponse {
     pb::GenerateResponse {
+        prefill_progress: None,
         prompt_info: Some(pb::PromptInfo {
             token_ids,
             media: spans
@@ -489,6 +490,7 @@ impl Inference for MockEncoder {
                 .push(json!(index));
         }
         Ok(tonic::Response::new(pb::GenerateResponse {
+            prefill_progress: None,
             prompt_info: Some(pb::PromptInfo {
                 token_ids,
                 media: media_out,

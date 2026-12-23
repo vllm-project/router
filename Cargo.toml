@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
+hyper = { version = "1", default-features = false }
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = [
     "trace",
@@ -103,11 +104,11 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
+# PrefillProgress landed after v0.36.0rc0. This revision still carries
+# PromptInfo.media, which the gRPC EPD handoff reads from the encoder.
+# TODO: Replace this pin with the first vllm-proto release that includes PrefillProgress.
+vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf1272932d6f2f8f00c2404b68b3a709" }
 prost = "0.14"
-# v0.36.0rc0. Cargo finds these by name under rust/. The tag keeps the proto
-# on the same commit as the chat crates. crates.io vllm-proto 0.7.0 is a
-# later commit, and 0.6 is older than this tag. The handoff is PromptInfo.media.
-vllm-proto = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
 vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
@@ -168,6 +169,10 @@ path = "benches/otel_disabled_path.rs"
 # Adding a file there requires a matching [[test]] entry; pre-commit hook
 # check-rust-tests enforces that.
 [[test]]
+name = "queue_timeout_http_test"
+path = "tests/rust/queue_timeout_http_test.rs"
+
+[[test]]
 name = "worker_canary"
 path = "tests/rust/worker_canary.rs"
 
@@ -220,8 +225,16 @@ name = "grpc_vs_http_e2e"
 path = "tests/rust/grpc_vs_http_e2e.rs"
 
 [[test]]
+name = "messages_api_test"
+path = "tests/rust/messages_api_test.rs"
+
+[[test]]
 name = "otel_config_test"
 path = "tests/rust/otel_config_test.rs"
+
+[[test]]
+name = "kv_decision_trace_test"
+path = "tests/rust/kv_decision_trace_test.rs"
 
 [[test]]
 name = "otel_disabled_path_test"
@@ -298,6 +311,18 @@ path = "tests/rust/test_openai_routing.rs"
 [[test]]
 name = "test_pd_warm_remote"
 path = "tests/rust/test_pd_warm_remote.rs"
+
+[[test]]
+name = "test_pd_compatibility"
+path = "tests/rust/test_pd_compatibility.rs"
+
+[[test]]
+name = "test_pd_error_observability"
+path = "tests/rust/test_pd_error_observability.rs"
+
+[[test]]
+name = "test_pd_error_passthrough"
+path = "tests/rust/test_pd_error_passthrough.rs"
 
 [[test]]
 name = "test_pd_program_scheduling"

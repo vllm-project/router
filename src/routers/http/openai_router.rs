@@ -109,13 +109,8 @@ impl super::super::RouterTrait for OpenAIRouter {
     async fn health(&self, _req: Request<Body>) -> Response {
         // Simple upstream probe: GET {base}/v1/models without auth
         let url = format!("{}/v1/models", self.base_url);
-        match self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(2))
-            .send()
-            .await
-        {
+        let request = self.client.get(&url).timeout(Duration::from_secs(2));
+        match otel_http::send_request(request).await {
             Ok(resp) => {
                 let code = resp.status();
                 // Treat success and auth-required as healthy (endpoint reachable)

@@ -10,6 +10,69 @@ impl LayoutWorkerProvider {
 }
 
 #[test]
+fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
+    use crate::kv_index::source::test_support::full_binding;
+    use crate::kv_index::{RequestHashCache, RoutableTarget, TieredMatchProvider};
+    let active = Arc::new(AtomicBool::new(true));
+    let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
+    let source = Arc::new(full_binding(
+        RoutableTarget {
+            instance_id: "<TEST_ENGINE_EMPTY_RANK>".into(),
+            dp_rank: 0,
+        },
+        1,
+    ));
+    source.begin_empty(0);
+    let provider = LayoutWorkerProvider {
+        indexes: HashMap::from_iter([(0, source.clone())]),
+        lifecycle: lifecycle.clone(),
+    };
+    let tokens = [1, 2, 3];
+    let observe = || {
+        provider.observed_matches_with_cache(
+            &tokens,
+            1,
+            None,
+            0,
+            &mut RequestHashCache::for_single_target(),
+        )
+    };
+    let known_empty = observe();
+    assert!(known_empty.available);
+    assert!(known_empty.matches.hits.is_empty());
+    lifecycle.state.lock().trusted = false;
+    assert!(!observe().available);
+    lifecycle.state.lock().trusted = true;
+    lifecycle.state.lock().verified_at = Instant::now() - Duration::from_secs(6);
+    assert!(
+        !observe().available,
+        "expired metadata cannot turn empty into a verified zero"
+    );
+    lifecycle.state.lock().verified_at = Instant::now();
+    active.store(false, Ordering::Release);
+    assert!(!observe().available);
+
+    active.store(true, Ordering::Release);
+    let clock = std::cell::Cell::new(lifecycle.state.lock().verified_at);
+    let mut calls = 0;
+    let observation = lifecycle.read_rank(
+        &source,
+        Some(clock.get()),
+        || clock.get(),
+        || {
+            calls += 1;
+            clock.set(clock.get() + Duration::from_secs(6));
+            Some(Vec::<crate::kv_index::TierMatch>::new())
+        },
+    );
+    assert_eq!(calls, 1);
+    assert!(
+        observation.is_none(),
+        "a grant that expires during an empty lookup is unavailable"
+    );
+}
+
+#[test]
 fn only_confirming_probes_renew_trust() {
     assert!(probe_renews_trust(&StaticHybridMatch::Matches));
     assert!(probe_renews_trust(&StaticHybridMatch::Unavailable(
@@ -1753,20 +1816,45 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
             false,
         ),
     ] {
-        let app = axum::Router::new().route(
-            "/server_info",
-            axum::routing::get(move || {
-                let hf_config = hf_config.clone();
-                async move {
-                    // Model diagnostics can take longer than the initial 750 ms probe.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    axum::Json(serde_json::json!({"vllm_config": {
-                        "kv_transfer_config": {"kv_connector": worker_connector},
-                        "model_config": {"hf_config": hf_config}
-                    }}))
-                }
-            }),
-        );
+        let mut layout = layout.clone();
+        if connector == KvConnector::Nixl {
+            layout.ranks[0].groups[0].prefix_replay_tokens = 8;
+        }
+        let app = axum::Router::new()
+            .route(
+                "/server_info",
+                axum::routing::get(move || {
+                    let hf_config = hf_config.clone();
+                    async move {
+                        // Model diagnostics can take longer than the initial 750 ms probe.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        axum::Json(serde_json::json!({"vllm_config": {
+                            "kv_transfer_config": {"kv_connector": worker_connector},
+                            "model_config": {"hf_config": hf_config}
+                        }}))
+                    }
+                }),
+            )
+            .route(
+                "/version",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"version": "0.30.0"}))
+                }),
+            )
+            .route("/metrics", axum::routing::get(|| async { METRICS_ONLY }))
+            .layer(axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    if request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer worker-secret")
+                    {
+                        return Err(axum::http::StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(next.run(request).await)
+                },
+            ));
         let (worker, server) = spawn_metrics_only_worker(app).await;
         let sources = HashMap::from([(
             worker.clone(),
@@ -1775,15 +1863,32 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
                 replay_endpoints: Some(vec![replay.clone()]),
                 block_size: 8,
                 model: Some("deepseek-v4".into()),
-                hybrid: Some(layout.clone()),
+                hybrid: Some(layout),
             },
         )]);
-        let (supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
+        let (mut supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
+        supervisor.set_worker_auth(
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
+        );
 
-        let discovery = supervisor.discover_for_role(&worker, Some(connector)).await;
-        assert!(discovery.sources.is_ok());
+        let mut discovery = supervisor.discover_for_role(&worker, Some(connector)).await;
+        supervisor
+            .probe_admission_hashes(&worker, &mut discovery, None)
+            .await;
         assert_eq!(
-            discovery.server_info.unwrap().mooncake_truncates_compressed,
+            discovery.engine_cache_configs.as_ref().unwrap()[&0]
+                .prefix_caching_hash_algo
+                .as_deref(),
+            Some("sha256_cbor")
+        );
+        assert!(discovery.sources.is_ok());
+        let info = discovery.server_info.unwrap();
+        if connector == KvConnector::Nixl {
+            assert_eq!(info.vllm_version, Some((0, 30)));
+        }
+        assert_eq!(
+            info.mooncake_truncates_compressed,
             Some(expected),
             "{worker_connector}"
         );
@@ -2459,7 +2564,11 @@ async fn explicit_reregistration_restores_load_only_binding() {
 
 #[tokio::test]
 async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
-    use axum::{routing::get, Json, Router};
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Json, Router,
+    };
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
 
@@ -2487,7 +2596,14 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                 let boot = boot.clone();
                 let metrics = metrics.clone();
                 let native_requests = native_requests.clone();
-                move || {
+                move |headers: HeaderMap| {
+                    if headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer worker-secret")
+                    {
+                        return std::future::ready(Err(StatusCode::UNAUTHORIZED));
+                    }
                     native_requests.fetch_add(1, Ordering::Relaxed);
                     let mut boot = boot.lock();
                     if restart_during_probe && boot.0 == "initial" {
@@ -2496,16 +2612,20 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                         *metrics.lock() = METRICS_ONLY.to_owned();
                     }
                     let (id, hash) = *boot;
-                    std::future::ready(Json(json!({"vllm_config": {
+                    std::future::ready(Ok(Json(json!({"vllm_config": {
                         "instance_id": id,
                         "model_config": {"model": "mock-model"},
                         "cache_config": {"block_size": 16, "prefix_caching_hash_algo": hash},
                         "parallel_config": {"data_parallel_size": 1}
-                    }})))
+                    }}))))
                 }
             }),
         );
         let mut worker = HashAdmissionWorker::with_native_routes(1, metrics, Some(routes)).await;
+        worker.supervisor.set_worker_auth(
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
+        );
         if static_source {
             let (endpoint, replay, _, _) = &worker.sockets[0];
             let config = StaticKvEventSources {
@@ -2974,11 +3094,14 @@ fn placement_evidence_comes_from_the_accepted_retry() {
                 )
                 .unwrap();
         }
-        hit
+        crate::kv_index::routing_provider::LocalObservation {
+            hit,
+            available: true,
+        }
     });
 
     assert_eq!(calls, 2);
-    assert_eq!(hits[0].segments, [(0, 2)]);
+    assert_eq!(hits.matches.hits[0].segments, [(0, 2)]);
     let evidence = cache.placement.unwrap();
     assert_eq!(evidence.len(), 1);
     assert!(!evidence[0].is_revoked());

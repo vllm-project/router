@@ -38,6 +38,8 @@ impl TestContext {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3002,
             max_payload_size: 256 * 1024 * 1024,
@@ -49,6 +51,7 @@ impl TestContext {
             discovery: None,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             metrics: None,
             log_dir: None,
@@ -1262,6 +1265,50 @@ mod responses_endpoint_tests {
     }
 
     #[tokio::test]
+    async fn test_v1_messages_body_level_program_request_is_tracked() {
+        let config = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            program_scheduling: Some(ProgramSchedulingConfig::default()),
+            ..Default::default()
+        };
+        let ctx = TestContext::new_with_config(
+            config,
+            vec![MockWorkerConfig {
+                port: 0,
+                worker_type: WorkerType::Regular,
+                health_status: HealthStatus::Healthy,
+                response_delay_ms: 0,
+                fail_rate: 0.0,
+            }],
+        )
+        .await;
+        let app = ctx.create_app().await;
+        let payload = json!({
+            "model": "mock-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello Messages API"}],
+            "vllm_xargs": {"agentic_context": {
+                "program_id": "messages-program",
+                "task_id": null,
+                "expected_resume": true
+            }}
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let diagnostics = ctx.router.scheduling_diagnostics().unwrap();
+        let programs = diagnostics["ranks"][0]["programs"].as_array().unwrap();
+        assert_eq!(programs.len(), 1, "{diagnostics}");
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_v1_responses_streaming() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
             port: 18951,
@@ -1595,6 +1642,8 @@ mod error_tests {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3010,
             max_payload_size: 1024, // 1KB limit
@@ -1605,6 +1654,7 @@ mod error_tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: None,
             metrics: None,
@@ -1969,6 +2019,8 @@ mod pd_mode_tests {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3011,
             max_payload_size: 256 * 1024 * 1024,
@@ -1982,6 +2034,7 @@ mod pd_mode_tests {
             log_dir: None,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             log_level: None,
             request_id_headers: None,
@@ -2146,6 +2199,8 @@ mod request_id_tests {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3002,
             max_payload_size: 256 * 1024 * 1024,
@@ -2158,6 +2213,7 @@ mod request_id_tests {
             metrics: None,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             log_dir: None,
             log_level: None,
