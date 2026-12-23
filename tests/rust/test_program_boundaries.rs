@@ -474,3 +474,90 @@ async fn main_trace_another_program_cannot_consume_cancelled_overlap() {
     scheduler.complete(&b_first, true, false, Some(100), None);
     scheduler.complete(&b_next, true, true, Some(600), None);
 }
+
+fn overlap_identity(output: usize) -> ProgramIdentity {
+    ProgramIdentity::from_request(
+        None,
+        Some(&json!({"vllm_xargs":{"agentic_context":{
+            "program_id":"p", "expected_resume":true,
+            "expected_output_length":output
+        }}})),
+        Some("pool"),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn checkpoint_pending_growth_survives_repricing() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(100_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+    // Retain all four turns while the rank is full, so the final turn can
+    // remain pending while the other three dispatch through the public API.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(99_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut a = Box::pin(scheduler.acquire(
+        overlap_identity(1_000),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut b = Box::pin(scheduler.acquire(
+        overlap_identity(100),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut c = Box::pin(scheduler.acquire(
+        overlap_identity(100),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut next = Box::pin(scheduler.acquire(
+        overlap_identity(2_000),
+        ContextTokens::estimated(2_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut a).is_pending());
+    assert!(futures::poll!(&mut b).is_pending());
+    assert!(futures::poll!(&mut c).is_pending());
+    assert!(futures::poll!(&mut next).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let a = a.await.unwrap();
+    let b = b.await.unwrap();
+    let c = c.await.unwrap();
+    // The final turn owns 2,900 pending tokens at the checkpoint. Settling
+    // A grows that pending amount to 3,800; settling B restores it to 2,900.
+    // Claiming the final turn must reconcile the entire original reservation.
+    let epoch = scheduler.begin_observation(&ranks);
+    scheduler.complete(&a, true, false, Some(100), None);
+    scheduler.complete(&b, true, false, Some(1_000), None);
+    let next = next.await.unwrap();
+    scheduler.apply_observations(
+        epoch,
+        [BackendObservation {
+            target_id: ranks[0].id.clone(),
+            base_url: ranks[0].base_url.clone(),
+            dp_rank: ranks[0].dp_rank,
+            kv_cache_usage: Some(0.1),
+            running_requests: Some(2),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }],
+    );
+    assert_eq!(usage(&scheduler), 10_000);
+    scheduler.complete(&c, true, false, Some(100), None);
+    scheduler.complete(&next, true, true, Some(2_000), None);
+}

@@ -305,9 +305,8 @@ impl ProgramDecisionState {
             } else if previous.pending_request_id != charge.pending_request_id {
                 observation.pending = 0.0;
             } else {
-                observation.pending = (observation.pending
-                    - (previous.pending_growth - charge.pending_growth).max(0.0))
-                .max(0.0);
+                // A shrink of the same reservation retires later growth first.
+                observation.pending = observation.pending.min(charge.pending_growth);
             }
             observation.pending > 0.0 || observation.unclaimed_head > 0.0
         });
