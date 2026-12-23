@@ -17,11 +17,12 @@ use super::reconcile::{
 use super::{
     CacheKey, InstalledWorkers, KvIndexSupervisor, StartupHashReport, WorkerKvInfo, WorkerSubs,
 };
-use crate::kv_index::routing_provider::{PlacementMatch, WorkerLayoutGrant};
+use crate::kv_index::routing_provider::WorkerLayoutGrant;
 use crate::kv_index::subscriber::EventSource;
+use crate::kv_index::{routing_provider::LocalObservation, ObservedMatches, RequestHashCache};
 use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
-    RequestHashCache, SourceBinding, TierMatch,
+    SourceBinding,
 };
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -41,6 +42,10 @@ pub(crate) struct WorkerRegistration {
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
+    // Retain the candidate across contradictory reports so a later refresh can re-admit it.
+    pub(super) external_rank: Option<u32>,
+    pub(super) external_rank_verified: bool,
+    pub(super) external_hash: Option<String>,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
     pub(super) state: Mutex<LifecycleState>,
@@ -87,6 +92,8 @@ pub(super) struct LifecycleState {
     // None schedules immediate descriptor discovery after a layout change.
     pub(super) checked: Option<Instant>,
     pub(super) probe_failures: u8,
+    pub(super) retry_sources: bool,
+    first_probe: bool,
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
@@ -120,6 +127,29 @@ pub(super) enum SourceAction {
 }
 
 impl WorkerLifecycle {
+    pub(super) fn reports_external_rank(&self, configs: &EngineCacheConfigs) -> bool {
+        self.external_rank
+            .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
+    }
+
+    pub(super) fn external_hash_report<'a>(
+        &self,
+        configs: &'a EngineCacheConfigs,
+    ) -> Option<&'a str> {
+        configs
+            .get(&self.external_rank?)?
+            .prefix_caching_hash_algo
+            .as_deref()
+    }
+
+    pub(super) fn index_rank(&self, local: u32) -> Option<u32> {
+        if self.external_rank_verified {
+            // One publisher can credit only the endpoint's local slot zero.
+            return self.external_rank.filter(|_| local == 0 && self.layout);
+        }
+        Some(local)
+    }
+
     pub(super) fn new(
         active: Arc<AtomicBool>,
         layout: bool,
@@ -127,6 +157,9 @@ impl WorkerLifecycle {
     ) -> Self {
         Self {
             active,
+            external_rank: None,
+            external_rank_verified: false,
+            external_hash: None,
             layout,
             state: Mutex::new(LifecycleState {
                 revision: crate::kv_index::next_owner_incarnation(),
@@ -136,6 +169,8 @@ impl WorkerLifecycle {
                 hash_fence: HashFence::None,
                 checked: Some(Instant::now()),
                 probe_failures: 0,
+                retry_sources: false,
+                first_probe: true,
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
@@ -210,18 +245,26 @@ impl WorkerLifecycle {
         None
     }
 
+    fn first_trust_check(&self, cache: &mut RequestHashCache<'_>) -> Option<Instant> {
+        self.layout
+            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now))
+    }
+
     pub(super) fn match_rank<'a>(
         &self,
         index: &SourceBinding,
         cache: &mut RequestHashCache<'a>,
-        mut query: impl FnMut(&mut RequestHashCache<'a>) -> Option<PlacementMatch>,
-    ) -> Vec<TierMatch> {
-        let first_trust_check = self
-            .layout
-            .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
-        // Only the accepted attempt can publish evidence for the reservation.
-        self.read_rank(index, first_trust_check, Instant::now, || query(cache))
-            .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+        mut query: impl FnMut(&mut RequestHashCache<'a>) -> LocalObservation,
+    ) -> ObservedMatches {
+        let first = self.first_trust_check(cache);
+        // Publish evidence only after the lifecycle accepts the read.
+        let Some(local) = self.read_rank(index, first, Instant::now, || {
+            let local = query(cache);
+            (local.hit.is_some() || local.available).then_some(local)
+        }) else {
+            return Default::default();
+        };
+        local.publish_local(index, cache)
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
@@ -232,7 +275,15 @@ impl WorkerLifecycle {
     pub(super) fn refresh_due(&self) -> bool {
         let state = self.state.lock();
         state.checked.is_none_or(|checked| {
-            let interval = if state.hash_fence.is_active()
+            // Give a new, unverified or load-only publisher one early retry.
+            // Persistent disagreement and outages use the normal probe cadence.
+            let interval = if state.first_probe
+                && self.external_rank.is_some()
+                && (!self.external_rank_verified || !self.layout)
+            {
+                CONTROL_TIMEOUT
+            } else if state.retry_sources
+                || state.hash_fence.is_active()
                 || (state.info.is_some() && (!self.layout || self.trusted(&state)))
             {
                 REFRESH_INTERVAL
@@ -268,6 +319,7 @@ impl WorkerLifecycle {
     pub(super) fn observe_descriptor(&self, probe: Option<&mut RegistrationProbe>) -> SourceAction {
         let mut state = self.state.lock();
         state.checked = Some(Instant::now());
+        state.first_probe = false;
         let report = probe
             .as_ref()
             .and_then(|probe| probe.worker.native_startup.as_ref());
@@ -276,12 +328,24 @@ impl WorkerLifecycle {
             // Keep a load-only registration until admission publishes a replacement.
             _ if readmit => SourceAction::Rebuild,
             _ if state.hash_fence.is_active() => SourceAction::Keep,
-            Some(probe) if self.keeps_descriptor(&state, &probe.descriptor) => {
+            Some(probe)
+                if self.keeps_descriptor(&state, &probe.descriptor)
+                    && probe
+                        .worker
+                        .engine_cache_configs
+                        .as_ref()
+                        .is_none_or(|configs| {
+                            self.reports_external_rank(configs) == self.external_rank_verified
+                                && self.external_hash_report(configs)
+                                    == self.external_hash.as_deref()
+                        }) =>
+            {
                 state.probe_failures = 0;
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
             }
             Some(probe) => {
+                self.active.store(false, Ordering::Release);
                 state.info = None;
                 // Keep the aliases available if replacement admission fails.
                 state.base_models = probe.worker.base_models.clone().unwrap_or_default();
@@ -414,6 +478,27 @@ impl LayoutWorkerProvider {
 }
 
 impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+    fn index_rank(&self, local: u32) -> Option<u32> {
+        self.lifecycle.index_rank(local)
+    }
+
+    fn confirms_batch_miss<'a>(
+        &self,
+        tokens: &'a [u32],
+        rank: u32,
+        cache: &mut RequestHashCache<'a>,
+    ) -> bool {
+        let Some(index) = self.indexes.get(&rank) else {
+            return false;
+        };
+        let first = self.lifecycle.first_trust_check(cache);
+        self.lifecycle
+            .read_rank(index, first, Instant::now, || {
+                index.confirms_batch_miss(tokens, rank, cache).then_some(())
+            })
+            .is_some()
+    }
+
     fn shared_prefix_lookup(&self, rank: u32) -> Option<crate::kv_index::SharedPrefixLookup> {
         self.indexes.get(&rank)?.shared_prefix_lookup(rank)
     }
@@ -464,36 +549,52 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         dp_rank: u32,
         cache: &mut crate::kv_index::RequestHashCache<'a>,
     ) -> crate::kv_index::MatchLookup {
+        self.observed_matches_with_cache(tokens, block_size, lora, dp_rank, cache)
+            .matches
+    }
+
+    fn observed_matches_with_cache<'a>(
+        &self,
+        tokens: &'a [u32],
+        block_size: u32,
+        lora: Option<&str>,
+        dp_rank: u32,
+        cache: &mut crate::kv_index::RequestHashCache<'a>,
+    ) -> crate::kv_index::ObservedMatches {
         let Some(index) = self.indexes.get(&dp_rank) else {
-            return crate::kv_index::MatchLookup::default();
+            return crate::kv_index::ObservedMatches::default();
         };
         if cache.allow_pool && index.pool_access.is_some() {
-            let first_trust_check = self
-                .lifecycle
-                .layout
-                .then(|| *cache.first_trust_check.get_or_insert_with(Instant::now));
+            let first_trust_check = self.lifecycle.first_trust_check(cache);
             let result = self.lifecycle.read_rank_inner(
                 index,
                 first_trust_check,
                 Instant::now,
                 true,
                 || {
-                    let local = index.lookup_placement(tokens, block_size, lora, dp_rank, cache);
-                    let pool = index.pool_matches(tokens, block_size, lora, cache);
+                    let local =
+                        index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache);
+                    let pool = index.query_pool(tokens, block_size, lora, cache);
                     Some((local, pool))
                 },
             );
             let Some(((local, pool), Some(grant))) = result else {
-                return crate::kv_index::MatchLookup::default();
+                return crate::kv_index::ObservedMatches::default();
             };
-            let hits = local.map_or_else(Vec::new, |hit| hit.publish(index, cache));
-            return index.append_pool_matches(hits, pool, grant, cache);
+            let hits = local
+                .hit
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            // A trusted Store hit remains usable with a cold local stream.
+            // A zero requires complete evidence from both domains.
+            let available = pool.complete && (local.available || !pool.matches.hits.is_empty());
+            return crate::kv_index::ObservedMatches {
+                matches: index.append_pool_matches(hits, (pool.matches, pool.proofs), grant, cache),
+                available,
+            };
         }
-        self.lifecycle
-            .match_rank(index, cache, |cache| {
-                index.lookup_placement(tokens, block_size, lora, dp_rank, cache)
-            })
-            .into()
+        self.lifecycle.match_rank(index, cache, |cache| {
+            index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache)
+        })
     }
 }
 
@@ -547,7 +648,7 @@ impl KvIndexSupervisor {
         let client = self.client.clone();
         let signals = Some(self.signal_tx.clone());
         let worker = worker_url.to_owned();
-        let api_key = self.api_key.clone();
+        let api_key = self.worker_auth.key_for(worker_url);
         let static_config = self.resolved_static_source(worker_url);
         let mooncake = self.mooncake.clone();
         let local_layout = capability.local_layout();

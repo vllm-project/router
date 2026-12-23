@@ -10,6 +10,69 @@ impl LayoutWorkerProvider {
 }
 
 #[test]
+fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
+    use crate::kv_index::source::test_support::full_binding;
+    use crate::kv_index::{RequestHashCache, RoutableTarget, TieredMatchProvider};
+    let active = Arc::new(AtomicBool::new(true));
+    let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
+    let source = Arc::new(full_binding(
+        RoutableTarget {
+            instance_id: "<TEST_ENGINE_EMPTY_RANK>".into(),
+            dp_rank: 0,
+        },
+        1,
+    ));
+    source.begin_empty(0);
+    let provider = LayoutWorkerProvider {
+        indexes: HashMap::from_iter([(0, source.clone())]),
+        lifecycle: lifecycle.clone(),
+    };
+    let tokens = [1, 2, 3];
+    let observe = || {
+        provider.observed_matches_with_cache(
+            &tokens,
+            1,
+            None,
+            0,
+            &mut RequestHashCache::for_single_target(),
+        )
+    };
+    let known_empty = observe();
+    assert!(known_empty.available);
+    assert!(known_empty.matches.hits.is_empty());
+    lifecycle.state.lock().trusted = false;
+    assert!(!observe().available);
+    lifecycle.state.lock().trusted = true;
+    lifecycle.state.lock().verified_at = Instant::now() - Duration::from_secs(6);
+    assert!(
+        !observe().available,
+        "expired metadata cannot turn empty into a verified zero"
+    );
+    lifecycle.state.lock().verified_at = Instant::now();
+    active.store(false, Ordering::Release);
+    assert!(!observe().available);
+
+    active.store(true, Ordering::Release);
+    let clock = std::cell::Cell::new(lifecycle.state.lock().verified_at);
+    let mut calls = 0;
+    let observation = lifecycle.read_rank(
+        &source,
+        Some(clock.get()),
+        || clock.get(),
+        || {
+            calls += 1;
+            clock.set(clock.get() + Duration::from_secs(6));
+            Some(Vec::<crate::kv_index::TierMatch>::new())
+        },
+    );
+    assert_eq!(calls, 1);
+    assert!(
+        observation.is_none(),
+        "a grant that expires during an empty lookup is unavailable"
+    );
+}
+
+#[test]
 fn only_confirming_probes_renew_trust() {
     assert!(probe_renews_trust(&StaticHybridMatch::Matches));
     assert!(probe_renews_trust(&StaticHybridMatch::Unavailable(
@@ -1753,20 +1816,45 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
             false,
         ),
     ] {
-        let app = axum::Router::new().route(
-            "/server_info",
-            axum::routing::get(move || {
-                let hf_config = hf_config.clone();
-                async move {
-                    // Model diagnostics can take longer than the initial 750 ms probe.
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    axum::Json(serde_json::json!({"vllm_config": {
-                        "kv_transfer_config": {"kv_connector": worker_connector},
-                        "model_config": {"hf_config": hf_config}
-                    }}))
-                }
-            }),
-        );
+        let mut layout = layout.clone();
+        if connector == KvConnector::Nixl {
+            layout.ranks[0].groups[0].prefix_replay_tokens = 8;
+        }
+        let app = axum::Router::new()
+            .route(
+                "/server_info",
+                axum::routing::get(move || {
+                    let hf_config = hf_config.clone();
+                    async move {
+                        // Model diagnostics can take longer than the initial 750 ms probe.
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        axum::Json(serde_json::json!({"vllm_config": {
+                            "kv_transfer_config": {"kv_connector": worker_connector},
+                            "model_config": {"hf_config": hf_config}
+                        }}))
+                    }
+                }),
+            )
+            .route(
+                "/version",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"version": "0.30.0"}))
+                }),
+            )
+            .route("/metrics", axum::routing::get(|| async { METRICS_ONLY }))
+            .layer(axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    if request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer worker-secret")
+                    {
+                        return Err(axum::http::StatusCode::UNAUTHORIZED);
+                    }
+                    Ok(next.run(request).await)
+                },
+            ));
         let (worker, server) = spawn_metrics_only_worker(app).await;
         let sources = HashMap::from([(
             worker.clone(),
@@ -1775,15 +1863,32 @@ async fn prefill_discovers_mooncake_compressed_truncation() {
                 replay_endpoints: Some(vec![replay.clone()]),
                 block_size: 8,
                 model: Some("deepseek-v4".into()),
-                hybrid: Some(layout.clone()),
+                hybrid: Some(layout),
             },
         )]);
-        let (supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
+        let (mut supervisor, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), sources);
+        supervisor.set_worker_auth(
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
+        );
 
-        let discovery = supervisor.discover_for_role(&worker, Some(connector)).await;
-        assert!(discovery.sources.is_ok());
+        let mut discovery = supervisor.discover_for_role(&worker, Some(connector)).await;
+        supervisor
+            .probe_admission_hashes(&worker, &mut discovery, None)
+            .await;
         assert_eq!(
-            discovery.server_info.unwrap().mooncake_truncates_compressed,
+            discovery.engine_cache_configs.as_ref().unwrap()[&0]
+                .prefix_caching_hash_algo
+                .as_deref(),
+            Some("sha256_cbor")
+        );
+        assert!(discovery.sources.is_ok());
+        let info = discovery.server_info.unwrap();
+        if connector == KvConnector::Nixl {
+            assert_eq!(info.vllm_version, Some((0, 30)));
+        }
+        assert_eq!(
+            info.mooncake_truncates_compressed,
             Some(expected),
             "{worker_connector}"
         );
@@ -2459,7 +2564,11 @@ async fn explicit_reregistration_restores_load_only_binding() {
 
 #[tokio::test]
 async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
-    use axum::{routing::get, Json, Router};
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Json, Router,
+    };
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
 
@@ -2487,7 +2596,14 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                 let boot = boot.clone();
                 let metrics = metrics.clone();
                 let native_requests = native_requests.clone();
-                move || {
+                move |headers: HeaderMap| {
+                    if headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer worker-secret")
+                    {
+                        return std::future::ready(Err(StatusCode::UNAUTHORIZED));
+                    }
                     native_requests.fetch_add(1, Ordering::Relaxed);
                     let mut boot = boot.lock();
                     if restart_during_probe && boot.0 == "initial" {
@@ -2496,16 +2612,20 @@ async fn fenced_workers_readmit_only_after_a_reported_vllm_restart() {
                         *metrics.lock() = METRICS_ONLY.to_owned();
                     }
                     let (id, hash) = *boot;
-                    std::future::ready(Json(json!({"vllm_config": {
+                    std::future::ready(Ok(Json(json!({"vllm_config": {
                         "instance_id": id,
                         "model_config": {"model": "mock-model"},
                         "cache_config": {"block_size": 16, "prefix_caching_hash_algo": hash},
                         "parallel_config": {"data_parallel_size": 1}
-                    }})))
+                    }}))))
                 }
             }),
         );
         let mut worker = HashAdmissionWorker::with_native_routes(1, metrics, Some(routes)).await;
+        worker.supervisor.set_worker_auth(
+            crate::backend::WorkerAuth::new(Some("worker-secret"), std::iter::empty(), false)
+                .unwrap(),
+        );
         if static_source {
             let (endpoint, replay, _, _) = &worker.sockets[0];
             let config = StaticKvEventSources {
@@ -2974,11 +3094,14 @@ fn placement_evidence_comes_from_the_accepted_retry() {
                 )
                 .unwrap();
         }
-        hit
+        crate::kv_index::routing_provider::LocalObservation {
+            hit,
+            available: true,
+        }
     });
 
     assert_eq!(calls, 2);
-    assert_eq!(hits[0].segments, [(0, 2)]);
+    assert_eq!(hits.matches.hits[0].segments, [(0, 2)]);
     let evidence = cache.placement.unwrap();
     assert_eq!(evidence.len(), 1);
     assert!(!evidence[0].is_revoked());
@@ -3155,4 +3278,209 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "qwen35"));
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
+}
+
+#[tokio::test]
+async fn external_dp_uses_the_only_reported_engine_for_local_zero() {
+    for (metrics, expected) in [
+        (
+            "vllm:cache_config_info{engine=\"3\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+            3,
+        ),
+        ("vllm:cache_config_info{engine=\"2\"} 1\n", 0),
+        (
+            "vllm:cache_config_info{engine=\"0\"} 1\nvllm:cache_config_info{engine=\"3\"} 1\n",
+            0,
+        ),
+        ("", 0),
+    ] {
+        let worker = HashAdmissionWorker::start(1, metrics).await;
+        let source = worker.sources.lock()["0"].clone();
+        *worker.sources.lock() = serde_json::json!({"3": source});
+        let info = worker
+            .supervisor
+            .on_worker_added(&worker.url)
+            .await
+            .unwrap();
+        assert_eq!(info.ranks, [3]);
+        let provider = worker
+            .supervisor
+            .match_provider_for_worker(&worker.url)
+            .unwrap();
+        assert_eq!(provider.index_rank(0), Some(expected));
+        assert_eq!(provider.index_rank(2), (expected != 3).then_some(2));
+        assert_eq!(provider.index_rank(3), (expected != 3).then_some(3));
+    }
+}
+
+#[tokio::test]
+async fn rejected_rank_zero_must_not_alias_the_surviving_rank() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        concat!(
+            "vllm:cache_config_info{engine=\"0\",prefix_caching_hash_algo=\"sha256\"} 1\n",
+            "vllm:cache_config_info{engine=\"1\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+        ),
+    )
+    .await;
+    let info = worker
+        .supervisor
+        .on_worker_added(&worker.url)
+        .await
+        .unwrap();
+    assert_eq!(info.ranks, [1]);
+    let provider = worker
+        .supervisor
+        .match_provider_for_worker(&worker.url)
+        .unwrap();
+    assert_eq!(provider.index_rank(0), Some(0));
+}
+
+#[tokio::test]
+async fn external_dp_rebinds_local_zero_after_rank_change() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let supervisor = &worker.supervisor;
+    let url = worker.url.as_str();
+    let source = worker.sources.lock()["0"].clone();
+    for rank in [3, 5, 0] {
+        *worker.metrics.lock() =
+            METRICS_ONLY.replace("engine=\"0\"", &format!("engine=\"{rank}\""));
+        *worker.sources.lock() = serde_json::json!({rank.to_string(): source.clone()});
+        assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [rank]);
+        let provider = supervisor.match_provider_for_worker(url).unwrap();
+        assert_eq!(provider.index_rank(0), Some(rank));
+        assert!(supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+    }
+    supervisor.on_worker_removed(url);
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(!supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
+}
+
+#[tokio::test]
+async fn initial_source_retry_backs_off_and_stops_on_unsupported_endpoints() {
+    use super::lifecycle::REFRESH_INTERVAL;
+    use axum::{http::StatusCode, routing::get};
+    use std::sync::atomic::AtomicUsize;
+    for (failures, terminal) in [
+        (0, StatusCode::NOT_FOUND),
+        (0, StatusCode::METHOD_NOT_ALLOWED),
+        (2, StatusCode::NOT_FOUND),
+        (2, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (url, task) = spawn_metrics_only_worker(axum::Router::new().route(
+            "/kv_event_sources",
+            get(move || async move {
+                if count.fetch_add(1, Ordering::Relaxed) < failures {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    terminal
+                }
+            }),
+        ))
+        .await;
+        let _server = AbortTestServer(task);
+        let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        supervisor.on_worker_added(&url).await.unwrap();
+        let lifecycle = supervisor.lifecycle_for_worker(&url);
+        supervisor.refresh_discovered_workers().await;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if failures == 0 { 1 } else { 2 }
+        );
+        for _ in 0..2 {
+            lifecycle.state.lock().checked = Some(Instant::now() - REFRESH_INTERVAL);
+            supervisor.refresh_discovered_workers().await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), failures + 1);
+        assert!(supervisor.match_provider_for_worker(&url).is_none());
+        supervisor.on_worker_removed(&url);
+    }
+}
+
+#[tokio::test]
+async fn external_dp_refresh_rechecks_ownership_even_with_unchanged_sources() {
+    let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
+    let worker = HashAdmissionWorker::start(1, "").await;
+    let supervisor = &worker.supervisor;
+    let url = &worker.url;
+    let source = worker.sources.lock()["0"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    supervisor.on_worker_added(url).await.unwrap();
+    let rank = || {
+        supervisor
+            .match_provider_for_worker(url)
+            .unwrap()
+            .index_rank(0)
+            .unwrap()
+    };
+    assert_eq!(rank(), 0);
+    let multiple = format!("{matching}\n{METRICS_ONLY}");
+    for (report, expected) in [
+        (&matching[..], 3),
+        ("", 3),
+        (METRICS_ONLY, 0),
+        ("", 0),
+        (&matching, 3),
+        (&multiple, 0),
+    ] {
+        let previous = rank();
+        *worker.metrics.lock() = report.to_owned();
+        supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+        let changes = supervisor.refresh_discovered_workers().await;
+        assert_eq!(changes.contains_key(url), previous != expected, "{report}");
+        assert_eq!(rank(), expected, "{report}");
+    }
+    // Exercise the P/D supervisor separately, including its refresh schedule.
+    supervisor.on_worker_removed(url);
+    let (pd, _signals) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
+    let bases = HashSet::from([url.clone()]);
+    for (report, expected) in [(&matching[..], 3), (METRICS_ONLY, 0), (&matching, 3)] {
+        *worker.metrics.lock() = report.to_owned();
+        let registrations = pd.refresh_workers(&bases, &HashSet::new(), &bases).await;
+        let provider = registrations[url].provider.as_ref().unwrap();
+        assert_eq!(provider.index_rank(0), Some(expected));
+        let lifecycle = pd.lifecycle_for_worker(url);
+        lifecycle.state.lock().checked =
+            Some(std::time::Instant::now() - super::lifecycle::CONTROL_TIMEOUT);
+        assert_eq!(lifecycle.refresh_due(), expected == 0);
+        lifecycle.state.lock().checked = None;
+    }
+}
+
+#[tokio::test]
+async fn external_dp_same_rank_hash_change_revokes_and_readmits() {
+    let matching = METRICS_ONLY.replace("engine=\"0\"", "engine=\"3\"");
+    let mismatch = matching.replace("sha256_cbor", "sha256");
+    let worker = HashAdmissionWorker::start(1, &mismatch).await;
+    let source = worker.sources.lock()["0"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    let url = worker.url.as_str();
+    let supervisor = &worker.supervisor;
+    assert!(supervisor
+        .on_worker_added(url)
+        .await
+        .unwrap()
+        .cache_key
+        .is_none());
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    let due_soon = || {
+        lifecycle.state.lock().checked = Some(Instant::now() - CONTROL_TIMEOUT);
+        lifecycle.refresh_due()
+    };
+    assert!(due_soon());
+    supervisor.refresh_discovered_workers().await;
+    assert!(!due_soon(), "persistent mismatch must back off");
+    for (metrics, eligible) in [(&matching, true), (&mismatch, false), (&matching, true)] {
+        *worker.metrics.lock() = metrics.clone();
+        supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+        supervisor.refresh_discovered_workers().await;
+        assert_eq!(
+            supervisor.workers_have_cache_bindings([(url, 0)].into_iter()),
+            eligible
+        );
+        assert!(!supervisor.workers_have_cache_bindings([(url, 3)].into_iter()));
+    }
 }
