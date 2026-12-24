@@ -340,6 +340,8 @@ Two entrypoints are easy to mix up:
 |---|---|---|
 | `VLLM_USE_RUST_FRONTEND=1 vllm serve ...` | `vllm-rs frontend` for OpenAI HTTP | Not available |
 | `vllm-rs serve MODEL --grpc-port ...` | Rust serve mode with HTTP and Inference gRPC | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc-port ...` | On v0.36, the same Rust Inference server; Python starts `vllm-rs` | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc` | Python SMG `VllmEngine` server | Not this worker. `--grpc` and `--grpc-port` are mutually exclusive |
 
 Locate the wheel binary:
 

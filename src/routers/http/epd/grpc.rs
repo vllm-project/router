@@ -1,6 +1,11 @@
 //! EXPERIMENTAL: E→PD over gRPC, against vLLM's token-level handoff
-//! (`ResponseOptions.prompt_media`, `PromptInfo.media`). In E→P→D, "PD" below
-//! is P; D gets the same media and prompt without `ec_transfer_params`.
+//! (`ResponseOptions.prompt_media`, `PromptInfo.media`). Rust gRPC EPD with
+//! Prompt.Media needs vLLM 0.36.0 or later. `--epd-config` refuses startup
+//! when a gRPC encoder or consumer reports an older engine version: that
+//! worker cannot return `PromptInfo.media`, the router would fall through to
+//! raw PD, and a Mooncake consumer would wait 60s for a push that never
+//! arrives. In E→P→D, "PD" below is P; D gets the same media and prompt
+//! without `ec_transfer_params`.
 //!
 //! Each encoder gets a prompt of bare placeholder markers, one per item, and
 //! returns one feature per item (`PromptInfo.media`: range in the expanded

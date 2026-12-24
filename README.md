@@ -306,6 +306,8 @@ chat-completion responses.
 
 See [gRPC backend details](docs/backend/grpc.md) for module boundaries,
 capability limits, vLLM 0.29 launch notes, tests, and troubleshooting.
+Rust gRPC EPD with `Prompt.Media` is documented in [EPD routing](docs/epd.md)
+and needs vLLM 0.36.0 or later plus `--epd-config`.
 
 See [Route compatibility](docs/backend/route_compatibility.md) for how each
 inference route, including `/v1/messages`, is handled per backend.
@@ -315,6 +317,9 @@ Quick local launch:
 ```bash
 ./scripts/backend/check_vllm_rs.sh
 # then: export VLLM_RS=...
+# `vllm-rs serve --grpc-port` is the Rust Inference worker.
+# On v0.36, `vllm serve --grpc-port` starts that same server.
+# `vllm serve --grpc` is the Python SMG server and is a different API.
 "$VLLM_RS" serve "$MODEL" \
   --host 127.0.0.1 \
   --port 8000 \
