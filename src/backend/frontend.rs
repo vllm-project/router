@@ -319,19 +319,20 @@ impl EngineFrontend {
             }
             let pre_truncate_len = tokenized.token_ids.len();
             truncate_grpc_prompt(chat.as_ref(), &mut tokenized)?;
-            // Text prompts already carry the client string, which is exact
-            // — unless truncation cut dispatched ids. Truncation keeps the
-            // suffix, so a pre-truncation string would echo tokens that were
-            // never dispatched, and echo text, text_offset and prompt
-            // logprobs would disagree. Decode from the truncated ids then,
-            // like id prompts do; fall back to the client string when there
-            // is no tokenizer to decode with. Decode whenever the prompt
-            // text is needed downstream: for `echo`, and for the merged
-            // prompt-logprob offsets, which continue from the prompt
-            // length even without `echo`.
+            // Reuse the client string only when truncation kept all ids and
+            // special tokens are hidden. Otherwise decode the dispatched ids
+            // so the echo includes visible tokens such as an inserted BOS
+            // and agrees with prompt logprobs. Without a tokenizer, fall
+            // back to the client string. Only echoed prompt logprobs shift
+            // generated offsets.
             let echo_text = if options.echo || completion_prompt_logprobs(&options).is_some() {
                 match echo_text {
-                    Some(text) if tokenized.token_ids.len() == pre_truncate_len => Some(text),
+                    Some(text)
+                        if chat.skip_special_tokens
+                            && tokenized.token_ids.len() == pre_truncate_len =>
+                    {
+                        Some(text)
+                    }
                     other => decode_completion_text(
                         &handle,
                         &tokenized.token_ids,
