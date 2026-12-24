@@ -55,6 +55,11 @@ impl WorkerTokenInputs {
         self.images.insert(worker, image);
     }
 
+    pub(crate) fn retain_origins(&mut self, keep: impl Fn(&str) -> bool) {
+        self.prompts.retain(|origin, _| keep(origin));
+        self.images.retain(|origin, _| keep(origin));
+    }
+
     pub(crate) fn merge(&mut self, inputs: Self) {
         self.images
             .retain(|worker, _| !inputs.prompts.contains_key(worker));

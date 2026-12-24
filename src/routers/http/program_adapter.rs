@@ -103,8 +103,17 @@ impl ProgramCompletion {
 
     pub(super) fn restart_pd_attempt(&self) -> Option<ProgramDispatch> {
         let mut replacement = self.inner.replacement_dispatch.lock();
-        let current = replacement.as_ref().unwrap_or(&self.inner.dispatch);
-        let next = self.inner.scheduler.restart_pd_attempt(current)?;
+        // All copies of a response own the same single pre-output retry.
+        if replacement.is_some()
+            || self.inner.finished.load(Ordering::Acquire)
+            || self.inner.first_stream_output_at.get().is_some()
+        {
+            return None;
+        }
+        let next = self
+            .inner
+            .scheduler
+            .restart_pd_attempt(&self.inner.dispatch)?;
         *replacement = Some(next.clone());
         Some(next)
     }
@@ -366,11 +375,6 @@ impl ProgramCompletionInner {
         if wire_error || !saw_end {
             success = false;
         }
-        self.finished_success.store(success, Ordering::Release);
-        if success {
-            self.token_estimator
-                .observe_feedback(&self.token_estimate_calibration, usage.prompt_tokens);
-        }
         let decode_seconds = self.first_stream_output_at.get().map(|first_output| {
             Instant::now()
                 .saturating_duration_since(*first_output)
@@ -381,14 +385,24 @@ impl ProgramCompletionInner {
         // V0 no-return labeling depends on upstream honoring the existing contract:
         // `expected_resume=false` means no later model request is expected after this round.
         let terminate = !dispatch.expected_resume();
-        self.scheduler.complete_with_pd_ttl(
+        let pd_ttl = *self.pd_ttl.lock();
+        let accepted = self.scheduler.settle_attempt(
             dispatch,
             success,
             terminate,
             usage,
             decode_seconds,
-            *self.pd_ttl.lock(),
+            pd_ttl,
         );
+        drop(replacement);
+        if !accepted {
+            return;
+        }
+        self.finished_success.store(success, Ordering::Release);
+        if success {
+            self.token_estimator
+                .observe_feedback(&self.token_estimate_calibration, usage.prompt_tokens);
+        }
     }
 }
 
@@ -1133,6 +1147,139 @@ mod tests {
         completion.observe_sse_chunk(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
         completion.finish(true);
         assert!(completion.finished_success());
+    }
+
+    #[tokio::test]
+    async fn a_stale_completion_cannot_teach_the_estimator_after_target_reuse() {
+        let (scheduler, stale) = settlement_fixture("old request").await;
+        let target = scheduler.targets("model");
+        assert_eq!(target.len(), 1);
+        scheduler.sync_targets("model", &[]);
+        scheduler.sync_targets("model", &target);
+        assert!(!scheduler.dispatch_is_current(stale.dispatch()));
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"observer","expected_resume":true
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        let current = scheduler
+            .acquire(identity, 110, &target, None)
+            .await
+            .unwrap();
+        let estimator = stale.inner.token_estimator.clone();
+        assert!(estimator.diagnostics().is_empty());
+        stale.observe_json(br#"{"usage":{"prompt_tokens":4096,"completion_tokens":1}}"#);
+        stale.finish(true);
+        assert!(
+            estimator.diagnostics().is_empty(),
+            "retired dispatch calibrated a live pool"
+        );
+        assert!(!stale.finished_success());
+        assert!(scheduler.dispatch_is_current(&current));
+        scheduler.complete(&current, true, true, None, None);
+    }
+
+    #[tokio::test]
+    async fn accepted_completion_updates_feedback_exactly_once() {
+        let (_, completion) = settlement_fixture("accepted").await;
+        let estimator = completion.inner.token_estimator.clone();
+        completion.observe_json(br#"{"usage":{"prompt_tokens":9}}"#);
+        completion.finish(true);
+        assert!(completion.finished_success());
+        let sample = || {
+            estimator
+                .estimate(
+                    TokenEstimateScope::new("model", "/v1/chat/completions"),
+                    &"x".repeat(4000),
+                )
+                .0
+        };
+        let before = sample();
+        assert!(before > 1000);
+        completion.finish(true);
+        assert_eq!(sample(), before);
+    }
+
+    #[tokio::test]
+    async fn only_one_pd_restart_is_allowed_before_output_or_finish() {
+        use crate::program_core::BackendObservation;
+        use std::time::Duration;
+        let mut config = ProgramSchedulerConfig {
+            pd_mode: true,
+            metrics_interval: Duration::from_secs(30),
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(10000);
+        config.progress_ttl.enable_batch_gain_admission = false;
+        let scheduler = Arc::new(ProgramScheduler::new(config));
+        let targets = [ProgramTarget {
+            id: "d".into(),
+            base_url: "http://d".into(),
+            dp_rank: None,
+        }];
+        scheduler.sync_targets("model", &targets);
+        scheduler.apply_observations(
+            scheduler.begin_observation(&targets),
+            [BackendObservation {
+                target_id: "d".into(),
+                base_url: "http://d".into(),
+                dp_rank: None,
+                kv_cache_usage: Some(0.0),
+                running_requests: Some(0),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        for id in ["retry", "stream", "finished"] {
+            let identity = ProgramIdentity::from_request(
+                None,
+                Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{
+                    "program_id":id,"expected_resume":false
+                }}})),
+                Some("model"),
+            )
+            .unwrap()
+            .unwrap();
+            let d = scheduler
+                .acquire(identity, 100, &targets, None)
+                .await
+                .unwrap();
+            let estimator = Arc::new(MomentumTokenEstimator::default());
+            let (_, calibration) =
+                estimator.estimate(TokenEstimateScope::new("model", "/v1/completions"), "a");
+            let turn = ProgramCompletion::new(scheduler.clone(), d, estimator, calibration);
+            match id {
+                "retry" => {
+                    let retry = turn.restart_pd_attempt().expect("explicit local refusal");
+                    assert_eq!(
+                        retry.request_arrived_at(),
+                        turn.dispatch().request_arrived_at()
+                    );
+                    assert!(!scheduler.dispatch_is_current(turn.dispatch()));
+                    assert!(scheduler.dispatch_is_current(&retry));
+                    assert!(turn.clone().restart_pd_attempt().is_none());
+                    assert!(scheduler.dispatch_is_current(&retry));
+                }
+                "stream" => {
+                    turn.observe_sse_chunk(b"data: first output\n\n");
+                    assert!(turn.restart_pd_attempt().is_none());
+                    assert!(scheduler.dispatch_is_current(turn.dispatch()));
+                }
+                _ => {
+                    turn.finish(false);
+                    assert!(turn.restart_pd_attempt().is_none());
+                }
+            }
+            turn.finish(false);
+            assert_eq!(
+                scheduler.diagnostics().ranks[0].router_in_flight_requests,
+                0
+            );
+        }
     }
 
     async fn settlement_fixture(input: &str) -> (Arc<ProgramScheduler>, ProgramCompletion) {
