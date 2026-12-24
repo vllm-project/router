@@ -7543,31 +7543,72 @@ async fn usage_filter_failure_releases_the_program_attempt() {
         }
     }
 }
+
+#[test]
+fn http_stream_length_only_survives_verbatim_forwarding() {
+    let mut upstream = HeaderMap::new();
+    upstream.insert(CONTENT_LENGTH, HeaderValue::from_static("348"));
+    for (strip_usage, stages_on) in [(false, false), (false, true), (true, false), (true, true)] {
+        let headers = dispatch::http_stream_headers(&upstream, strip_usage, stages_on, 1.0);
+        assert_eq!(headers.contains_key("x-router-stages"), stages_on);
+        assert_eq!(
+            headers.get(CONTENT_LENGTH),
+            if strip_usage || stages_on {
+                None
+            } else {
+                upstream.get(CONTENT_LENGTH)
+            },
+            "strip_usage={strip_usage}, stages_on={stages_on}"
+        );
+    }
+}
+
+#[test]
+fn stage_encoding_preserves_stream_progress() {
+    // Keep the process-wide stage toggle out of other tests.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("VLLM_ROUTER_STAGES", "1")
+        .arg("usage_filter_negotiates_identity_and_preserves_stream_progress")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+}
+
 #[tokio::test]
 async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
     const PREFIX: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x13\x4a\x49\x2c\x49\xb4\x52\xa8\x56\x4a\xce\xc8\xcf\x4c\x4e\x2d\x56\xb2\x8a\xae\x56\x4a\x49\xcd\x29\x49\x54\xb2\xaa\x56\x4a\xce\xcf\x2b\x49\xcd\x2b\x51\xb2\x52\xca\x48\xcd\xc9\xc9\x37\x50\xaa\xad\x8d\xad\xe5\xe2\x02\x00\x00\x00\xff\xff";
     const TAIL: &[u8] = b"\x4b\xc1\xd0\x13\xab\xa3\x54\x5a\x9c\x98\x9e\xaa\x64\x55\xad\x54\x50\x94\x9f\x5b\x50\x12\x5f\x92\x9f\x9d\x9a\x57\xac\x64\x65\x68\xa0\xa3\x94\x9c\x9f\x5b\x90\x93\x5a\x92\x99\x9f\x87\x10\xae\x85\x1b\x14\xed\xe2\xef\xe7\x1a\xcb\xc5\x05\x00\x3f\x1c\xa3\xe7\x8b\x00\x00\x00";
-    for exact in [false, true] {
+    let stages = crate::backend::stages_enabled();
+    const FIRST: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    for (exact, force_gzip, bom) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let release = Arc::new(tokio::sync::Notify::new());
         let gate = release.clone();
         let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |headers: HeaderMap| {
-                let gate = gate.clone();
-                async move {
-                    let identity = headers.get(http::header::ACCEPT_ENCODING).is_some_and(|value| value == "identity");
-                    let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(bytes::Bytes::from_static(if identity {
-                        b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
-                    } else { PREFIX })) });
-                    let rest = futures_util::stream::once(async move {
-                        gate.notified().await;
-                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(if identity {
-                            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
-                        } else { TAIL }))
-                    });
-                    let mut response = Response::builder().header(CONTENT_TYPE, "text/event-stream");
-                    if !identity { response = response.header(http::header::CONTENT_ENCODING, "gzip"); }
-                    response.body(Body::from_stream(first.chain(rest))).unwrap()
-                }
-            }));
+            let gate = gate.clone();
+            async move {
+                let identity = !force_gzip && headers.get(http::header::ACCEPT_ENCODING).is_some_and(|value| value == "identity");
+                let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(if identity && bom {
+                    bytes::Bytes::from([b"\xef\xbb\xbf".as_slice(), FIRST].concat())
+                } else {
+                    bytes::Bytes::from_static(if identity { FIRST } else { PREFIX })
+                }) });
+                let rest = futures_util::stream::once(async move {
+                    gate.notified().await;
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(if identity {
+                        b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
+                    } else { TAIL }))
+                });
+                let mut response = Response::builder().header(CONTENT_TYPE, "text/event-stream");
+                if !identity { response = response.header(http::header::CONTENT_ENCODING, "gzip"); }
+                response.body(Body::from_stream(first.chain(rest))).unwrap()
+            }
+        }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -7581,7 +7622,7 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         if exact {
             router.program_scheduler =
                 Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-                    token_count_mode: crate::program_core::TokenCountMode::Exact,
+                    token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
                     exact_text_endpoints: vec!["/v1/chat/completions".into()],
                     ..Default::default()
                 })));
@@ -7600,21 +7641,36 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
             .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
             .await;
         assert_eq!(response.status(), StatusCode::OK);
+        let encoded = force_gzip || !(exact || stages);
         assert_eq!(
             response
                 .headers()
                 .contains_key(http::header::CONTENT_ENCODING),
-            !exact
+            encoded
+        );
+        assert_eq!(
+            response.headers().contains_key("x-router-stages"),
+            stages && !encoded
         );
         let mut body = response.into_body().into_data_stream();
         let first = tokio::time::timeout(Duration::from_millis(200), body.next()).await;
-        let progressed = matches!(first, Ok(Some(Ok(_))));
         release.notify_one();
+        let mut wire = first
+            .expect("stream stalled before its first event")
+            .expect("stream ended before its first event")
+            .unwrap()
+            .to_vec();
         while let Some(chunk) = body.next().await {
-            chunk.unwrap();
+            wire.extend_from_slice(&chunk.unwrap());
+        }
+        if encoded {
+            assert_eq!(wire, [PREFIX, TAIL].concat());
+        } else if bom {
+            assert!(wire.starts_with(&[b"\xef\xbb\xbf".as_slice(), FIRST].concat()));
+        } else {
+            assert_eq!(wire.starts_with(b": router-stages "), stages);
         }
         server.abort();
-        assert!(progressed, "exact={exact}: enabling exact counting buffered a complete gzip SSE event until the end of generation");
     }
 }
 
