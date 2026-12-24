@@ -20,7 +20,7 @@ use axum::http::HeaderMap;
 use parking_lot::Mutex;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
 };
 use tracing::debug;
@@ -37,7 +37,7 @@ pub(super) struct TypedPlacement<'a, T> {
     cache_read_fallback: OnceLock<Option<&'static str>>,
     routing_text: OnceLock<String>,
     cache_key: OnceLock<String>,
-    http_inputs: Mutex<Option<PreparedHttpInputs>>,
+    http_inputs: Mutex<Option<Arc<PreparedHttpInputs>>>,
 }
 
 struct PreparedHttpInputs {
@@ -114,20 +114,26 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         render_images: bool,
         skip_rpc: bool,
     ) -> Option<Arc<WorkerTokenInputs>> {
-        // HTTP preparation belongs to specific worker registrations and render
-        // options. A retry may replace workers or switch from cache-aware to
-        // KV-aware, which needs rendered images. A retry with fewer
-        // candidates can reuse the preparation for those still registered.
-        if let Some(cached) = self.http_inputs.lock().as_ref().filter(|cached| {
-            cached.render_images == render_images
-                && workers.iter().all(|worker| {
-                    cached
-                        .workers
-                        .get(worker.url())
-                        .is_some_and(|prepared| Arc::ptr_eq(prepared, worker))
-                })
-        }) {
-            return cached.inputs.clone();
+        // HTTP preparation depends on the worker registration and render mode.
+        // DP ranks share the same origin, so a changed registration invalidates
+        // the preparation for that origin.
+        let cached = self
+            .http_inputs
+            .lock()
+            .clone()
+            .filter(|cached| cached.render_images == render_images);
+        let pending: Vec<_> = workers
+            .iter()
+            .filter(|worker| {
+                !cached
+                    .as_ref()
+                    .and_then(|cached| cached.workers.get(worker.url()))
+                    .is_some_and(|prepared| Arc::ptr_eq(prepared, worker))
+            })
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return cached.and_then(|cached| cached.inputs.clone());
         }
 
         let inputs = if skip_rpc {
@@ -139,12 +145,12 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             if self.route != "/v1/completions" || !request.prompt.is_token_based() {
                 return None;
             }
-            Some(prepare_completion_direct_inputs(request, workers)?)
+            Some(prepare_completion_direct_inputs(request, &pending)?)
         } else if let Ok(body) = serde_json::to_value(self.request) {
             Some(
                 prepare_http_kv_inputs(
                     &self.router.client,
-                    workers,
+                    &pending,
                     self.headers,
                     &body,
                     self.route,
@@ -157,15 +163,26 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         } else {
             None
         };
-        let inputs = inputs.map(Arc::new);
-        *self.http_inputs.lock() = Some(PreparedHttpInputs {
+        let inputs = inputs.map(|fresh| {
+            let Some(previous) = cached.as_ref().and_then(|cached| cached.inputs.as_deref()) else {
+                return Arc::new(fresh);
+            };
+            let live: HashSet<_> = workers.iter().map(|worker| worker.base_url()).collect();
+            let refreshed: HashSet<_> = pending.iter().map(|worker| worker.base_url()).collect();
+            let mut inputs = previous.clone();
+            // Remove old inputs even if the refreshed origin did not render.
+            inputs.retain_origins(|url| live.contains(url) && !refreshed.contains(url));
+            inputs.merge(fresh);
+            Arc::new(inputs)
+        });
+        *self.http_inputs.lock() = Some(Arc::new(PreparedHttpInputs {
             workers: workers
                 .iter()
                 .map(|worker| (worker.url().to_owned(), worker.clone()))
                 .collect(),
             render_images,
             inputs: inputs.clone(),
-        });
+        }));
         inputs
     }
 

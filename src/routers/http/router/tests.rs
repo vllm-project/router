@@ -1410,6 +1410,15 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
 
 #[tokio::test]
 async fn completion_retry_reselects_another_worker_and_preserves_active_request() {
+    assert_completion_retry_reuses_preparation(false).await;
+}
+
+#[tokio::test]
+async fn completion_retry_refreshes_only_the_reregistered_worker() {
+    assert_completion_retry_reuses_preparation(true).await;
+}
+
+async fn assert_completion_retry_reuses_preparation(reregister: bool) {
     let mut router = create_test_kv_router();
     router.retry_config = RetryConfig {
         max_retries: 2,
@@ -1511,6 +1520,14 @@ async fn completion_retry_reselects_another_worker_and_preserves_active_request(
     );
     drop(second_background);
     first.set_healthy(false);
+    if reregister {
+        // The new registration uses the same origin. The retry can still reuse
+        // the second worker's tokens while refreshing the replaced origin.
+        router.worker_registry.register(Arc::new(BasicWorker::new(
+            first.url().to_owned(),
+            WorkerType::Regular,
+        )));
+    }
     reply
         .send(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         .unwrap();
@@ -1546,8 +1563,8 @@ async fn completion_retry_reselects_another_worker_and_preserves_active_request(
             first_preparations.load(Ordering::Relaxed),
             second_preparations.load(Ordering::Relaxed),
         ),
-        (1, 1),
-        "prepare each target once across retries"
+        (if reregister { 2 } else { 1 }, 1),
+        "prepare each registration once across retries"
     );
     assert_eq!((first.load(), second.load()), (1, 0));
     assert_eq!(
