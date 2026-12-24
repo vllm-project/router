@@ -142,7 +142,9 @@ def test_exported_decision_matches_dispatch(
         if scenario == "gap":
             case.gap()
 
-    # This unfiltered pool follows the registry's current iteration order.
+    # Static workers advertise acc-model as an alias but register under "unknown".
+    # For this stable, healthy pool, selection (get_all) and /list_workers iterate
+    # the same registry map. Its order can differ from --worker-urls.
     candidates = list_workers(case)["urls"]
     result = case.completion(prompt)
     assert result["worker"] == (1 if scenario == "hit" else 0)
@@ -203,8 +205,13 @@ def test_prediction_pairs_one_http_attempt(case, predicted, actual, direction, s
     result = case.completion(prompt, stream=stream)
     assert result["usage"]["prompt_tokens_details"]["cached_tokens"] == actual
     wait_for(
-        lambda: case.metric(OUTCOMES, status="observed", reason="none") == 1,
-        "paired HTTP usage",
+        lambda: (
+            case.metric(OUTCOMES, status="observed", reason="none") == 1
+            and all(
+                case.metric(name + "_count") > 0 for name in (PREDICTED, ACTUAL, ERROR)
+            )
+        ),
+        "paired HTTP usage and cached-token histograms",
     )
     assert case.metric(OUTCOMES) == 1
     for metric, expected in [(PREDICTED, predicted), (ACTUAL, actual)]:
