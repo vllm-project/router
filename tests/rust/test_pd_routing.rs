@@ -447,6 +447,30 @@ mod test_pd_routing {
     }
 
     #[tokio::test]
+    async fn test_pd_decode_receives_extra_stream_options() {
+        let (bodies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let decode = move |Json(body): Json<Value>| async move {
+            bodies.send(body).unwrap();
+            "data: [DONE]\n\n"
+        };
+        let (router, server) = mock_pd_router_with_mode(post(decode), false).await;
+        let options = json!({"include_usage": true, "continuous_usage_stats": true});
+        let request = serde_json::from_value(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "stream_options": options
+        }))
+        .unwrap();
+
+        let response = router.route_chat(None, &request, None).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(received.recv().await.unwrap()["stream_options"], options);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_pd_usage_through_sequential_and_nixl_push_router() {
         use axum::{
             http::{Method, StatusCode, Uri},

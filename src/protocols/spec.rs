@@ -1922,6 +1922,10 @@ impl UsageInfo {
 pub struct StreamOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+
+    /// Additional options passed through transparently to the backend
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 // ============= Tool Choice Types =============
