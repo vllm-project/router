@@ -1,6 +1,8 @@
 """CPU checks for shared batch readiness and multi-worker startup ownership."""
 
 import io
+import os
+import socket
 import subprocess
 import sys
 import time
@@ -12,11 +14,135 @@ from tests.python.helpers import process as process_helpers
 from tests.python.helpers.process import (
     launch_process,
     launch_worker,
+    launch_vllm_rs_worker,
+    reserve_port,
     wait_workers_ready,
 )
 from tests.python.helpers.worker_manager import MockWorkerManager
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX inherited file descriptors")
+def test_worker_handoff_holds_both_ports_until_child_exit(tmp_path, monkeypatch):
+    script = tmp_path / "worker.py"
+    script.write_text(
+        """import argparse, os, socket
+p = argparse.ArgumentParser()
+p.add_argument('--listen-fd', type=int)
+p.add_argument('--grpc-listen-fd', type=int)
+p.add_argument('--control')
+p.add_argument('--unrelated-fd', type=int)
+p.add_argument('--unrelated-inode', type=int)
+a, tail = p.parse_known_args()
+assert tail == ['--', '--port', '123']
+try:
+    assert os.fstat(a.unrelated_fd).st_ino != a.unrelated_inode
+except OSError:
+    pass
+sockets = [socket.socket(fileno=fd) for fd in (a.listen_fd, a.grpc_listen_fd)]
+with socket.socket(socket.AF_UNIX) as control:
+    control.connect(a.control)
+    control.sendall(b'R')
+    assert control.recv(1) == b'L'
+    for listener in sockets:
+        listener.listen()
+    control.sendall(b'L')
+    for listener in sockets:
+        with listener.accept()[0] as connection:
+            connection.sendall(b'ok')
+            assert connection.recv(1) == b''
+    assert control.recv(1) == b'X'
+""",
+        encoding="utf-8",
+    )
+    holders = []
+    ports = [reserve_port(holders) for _ in range(2)]
+    reserve_port(holders)
+    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda _: True)
+    control_path = str(tmp_path / "control.sock")
+    running = None
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(10)
+        control.bind(control_path)
+        control.listen()
+        try:
+            running = launch_vllm_rs_worker(
+                [
+                    sys.executable,
+                    str(script),
+                    "--port",
+                    str(ports[0]),
+                    "--grpc-port",
+                    str(ports[1]),
+                    "--control",
+                    control_path,
+                    "--unrelated-fd",
+                    str(holders[2].fileno()),
+                    "--unrelated-inode",
+                    str(os.fstat(holders[2].fileno()).st_ino),
+                    "--",
+                    "--port",
+                    "123",
+                ],
+                http_socket=holders[0],
+                grpc_socket=holders[1],
+            )
+            assert all(holder.fileno() == -1 for holder in holders[:2])
+            assert holders[2].fileno() != -1
+            with control.accept()[0] as connection:
+                connection.settimeout(10)
+                assert connection.recv(1) == b"R"
+                for port in ports:
+                    with socket.socket() as competitor:
+                        with pytest.raises(OSError):
+                            competitor.bind(("127.0.0.1", port))
+                connection.sendall(b"L")
+                assert connection.recv(1) == b"L"
+                for port in ports:
+                    with socket.create_connection(
+                        ("127.0.0.1", port), timeout=10
+                    ) as client:
+                        assert client.recv(2) == b"ok"
+                connection.sendall(b"X")
+            assert running.proc.wait(timeout=10) == 0
+        finally:
+            if running is not None:
+                running.stop()
+            for holder in holders:
+                holder.close()
+    for port in ports:
+        with socket.socket() as rebound:
+            rebound.bind(("127.0.0.1", port))
+
+
+@pytest.mark.parametrize("supported", [False, True])
+def test_handoff_spawn_failure_releases_both_reservations(monkeypatch, supported):
+    holders = []
+    ports = [reserve_port(holders) for _ in range(2)]
+    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda _: supported)
+
+    def fail(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    with pytest.raises(OSError, match="spawn failed"):
+        launch_vllm_rs_worker(
+            [
+                "vllm-rs",
+                "serve",
+                "model",
+                "--port",
+                str(ports[0]),
+                "--grpc-port",
+                str(ports[1]),
+            ],
+            http_socket=holders[0],
+            grpc_socket=holders[1],
+        )
+    for port in ports:
+        with socket.socket() as rebound:
+            rebound.bind(("127.0.0.1", port))
 
 
 def test_readiness_uses_one_deadline_for_the_whole_group(monkeypatch):

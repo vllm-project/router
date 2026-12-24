@@ -5,6 +5,14 @@ GPU and CPU performance scenarios live in subdirectories (each with its own
 
 ## Scenarios
 
+Shared `vllm-rs serve` launches hand bound HTTP/gRPC sockets to workers advertising
+`--listen-fd` and `--grpc-listen-fd` on POSIX. This keeps reserved endpoints owned
+through engine initialization. Router-policy cells and the Rust gRPC performance
+stack use the same helper. Python-supervised workers and the L1 mock keep their
+existing launch paths. Older Rust workers emit a warning and release reservations
+before launch; they still have a release/rebind race. CI currently installs
+vLLM 0.30.0, so continuous handoff requires deploying a worker with both flags.
+
 | Directory | Description |
 |-----------|-------------|
 | [`grpc/`](grpc/README.md) | Prefix-KV hit/miss via router + vllm-rs / vllm (rust gRPC, rust HTTP, python HTTP) |

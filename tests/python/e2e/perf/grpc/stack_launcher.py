@@ -21,7 +21,10 @@ from tests.python.e2e.perf.binaries import (
 from tests.python.helpers.process import (
     RunningProc,
     launch_router,
+    launch_vllm_rs_worker,
     launch_worker,
+    release_all_port_holders,
+    reserve_port,
     router_cmd,
     vllm_rs_serve_cmd,
     vllm_serve_cmd,
@@ -131,14 +134,28 @@ def launch_stack(case: BackendCaseFile, model: str) -> PerfStack:
 
     router_url = f"http://{host}:{rp}"
     _progress("starting worker (model load may take 10–30+ min)")
-    worker = launch_worker(
-        worker_cmd,
+    worker_options = dict(
         label=worker_label,
         env=worker_env,
         sleep_s=sleep_s,
         timeout=timeout,
         log_prefix="perf stack",
     )
+    if backend == "rust_grpc":
+        holders = []
+        try:
+            reserve_port(holders, host, port=wp)
+            reserve_port(holders, host, port=gp)
+            worker = launch_vllm_rs_worker(
+                worker_cmd,
+                http_socket=holders[0],
+                grpc_socket=holders[1],
+                **worker_options,
+            )
+        finally:
+            release_all_port_holders(holders)
+    else:
+        worker = launch_worker(worker_cmd, **worker_options)
     try:
         _progress("starting router")
         router = launch_router(

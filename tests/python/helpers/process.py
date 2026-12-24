@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -58,6 +59,7 @@ def _popen(
     *,
     prefix: str,
     start_new_session: bool = False,
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.Popen:
     _progress(prefix, "launch: " + " ".join(cmd))
     logger.info("launch: %s", " ".join(cmd))
@@ -72,6 +74,7 @@ def _popen(
         text=True,
         bufsize=1,
         start_new_session=start_new_session,
+        **({"pass_fds": pass_fds} if pass_fds else {}),
     )
 
 
@@ -282,16 +285,26 @@ class RunningProc:
             self.log_fp = None
 
 
-def reserve_port(holders: list[socket.socket | None], host: str = "127.0.0.1") -> int:
-    """Bind ``host:0``, keep the socket in ``holders``, and return the port.
+def reserve_port(
+    holders: list[socket.socket | None],
+    host: str = "127.0.0.1",
+    *,
+    port: int = 0,
+) -> int:
+    """Bind a requested or OS-assigned port and keep its socket in ``holders``.
 
     Holder order for a multi-worker cell is HTTP ports, then gRPC ports, then
     the router port, then the Prometheus port. ``release_worker_port_holders``
     and ``release_router_port_holders`` use that order.
     """
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind((host, 0))
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+    except BaseException:
+        sock.close()
+        raise
     port = int(sock.getsockname()[1])
     holders.append(sock)
     return port
@@ -533,14 +546,33 @@ def launch_worker(
     timeout: float = 1800,
     log_prefix: str = "perf",
     log_path: Path | None = None,
+    listener_sockets: Sequence[socket.socket] = (),
 ) -> RunningProc:
     """Start a worker. L1 passes ``ready_url`` (``/v1/models``). gRPC passes ``sleep_s``.
 
     ``log_path`` also copies stdout into that file. Callers that omit it only
     stream to stderr.
     """
-    log_fp = _open_log(log_path)
-    proc = _popen(cmd, env, prefix=log_prefix)
+    log_fp = None
+    try:
+        log_fp = _open_log(log_path)
+        if log_path is not None:
+            Path(str(log_path) + ".command.json").write_text(
+                json.dumps(cmd, indent=2), encoding="utf-8"
+            )
+        proc = _popen(
+            cmd,
+            env,
+            prefix=log_prefix,
+            pass_fds=tuple(sock.fileno() for sock in listener_sockets),
+        )
+    except BaseException:
+        if log_fp is not None:
+            log_fp.close()
+        raise
+    finally:
+        for sock in listener_sockets:
+            sock.close()
     thread = _pipe(proc, label, None, threading.Lock(), log_fp)
     try:
         if ready_url:
@@ -563,6 +595,67 @@ def launch_worker(
         log_prefix=log_prefix,
         log_fp=log_fp,
     )
+
+
+@cache
+def _supports_listener_fds(binary: str) -> bool:
+    result = subprocess.run(
+        [binary, "serve", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    return all(
+        flag in result.stdout.split() for flag in ("--listen-fd", "--grpc-listen-fd")
+    )
+
+
+def launch_vllm_rs_worker(
+    cmd: list[str],
+    *,
+    http_socket: socket.socket,
+    grpc_socket: socket.socket,
+    **kwargs: Any,
+) -> RunningProc:
+    """Consume HTTP/gRPC reservations and hand them to a compatible Rust worker.
+
+    Older vLLM versions release and rebind, with a warning. Only POSIX workers
+    advertising both inherited-listener flags can keep the reservation continuous.
+    """
+    sockets = (http_socket, grpc_socket)
+    try:
+        if os.name == "posix" and _supports_listener_fds(cmd[0]):
+            replacements = {
+                "--port": ("--listen-fd", str(http_socket.fileno())),
+                "--grpc-port": ("--grpc-listen-fd", str(grpc_socket.fileno())),
+            }
+            argv = []
+            index = 0
+            while index < len(cmd):
+                arg = cmd[index]
+                if arg == "--":
+                    argv.extend(cmd[index:])
+                    break
+                flag = arg.split("=", 1)[0]
+                if flag in replacements:
+                    argv.extend(replacements[flag])
+                    index += 1 if "=" in arg else 2
+                else:
+                    argv.append(arg)
+                    index += 1
+            return launch_worker(argv, listener_sockets=sockets, **kwargs)
+        logger.warning(
+            "%s has no inherited HTTP/gRPC listener support on this platform; "
+            "releasing reservations before launch leaves a port-allocation race",
+            cmd[0],
+        )
+        for sock in sockets:
+            sock.close()
+        return launch_worker(cmd, **kwargs)
+    finally:
+        for sock in sockets:
+            sock.close()
 
 
 def launch_router(

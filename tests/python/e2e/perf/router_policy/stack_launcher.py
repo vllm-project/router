@@ -51,12 +51,11 @@ from tests.python.helpers.process import (
     RunningProc,
     launch_process,
     launch_router,
-    launch_worker,
+    launch_vllm_rs_worker,
     wait_workers_ready,
     graceful_stop,
     release_all_port_holders,
     release_router_port_holders,
-    release_worker_port_holders,
     reserve_port,
     router_cmd,
     vllm_rs_serve_cmd,
@@ -343,7 +342,6 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
     workers = []
     try:
         for i in range(case.worker_count):
-            release_worker_port_holders(run.port_holders, i, case.worker_count)
             _release_kv_port_holders(run, i)
             worker_env = run.env | {"CUDA_VISIBLE_DEVICES": run.gpus[i]}
             if case.prefill_count:
@@ -356,18 +354,19 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
                 )
             worker_cmd = engine_command(run, i)
             worker_log = run.out / f"engine{i}.log"
-            Path(str(worker_log) + ".command.json").write_text(
-                json.dumps(worker_cmd, indent=2), encoding="utf-8"
-            )
             run.handshake_port_holders[i].close()
             run.handshake_port_holders[i] = None
-            worker = launch_worker(
+            worker = launch_vllm_rs_worker(
                 worker_cmd,
+                http_socket=run.port_holders[i],
+                grpc_socket=run.port_holders[case.worker_count + i],
                 label=f"engine{i}",
                 env=worker_env,
                 log_prefix="router_policy",
                 log_path=worker_log,
             )
+            run.port_holders[i] = None
+            run.port_holders[case.worker_count + i] = None
             run.stack.append(worker)
             workers.append(worker)
         wait_workers_ready(
