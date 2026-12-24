@@ -35,13 +35,21 @@
 //! on it. Other stages and the regular router keep the session-count rule.
 //!
 //! Staying on the same replica does not make the previous prompt a prefix-cache
-//! hit: a session may replace its context, for example when it compacts it.
-//! A sticky hit is therefore charged only its growth when its body verifiably
-//! keeps the previous body: the session records block hashes of the previous
-//! body taken from its start and from its end, and the new body must match
-//! them up to a single insertion point (new turns are added inside the message
-//! list, before the fields that follow it). Up to two partial blocks around
-//! that point go unchecked. Any other change is charged the whole prompt.
+//! hit: a session may change its context anywhere, for example by compacting
+//! it or by putting a new system message first, and the replica's prefix cache
+//! then holds only what comes before the change. A sticky hit is therefore
+//! credited only the prefix its body verifiably shares with the session's
+//! previous body, and charged the rest of its prompt. The session records
+//! chained hashes of the previous body's 1 KiB blocks from its start; the
+//! leading blocks the new body matches are credited, and an identical body is
+//! credited whole. A turn added to the message list is thus charged its growth
+//! plus up to one block before it and whatever follows the message list in the
+//! body, and a change earlier in the body is charged from the block it is in.
+//!
+//! The router keeps the request's key order, and clients commonly send fields
+//! such as `tools` after `messages` (the OpenAI Python SDK and aiperf do), so
+//! those fields are charged again on every sticky hit: a conservative
+//! over-estimate by their size.
 //!
 //! The size estimate is the whole request body, so inline images or audio,
 //! tool schemas and sampling fields count as prompt. A session's recorded
@@ -111,58 +119,53 @@ struct Candidate {
     load: Option<usize>,
 }
 
+/// Estimated prompt tokens of `bytes` bytes of request body.
+fn tokens_of_bytes(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(BYTES_PER_TOKEN)
+}
+
 /// Estimated prompt tokens of a request body.
 fn estimate_prompt_tokens(request_text: &str) -> u64 {
-    (request_text.len() as u64).div_ceil(BYTES_PER_TOKEN)
+    tokens_of_bytes(request_text.len())
 }
 
-/// Block hashes of a request body, taken from its start and from its end, to
-/// tell whether a later body keeps it (see the module docs). They cost 16 bytes
-/// per KiB of body.
+/// Chained hashes of a request body's blocks from its start, to tell how much
+/// of it a later body starts with (see the module docs). They cost 8 bytes per
+/// KiB of body.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BodyFingerprint {
+struct PrefixFingerprint {
     len: usize,
-    /// `head[i]` hashes the first `i + 1` whole blocks.
-    head: Vec<u64>,
-    /// `tail[i]` hashes the last `i + 1` whole blocks.
-    tail: Vec<u64>,
+    /// `blocks[i]` hashes the body's first `i + 1` blocks; the last block may
+    /// be partial.
+    blocks: Vec<u64>,
 }
 
-impl BodyFingerprint {
+impl PrefixFingerprint {
     fn of(text: &str) -> Self {
         let bytes = text.as_bytes();
-        let chain = |blocks: &mut dyn Iterator<Item = &[u8]>| {
-            let mut hasher = DefaultHasher::new();
-            blocks
+        let mut hasher = DefaultHasher::new();
+        Self {
+            len: bytes.len(),
+            blocks: bytes
+                .chunks(FINGERPRINT_BLOCK_BYTES)
                 .map(|block| {
                     hasher.write(block);
                     hasher.finish()
                 })
-                .collect()
-        };
-        Self {
-            len: bytes.len(),
-            head: chain(&mut bytes.chunks_exact(FINGERPRINT_BLOCK_BYTES)),
-            tail: chain(&mut bytes.rchunks_exact(FINGERPRINT_BLOCK_BYTES)),
+                .collect(),
         }
     }
 
-    /// Whether `next` keeps this body around a single insertion point: every
-    /// whole block but at most two partial ones matches from the start or
-    /// from the end.
-    fn continued_by(&self, next: &Self) -> bool {
-        if next.len < self.len {
-            return false;
-        }
-        let matching = |ours: &[u64], theirs: &[u64]| {
-            ours.iter()
-                .zip(theirs)
-                .take_while(|(ours, theirs)| ours == theirs)
-                .count()
-        };
-        let verified = (matching(&self.head, &next.head) + matching(&self.tail, &next.tail))
-            * FINGERPRINT_BLOCK_BYTES;
-        verified + 2 * FINGERPRINT_BLOCK_BYTES > self.len
+    /// Bytes of this body that `next` verifiably starts with: the leading
+    /// blocks that match, in whole blocks unless the two bodies are equal.
+    fn common_prefix_bytes(&self, next: &Self) -> usize {
+        let matching = self
+            .blocks
+            .iter()
+            .zip(&next.blocks)
+            .take_while(|(ours, theirs)| ours == theirs)
+            .count();
+        (matching * FINGERPRINT_BLOCK_BYTES).min(self.len)
     }
 }
 
@@ -170,29 +173,32 @@ impl BodyFingerprint {
 #[derive(Debug, Clone)]
 struct SizedPrompt {
     tokens: u64,
-    fingerprint: BodyFingerprint,
+    fingerprint: PrefixFingerprint,
 }
 
 impl SizedPrompt {
     fn of(request_text: &str) -> Self {
         Self {
             tokens: estimate_prompt_tokens(request_text),
-            fingerprint: BodyFingerprint::of(request_text),
+            fingerprint: PrefixFingerprint::of(request_text),
         }
     }
 }
 
-/// Work of a sticky hit: what the prompt grew by since the session's previous
-/// request when the new body keeps the previous one. Otherwise, or for a
-/// session without a recorded prompt, the prompt is charged whole: the
-/// replica's cache may not hold it.
+/// Work of a sticky hit: the prefix its body verifiably shares with the
+/// session's previous body is credited as cached, at most the previous prompt,
+/// and the rest of the prompt is charged (see the module docs). A session
+/// without a recorded prompt is charged the whole prompt.
 fn hit_charge(prompt: &SizedPrompt, previous: Option<&SizedPrompt>) -> PrefillCharge {
-    match previous {
-        Some(previous) if previous.fingerprint.continued_by(&prompt.fingerprint) => PrefillCharge {
-            new_tokens: prompt.tokens.saturating_sub(previous.tokens),
-            cached_tokens: previous.tokens,
-        },
-        _ => PrefillCharge::whole(prompt.tokens),
+    let cached_tokens = previous.map_or(0, |previous| {
+        let shared = previous
+            .fingerprint
+            .common_prefix_bytes(&prompt.fingerprint);
+        tokens_of_bytes(shared).min(previous.tokens)
+    });
+    PrefillCharge {
+        new_tokens: prompt.tokens.saturating_sub(cached_tokens),
+        cached_tokens,
     }
 }
 
@@ -895,24 +901,34 @@ mod tests {
                 .1
         };
 
-        assert_eq!(charge(100), Some(PrefillCharge::whole(100)));
+        // Bodies of whole blocks (256 tokens each), so that all of a shorter
+        // body is a verified prefix of a longer one.
+        let block = FINGERPRINT_BLOCK_BYTES / BYTES_PER_TOKEN as usize;
+        assert_eq!(charge(4 * block), Some(PrefillCharge::whole(1024)));
         // A later turn is charged only what its prompt grew by.
         assert_eq!(
-            charge(130),
+            charge(5 * block),
             Some(PrefillCharge {
-                new_tokens: 30,
-                cached_tokens: 100
+                new_tokens: 256,
+                cached_tokens: 1024
             })
         );
         assert_eq!(
-            charge(130),
+            charge(5 * block),
             Some(PrefillCharge {
                 new_tokens: 0,
-                cached_tokens: 130
+                cached_tokens: 1280
             })
         );
-        // A prompt that shrank may not be cached: charged whole.
-        assert_eq!(charge(40), Some(PrefillCharge::whole(40)));
+        // A prompt that shrank is credited the whole blocks it still shares
+        // with the previous one and charged the rest.
+        assert_eq!(
+            charge(2 * block + 10),
+            Some(PrefillCharge {
+                new_tokens: 10,
+                cached_tokens: 512
+            })
+        );
 
         // A session that moves is placed again and charged whole.
         let (idx, _) = policy
@@ -935,15 +951,11 @@ mod tests {
 
     /// A chat request body with fields after the message list, as clients
     /// commonly send it (the router keeps the request's key order).
-    fn chat_body(system: &str, turns: &[String]) -> String {
-        let messages: Vec<String> =
-            std::iter::once(format!(r#"{{"content":"{system}","role":"system"}}"#))
-                .chain(
-                    turns
-                        .iter()
-                        .map(|turn| format!(r#"{{"content":"{turn}","role":"user"}}"#)),
-                )
-                .collect();
+    fn chat_body_of(messages: &[(&str, &str)]) -> String {
+        let messages: Vec<String> = messages
+            .iter()
+            .map(|(role, content)| format!(r#"{{"content":"{content}","role":"{role}"}}"#))
+            .collect();
         format!(
             r#"{{"max_tokens":512,"messages":[{}],"model":"m","tools":[{{"name":"{}"}}]}}"#,
             messages.join(","),
@@ -951,12 +963,55 @@ mod tests {
         )
     }
 
+    /// A chat request body of a system prompt and user turns.
+    fn chat_body(system: &str, turns: &[String]) -> String {
+        let messages: Vec<(&str, &str)> = std::iter::once(("system", system))
+            .chain(turns.iter().map(|turn| ("user", turn.as_str())))
+            .collect();
+        chat_body_of(&messages)
+    }
+
+    /// Bytes of a chat request body from the end of its message list on.
+    fn after_messages(body: &str) -> usize {
+        body.len() - body.rfind(r#"],"model""#).unwrap()
+    }
+
+    /// The charge of `next` after `previous` when only their common prefix can
+    /// be cached: the whole blocks before the first byte they differ in are
+    /// credited, and the rest of `next` is charged.
+    fn charged_from_first_change(previous: &str, next: &str) -> PrefillCharge {
+        let common = previous
+            .bytes()
+            .zip(next.bytes())
+            .take_while(|(ours, theirs)| ours == theirs)
+            .count();
+        let cached = tokens_of_bytes(common / FINGERPRINT_BLOCK_BYTES * FINGERPRINT_BLOCK_BYTES);
+        PrefillCharge {
+            new_tokens: estimate_prompt_tokens(next) - cached,
+            cached_tokens: cached,
+        }
+    }
+
+    /// `next` adds a turn to the end of `previous`'s message list: it is
+    /// charged its growth, plus at most one block before the turn and the
+    /// fields after the message list.
+    fn assert_charged_growth(charge: PrefillCharge, previous: &str, next: &str) {
+        let growth = estimate_prompt_tokens(next) - estimate_prompt_tokens(previous);
+        let slack = tokens_of_bytes(FINGERPRINT_BLOCK_BYTES + after_messages(previous));
+        assert_eq!(charge, charged_from_first_change(previous, next));
+        assert!(
+            (growth..=growth + slack).contains(&charge.new_tokens),
+            "charged {} for a growth of {growth}",
+            charge.new_tokens
+        );
+    }
+
     fn turn(fill: char, bytes: usize) -> String {
         fill.to_string().repeat(bytes)
     }
 
     #[test]
-    fn test_token_mode_charges_growth_only_when_the_body_continues() {
+    fn test_token_mode_credits_only_the_common_prefix() {
         let policy = token_policy();
         let workers = make_workers(&["http://w1:8000"]);
         let headers = header_with_session("sess");
@@ -968,57 +1023,127 @@ mod tests {
                 .unwrap()
         };
         let tokens = estimate_prompt_tokens;
-        let growth = |from: &str, to: &str| PrefillCharge {
-            new_tokens: tokens(to) - tokens(from),
-            cached_tokens: tokens(from),
-        };
         let system = "s".repeat(3000);
 
         let first = chat_body(&system, &[turn('a', 8000)]);
         assert_eq!(charge(&first), PrefillCharge::whole(tokens(&first)));
 
-        // A turn added to the message list keeps the previous body: only the
-        // growth is charged.
+        // A turn added to the message list is charged its growth.
         let second = chat_body(&system, &[turn('a', 8000), turn('b', 2000)]);
-        assert_eq!(charge(&second), growth(&first, &second));
+        assert_charged_growth(charge(&second), &first, &second);
 
         // Compaction: the same system prompt and tools around a summary that
-        // replaces the conversation, at the same byte length. The replica
-        // may recompute the whole context, so the whole prompt is charged.
+        // replaces the conversation, at the same byte length. Only the blocks
+        // before the summary are credited.
         let summary = second.len() - chat_body(&system, &[String::new()]).len();
         let compacted = chat_body(&system, &[turn('c', summary)]);
         assert_eq!(compacted.len(), second.len());
-        assert_eq!(charge(&compacted), PrefillCharge::whole(tokens(&compacted)));
+        let compacted_charge = charge(&compacted);
+        assert_eq!(
+            compacted_charge,
+            charged_from_first_change(&second, &compacted)
+        );
+        let summary_start = compacted.find(&turn('c', 16)).unwrap();
+        assert!(compacted_charge.cached_tokens <= tokens_of_bytes(summary_start));
 
-        // A longer body that replaces the context is charged whole too.
+        // So is a longer body that replaces the context.
         let replaced = chat_body(&system, &[turn('d', 14000)]);
         assert!(replaced.len() > compacted.len());
-        assert_eq!(charge(&replaced), PrefillCharge::whole(tokens(&replaced)));
+        assert_eq!(
+            charge(&replaced),
+            charged_from_first_change(&compacted, &replaced)
+        );
 
         // The session's record follows its latest body: the next turn on top
         // of the replaced context is charged its growth again.
         let next = chat_body(&system, &[turn('d', 14000), turn('e', 500)]);
-        assert_eq!(charge(&next), growth(&replaced, &next));
+        assert_charged_growth(charge(&next), &replaced, &next);
         // Sent again, as after a failed prefill: nothing new.
-        assert_eq!(charge(&next), growth(&next, &next));
+        assert_eq!(
+            charge(&next),
+            PrefillCharge {
+                new_tokens: 0,
+                cached_tokens: tokens(&next)
+            }
+        );
     }
 
     #[test]
-    fn test_body_fingerprint_needs_the_previous_body_kept() {
-        let body = |middle: &str| format!("{}{middle}{}", "h".repeat(5000), "t".repeat(5000));
-        let previous = BodyFingerprint::of(&body("m"));
-        // An insertion anywhere keeps the body.
-        assert!(previous.continued_by(&BodyFingerprint::of(&body("m plus a new turn"))));
-        assert!(previous.continued_by(&BodyFingerprint::of(&format!("x{}", body("m")))));
-        assert!(previous.continued_by(&BodyFingerprint::of(&format!("{}x", body("m")))));
-        // A change beyond two blocks around one point does not, whatever the
-        // length.
-        let changed_head = format!("{}m{}", "H".repeat(5000), "t".repeat(5000));
-        assert!(!previous.continued_by(&BodyFingerprint::of(&changed_head)));
-        let changed_tail = format!("{}m{}", "h".repeat(5000), "T".repeat(6000));
-        assert!(!previous.continued_by(&BodyFingerprint::of(&changed_tail)));
-        // A shorter body never does.
-        assert!(!previous.continued_by(&BodyFingerprint::of(&body(""))));
+    fn test_token_mode_charges_a_changed_history_from_the_change() {
+        let policy = token_policy();
+        let workers = make_workers(&["http://w1:8000"]);
+        let charge = |session: &str, body: &str| {
+            policy
+                .select_prefill(&workers, Some(body), Some(&header_with_session(session)))
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let tokens = estimate_prompt_tokens;
+        // A conversation of over 100K tokens.
+        let system = "s".repeat(4000);
+        let history: Vec<String> = (b'a'..=b'z')
+            .chain(b'a'..=b'n')
+            .map(|fill| turn(char::from(fill), 10_000))
+            .collect();
+        let messages: Vec<(&str, &str)> = std::iter::once(("system", system.as_str()))
+            .chain(history.iter().map(|turn| ("user", turn.as_str())))
+            .collect();
+        let long = chat_body_of(&messages);
+        assert!(tokens(&long) > 100_000);
+
+        // A new system message put first: nearly all of the previous body is
+        // still there, but none of it is a prefix. Charged in full.
+        let notice = "n".repeat(2000);
+        let mut prepended = messages.clone();
+        prepended.insert(0, ("system", notice.as_str()));
+        let prepended = chat_body_of(&prepended);
+        assert_eq!(
+            charge("prepend", &long),
+            PrefillCharge::whole(tokens(&long))
+        );
+        assert_eq!(
+            charge("prepend", &prepended),
+            PrefillCharge::whole(tokens(&prepended))
+        );
+
+        // A message inserted in the middle of the history: credited up to the
+        // insertion and charged from there on, not just the inserted message.
+        let note = turn('z', 300);
+        let mut inserted = messages.clone();
+        inserted.insert(21, ("user", note.as_str()));
+        let inserted = chat_body_of(&inserted);
+        assert_eq!(charge("insert", &long), PrefillCharge::whole(tokens(&long)));
+        let insert_charge = charge("insert", &inserted);
+        assert_eq!(insert_charge, charged_from_first_change(&long, &inserted));
+        let insertion = long.find(&history[20]).unwrap();
+        assert!(insert_charge.cached_tokens <= tokens_of_bytes(insertion));
+        assert!(
+            insert_charge.cached_tokens + tokens_of_bytes(FINGERPRINT_BLOCK_BYTES)
+                >= tokens_of_bytes(insertion)
+        );
+    }
+
+    #[test]
+    fn test_prefix_fingerprint_matches_whole_blocks_from_the_start() {
+        let body = "x".repeat(5000);
+        let previous = PrefixFingerprint::of(&body);
+        let shared = |next: &str| previous.common_prefix_bytes(&PrefixFingerprint::of(next));
+        // The same body: all of it.
+        assert_eq!(shared(&body), 5000);
+        // A longer body: the whole blocks, without the last, partial one.
+        assert_eq!(shared(&format!("{body}y")), 4096);
+        // A change: the whole blocks before it, whatever the length.
+        assert_eq!(
+            shared(&format!("{}y{}", &body[..2500], &body[2501..])),
+            2048
+        );
+        assert_eq!(shared(&format!("{}y{body}", &body[..2500])), 2048);
+        // Something put first: nothing, though all of the body follows.
+        assert_eq!(shared(&format!("y{body}")), 0);
+        // A shorter body: the whole blocks it keeps.
+        assert_eq!(shared(&body[..3000]), 2048);
+        assert_eq!(shared(""), 0);
     }
 
     #[test]

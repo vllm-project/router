@@ -324,9 +324,10 @@ This allows optimizing each stage independently:
   worker and places a new session on the worker with the least in-flight
   prefill work instead of the fewest sessions. That work is the estimated
   prompt tokens of the requests in prefill (4 request-body bytes per token,
-  inline media included; a returning session counts only what its prompt grew
-  by when its request body keeps the previous one, and its whole prompt when
-  it replaced its context) plus 512 per request. While any of those requests has an unknown size,
+  inline media included; a returning session is credited only the prefix its
+  request body verifiably shares with its previous one, in whole 1 KiB blocks
+  from the start, so an appended turn counts about its growth and a context
+  changed earlier counts from the change on) plus 512 per request. While any of those requests has an unknown size,
   for example a Program-scheduled turn, the stage compares request counts.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).

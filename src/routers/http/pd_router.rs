@@ -4772,8 +4772,10 @@ mod admission_tests {
                 .map_or(0, |load| load.active_prefill_tokens)
         };
 
-        let (big, big_attempt) = admit("big", 1000);
-        assert_eq!(big.prefill.new_prefill_tokens, Some(1000));
+        // Bodies of whole 1 KiB blocks (256 tokens), so that the sticky hit
+        // below verifiably keeps all of the previous body.
+        let (big, big_attempt) = admit("big", 1024);
+        assert_eq!(big.prefill.new_prefill_tokens, Some(1024));
         assert_eq!(big.prefill.credited_prefix_tokens, Some(0));
         let busy = big.prefill.worker_index;
 
@@ -4783,19 +4785,19 @@ mod admission_tests {
         let (other, _other_attempt) = admit("small-2", 10);
         assert_ne!(small.prefill.worker_index, busy);
         assert_eq!(other.prefill.worker_index, small.prefill.worker_index);
-        assert_eq!(prefill_tokens(busy), 1000);
+        assert_eq!(prefill_tokens(busy), 1024);
         assert_eq!(prefill_tokens(1 - busy), 20);
 
         // The big session's next turn stays and is charged its growth only;
         // Decode is still charged the whole prompt.
-        let (turn, _turn_attempt) = admit("big", 1100);
+        let (turn, _turn_attempt) = admit("big", 1124);
         assert_eq!(turn.prefill.worker_index, busy);
         assert_eq!(turn.prefill.new_prefill_tokens, Some(100));
-        assert_eq!(turn.prefill.credited_prefix_tokens, Some(1000));
+        assert_eq!(turn.prefill.credited_prefix_tokens, Some(1024));
         let decode_tokens = manager.snapshot()
             [&(Stage::Decode, PdEndpoint::for_worker(d[0].as_ref()))]
             .pending_decode_tokens;
-        assert_eq!(decode_tokens, 1000 + 10 + 10 + 1100);
+        assert_eq!(decode_tokens, 1024 + 10 + 10 + 1124);
 
         big_attempt.finish_prefill();
         assert_eq!(prefill_tokens(busy), 100);
@@ -4846,8 +4848,10 @@ mod admission_tests {
         };
 
         // A cold first turn is charged its whole rendered prompt (5000), not
-        // the body estimate (1000); Decode books the same 5000.
-        let (first, _first_attempt) = admit("session", 1000);
+        // the body estimate (1024); Decode books the same 5000. The estimate
+        // is whole 1 KiB blocks of body, so that the sticky hit below
+        // verifiably keeps all of it.
+        let (first, _first_attempt) = admit("session", 1024);
         assert_eq!(first.prefill.new_prefill_tokens, Some(5000));
         assert_eq!(first.prefill.credited_prefix_tokens, Some(0));
         let worker = &p[first.prefill.worker_index];
@@ -4856,7 +4860,7 @@ mod admission_tests {
 
         // A sticky hit is charged its growth only, and Decode still books the
         // whole rendered prompt.
-        let (hit, _hit_attempt) = admit("session", 1100);
+        let (hit, _hit_attempt) = admit("session", 1124);
         assert_eq!(hit.prefill.worker_index, first.prefill.worker_index);
         assert_eq!(hit.prefill.new_prefill_tokens, Some(100));
         assert_eq!(hit.prefill.credited_prefix_tokens, Some(4900));
