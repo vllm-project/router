@@ -198,7 +198,7 @@ pub fn chat_to_generate_request(
 }
 
 /// A JSON-object field carried as a protobuf `Struct`.
-pub(crate) fn other_struct(
+pub(super) fn other_struct(
     request: &ChatCompletionRequest,
     key: &str,
 ) -> Result<Option<prost_types::Struct>, String> {
@@ -368,7 +368,7 @@ pub fn set_ec_transfer_params(
 
 /// Transfer params from a finish message. The JSON form wins when both are
 /// set, because the `Struct` form cannot carry integers past 2^53.
-pub(crate) fn finish_transfer_object(
+pub(super) fn finish_transfer_object(
     json: Option<&str>,
     strukt: Option<&prost_types::Struct>,
 ) -> serde_json::Map<String, serde_json::Value> {

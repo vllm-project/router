@@ -2,6 +2,7 @@
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
 use super::dp_utils;
+use super::epd::EpdHandoff;
 use super::logprobs_merge;
 use super::pd_profiling::PdProfiler;
 use super::pd_program_adapter::{self, PdProgramRuntime};
@@ -2620,7 +2621,7 @@ impl VllmPDRouter {
             decode_worker.url(),
             self.policy_registry.get_decode_policy().name()
         );
-        let mut ec_transfers = None;
+        let mut handoff = EpdHandoff::default();
         if let Some(epd) = &self.epd {
             match epd
                 .prepare_grpc(
@@ -2631,7 +2632,7 @@ impl VllmPDRouter {
                 )
                 .await
             {
-                Ok(guard) => ec_transfers = guard,
+                Ok(guard) => handoff = EpdHandoff::new(guard),
                 Err(error) => {
                     RouterMetrics::record_request_error(path, "encoder_error");
                     let mut response = error.into_response();
@@ -2688,7 +2689,7 @@ impl VllmPDRouter {
                 prefill_worker,
                 decode_worker,
                 path,
-                ec_transfers,
+                handoff,
                 &attempt,
                 commit.as_mut(),
                 &request_json,
@@ -3160,7 +3161,7 @@ impl VllmPDRouter {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
-        mut ec_transfers: Option<super::epd::EcTransferGuard>,
+        mut handoff: EpdHandoff,
         attempt: &PdAttempt,
         mut commit: Option<&mut DecodeCommitInput>,
         request: &Value,
@@ -3189,7 +3190,7 @@ impl VllmPDRouter {
         };
 
         // D cannot start beside P when it needs the features P will return.
-        if commit.is_none() && !prepared.needs_prefill_media() {
+        if commit.is_none() && EpdHandoff::allows_concurrent_decode(&prepared) {
             let concurrent_params = match self.kv_connector {
                 KvConnector::Nixl => self
                     .get_nixl_push_identity(&prefill_base_url, prefill_dp_rank)
@@ -3220,7 +3221,7 @@ impl VllmPDRouter {
                         prefill_params,
                         decode_params,
                         start_time,
-                        ec_transfers,
+                        handoff,
                         attempt,
                     )
                     .await;
@@ -3249,12 +3250,7 @@ impl VllmPDRouter {
                 return response;
             }
         };
-        if let Some(transfers) = ec_transfers.as_mut() {
-            transfers.disarm();
-        }
-        if let Some(media) = prefill_reply.media {
-            prepared.media = Some(media);
-        }
+        handoff.after_prefill(prefill_reply.media, &mut prepared);
         // Raw fallback learns the expanded prompt only from P. The deferred
         // Decode commit was built from the marker snapshot, so refresh it
         // before live candidates are priced or cache-ranked.
@@ -3318,7 +3314,7 @@ impl VllmPDRouter {
             .grpc_frontend
             .dispatch_decode(
                 decode_worker.url(),
-                prepared.for_decode(),
+                EpdHandoff::decode_request(prepared),
                 request_id,
                 decode_params,
             )
@@ -3359,7 +3355,7 @@ impl VllmPDRouter {
         prefill_params: Value,
         decode_params: Value,
         start_time: Instant,
-        mut ec_transfers: Option<super::epd::EcTransferGuard>,
+        mut handoff: EpdHandoff,
         attempt: &PdAttempt,
     ) -> Response {
         let prefill_base_url = prefill_worker.base_url().to_string();
@@ -3390,7 +3386,7 @@ impl VllmPDRouter {
                 .grpc_frontend
                 .dispatch_decode(
                     decode_worker.url(),
-                    prepared.clone().for_decode(),
+                    EpdHandoff::decode_request(prepared.clone()),
                     request_id,
                     Some(decode_params),
                 )
@@ -3470,9 +3466,7 @@ impl VllmPDRouter {
                 }
             }
         };
-        if let Some(transfers) = ec_transfers.as_mut() {
-            transfers.disarm();
-        }
+        handoff.prefill_done();
         // Prefill is finished. Normal response ownership now covers Decode.
         cleanup.pending = None;
         if let Some(kv) = prefill_reply.kv_transfer_params {
@@ -10129,9 +10123,24 @@ mod tests {
             std::slice::from_ref(&marker)
         );
 
-        prepared.media.as_mut().unwrap().routing_token_ids =
-            Some(std::sync::Arc::from(vec![50, 1, 1, 1, 51]));
-        prepared.media.as_mut().unwrap().encoded = true;
+        let expanded = crate::backend::frontend::GrpcMedia::from_prefill(
+            crate::backend::pb::PromptInfo {
+                token_ids: vec![50, 1, 1, 1, 51],
+                media: vec![crate::backend::pb::MediaItem {
+                    source: Some(crate::backend::pb::media_item::Source::Features(
+                        crate::backend::pb::PreprocessedMediaFeatures {
+                            kwargs: Some(b"grid".to_vec()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        prepared.set_media(expanded);
         let commit = VllmPDRouter::grpc_pd_decode_commit_prompts(&prepared);
         assert_eq!(commit.as_ref(), &[vec![50, 1, 1, 1, 51]]);
         assert_ne!(commit.as_ref(), &[marker]);
@@ -10175,7 +10184,7 @@ mod tests {
             Some([marker.clone()].as_slice())
         );
 
-        prepared.media = Some(
+        prepared.set_media(
             crate::backend::frontend::GrpcMedia::from_prefill(
                 crate::backend::pb::PromptInfo {
                     token_ids: vec![50, 1, 1, 1, 51],

@@ -309,7 +309,7 @@ where
     .map_err(|_| tonic::Status::deadline_exceeded("prefill timeout"))?
 }
 
-fn grpc_status_code(status: &tonic::Status) -> StatusCode {
+pub(super) fn grpc_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
         tonic::Code::InvalidArgument
         | tonic::Code::FailedPrecondition

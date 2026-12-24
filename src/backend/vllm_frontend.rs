@@ -25,22 +25,14 @@ pub use vllm_chat::MediaPartSource;
 pub use vllm_tokenizer::DynTokenizer;
 pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
 
-/// Media the router can ask the chat template to mark. The smg `Modality`
-/// stays inside this adapter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaModality {
-    Image,
-    Audio,
-    Video,
-}
+use crate::protocols::media::MediaModality;
 
-impl MediaModality {
-    fn upstream(self) -> llm_multimodal::Modality {
-        match self {
-            Self::Image => llm_multimodal::Modality::Image,
-            Self::Audio => llm_multimodal::Modality::Audio,
-            Self::Video => llm_multimodal::Modality::Video,
-        }
+/// The smg `Modality` stays inside this adapter.
+fn upstream_modality(modality: MediaModality) -> llm_multimodal::Modality {
+    match modality {
+        MediaModality::Image => llm_multimodal::Modality::Image,
+        MediaModality::Audio => llm_multimodal::Modality::Audio,
+        MediaModality::Video => llm_multimodal::Modality::Video,
     }
 }
 
@@ -139,7 +131,7 @@ impl VllmFrontend {
             .backends
             .chat_backend
             .multimodal_model_info()?
-            .placeholder_token(modality.upstream())?;
+            .placeholder_token(upstream_modality(modality))?;
         let tokenizer = self.tokenizer();
         match tokenizer.token_to_id(token) {
             Some(id) => Some(vec![id]),
