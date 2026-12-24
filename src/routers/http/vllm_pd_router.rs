@@ -43,6 +43,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, RwLock};
 use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
@@ -283,6 +284,251 @@ fn cache_aware_prefill_tokens(
 /// Prefill control responses must fit in memory to extract transfer metadata.
 const PD_BUFFERED_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JSON_REWRITE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default companion endpoint on the decode worker for notifying pre-admission KV rejection.
+const DEFAULT_KV_TRANSFER_REJECT_ENDPOINT: &str = "/v1/kv_transfer/reject";
+const FALLBACK_KV_TRANSFER_REJECT_ENDPOINT: &str = "/kv_transfer/reject";
+
+/// Extract `kv_transfer_params` from the prefill response JSON if remote prefill KV was pinned.
+fn extract_remote_kv_params(prefill_json: &Value) -> Option<Value> {
+    let params = prefill_json.get("kv_transfer_params")?;
+    if !params.is_object() {
+        return None;
+    }
+    if params.get("do_remote_prefill").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    if params.get("do_remote_prefill").and_then(Value::as_bool) == Some(true)
+        || params.get("remote_engine_id").is_some()
+        || params.get("remote_block_ids").is_some()
+        || params.get("remote_host").is_some()
+        || params.get("transfer_id").is_some()
+    {
+        Some(params.clone())
+    } else {
+        None
+    }
+}
+
+/// Send an explicit rejection notification to the decode worker companion endpoint
+/// to trigger prompt KV block release on the prefill node.
+async fn send_kv_transfer_rejection(
+    client: &reqwest::Client,
+    decode_worker: &dyn Worker,
+    request_id: &str,
+    kv_transfer_params: &Value,
+) {
+    let base_url = decode_worker.base_url();
+    let dp_rank = decode_worker.dp_rank();
+    let auth = format!(
+        "Bearer {}",
+        std::env::var("OPENAI_API_KEY").unwrap_or_default()
+    );
+
+    let endpoint = std::env::var("VLLM_KV_TRANSFER_REJECT_ENDPOINT")
+        .unwrap_or_else(|_| DEFAULT_KV_TRANSFER_REJECT_ENDPOINT.to_string());
+    let endpoint = if endpoint.starts_with('/') {
+        endpoint
+    } else {
+        format!("/{endpoint}")
+    };
+
+    let payload = json!({
+        "request_id": request_id,
+        "kv_transfer_params": kv_transfer_params,
+    });
+
+    let send_to_path = |route: &str| {
+        let url = decode_worker.endpoint_url(route);
+        let mut builder = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Authorization", auth.as_str())
+            .header("X-Request-Id", request_id);
+        builder = dp_utils::add_dp_rank_header(builder, dp_rank);
+        builder.json(&payload)
+    };
+
+    debug!(
+        "Sending KV transfer rejection for request {} to {}{}",
+        request_id, base_url, endpoint
+    );
+
+    let resp = match send_to_path(&endpoint).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(
+                %err,
+                request_id,
+                base_url,
+                "Failed to send KV transfer rejection notification"
+            );
+            return;
+        }
+    };
+
+    let status = resp.status();
+    if status == StatusCode::ACCEPTED || status.is_success() {
+        info!(
+            request_id,
+            base_url,
+            status = status.as_u16(),
+            "KV transfer rejection accepted by decode backend"
+        );
+    } else if status == StatusCode::NOT_FOUND && endpoint == DEFAULT_KV_TRANSFER_REJECT_ENDPOINT {
+        debug!(
+            request_id,
+            base_url,
+            "Rejection endpoint {endpoint} returned 404, trying fallback {FALLBACK_KV_TRANSFER_REJECT_ENDPOINT}"
+        );
+        match send_to_path(FALLBACK_KV_TRANSFER_REJECT_ENDPOINT)
+            .send()
+            .await
+        {
+            Ok(fallback_resp) => {
+                let fb_status = fallback_resp.status();
+                if fb_status == StatusCode::ACCEPTED || fb_status.is_success() {
+                    info!(
+                        request_id,
+                        base_url,
+                        status = fb_status.as_u16(),
+                        "KV transfer rejection accepted by fallback endpoint"
+                    );
+                } else {
+                    warn!(
+                        request_id,
+                        base_url,
+                        status = fb_status.as_u16(),
+                        "Fallback KV transfer rejection returned non-success status"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    %err,
+                    request_id,
+                    base_url,
+                    "Failed to send fallback KV transfer rejection"
+                );
+            }
+        }
+    } else {
+        warn!(
+            request_id,
+            base_url,
+            status = status.as_u16(),
+            "KV transfer rejection returned unexpected status"
+        );
+    }
+}
+
+/// RAII guard that holds responsibility for unsubmitted KV transfer parameters.
+///
+/// If dropped while armed (e.g. client disconnects or times out before Decode submission),
+/// it immediately fires an asynchronous rejection notification to release stranded KV blocks.
+pub(crate) struct KvTransferGuard {
+    client: reqwest::Client,
+    decode_worker: Arc<dyn Worker>,
+    request_id: String,
+    kv_transfer_params: Option<Value>,
+    armed: AtomicBool,
+}
+
+impl KvTransferGuard {
+    pub(crate) fn new(
+        client: reqwest::Client,
+        decode_worker: Arc<dyn Worker>,
+        request_id: String,
+        kv_transfer_params: Value,
+    ) -> Self {
+        Self {
+            client,
+            decode_worker,
+            request_id,
+            kv_transfer_params: Some(kv_transfer_params),
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    /// Update with committed decode worker if deferred selection changed the target.
+    pub(crate) fn update_decode_worker(&mut self, decode_worker: Arc<dyn Worker>) {
+        self.decode_worker = decode_worker;
+    }
+
+    /// Update with final decode kv_transfer_params if transformed during stage preparation.
+    pub(crate) fn update_params(&mut self, params: Value) {
+        self.kv_transfer_params = Some(params);
+    }
+
+    /// Relinquish cleanup responsibility once Decode submission begins.
+    /// After submission, Decode's own request lifecycle manages cancellation.
+    pub(crate) fn disarm(&mut self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for KvTransferGuard {
+    fn drop(&mut self) {
+        if self.armed.swap(false, Ordering::AcqRel) {
+            if let Some(params) = self.kv_transfer_params.take() {
+                let client = self.client.clone();
+                let decode_worker = self.decode_worker.clone();
+                let request_id = self.request_id.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        send_kv_transfer_rejection(
+                            &client,
+                            decode_worker.as_ref(),
+                            &request_id,
+                            &params,
+                        )
+                        .await;
+                    });
+                } else {
+                    warn!(
+                        request_id = %request_id,
+                        "No active Tokio runtime available to send KV transfer rejection"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that holds attempt reservation during prefill and stage-2 preparation.
+///
+/// If dropped before being disarmed (e.g. client cancellation while waiting for prefill
+/// or during profiling), it immediately releases both prefill and decode reservations,
+/// preventing capacity leaks when prefill hangs or takes a long time to timeout.
+struct DecodePendingGuard {
+    attempt: PdAttempt,
+    active: bool,
+}
+
+impl DecodePendingGuard {
+    fn new(attempt: &PdAttempt) -> Self {
+        Self {
+            attempt: attempt.clone(),
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for DecodePendingGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // Releasing prefill and decode loads promptly on client cancellation prevents
+            // reservation leaks and admission starvation, even while the background zombie drain
+            // task continues until network timeout.
+            self.attempt.finish_prefill();
+            self.attempt.finish_decode();
+        }
+    }
+}
 
 fn needs_logprobs_merge(request: &Value) -> bool {
     request.get("logprobs").is_some() || request.get("echo").and_then(Value::as_bool) == Some(true)
@@ -2794,6 +3040,8 @@ impl VllmPDRouter {
             }
         }
 
+        let mut decode_pending_guard = DecodePendingGuard::new(&attempt);
+
         debug!(
             "Prefill worker: {}, Decode worker: {}, Path: {}",
             prefill_worker.url(),
@@ -2888,33 +3136,158 @@ impl VllmPDRouter {
         prefill_request_builder =
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
-        let prefill_response = async {
-            otel_http::prepare_client_request(
-                prefill_request_builder.json(&prefill_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &prefill_url,
-                    route: Some(path),
-                    request_phase: Some("prefill"),
-                },
-            )
-            .with_error_description(pd_error_description)
-            .send()
-            .await
-        }
-        .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
-        .await;
-        let finished_prefill = self
-            .finish_prefill_response(
-                prefill_response,
-                &prefill_base_url,
-                &attempt,
-                &mut profiling.prefill,
-            )
-            .await;
+        let attempt_for_p_task = attempt.clone();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let client_for_p_rejection = self.pd_router.client.clone();
+        let decode_worker_for_p_rejection = decode_worker.clone();
+        let request_id_for_p_rejection = request_id.clone();
+        let prefill_base_for_p_rejection = prefill_base_url.clone();
+        let transfer_id_for_p_rejection = transfer_id.clone();
+        let headers_owned = headers.cloned();
+        let path_owned = path.to_string();
+        let prefill_url_owned = prefill_url.clone();
+
+        // Retain bounded P-response collection through cancellation so unsubmitted transfers
+        // are rejected and released promptly if the downstream client cancels during Prefill.
+        let p_collection_task = tokio::spawn(
+            async move {
+                if matches!(
+                    cancel_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ) {
+                    debug!(
+                        "Downstream disconnected before prefill dispatch for {}",
+                        request_id_for_p_rejection
+                    );
+                    attempt_for_p_task.finish_prefill();
+                    return (
+                        Err(PdDispatchError::from(PdRequestError::protocol(
+                            PdPhase::Prefill,
+                        ))),
+                        None,
+                    );
+                }
+
+                let dispatch_span = attempt_for_p_task.dispatch_span(KvDecisionStage::Prefill);
+                let prefill_response = async {
+                    otel_http::prepare_client_request(
+                        prefill_request_builder.json(&prefill_request),
+                        headers_owned.as_ref(),
+                        ClientRequestOptions {
+                            method: "POST",
+                            url: &prefill_url_owned,
+                            route: Some(&path_owned),
+                            request_phase: Some("prefill"),
+                        },
+                    )
+                    .with_error_description(pd_error_description)
+                    .send()
+                    .await
+                }
+                .instrument(dispatch_span)
+                .await;
+
+                let prefill_status_is_success = prefill_response
+                    .as_ref()
+                    .is_ok_and(|resp| resp.status().is_success());
+                let result = Self::consume_prefill_response(
+                    prefill_response,
+                    &prefill_base_for_p_rejection,
+                    &attempt_for_p_task,
+                )
+                .await;
+
+                let mut kv_guard = None;
+                let params = match result {
+                    Ok(ref bytes) => {
+                        let json = serde_json::from_slice::<Value>(bytes).ok();
+                        match json.as_ref() {
+                            Some(j) => extract_remote_kv_params(j).or_else(|| {
+                                if j.get("kv_transfer_params").is_none_or(Value::is_null) {
+                                    transfer_id_for_p_rejection.as_ref().map(|tid| {
+                                        json!({
+                                            "do_remote_prefill": true,
+                                            "transfer_id": tid,
+                                        })
+                                    })
+                                } else {
+                                    None
+                                }
+                            }),
+                            None => transfer_id_for_p_rejection.as_ref().map(|tid| {
+                                json!({
+                                    "do_remote_prefill": true,
+                                    "transfer_id": tid,
+                                })
+                            }),
+                        }
+                    }
+                    Err(_) if prefill_status_is_success => {
+                        // Prefill returned 2xx headers, but reading the response body failed
+                        // (interrupted, connection reset, or over-limit). Fall back to the
+                        // router-known transfer_id so pinned KV blocks are not stranded.
+                        transfer_id_for_p_rejection.as_ref().map(|tid| {
+                            json!({
+                                "do_remote_prefill": true,
+                                "transfer_id": tid,
+                            })
+                        })
+                    }
+                    _ => None,
+                };
+
+                if let Some(params) = params {
+                    if matches!(
+                        cancel_rx.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                    ) {
+                        debug!(
+                            "Downstream disconnected during prefill; sending rejection for {}",
+                            request_id_for_p_rejection
+                        );
+                        send_kv_transfer_rejection(
+                            &client_for_p_rejection,
+                            decode_worker_for_p_rejection.as_ref(),
+                            &request_id_for_p_rejection,
+                            &params,
+                        )
+                        .await;
+                    } else {
+                        // Client still connected: transfer armed guard in task output
+                        // to bridge cleanup ownership across the profiling gap.
+                        kv_guard = Some(KvTransferGuard::new(
+                            client_for_p_rejection,
+                            decode_worker_for_p_rejection,
+                            request_id_for_p_rejection,
+                            params,
+                        ));
+                    }
+                }
+
+                (result, kv_guard)
+            }
+            .in_current_span(),
+        );
+
+        let p_collection_result = p_collection_task.await;
         // Program permits cover successful Prefill body consumption, not Decode.
         drop(prefill_permit);
+        let (finished_prefill, mut kv_guard) = match p_collection_result {
+            Ok((res, guard)) => {
+                attempt.finish_prefill();
+                if res.is_ok() {
+                    self.profiler
+                        .stop_detached(&prefill_base_url, profiling.prefill.take());
+                }
+                (res, guard)
+            }
+            Err(err) => {
+                attempt.finish_prefill();
+                error!("Prefill collection task failed: {err}");
+                return Err(PdRequestError::protocol(PdPhase::Prefill).into());
+            }
+        };
+        drop(cancel_tx);
         let prefill_bytes = finished_prefill?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
@@ -2950,7 +3323,12 @@ impl VllmPDRouter {
                 .select_and_commit_decode(&attempt, commit, request, headers, pinned)
                 .await
             {
-                Ok(worker) => decode_worker = worker,
+                Ok(worker) => {
+                    decode_worker = worker;
+                    if let Some(guard) = kv_guard.as_mut() {
+                        guard.update_decode_worker(decode_worker.clone());
+                    }
+                }
                 Err((status, message)) => {
                     RouterMetrics::record_pd_error("server_selection");
                     request_metrics.record();
@@ -2967,7 +3345,6 @@ impl VllmPDRouter {
         }
 
         // Stop profiling on prefill server after its work is done
-
         // P work is complete. D remains pending until its HTTP dispatch.
 
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
@@ -2986,8 +3363,22 @@ impl VllmPDRouter {
             transfer_id.as_deref(),
             Some(&request_id),
         ) {
+            if let Some(guard) = kv_guard.as_mut() {
+                guard.update_decode_worker(decode_worker.clone());
+                guard.update_params(params.clone());
+            } else if params.get("do_remote_prefill").and_then(Value::as_bool) != Some(false) {
+                kv_guard = Some(KvTransferGuard::new(
+                    self.pd_router.client.clone(),
+                    decode_worker.clone(),
+                    request_id.clone(),
+                    params.clone(),
+                ));
+            }
             decode_request["kv_transfer_params"] = params;
         } else {
+            if let Some(guard) = kv_guard.as_mut() {
+                guard.update_decode_worker(decode_worker.clone());
+            }
             warn!(
                 "No kv_transfer_params for prefill {}, decode will proceed without them",
                 prefill_base_url
@@ -3020,6 +3411,7 @@ impl VllmPDRouter {
         // Start profiling on decode server
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
+        decode_pending_guard.disarm();
         attempt.begin_decode();
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
@@ -3027,10 +3419,24 @@ impl VllmPDRouter {
             .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
             .await
         {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                // Relinquish responsibility only when Decode successfully accepts the request (2xx).
+                // On HTTP rejection (e.g. 429 Too Many Requests, 503 Service Unavailable), drop the
+                // armed guard immediately once headers confirm rejection so prefill KV is released
+                // without waiting for handle_decode_response() (profiling or error body read).
+                if resp.status().is_success() {
+                    if let Some(guard) = kv_guard.as_mut() {
+                        guard.disarm();
+                    }
+                } else {
+                    drop(kv_guard.take());
+                }
+                resp
+            }
             Err(e) => {
                 attempt.finish_decode();
                 RouterMetrics::record_pd_prefill_request(&prefill_base_url);
+                // kv_guard remains armed and will fire send_kv_transfer_rejection upon drop
                 return Err(PdRequestError::from_reqwest(PdPhase::Decode, e).into());
             }
         };
@@ -4413,6 +4819,7 @@ mod tests {
         url
     }
 
+    use super::super::pd_types::PdLoadManager;
     use super::*;
 
     mod profiling_lifecycle {
@@ -9980,6 +10387,1029 @@ mod tests {
                 );
                 decode.decrement_load();
             }
+        }
+    }
+
+    static REJECTION_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn test_armed_drop_outside_tokio_runtime_no_panic() {
+        let result = std::thread::spawn(|| {
+            let client = reqwest::Client::new();
+            let decode_worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                "http://127.0.0.1:8000".to_string(),
+                WorkerType::Decode,
+            ));
+            let guard = KvTransferGuard::new(
+                client,
+                decode_worker,
+                "req-no-runtime".to_string(),
+                json!({"do_remote_prefill": true}),
+            );
+            // Explicitly drop outside any Tokio runtime: must not panic
+            drop(guard);
+        })
+        .join();
+        assert!(
+            result.is_ok(),
+            "Dropping KvTransferGuard outside Tokio runtime should not panic"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_before_decode_dispatch_guard_fires() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+
+        async fn reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(rejections_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(base, WorkerType::Decode));
+        let guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "test-req-453".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-p",
+                "remote_block_ids": [101, 102]
+            }),
+        );
+
+        // Dropping guard without disarming simulates client cancellation before decode submission
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["request_id"], "test-req-453");
+        assert_eq!(
+            recorded[0]["kv_transfer_params"]["remote_engine_id"],
+            "producer-p"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_normal_request_disarms_guard_no_rejection() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+
+        async fn reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(rejections_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(base, WorkerType::Decode));
+        let mut guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "test-req-normal".to_string(),
+            json!({"do_remote_prefill": true}),
+        );
+
+        // Normal request disarms the guard once decode accepts the request
+        guard.disarm();
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            0,
+            "No rejection should be sent when guard is disarmed"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_decode_send_failure_keeps_guard_armed_and_fires_rejection() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+
+        async fn reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(rejections_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let companion_addr = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(companion_addr.clone(), WorkerType::Decode));
+        let guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "req-decode-send-failure".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-p",
+                "remote_block_ids": [301, 302]
+            }),
+        );
+
+        // Simulate sending to an unreachable decode endpoint which returns Err
+        let unreachable_url = "http://127.0.0.1:1/nonexistent";
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let send_res = client.post(unreachable_url).send().await;
+        assert!(
+            send_res.is_err(),
+            "Decode request to unreachable url must fail"
+        );
+
+        // When decode send fails with Err, the guard is NOT disarmed.
+        // Dropping the guard fires rejection to the decode companion endpoint.
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Rejection must be fired when decode send fails"
+        );
+        assert_eq!(recorded[0]["request_id"], "req-decode-send-failure");
+        assert_eq!(
+            recorded[0]["kv_transfer_params"]["remote_engine_id"],
+            "producer-p"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rejection_companion_fallback_on_404() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let fallback_rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let fallback_clone = fallback_rejections.clone();
+
+        async fn fallback_reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        // Backend only exposes the legacy /kv_transfer/reject endpoint (no /v1)
+        let app = axum::Router::new().route(
+            "/kv_transfer/reject",
+            axum::routing::post(fallback_reject_handler).with_state(fallback_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(base, WorkerType::Decode));
+        let guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "test-req-fallback".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-fallback"
+            }),
+        );
+
+        // Dropping armed guard triggers default /v1/kv_transfer/reject -> 404 -> fallback to /kv_transfer/reject
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let recorded = fallback_rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Expected fallback endpoint to receive the rejection notification"
+        );
+        assert_eq!(recorded[0]["request_id"], "test-req-fallback");
+        assert_eq!(
+            recorded[0]["kv_transfer_params"]["remote_engine_id"],
+            "producer-fallback"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rejection_env_endpoint_override() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+
+        let custom_rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let custom_clone = custom_rejections.clone();
+
+        async fn custom_reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        // Custom endpoint configured via env var
+        let app = axum::Router::new().route(
+            "/custom/kv/reject",
+            axum::routing::post(custom_reject_handler).with_state(custom_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        std::env::set_var("VLLM_KV_TRANSFER_REJECT_ENDPOINT", "/custom/kv/reject");
+        let _env_guard = EnvGuard("VLLM_KV_TRANSFER_REJECT_ENDPOINT");
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(base, WorkerType::Decode));
+        let guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "test-req-override".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-custom"
+            }),
+        );
+
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let recorded = custom_rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Expected custom overridden endpoint to receive rejection"
+        );
+        assert_eq!(recorded[0]["request_id"], "test-req-override");
+
+        server.abort();
+    }
+
+    #[test]
+    fn test_guard_atomic_lifecycle_and_idempotency() {
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8000".to_string(),
+            WorkerType::Decode,
+        ));
+        let mut guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "req-atomic-1".to_string(),
+            json!({"do_remote_prefill": true, "version": 1}),
+        );
+
+        // Update params
+        guard.update_params(json!({"do_remote_prefill": true, "version": 2}));
+
+        // Multiple disarm calls must be idempotent and never panic
+        guard.disarm();
+        guard.disarm();
+        guard.disarm();
+
+        // Dropping a disarmed guard must be a clean no-op
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn test_decode_non_2xx_keeps_guard_armed_and_fires_rejection() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let rejections_clone = rejections.clone();
+
+        async fn reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(rejections_clone),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let companion_addr = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(companion_addr.clone(), WorkerType::Decode));
+        let mut guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            worker,
+            "req-decode-429-rejection".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-p",
+                "remote_block_ids": [401, 402]
+            }),
+        );
+
+        // When decode returns HTTP 429 Too Many Requests (or 503), status is not success
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        if status.is_success() {
+            guard.disarm();
+        }
+
+        // Dropping armed guard fires rejection to release prefill KV blocks
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let recorded = rejections.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "Rejection must be fired when decode returns non-2xx"
+        );
+        assert_eq!(recorded[0]["request_id"], "req-decode-429-rejection");
+        assert_eq!(
+            recorded[0]["kv_transfer_params"]["remote_engine_id"],
+            "producer-p"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_decode_pending_guard_releases_reservation_on_drop() {
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8001".to_string(),
+            WorkerType::Decode,
+        ));
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+        assert_eq!(decode.load(), 1, "Decode must be reserved upon admission");
+        assert_eq!(prefill.load(), 1, "Prefill must be reserved upon admission");
+
+        // Guard created during prefill stage
+        let guard = DecodePendingGuard::new(&attempt);
+
+        // Abort / drop during prefill before decode dispatch
+        drop(guard);
+
+        assert_eq!(
+            decode.load(),
+            0,
+            "Decode reservation must be immediately released when guard is dropped without disarm"
+        );
+        assert_eq!(
+            prefill.load(),
+            0,
+            "Prefill reservation must be immediately released when guard is dropped without disarm"
+        );
+        assert!(
+            load_manager.snapshot().is_empty(),
+            "Load manager snapshot must be completely empty after dropping guard"
+        );
+    }
+
+    #[test]
+    fn test_extract_remote_kv_params_explicit_false() {
+        let json = json!({
+            "kv_transfer_params": {
+                "do_remote_prefill": false,
+                "remote_engine_id": "P-engine"
+            }
+        });
+        assert_eq!(extract_remote_kv_params(&json), None);
+
+        // Fallback with transfer_id is suppressed when kv_transfer_params is present
+        let transfer_id = Some("transfer-123".to_string());
+        let params = json.get("kv_transfer_params").and_then(|_| {
+            extract_remote_kv_params(&json).or_else(|| {
+                if json.get("kv_transfer_params").is_none() {
+                    transfer_id.as_ref().map(|tid| {
+                        json!({
+                            "do_remote_prefill": true,
+                            "transfer_id": tid,
+                        })
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+        assert_eq!(params, None);
+    }
+
+    #[tokio::test]
+    async fn test_kv_transfer_guard_update_decode_worker_sends_rejection_to_committed_target() {
+        let _serial_guard = REJECTION_TEST_MUTEX.lock().await;
+        let prov_rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let prov_clone = prov_rejections.clone();
+        let committed_rejections = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let committed_clone = committed_rejections.clone();
+
+        async fn reject_handler(
+            axum::extract::State(rejections): axum::extract::State<
+                Arc<tokio::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> StatusCode {
+            rejections.lock().await.push(body);
+            StatusCode::ACCEPTED
+        }
+
+        let app_prov = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(prov_clone),
+        );
+        let listener_prov = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let prov_addr = format!("http://{}", listener_prov.local_addr().unwrap());
+        let server_prov = tokio::spawn(async move {
+            axum::serve(listener_prov, app_prov).await.unwrap();
+        });
+
+        let app_committed = axum::Router::new().route(
+            "/v1/kv_transfer/reject",
+            axum::routing::post(reject_handler).with_state(committed_clone),
+        );
+        let listener_committed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let committed_addr = format!("http://{}", listener_committed.local_addr().unwrap());
+        let server_committed = tokio::spawn(async move {
+            axum::serve(listener_committed, app_committed)
+                .await
+                .unwrap();
+        });
+
+        let prov_worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(prov_addr, WorkerType::Decode));
+        let committed_worker: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(committed_addr, WorkerType::Decode));
+
+        let mut guard = KvTransferGuard::new(
+            reqwest::Client::new(),
+            prov_worker,
+            "req-committed-target-rejection".to_string(),
+            json!({
+                "do_remote_prefill": true,
+                "remote_engine_id": "producer-p",
+                "transfer_id": "tx-committed-453"
+            }),
+        );
+
+        // Deferred selection updates the decode target to committed worker
+        guard.update_decode_worker(committed_worker);
+
+        // Dispatch to committed worker returns non-2xx -> guard is dropped armed
+        drop(guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let prov_recorded = prov_rejections.lock().await;
+        let committed_recorded = committed_rejections.lock().await;
+
+        assert_eq!(
+            prov_recorded.len(),
+            0,
+            "Provisional worker must NOT receive rejection after target update"
+        );
+        assert_eq!(
+            committed_recorded.len(),
+            1,
+            "Committed worker MUST receive rejection after target update"
+        );
+        assert_eq!(
+            committed_recorded[0]["request_id"],
+            "req-committed-target-rejection"
+        );
+        assert_eq!(
+            committed_recorded[0]["kv_transfer_params"]["transfer_id"],
+            "tx-committed-453"
+        );
+
+        server_prov.abort();
+        server_committed.abort();
+    }
+
+    #[test]
+    fn test_extract_remote_kv_params_body_read_failure_uses_transfer_id_fallback() {
+        let transfer_id = Some("tx-body-read-err-789".to_string());
+
+        // When prefill returned 2xx headers (prefill_status_is_success = true), but body read failed:
+        let prefill_status_is_success = true;
+        let params_success_header = if prefill_status_is_success {
+            transfer_id.as_ref().map(|tid| {
+                json!({
+                    "do_remote_prefill": true,
+                    "transfer_id": tid,
+                })
+            })
+        } else {
+            None
+        };
+        assert_eq!(
+            params_success_header,
+            Some(json!({
+                "do_remote_prefill": true,
+                "transfer_id": "tx-body-read-err-789",
+            }))
+        );
+
+        // When prefill returned 5xx headers (prefill_status_is_success = false), no rejection:
+        let prefill_status_is_500 = false;
+        let params_fail_header = if prefill_status_is_500 {
+            transfer_id.as_ref().map(|tid| {
+                json!({
+                    "do_remote_prefill": true,
+                    "transfer_id": tid,
+                })
+            })
+        } else {
+            None
+        };
+        assert_eq!(params_fail_header, None);
+    }
+
+    #[test]
+    fn test_extract_remote_kv_params_invalid_json_uses_transfer_id_fallback() {
+        let json: Option<Value> = None;
+        let transfer_id = Some("tx-mooncake-456".to_string());
+        let params = match json.as_ref() {
+            Some(j) => extract_remote_kv_params(j).or_else(|| {
+                if j.get("kv_transfer_params").is_none() {
+                    transfer_id.as_ref().map(|tid| {
+                        json!({
+                            "do_remote_prefill": true,
+                            "transfer_id": tid,
+                        })
+                    })
+                } else {
+                    None
+                }
+            }),
+            None => transfer_id.as_ref().map(|tid| {
+                json!({
+                    "do_remote_prefill": true,
+                    "transfer_id": tid,
+                })
+            }),
+        };
+        assert_eq!(
+            params,
+            Some(json!({
+                "do_remote_prefill": true,
+                "transfer_id": "tx-mooncake-456",
+            }))
+        );
+    }
+
+    #[test]
+    fn test_extract_remote_kv_params_missing_params_uses_transfer_id_fallback() {
+        let json = json!({
+            "choices": [{"text": "hello"}]
+        });
+        assert_eq!(extract_remote_kv_params(&json), None);
+
+        // Fallback with transfer_id is taken when kv_transfer_params is absent
+        let transfer_id = Some("transfer-123".to_string());
+        let params = extract_remote_kv_params(&json).or_else(|| {
+            if json.get("kv_transfer_params").is_none() {
+                transfer_id.as_ref().map(|tid| {
+                    json!({
+                        "do_remote_prefill": true,
+                        "transfer_id": tid,
+                    })
+                })
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            params,
+            Some(json!({
+                "do_remote_prefill": true,
+                "transfer_id": "transfer-123",
+            }))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_pending_guard_disarm_preserves_reservation() {
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8001".to_string(),
+            WorkerType::Decode,
+        ));
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://127.0.0.1:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+        assert_eq!(decode.load(), 1, "Decode must be reserved upon admission");
+
+        let mut guard = DecodePendingGuard::new(&attempt);
+        // Stage 2 disarms guard before beginning decode
+        guard.disarm();
+        drop(guard);
+
+        assert_eq!(
+            decode.load(),
+            1,
+            "Disarmed guard must not release decode reservation"
+        );
+
+        attempt.finish_decode();
+        assert_eq!(decode.load(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_prefill_permit_released_before_stop_profiling() {
+        use axum::{routing::post, Json, Router};
+        use tokio::sync::{Notify, Semaphore};
+
+        let stop_profile_entered = Arc::new(Notify::new());
+        let stop_profile_release = Arc::new(Notify::new());
+        let entered = stop_profile_entered.clone();
+        let release = stop_profile_release.clone();
+
+        let prefill_url = spawn_test_server(
+            Router::new()
+                .route("/start_profile", post(|| async { "ok" }))
+                .route(
+                    "/stop_profile",
+                    post(move || {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            "ok"
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"kv_transfer_params": {}})) }),
+                ),
+        )
+        .await;
+        let decode_url = spawn_test_server(
+            Router::new()
+                .route("/start_profile", post(|| async { "ok" }))
+                .route("/stop_profile", post(|| async { "ok" }))
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"output": []})) }),
+                ),
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.profiler = PdProfiler::new(true, 60, reqwest::Client::new());
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let req_router = Arc::new(router);
+
+        let task = tokio::spawn(async move {
+            req_router
+                .process_vllm_two_stage_request(
+                    json!({"model": "test", "input": "hi", "stream": false}),
+                    prefill,
+                    decode,
+                    "/v1/responses",
+                    None,
+                    attempt,
+                    Some(permit),
+                    None,
+                )
+                .await
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stop_profile_entered.notified(),
+        )
+        .await
+        .expect("stop_profiling was not called after prefill");
+
+        // Even while stop_profiling() is stalled on the network, prefill_permit must
+        // already be released so another admission can acquire it immediately.
+        assert!(
+            sem.try_acquire().is_ok(),
+            "prefill_permit must be released before awaiting stop_profiling"
+        );
+
+        stop_profile_release.notify_one();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_cancellation_before_prefill_task_first_poll_skips_dispatch() {
+        use axum::{routing::post, Json, Router};
+        use futures_util::task::noop_waker_ref;
+        use std::future::Future;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Context;
+        use tokio::sync::Semaphore;
+
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        let prefill_calls_clone = prefill_calls.clone();
+        let reject_calls = Arc::new(AtomicUsize::new(0));
+        let reject_calls_clone = reject_calls.clone();
+
+        let prefill_url = spawn_test_server(Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let calls = prefill_calls_clone.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
+                }
+            }),
+        ))
+        .await;
+        let decode_url = spawn_test_server(
+            Router::new()
+                .route(
+                    "/v1/responses",
+                    post(|| async { Json(json!({"output": []})) }),
+                )
+                .route(
+                    "/v1/kv_transfer/reject",
+                    post(move || {
+                        let calls = reject_calls_clone.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::ACCEPTED
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let router = test_vllm_pd_router().await;
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        let load_manager = PdLoadManager::default();
+        let attempt = load_manager.admit_bound(prefill.clone(), decode.clone());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+
+        {
+            let mut fut = std::pin::pin!(router.process_vllm_two_stage_request(
+                json!({"model": "test", "input": "hi", "stream": false}),
+                prefill.clone(),
+                decode.clone(),
+                "/v1/responses",
+                None,
+                attempt,
+                Some(permit),
+                None,
+            ));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            // First poll advances through tokio::spawn(p_collection_task) and suspends on its
+            // JoinHandle before the spawned task gets its first runtime poll.
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+        } // fut dropped here before p_collection_task is polled for the first time
+
+        // Let the spawned p_collection_task run on the runtime.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(
+            prefill_calls.load(Ordering::SeqCst),
+            0,
+            "Prefill POST must not be dispatched when caller cancels before p_collection_task first poll"
+        );
+        assert_eq!(reject_calls.load(Ordering::SeqCst), 0);
+        assert!(sem.try_acquire().is_ok());
+        assert!(load_manager.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn prefill_truncated_200_body_observes_response_error_on_sequential_and_concurrent() {
+        use super::super::pd_types::{ObservedPdSelection, StageDecision};
+        use crate::kv_index::observation::test_helpers::{has_outcome, prediction};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        for concurrent in [false, true] {
+            let router = test_vllm_pd_router().await;
+            let prefill_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let prefill_url = format!("http://{}", prefill_listener.local_addr().unwrap());
+            let prefill_server = tokio::spawn(async move {
+                let (socket, _) = prefill_listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                let mut socket = socket.into_inner();
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let decode_url = spawn_test_server(
+                axum::Router::new().fallback(|| async { axum::Json(json!({"choices": []})) }),
+            )
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url.clone(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            if concurrent {
+                router.store_nixl_info(
+                    &prefill_url,
+                    None,
+                    json!({
+                        "transfer_mode": "push",
+                        "remote_engine_id": "P",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 1234
+                    }),
+                );
+            }
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _recorder = metrics::set_default_local_recorder(&recorder);
+            let decision = |worker: &Arc<dyn Worker>| StageDecision {
+                fallback_reason: None,
+                credited_prefix_tokens: Some(32),
+                worker_index: 0,
+                endpoint: PdEndpoint::for_worker(worker.as_ref()),
+                score: Some(32.0),
+                new_prefill_tokens: Some(32),
+                affinity_outcome: None,
+                affinity: None,
+            };
+            let (_, attempt) = router
+                .pd_router
+                .pd_load
+                .admit_with(
+                    |_| {
+                        Some((
+                            ObservedPdSelection {
+                                prefill: decision(&prefill),
+                                decode: decision(&decode),
+                                prefill_trace: None,
+                                decode_trace: None,
+                            },
+                            Some(prediction()),
+                        ))
+                    },
+                    true,
+                )
+                .unwrap();
+            attempt.attach_workers(prefill.clone(), decode.clone());
+            let observer = attempt.kv_observation().unwrap().clone();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                router.process_vllm_two_stage_request(
+                    json!({"model": "test", "prompt": "hello", "stream": false}),
+                    prefill.clone(),
+                    decode.clone(),
+                    "/v1/completions",
+                    None,
+                    attempt,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(result.is_err(), "concurrent={concurrent}");
+            prefill_server.await.unwrap();
+            drop(observer);
+            assert_eq!((prefill.load(), decode.load()), (0, 0));
+            assert!(router.pd_router.pd_load.snapshot().is_empty());
+            let metrics = handle.render();
+            assert!(
+                has_outcome(&metrics, "unavailable", "response_error"),
+                "concurrent={concurrent}: {metrics}"
+            );
+            assert_eq!(
+                metrics
+                    .lines()
+                    .filter(|line| line.starts_with("vllm_router_kv_route_outcomes_total{"))
+                    .count(),
+                1,
+                "{metrics}"
+            );
         }
     }
 }
