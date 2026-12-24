@@ -476,7 +476,7 @@ impl KvIndexSupervisor {
                 worker_origin,
                 replay_endpoints,
                 live_sources,
-                single_publisher: sources.len() == 1,
+                single_publisher: sources.len() == 1 && !discovery.extra_publishers,
                 ranks: ranks.clone(),
                 indexer,
                 handles,

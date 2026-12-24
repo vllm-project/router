@@ -47,6 +47,18 @@ impl WorkerDescriptor {
             .as_ref()
             .is_some_and(|layout| !layout.is_plain_full_attention())
     }
+
+    pub(super) fn different_instance(&self, url: &str, instance: Option<&str>) -> bool {
+        // Only explicit boot identities can establish that an engine changed.
+        let named = |id: &&str| !id.is_empty() && *id != url;
+        self.server_info
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(named)
+            .zip(instance.map(str::trim).filter(named))
+            .is_some_and(|(old, new)| old != new)
+    }
 }
 
 pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescriptor, String> {

@@ -168,6 +168,8 @@ pub struct WorkerKvInfo {
 pub(crate) struct WorkerDiscovery {
     pub(crate) server_info: Result<ServerInfo, String>,
     pub(crate) sources: Result<KvEventSourcesResponse, SourcesUnavailable>,
+    // A static declaration may subscribe to only part of the engine's report.
+    extra_publishers: bool,
     /// gRPC has a separate GetModelInfo RPC; preserve its failure instead of
     /// silently turning the worker URL into a cache identity.
     model_id: Result<Option<String>, String>,
@@ -586,7 +588,7 @@ impl KvIndexSupervisor {
                     return discovery;
                 }
                 if let Err((probe, reason)) = self
-                    .verify_static_source(worker_url, api_key.as_deref(), &discovery)
+                    .verify_static_source(worker_url, api_key.as_deref(), &mut discovery)
                     .await
                 {
                     discovery.sources = Err(SourcesUnavailable {
@@ -620,12 +622,14 @@ impl KvIndexSupervisor {
                         .lock()
                         .get(worker_url)
                         .is_some_and(|lifecycle| {
-                            lifecycle
-                                .state
-                                .lock()
-                                .descriptor
-                                .as_ref()
-                                .is_some_and(probe::WorkerDescriptor::has_nonplain_layout)
+                            lifecycle.requires_explicit_layout(
+                                worker_url,
+                                discovery
+                                    .server_info
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|info| info.instance_id.as_deref()),
+                            )
                         })
                 {
                     // Do not assume a plain layout for a previously observed hybrid worker.
@@ -839,7 +843,7 @@ impl KvIndexSupervisor {
         &self,
         worker_url: &str,
         api_key: Option<&str>,
-        discovery: &WorkerDiscovery,
+        discovery: &mut WorkerDiscovery,
     ) -> Result<(), (SourcesProbe, &'static str)> {
         if discovery.hybrid.is_none() {
             return Ok(());
@@ -860,6 +864,10 @@ impl KvIndexSupervisor {
                 Ok(())
             }
             StaticHybridMatch::Matches => Ok(()),
+            StaticHybridMatch::ExtraPublishers { .. } => {
+                discovery.extra_publishers = true;
+                Ok(())
+            }
         }
     }
 
@@ -928,6 +936,7 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
             detail: error.clone(),
         }),
         model_id: Err(error),
+        extra_publishers: false,
         base_models: None,
         hybrid: None,
         assumed_plain_full: false,
@@ -1048,6 +1057,7 @@ async fn discover_worker(
                     .to_string(),
             ),
             sources: fetch_kv_event_sources(client, worker_url, api_key).await,
+            extra_publishers: false,
             model_id: Ok(Some(worker_url.to_string())),
             base_models: None,
             hybrid: None,
@@ -1096,6 +1106,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
                 ),
             }),
             model_id: Ok(Some(model)),
+            extra_publishers: false,
             base_models: None,
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
@@ -1139,6 +1150,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
     WorkerDiscovery {
         server_info: Ok(server_info),
         sources: Ok(sources),
+        extra_publishers: false,
         model_id: Ok(Some(model)),
         base_models: None,
         hybrid: config.hybrid.clone(),
@@ -1269,6 +1281,7 @@ fn native_worker_discovery(
     WorkerDiscovery {
         server_info,
         sources,
+        extra_publishers: false,
         model_id,
         base_models: None,
         hybrid,

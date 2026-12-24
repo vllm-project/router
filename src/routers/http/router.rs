@@ -501,6 +501,9 @@ impl Router {
         let kv_aware_completion_history = ctx.router_config.kv_aware_completion_history
             && ctx.router_config.regular_history_support().is_ok();
         if kv_aware_completion_history {
+            if ctx.router_config.epd.is_some() {
+                info!("E+PD routes all Chat requests transparently. Prefix history is available only for eligible Completions.");
+            }
             match pool_kind {
                 Some(_) => info!(
                     "Completion history enabled for eligible Regular requests; every feasible worker needs a registered KV event source"
@@ -1058,19 +1061,43 @@ impl Router {
             .iter()
             .any(|worker| worker.base_url() == base && Some(worker.url()) != outgoing)
         {
-            supervisor.on_worker_removed(base);
+            if outgoing.is_some() {
+                supervisor.retire_for_replacement(base);
+            } else {
+                supervisor.on_worker_removed(base);
+            }
         }
     }
 
-    pub(crate) fn remove_kv_workers(&self, removed: &[Arc<dyn Worker>]) {
-        let Some(first) = removed.first() else { return };
+    // Keep the registry removal and retirement of the last publisher in one
+    // critical section. A new add can own a probe before it has a registry entry.
+    pub(crate) fn remove_registered_worker(&self, url: &str) -> Option<Arc<dyn Worker>> {
         let _membership = self.kv_membership.lock();
-        self.retire_unshared_source(first.base_url(), None);
-        for worker in removed {
-            if self.worker_registry.get_by_url(worker.url()).is_none() {
-                Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+        let worker = self.remove_worker_locked(url)?;
+        if worker.worker_type() == WorkerType::Regular {
+            self.retire_unshared_source(worker.base_url(), None);
+        }
+        Some(worker)
+    }
+
+    // Caller holds kv_membership and retires the shared source once per base.
+    fn remove_worker_locked(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        let worker = self.worker_registry.remove_by_url(url)?;
+        let model = worker.model_id();
+        if worker.worker_type() == WorkerType::Regular {
+            self.frontend.remove_worker(url);
+            Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            if let Some(policy) = self.policy_registry.get_policy(model) {
+                if let Some(cache_aware) = policy
+                    .as_any()
+                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                {
+                    cache_aware.remove_worker_by_url(url);
+                }
             }
         }
+        self.policy_registry.on_worker_removed(model);
+        Some(worker)
     }
 
     pub(crate) fn unregister_kv_target(policies: &PolicyRegistry, worker: &dyn Worker) {
@@ -2556,83 +2583,31 @@ impl Router {
     pub fn remove_worker(&self, worker_url: &str) {
         if self.intra_node_data_parallel_size > 1 && dp_utils::extract_dp_rank(worker_url).is_err()
         {
-            // remove dp-aware workers in a prefix-matching fashion
-            // without contacting the remote worker
-            let mut removed_workers = Vec::new();
-            let worker_url_prefix = format!("{}@", worker_url);
-
-            // Find and remove all workers with matching prefix
-            let all_workers = self.worker_registry.get_all();
-            for w in all_workers.iter() {
-                if w.url().starts_with(&worker_url_prefix) {
-                    let removed_url = w.url().to_string();
-                    // Get model_id before removing
-                    let model_id = w.model_id().to_string();
-
-                    if let Some(removed) = self.worker_registry.remove_by_url(&removed_url) {
-                        self.frontend.remove_worker(&removed_url);
-                        info!("Removed worker: {}", removed_url);
-                        removed_workers.push(removed);
-
-                        // Notify PolicyRegistry about the removed worker
-                        self.policy_registry.on_worker_removed(&model_id);
-                    } else {
-                        warn!("Worker {} not found, skipping removal", w.url());
-                    }
+            let prefix = format!("{worker_url}@");
+            let removed = {
+                let _membership = self.kv_membership.lock();
+                let removed: Vec<_> = self
+                    .worker_registry
+                    .get_all()
+                    .iter()
+                    .filter(|w| w.url().starts_with(&prefix))
+                    .filter_map(|w| self.remove_worker_locked(w.url()))
+                    .collect();
+                if let Some(first) = removed.first() {
+                    self.retire_unshared_source(first.base_url(), None);
                 }
-            }
-
-            RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-            self.remove_kv_workers(&removed_workers);
-
-            // If any models are using cache aware policy, remove the workers from the tree
-            // Check each removed worker's model and get its policy
-            for removed in &removed_workers {
-                let dp_url = removed.url();
-                if let Some(worker) = self.worker_registry.get_by_url(dp_url) {
-                    let model_id = worker.model_id();
-                    if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                        if let Some(cache_aware) = policy
-                            .as_any()
-                            .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                        {
-                            cache_aware.remove_worker_by_url(dp_url);
-                            info!("Removed worker from cache-aware tree: {}", dp_url);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Get the worker first to extract model_id
-            let model_id = if let Some(worker) = self.worker_registry.get_by_url(worker_url) {
-                worker.model_id().to_string()
-            } else {
-                warn!("Worker {} not found, skipping removal", worker_url);
-                return;
+                removed
             };
-
-            if let Some(removed) = self.worker_registry.remove_by_url(worker_url) {
-                self.frontend.remove_worker(worker_url);
-                info!("Removed worker: {}", worker_url);
-
-                // Notify PolicyRegistry about the removed worker
-                self.policy_registry.on_worker_removed(&model_id);
-
-                RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
-                self.remove_kv_workers(std::slice::from_ref(&removed));
+            for worker in removed {
+                info!("Removed worker: {}", worker.url());
             }
-
-            // If the model is using cache aware policy, remove the worker from the tree
-            if let Some(policy) = self.policy_registry.get_policy(&model_id) {
-                if let Some(cache_aware) = policy
-                    .as_any()
-                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
-                {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    info!("Removed worker from cache-aware tree: {}", worker_url);
-                }
-            }
+        } else if self.remove_registered_worker(worker_url).is_some() {
+            info!("Removed worker: {}", worker_url);
+        } else {
+            warn!("Worker {} not found, skipping removal", worker_url);
+            return;
         }
+        RouterMetrics::set_active_workers(self.worker_registry.get_all().len());
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {

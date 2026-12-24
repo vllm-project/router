@@ -353,27 +353,28 @@ impl RouterManager {
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let removed = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.remove_registered_worker(url)
+        } else {
+            self.worker_registry.remove_by_url(url).inspect(|worker| {
+                if worker.worker_type() == WorkerType::Regular {
                     crate::routers::router::Router::unregister_kv_target(
                         &self.policy_registry,
                         worker.as_ref(),
                     );
                 }
-            }
-            self.policy_registry.on_worker_removed(worker.model_id());
+                self.policy_registry.on_worker_removed(worker.model_id());
+            })
+        };
+        if let Some(worker) = removed {
             info!(
                 "Removed worker with URL {} for model {}",
                 url,

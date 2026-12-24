@@ -54,7 +54,7 @@ impl WorkerRegistration {
             provider: owner.map(|worker| worker.provider.clone() as Arc<dyn TieredMatchProvider>),
             // Dispatch can reach an incompatible rank even if just one subscriber survived.
             current: owner
-                .filter(|worker| worker.single_publisher)
+                .filter(|worker| worker.single_publisher && !state.publisher_set_expanded)
                 .map(|worker| worker.provider.clone() as Arc<dyn RankOwner>),
         }
     }
@@ -120,9 +120,23 @@ pub(super) struct LifecycleState {
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
+    // A later report can disprove unique dispatch without moving a subscribed
+    // source. Only a new registration may restore the old owner's eligibility.
+    publisher_set_expanded: bool,
 }
 
 impl LifecycleState {
+    fn note_extra_publishers(&mut self) {
+        if self.publisher_set_expanded {
+            return;
+        }
+        self.publisher_set_expanded = true;
+        // Fence a lookup that checked its owner just before the probe. Future
+        // ordinary reads can still use the same sources and layout.
+        self.pool_grant.store(false, Ordering::Release);
+        self.pool_grant = Arc::new(AtomicBool::new(self.trusted));
+    }
+
     fn revoke_layout(&mut self) -> bool {
         self.pool_grant.store(false, Ordering::Release);
         std::mem::replace(&mut self.trusted, false)
@@ -156,6 +170,20 @@ pub(super) enum RankRead {
 }
 
 impl WorkerLifecycle {
+    pub(super) fn requires_explicit_layout(&self, url: &str, instance: Option<&str>) -> bool {
+        let state = self.state.lock();
+        let Some(previous) = state
+            .descriptor
+            .as_ref()
+            .filter(|d| d.has_nonplain_layout())
+        else {
+            return false;
+        };
+        // Keep the existing rule for installed sources. Only a replacement
+        // with a different engine can release the inherited constraint.
+        self.layout || state.info.is_some() || !previous.different_instance(url, instance)
+    }
+
     pub(super) fn reports_external_rank(&self, configs: &EngineCacheConfigs) -> bool {
         self.external_rank
             .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
@@ -205,6 +233,7 @@ impl WorkerLifecycle {
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
+                publisher_set_expanded: false,
             }),
         }
     }
@@ -369,6 +398,9 @@ impl WorkerLifecycle {
                         }) =>
             {
                 state.probe_failures = 0;
+                if probe.worker.extra_publishers {
+                    state.note_extra_publishers();
+                }
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
             }
@@ -404,6 +436,9 @@ impl WorkerLifecycle {
         if !self.active.load(Ordering::Acquire) || !probe_keeps_trust(outcome) {
             self.stop_layout(&mut state);
             return SourceAction::Stop;
+        }
+        if matches!(outcome, StaticHybridMatch::ExtraPublishers { .. }) {
+            state.note_extra_publishers();
         }
         if probe_renews_trust(outcome) {
             state.verified_at = Instant::now();
@@ -512,6 +547,7 @@ impl RankOwner for LayoutWorkerProvider {
         }
         let state = self.lifecycle.state.lock();
         self.lifecycle.active.load(Ordering::Acquire)
+            && !state.publisher_set_expanded
             && state
                 .info
                 .as_ref()
@@ -818,12 +854,38 @@ impl KvIndexSupervisor {
     /// Shut down this worker's subscribers, clear its residency, release its
     /// identity ref.
     pub fn on_worker_removed(&self, worker_url: &str) {
+        self.retire_source(worker_url, false);
+    }
+
+    /// An upsert replaces the Worker object even when the engine hasn't restarted.
+    pub(crate) fn retire_for_replacement(&self, worker_url: &str) {
+        self.retire_source(worker_url, true);
+    }
+
+    fn retire_source(&self, worker_url: &str, replacing: bool) {
         if let Some(observers) = &self.observers {
             observers.lock().remove(worker_url);
             return;
         }
         let mut workers = self.installed.workers.lock();
-        self.lifecycles.lock().remove(worker_url);
+        let mut lifecycles = self.lifecycles.lock();
+        if let Some(old) = lifecycles.remove(worker_url).filter(|_| replacing) {
+            // Carry only the layout constraint into a new admission. No owner,
+            // model eligibility, credit or subscription passes to the new Worker.
+            if let Some(descriptor) = old
+                .state
+                .lock()
+                .descriptor
+                .take()
+                .filter(WorkerDescriptor::has_nonplain_layout)
+            {
+                let mut pending =
+                    WorkerLifecycle::new(Arc::new(AtomicBool::new(false)), false, Some(descriptor));
+                pending.state.get_mut().retry_sources = true;
+                lifecycles.insert(worker_url.to_owned(), Arc::new(pending));
+            }
+        }
+        drop(lifecycles);
         if let Some(subs) = workers.remove(worker_url) {
             self.installed.retire_worker(subs);
             info!("kv_index {}: removed subscribers", worker_url);

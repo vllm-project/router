@@ -479,7 +479,7 @@ some health checks use the same HTTP client without selecting a KV target.
 **Before you start**
 
 - Use [Regular mode (colocated prefill and decode)](#colocated-prefill-and-decode) with at least two workers serving the same model. Enable [prefix caching and KV events](#worker-requirements) on each.
-- Keep `--intra-node-data-parallel-size` at `1`. Leave Inference Gateway and Program scheduling off.
+- Keep `--intra-node-data-parallel-size` at `1` and use one KV publisher per worker. If the engine reports multiple ranks, configuring only one static source does not enable history. Leave Inference Gateway and Program scheduling off.
 
 ```bash
 vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-history \
@@ -488,7 +488,7 @@ vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-histo
 
 **Supported requests** use the base model without LoRA or `cache_salt`.
 
-- **HTTP workers** — One prompt at `/v1/completions` or text chat at `/v1/chat/completions` with rendering enabled.
+- **HTTP workers** — One prompt at `/v1/completions` or text chat at `/v1/chat/completions` with rendering enabled. With E+PD (`--epd-config`), all Chat requests, including text-only requests, use the transparent proxy and neither read nor record history. Eligible `/v1/completions` requests still use history.
 - **gRPC workers** — One list of token IDs at `/v1/completions` only.
 
 ## Troubleshooting

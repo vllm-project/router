@@ -835,6 +835,24 @@ async fn dynamic_add_binds_only_the_current_workers_recovered_source() {
     );
     recover(&b, 2).await;
     assert_eq!((cost(1), cost(2)), (9, 1));
+
+    // The manager and direct path share the same admission. Stale publications
+    // cannot retire or attach the previous source while a new add is probing.
+    manager.remove_worker_from_registry(&url).unwrap();
+    assert!(supervisor.worker_admission(&url).is_none());
+    *sources.lock() = None;
+    *pause.lock() = Some("/kv_event_sources");
+    let (added, ()) = tokio::join!(router.add_worker(&url), async {
+        let release = paused_response().await;
+        assert!(ctx.worker_registry.get_by_url(&url).is_none());
+        assert!(supervisor.worker_admission(&url).is_some());
+        publish(&changed);
+        release.send(()).unwrap();
+    });
+    added.unwrap();
+    assert_eq!(cost(2), 9);
+    router.remove_worker(&url);
+    assert!(supervisor.worker_admission(&url).is_none());
     supervisor.shutdown();
     server.abort();
 }
@@ -1427,13 +1445,11 @@ async fn check_pinned_adds(order: AddOrder) {
     }
     assert!(ctx.worker_registry.get_by_url(&zero).is_none());
     check(&one, 2);
-    let old = ctx.worker_registry.get_by_url(&one).unwrap();
     router.add_worker(&zero).await.unwrap();
     check(&zero, 1);
-    // Delayed removal cleanup must leave a replacement at the same URL bound.
+    // Removing one rank must leave the shared publisher available to a replacement.
     router.remove_worker(&one);
     router.add_worker(&one).await.unwrap();
-    router.remove_kv_workers(&[old]);
     check(&one, 2);
     router.remove_worker(&base);
     assert!(router.get_worker_urls().is_empty());
@@ -6867,12 +6883,7 @@ async fn typed_retry_refreshes_placement_when_replacement_changes_policy() {
                     first.requests.recv().await.unwrap();
                     // Hold the first response until the last registration and its policy
                     // have been replaced. This orders the change before the retry.
-                    router
-                        .worker_registry
-                        .remove_by_url(first.worker.url())
-                        .unwrap();
-                    router.remove_kv_workers(std::slice::from_ref(&first.worker));
-                    router.policy_registry.on_worker_removed(model);
+                    router.remove_registered_worker(first.worker.url()).unwrap();
                     router.worker_registry.register(replacement.worker.clone());
                     let policy = router.policy_registry.on_worker_added(model, Some(next));
                     assert_eq!(policy.name(), next);

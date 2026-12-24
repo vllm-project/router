@@ -303,11 +303,25 @@ impl KvIndexSupervisor {
 pub(super) enum StaticHybridMatch {
     /// The engine advertises exactly the declared sources.
     Matches,
+    /// Dispatch can reach more ranks, independently of layout freshness.
+    ExtraPublishers { layout_verified: bool },
     /// The engine advertises different sources than the layout declares.
     Differs,
     /// The engine has no control endpoint to ask (stock vLLM serves none over
     /// HTTP, and the extension may be off), or it is unreachable.
     Unavailable(SourcesProbe),
+}
+
+impl StaticHybridMatch {
+    fn matched(expected: usize, observed: usize) -> Self {
+        if observed > expected {
+            Self::ExtraPublishers {
+                layout_verified: true,
+            }
+        } else {
+            Self::Matches
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -337,8 +351,20 @@ pub(super) async fn native_sources_match(
         fetch_native_sources(client, worker, api_key, timeout),
     )
     .await;
-    let Ok((Ok(sources), Ok(layout))) = observed else {
+    let Ok((Ok(sources), layout)) = observed else {
         return (StaticHybridMatch::Unavailable(SourcesProbe::Failed), None);
+    };
+    let Ok(layout) = layout else {
+        // A failed layout probe cannot renew trust, but a successful source
+        // report can still disprove the unique publisher needed for history.
+        let outcome = if sources.len() > bound.len() {
+            StaticHybridMatch::ExtraPublishers {
+                layout_verified: false,
+            }
+        } else {
+            StaticHybridMatch::Unavailable(SourcesProbe::Failed)
+        };
+        return (outcome, None);
     };
     let Some(host) = worker_host(worker) else {
         return (StaticHybridMatch::Differs, None);
@@ -350,7 +376,10 @@ pub(super) async fn native_sources_match(
         == expected
         && bound_sources_match(&host, bound, &sources)
     {
-        (StaticHybridMatch::Matches, layout)
+        (
+            StaticHybridMatch::matched(bound.len(), sources.len()),
+            layout,
+        )
     } else {
         (StaticHybridMatch::Differs, None)
     }
@@ -359,10 +388,7 @@ pub(super) async fn native_sources_match(
 /// Whether a probe result keeps the provider alive. A transient failure is not
 /// a contradiction: the worker stays routable and only its credit expires.
 pub(super) fn probe_keeps_trust(outcome: &StaticHybridMatch) -> bool {
-    matches!(
-        outcome,
-        StaticHybridMatch::Matches | StaticHybridMatch::Unavailable(_)
-    )
+    !matches!(outcome, StaticHybridMatch::Differs)
 }
 
 /// Whether a probe result may extend the freshness window. A confirming probe
@@ -373,7 +399,11 @@ pub(super) fn probe_keeps_trust(outcome: &StaticHybridMatch) -> bool {
 pub(super) fn probe_renews_trust(outcome: &StaticHybridMatch) -> bool {
     matches!(
         outcome,
-        StaticHybridMatch::Matches | StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)
+        StaticHybridMatch::Matches
+            | StaticHybridMatch::ExtraPublishers {
+                layout_verified: true
+            }
+            | StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)
     )
 }
 
@@ -403,7 +433,7 @@ pub(super) async fn static_hybrid_sources_match(
     };
     if let Some(bound) = bound {
         return if bound_sources_match(&host, bound, &observed) {
-            StaticHybridMatch::Matches
+            StaticHybridMatch::matched(bound.len(), observed.len())
         } else {
             StaticHybridMatch::Differs
         };
@@ -426,7 +456,7 @@ pub(super) async fn static_hybrid_sources_match(
             })
         });
     if matches {
-        StaticHybridMatch::Matches
+        StaticHybridMatch::matched(expected.len(), observed.len())
     } else {
         StaticHybridMatch::Differs
     }

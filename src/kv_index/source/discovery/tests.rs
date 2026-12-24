@@ -1029,7 +1029,9 @@ async fn static_hybrid_sources_require_matching_rank_and_generation_topic() {
     )]);
     assert_eq!(
         static_hybrid_sources_match(&client, &worker, None, &discovery, Some(&installed)).await,
-        StaticHybridMatch::Matches
+        StaticHybridMatch::ExtraPublishers {
+            layout_verified: true
+        }
     );
     sources.lock()["0"]["topic"] = serde_json::json!("boot-2-rank-0");
     assert_eq!(
@@ -1074,6 +1076,7 @@ async fn hybrid_discovery_binds_only_ranks_for_the_worker_model() {
             ..Default::default()
         }),
         sources: Ok(sources.clone()),
+        extra_publishers: false,
         model_id: Ok(Some("qwen".into())),
         base_models: None,
         hybrid: Some(capability),
@@ -1357,6 +1360,7 @@ fn declared_full_worker(
             },
         )])),
         model_id: Ok(Some(model.into())),
+        extra_publishers: false,
         base_models: None,
         hybrid: Some(layout),
         assumed_plain_full: false,
@@ -1453,6 +1457,48 @@ async fn source_group_rejects_duplicate_normalized_ranks_without_mutation() {
     assert!(error.contains("duplicate normalized"));
     assert!(supervisor.installed.workers.lock().is_empty());
     assert!(supervisor.installed.identity_refs.lock().is_empty());
+}
+
+#[tokio::test]
+async fn replacement_preserves_tail_drop_until_the_engine_changes() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let (supervisor, url) = (&worker.supervisor, worker.url.as_str());
+    // The mock returns 404 for capabilities and identifies itself as "boot".
+    for (previous, allow_plain) in [(Some("boot"), false), (None, false), (Some("older"), true)] {
+        let mut initial = supervisor.discover(url).await;
+        initial.server_info.as_mut().unwrap().instance_id = previous.map(str::to_owned);
+        let mut layout = plain_full_layout("mock-model", "kv/admission/0", 16);
+        layout.ranks[0].speculative_tokens = 1;
+        layout.ranks[0].tail_drop_groups = Some(vec![0]);
+        initial.hybrid = Some(layout);
+        initial.assumed_plain_full = false;
+        supervisor.install_worker(url, initial).unwrap();
+        let old = supervisor
+            .worker_registration_for_worker(url)
+            .unwrap()
+            .current
+            .unwrap();
+        let admission = supervisor.worker_admission(url);
+        supervisor.retire_for_replacement(url);
+        assert!(!old.current(0));
+        assert_ne!(supervisor.worker_admission(url), admission);
+        for _ in 0..2 {
+            let info = supervisor.on_worker_added(url).await.unwrap();
+            assert_eq!(info.cache_key.is_some(), allow_plain);
+            assert_eq!(
+                supervisor.match_provider_for_worker(url).is_some(),
+                allow_plain
+            );
+            supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+            supervisor.refresh_discovered_workers().await;
+            assert_eq!(
+                supervisor.match_provider_for_worker(url).is_some(),
+                allow_plain
+            );
+            supervisor.retire_for_replacement(url);
+        }
+        supervisor.on_worker_removed(url);
+    }
 }
 
 #[tokio::test]
@@ -2077,7 +2123,18 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
     assert!(layout.ranks[0].partial_hash_hits);
     let report = reported.lock().take();
     assert!(regular.discover(&worker).await.hybrid.is_none());
+    regular.retire_for_replacement(&worker);
+    assert!(regular
+        .on_worker_added(&worker)
+        .await
+        .unwrap()
+        .cache_key
+        .is_none());
     *reported.lock() = report;
+    regular.lifecycle_for_worker(&worker).state.lock().checked = None;
+    assert!(regular.refresh_discovered_workers().await[&worker]
+        .provider
+        .is_some());
     regular.shutdown();
 
     let (pd, _) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
@@ -2351,6 +2408,87 @@ async fn filtering_subscribers_does_not_prove_single_rank_dispatch() {
         .unwrap();
     assert!(registration.provider.is_some());
     assert!(registration.current.is_none());
+}
+
+#[tokio::test]
+async fn additional_native_rank_revokes_history_even_if_layout_probe_fails() {
+    let routes = axum::Router::new().route(
+        "/kv_routing_capabilities",
+        axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let worker = HashAdmissionWorker::with_native_routes(
+        2,
+        Arc::new(Mutex::new(METRICS_ONLY.to_owned())),
+        Some(routes),
+    )
+    .await;
+    let (endpoint, replay, _, _) = &worker.sockets[0];
+    let bound = HashMap::from([(
+        0,
+        BoundSource {
+            endpoint: endpoint.clone(),
+            replay_endpoint: Some(replay.clone()),
+            topic: "kv/admission/0".into(),
+        },
+    )]);
+    let (outcome, _) = super::reconcile::native_sources_match(
+        &reqwest::Client::new(),
+        &worker.url,
+        None,
+        None,
+        &bound,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        StaticHybridMatch::ExtraPublishers {
+            layout_verified: false
+        }
+    );
+    assert!(probe_keeps_trust(&outcome));
+    assert!(!probe_renews_trust(&outcome));
+}
+
+#[tokio::test]
+async fn static_subset_cannot_authorize_single_publisher_dispatch() {
+    let worker = HashAdmissionWorker::start(2, METRICS_ONLY).await;
+    let (endpoint, replay, _, _) = &worker.sockets[0];
+    let config = StaticKvEventSources {
+        model: "mock-model".into(),
+        block_size: 16,
+        endpoints: vec![endpoint.clone()],
+        replay_endpoints: Some(vec![replay.clone()]),
+        topic: String::new(),
+        hybrid: Some(plain_full_layout("mock-model", "kv/admission/0", 16)),
+    };
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let url = &worker.url;
+    let supervisor = supervisor.with_static_sources(HashMap::from([(url.clone(), config)]));
+    let registration = || supervisor.worker_registration_for_worker(url).unwrap();
+
+    // The configured rank is usable, but both ranks can receive requests.
+    assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [0]);
+    let subset = registration();
+    assert!(subset.provider.is_some());
+    assert!(subset.current.is_none());
+    supervisor.on_worker_removed(url);
+
+    // A monitor that discovers an extra rank revokes existing owner handles
+    // as well as new snapshots, without restarting the ordinary subscriber.
+    let reported = worker.sources.lock().clone();
+    *worker.sources.lock() = serde_json::json!({"0": reported["0"]});
+    supervisor.on_worker_added(url).await.unwrap();
+    let single = registration();
+    let owner = single.current.unwrap();
+    assert!(owner.current(0));
+    *worker.sources.lock() = reported;
+    wait_for(|| !owner.current(0)).await;
+    let expanded = registration();
+    assert!(expanded.current.is_none());
+    assert!(Arc::ptr_eq(
+        &single.provider.unwrap(),
+        &expanded.provider.unwrap()
+    ));
 }
 
 #[tokio::test]
@@ -2948,6 +3086,7 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
                 ..Default::default()
             }),
             sources: Ok(HashMap::new()),
+            extra_publishers: false,
             model_id: Ok(Some("model".into())),
             base_models: None,
             hybrid: None,
