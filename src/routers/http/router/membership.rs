@@ -1,0 +1,323 @@
+//! Serialize worker publication and removal, never network I/O. Discovery
+//! belongs to the worker registry and operates independently of history.
+use super::{dp_utils, Router};
+use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+use crate::kv_index::{discovery::WorkerRegistration, WorkerKvInfo};
+use crate::policies::{
+    kv_aware_ops, register_kv_target_for_policy, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry,
+};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use tracing::warn;
+
+/// Concurrent direct adds are provisional until their model labels arrive.
+/// Only the latest live attempt may publish. A managed upsert takes ownership
+/// immediately and invalidates any outstanding direct attempts.
+pub(super) type PendingAdds = HashMap<String, Vec<u64>>;
+
+struct DirectAdd<'a> {
+    router: &'a Router,
+    url: &'a str,
+    admission: u64,
+}
+
+impl DirectAdd<'_> {
+    fn ensure_latest(&self, pending: &PendingAdds) -> Result<(), String> {
+        if pending.get(self.url).and_then(|v| v.last()) == Some(&self.admission) {
+            return Ok(());
+        }
+        Err(format!("Worker {} was replaced during discovery", self.url))
+    }
+}
+
+impl Drop for DirectAdd<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.router.kv_membership.lock();
+        let Some(attempts) = pending.get_mut(self.url) else {
+            return;
+        };
+        attempts.retain(|id| *id != self.admission);
+        if attempts.is_empty() {
+            pending.remove(self.url);
+            // Cancellation after discovery must not leave a subscriber or a
+            // scheduled refresh behind for a URL that was never published.
+            self.router.retire_unshared_source(self.url, None);
+        }
+    }
+}
+
+impl Router {
+    pub(super) async fn add_regular_worker(
+        &self,
+        worker_url: &str,
+        worker_api_key: Option<Arc<str>>,
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn LoadBalancingPolicy>), String> {
+        let current_admission = || {
+            self.kv_index_supervisor
+                .as_ref()
+                .and_then(|s| s.worker_admission(worker_url))
+        };
+        let mut attempt: Option<DirectAdd<'_>> = None;
+        loop {
+            let probe = {
+                let mut pending = self.kv_membership.lock();
+                if self.worker_registry.get_by_url(worker_url).is_some() {
+                    return Err(format!("Worker {worker_url} already exists"));
+                }
+                if let Some(previous) = &attempt {
+                    previous.ensure_latest(&pending)?;
+                }
+                self.retire_unshared_source(worker_url, Some(worker_url));
+                let probe = self.discover_kv_worker(worker_url);
+                if let Some(admission) = current_admission() {
+                    let attempts = pending.entry(worker_url.to_owned()).or_default();
+                    if let Some(previous) = &mut attempt {
+                        attempts.pop();
+                        previous.admission = admission;
+                    } else {
+                        attempt = Some(DirectAdd {
+                            router: self,
+                            url: worker_url,
+                            admission,
+                        });
+                    }
+                    attempts.push(admission);
+                }
+                probe
+            };
+            let kv_info = probe.await;
+            // The registered name is what the engine serves, so an
+            // adapter selected through `model` stays distinguishable
+            // from a base-model alias.
+            let policy = self.policy_registry.get_default_policy();
+            let labels = if kv_aware_ops(policy.as_ref()).is_some() {
+                let (_, dp_rank) = dp_utils::parse_worker_url(worker_url);
+                let base_models = kv_info
+                    .as_ref()
+                    .filter(|_| dp_rank.is_none())
+                    .and_then(|(_, models)| models.clone());
+                crate::kv_index::discovery::served_model_labels(
+                    &self.client,
+                    worker_url,
+                    self.api_key.as_deref(),
+                    dp_rank,
+                    base_models,
+                )
+                .await
+            } else {
+                HashMap::new()
+            };
+            let new_worker = BasicWorker::new(worker_url.to_string(), WorkerType::Regular)
+                .with_labels(labels)
+                .with_circuit_breaker_config(self.circuit_breaker_config.clone())
+                .with_health_config(self.health_config.clone())
+                .with_selected_worker_api_key(worker_api_key.clone());
+
+            let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
+
+            let mut pending = self.kv_membership.lock();
+            if self.worker_registry.get_by_url(worker_url).is_some() {
+                return Err(format!("Worker {worker_url} already exists"));
+            }
+            if let Some(attempt) = &attempt {
+                attempt.ensure_latest(&pending)?;
+                // A newer probe was cancelled while we waited. Re-read both
+                // sources and labels rather than binding that probe's result.
+                if current_admission() != Some(attempt.admission) {
+                    continue;
+                }
+                pending.remove(worker_url);
+            }
+            self.worker_registry.register(worker_arc.clone());
+            let policy = self
+                .policy_registry
+                .on_worker_added(worker_arc.model_id(), None);
+            self.register_kv_target(&worker_arc, kv_info.as_ref().map(|(info, _)| info));
+            return Ok((worker_arc, policy));
+        }
+    }
+
+    pub(super) fn discover_kv_worker<'a>(
+        &'a self,
+        worker_url: &'a str,
+    ) -> impl Future<Output = Option<(WorkerKvInfo, Option<std::collections::HashSet<String>>)>> + 'a
+    {
+        let probe = self
+            .kv_index_supervisor
+            .as_ref()
+            .map(|supervisor| supervisor.on_worker_added_with_models(worker_url));
+        async move {
+            match probe?.await {
+                Ok(info) => Some(info),
+                Err(error) => {
+                    warn!(worker_url, %error, "kv_aware discovery failed; worker will use load-only scoring");
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn register_managed_worker(
+        &self,
+        worker: &Arc<dyn Worker>,
+        policy_hint: Option<&str>,
+    ) -> (crate::core::WorkerId, Arc<dyn LoadBalancingPolicy>) {
+        let (id, policy, probe) = {
+            let mut pending = self.kv_membership.lock();
+            pending.remove(worker.base_url());
+            // Retire the old publisher before the registry exposes its successor.
+            self.retire_unshared_source(worker.base_url(), Some(worker.url()));
+            let id = self.worker_registry.register(worker.clone());
+            if let Some(supervisor) = &self.kv_index_supervisor {
+                supervisor.worker_published(worker.base_url());
+            }
+            let policy = self
+                .policy_registry
+                .on_worker_added(worker.model_id(), policy_hint);
+            (id, policy, self.discover_kv_worker(worker.base_url()))
+        };
+        let info = probe.await;
+        let _membership = self.kv_membership.lock();
+        if self
+            .worker_registry
+            .get_by_url(worker.url())
+            .is_some_and(|current| Arc::ptr_eq(&current, worker))
+        {
+            self.register_kv_target(worker, info.as_ref().map(|(info, _)| info));
+        }
+        (id, policy)
+    }
+
+    // A completed probe only tells us which bases changed. Membership and the
+    // provider may both have changed before we acquired the publication lock.
+    pub(super) fn publish_kv_changes(
+        supervisor: &crate::kv_index::KvIndexSupervisor,
+        workers: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        history: Option<HistoryPlugin>,
+        changed: impl Fn(&str) -> bool,
+    ) {
+        let current = supervisor.worker_registrations();
+        for worker in workers.get_by_type(&WorkerType::Regular) {
+            if !changed(worker.base_url()) {
+                continue;
+            }
+            if let Some(registration) = current.get(worker.base_url()) {
+                Self::attach_kv_provider(policies, &worker, Some(registration), None, history);
+            }
+        }
+    }
+
+    // Under kv_membership, after the last await. A retry may already have
+    // recovered this admission, even if its first probe was load-only.
+    pub(super) fn register_kv_target(&self, worker: &Arc<dyn Worker>, info: Option<&WorkerKvInfo>) {
+        let registration = self
+            .kv_index_supervisor
+            .as_ref()
+            .and_then(|s| s.worker_registration_for_worker(worker.base_url()));
+        Self::attach_kv_provider(
+            &self.policy_registry,
+            worker,
+            registration.as_ref(),
+            info,
+            self.completion_history,
+        );
+    }
+
+    // Register the model first so its policy, not just the default, receives the binding.
+    pub(super) fn attach_kv_provider(
+        policies: &PolicyRegistry,
+        worker: &Arc<dyn Worker>,
+        registration: Option<&WorkerRegistration>,
+        fallback_info: Option<&WorkerKvInfo>,
+        history: Option<HistoryPlugin>,
+    ) {
+        let policy = policies.get_policy_or_default(worker.model_id());
+        let default = policies.get_default_policy();
+        register_kv_target_for_policy(
+            policy.as_ref(),
+            worker,
+            registration,
+            fallback_info,
+            history,
+        );
+        if !Arc::ptr_eq(&policy, &default) {
+            register_kv_target_for_policy(
+                default.as_ref(),
+                worker,
+                registration,
+                fallback_info,
+                history,
+            );
+        }
+    }
+
+    // Under kv_membership. An empty slot can still have a retiring source or
+    // an in-flight probe. Other ranks sharing the base retain their publisher.
+    pub(super) fn retire_unshared_source(&self, base: &str, outgoing: Option<&str>) {
+        let Some(supervisor) = &self.kv_index_supervisor else {
+            return;
+        };
+        // A fresh base has no publisher or in-flight probe to retire.
+        if supervisor.worker_admission(base).is_none() {
+            return;
+        }
+        if !self
+            .worker_registry
+            .get_by_type(&WorkerType::Regular)
+            .iter()
+            .any(|worker| worker.base_url() == base && Some(worker.url()) != outgoing)
+        {
+            if outgoing.is_some() {
+                supervisor.retire_for_replacement(base);
+            } else {
+                supervisor.on_worker_removed(base);
+            }
+        }
+    }
+
+    // Keep the registry removal and retirement of the last publisher in one
+    // critical section. A new add can own a probe before it has a registry entry.
+    pub(crate) fn remove_registered_worker(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        let _membership = self.kv_membership.lock();
+        let worker = self.remove_worker_locked(url)?;
+        if worker.worker_type() == WorkerType::Regular {
+            self.retire_unshared_source(worker.base_url(), None);
+        }
+        Some(worker)
+    }
+
+    // Caller holds kv_membership and retires the shared source once per base.
+    pub(super) fn remove_worker_locked(&self, url: &str) -> Option<Arc<dyn Worker>> {
+        let worker = self.worker_registry.remove_by_url(url)?;
+        let model = worker.model_id();
+        if worker.worker_type() == WorkerType::Regular {
+            self.frontend.remove_worker(url);
+            Self::unregister_kv_target(&self.policy_registry, worker.as_ref());
+            if let Some(policy) = self.policy_registry.get_policy(model) {
+                if let Some(cache_aware) = policy
+                    .as_any()
+                    .downcast_ref::<crate::policies::CacheAwarePolicy>()
+                {
+                    cache_aware.remove_worker_by_url(url);
+                }
+            }
+        }
+        self.policy_registry.on_worker_removed(model);
+        Some(worker)
+    }
+
+    pub(crate) fn unregister_kv_target(policies: &PolicyRegistry, worker: &dyn Worker) {
+        let policy = policies.get_policy_or_default(worker.model_id());
+        let default = policies.get_default_policy();
+        if let Some(kv_aware) = kv_aware_ops(policy.as_ref()) {
+            kv_aware.unregister_worker(worker.url());
+        }
+        if !Arc::ptr_eq(&policy, &default) {
+            if let Some(kv_aware) = kv_aware_ops(default.as_ref()) {
+                kv_aware.unregister_worker(worker.url());
+            }
+        }
+    }
+}

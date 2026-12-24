@@ -236,7 +236,9 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
         .unwrap();
         release_receipt(workers, &receipt);
         assert_eq!(
-            store_history_plan(&policy, workers, &prompt).history_credit[0],
+            store_history_plan(&policy, workers, &prompt)
+                .history
+                .credits()[0],
             expected.map(|tokens| tokens > 0),
             "first={first}, last={last}"
         );
@@ -365,8 +367,11 @@ fn zero_weight_store_hit_is_not_a_miss() {
 
     // No local proof on a cold stream. Only a verified local miss establishes
     // zero credit for history, even though Store predicts reuse in both cases.
-    let credit =
-        |prompt: &[u32]| store_history_plan(&policy, &workers[..1], prompt).history_credit[0];
+    let credit = |prompt: &[u32]| {
+        store_history_plan(&policy, &workers[..1], prompt)
+            .history
+            .credits()[0]
+    };
     assert_eq!(credit(&prompt), None);
     source.local.begin_empty(1);
     prompt[32] = 7;
@@ -404,7 +409,7 @@ fn check_store_revocation(mixed: bool) {
     ] {
         assert!(metrics.lines().any(|line| line == sample), "{metrics}");
     }
-    assert_eq!(single_plan.history_credit[0], Some(true));
+    assert_eq!(single_plan.history.credits()[0], Some(true));
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
@@ -497,8 +502,8 @@ fn check_store_revocation(mixed: bool) {
     plan.discard_revoked_credit();
     single_plan.discard_revoked_credit();
     // Losing A's Store proof must not shift B's tracked miss to another lookup.
-    assert!(single_plan.history_credit[0].is_none());
-    assert_eq!(single_plan.history_credit[1], Some(false));
+    assert!(single_plan.history.credits()[0].is_none());
+    assert_eq!(single_plan.history.credits()[1], Some(false));
     assert!(PlacementEvidence::try_pin_require_layout(single_plan.placement_for(1)).is_ok());
     assert!(plan.lookup_available[0]);
     assert!(single_plan.lookup_available[0]);

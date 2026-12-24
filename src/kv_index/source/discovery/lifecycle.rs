@@ -120,9 +120,6 @@ pub(super) struct LifecycleState {
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
-    // A replacement carries only the layout constraint until an explicit add
-    // installs the new owner. Background refresh must not adopt it.
-    pub(super) pending_replacement: bool,
     // A later report can disprove unique dispatch without moving a subscribed
     // source. Only a new registration may restore the old owner's eligibility.
     publisher_set_expanded: bool,
@@ -143,6 +140,13 @@ impl LifecycleState {
     fn revoke_layout(&mut self) -> bool {
         self.pool_grant.store(false, Ordering::Release);
         std::mem::replace(&mut self.trusted, false)
+    }
+
+    pub(super) fn retry_failed_sources(&mut self) {
+        if self.info.is_none() && (!self.retry_sources || self.first_probe) {
+            self.retry_sources = true;
+            self.checked = None;
+        }
     }
 
     pub(super) fn readmission_hash<'a>(
@@ -236,7 +240,6 @@ impl WorkerLifecycle {
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
-                pending_replacement: false,
                 publisher_set_expanded: false,
             }),
         }
@@ -874,21 +877,16 @@ impl KvIndexSupervisor {
         let mut workers = self.installed.workers.lock();
         let mut lifecycles = self.lifecycles.lock();
         if let Some(old) = lifecycles.remove(worker_url).filter(|_| replacing) {
-            // Carry only the layout constraint into a new admission. No owner,
-            // model eligibility, credit or subscription passes to the new Worker.
-            if let Some(descriptor) = old
-                .state
-                .lock()
-                .descriptor
-                .take()
-                .filter(WorkerDescriptor::has_nonplain_layout)
-            {
-                let mut pending =
-                    WorkerLifecycle::new(Arc::new(AtomicBool::new(false)), false, Some(descriptor));
-                pending.state.get_mut().retry_sources = true;
-                pending.state.get_mut().pending_replacement = true;
-                lifecycles.insert(worker_url.to_owned(), Arc::new(pending));
-            }
+            // A new worker must earn its own credit, but a missing report
+            // cannot erase a known layout or an incompatible hash algorithm.
+            let mut state = old.state.lock();
+            let mut next = WorkerLifecycle::new(
+                Arc::new(AtomicBool::new(false)),
+                false,
+                state.descriptor.take(),
+            );
+            next.state.get_mut().hash_fence = state.hash_fence.clone();
+            lifecycles.insert(worker_url.to_owned(), Arc::new(next));
         }
         drop(lifecycles);
         if let Some(subs) = workers.remove(worker_url) {

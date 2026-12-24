@@ -480,12 +480,14 @@ some health checks use the same HTTP client without selecting a KV target.
 
 - Use [Regular mode (colocated prefill and decode)](#colocated-prefill-and-decode) with at least two workers serving the same model. Enable [prefix caching and KV events](#worker-requirements) on each.
 - Keep `--intra-node-data-parallel-size` at `1`. Leave Inference Gateway and Program scheduling off.
-- Each worker URL must route to a single publisher rank. If the KV event source list reports multiple ranks, configuring only one static source does not enable history. If the engine has no source discovery endpoint, verify the rank mapping before enabling history.
+- Each worker URL must route to a single publisher rank. The router counts distinct ranks before filtering for subscribable endpoints. A gRPC live stream on a second rank disables history even if the static configuration subscribes only to rank 0. Two transports for the same rank count once. If the engine has no source discovery endpoint, verify the rank mapping before enabling history.
 
 ```bash
 vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-history \
   --worker-urls http://worker1:8000 http://worker2:8000
 ```
+
+Omit `--kv-aware-completion-history` to disable both observation and tie-breaking. Worker discovery, recovery, KV credit and load accounting work independently of the option.
 
 **Supported requests** use the base model without LoRA or `cache_salt`.
 

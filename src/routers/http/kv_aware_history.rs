@@ -13,7 +13,7 @@ use crate::{
         WorkerPoolKind,
     },
     core::{Worker, WorkerRegistry},
-    policies::{CompletionHistoryRequest, HistoryObservation, LoadBalancingPolicy},
+    policies::{CompletionHistoryRequest, HistoryObservation, HistoryPlugin, LoadBalancingPolicy},
     protocols::spec::{CompletionRequest, GenerationRequest, GrpcRequestRef, PromptInput},
 };
 
@@ -30,19 +30,35 @@ pub(super) struct HistoryAttempt {
     echo: bool,
 }
 
-impl HistoryCapture {
+impl HistoryPlugin {
+    pub(super) fn for_router(
+        config: &crate::config::RouterConfig,
+        pool: Option<WorkerPoolKind>,
+    ) -> Option<Self> {
+        if !config.kv_aware_completion_history || config.regular_history_support().is_err() {
+            return None;
+        }
+        if config.epd.is_some() {
+            tracing::info!("E+PD routes all Chat requests transparently. Prefix history is available only for eligible Completions.");
+        }
+        match pool {
+            Some(_) => tracing::info!(
+                "Completion history enabled for eligible Regular requests. Every feasible worker needs a registered KV event source"
+            ),
+            None => tracing::info!("Completion history pending until a worker pool is resolved"),
+        }
+        Some(Self)
+    }
+
     // Freeze the registrations before the first input-preparation await.
     pub(super) fn capture(
-        enabled: bool,
+        self,
         pool: Option<WorkerPoolKind>,
         request: &impl GenerationRequest,
         model_id: Option<&str>,
         policy: impl FnOnce() -> Arc<dyn LoadBalancingPolicy>,
         workers: impl FnOnce() -> Vec<Arc<dyn Worker>>,
-    ) -> Option<Self> {
-        if !enabled {
-            return None;
-        }
+    ) -> Option<HistoryCapture> {
         let (echo, direct_ids) = match (pool, request.grpc_request()) {
             (Some(pool), Some(GrpcRequestRef::Completion(request)))
                 if completion_history_input(request)
@@ -70,11 +86,13 @@ impl HistoryCapture {
             .get_model()
             .filter(|m| !m.is_empty() && model_id.is_none_or(|id| id == *m))?;
         let policy = policy();
-        let mut request = CompletionHistoryRequest::capture(policy.as_ref(), workers, model)?;
+        let mut request = self.capture_request(policy.as_ref(), workers, model)?;
         request.direct_ids = direct_ids;
-        Some(Self { request, echo })
+        Some(HistoryCapture { request, echo })
     }
+}
 
+impl HistoryCapture {
     // Only the actual policy selection can mint the observation for an attempt.
     pub(super) fn bind(
         &self,
@@ -235,8 +253,7 @@ mod tests {
             body["model"] = json!("model");
             body["prompt"] = prompt;
             let request: CompletionRequest = serde_json::from_value(body.clone()).unwrap();
-            let capture = HistoryCapture::capture(
-                true,
+            let capture = HistoryPlugin.capture(
                 Some(pool),
                 &request,
                 Some("model"),

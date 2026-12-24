@@ -1,21 +1,50 @@
 //! Advisory prefix history for regular KV-aware selection.
 
 use super::{
-    kv_aware_policy, CandidateView, CostComponents, KvAwarePolicy, KvRequestTokens,
-    LoadBalancingPolicy, PlacementEvidence, QualifiedKvInput, RegisteredBinding, SelectionPlan,
-    SourceReadGuard, TieredMatchProvider,
+    kv_aware_policy, CandidateView, CostComponents, CostParams, KvAwarePolicy, KvRequestTokens,
+    LoadBalancingPolicy, LookupCoverage, PlacementEvidence, PrefixEstimate, QualifiedKvInput,
+    RegisteredBinding, SelectionIdentity, SelectionPlan, SourceReadGuard, WorkerBinding,
 };
 use crate::core::Worker;
-use crate::kv_index::{RankOwner, WorkerKvInfo};
+use crate::kv_index::{discovery::WorkerRegistration, RankOwner, WorkerKvInfo};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 mod store;
-pub(super) use store::CompletionHistory;
+pub(super) type Store = std::sync::OnceLock<Arc<store::CompletionHistory>>;
 pub(crate) use store::HistoryObservation;
 use store::{HistoryHit, PREFIX_TOKENS};
+
+/// Installed only for opted-in Regular routers. Registration and request
+/// capture require the same hook. The bounded store stays lazy per policy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryPlugin;
+
+impl HistoryPlugin {
+    pub(super) fn registration(
+        self,
+        worker: &Arc<dyn Worker>,
+        registration: Option<&WorkerRegistration>,
+    ) -> Option<HistoryRegistration> {
+        let registration = registration?;
+        HistoryRegistration::new(
+            worker,
+            registration.info.as_ref()?,
+            registration.current.clone()?,
+        )
+    }
+
+    pub(crate) fn capture_request(
+        self,
+        policy: &dyn LoadBalancingPolicy,
+        workers: impl FnOnce() -> Vec<Arc<dyn Worker>>,
+        model: &str,
+    ) -> Option<CompletionHistoryRequest> {
+        Some(kv_aware_policy(policy)?.capture_history_registrations(&workers(), model))
+    }
+}
 
 /// Registrations captured before input preparation. A retry must not attach
 /// their tokens to another Worker object or a replacement at the same address.
@@ -27,14 +56,6 @@ pub(crate) struct CompletionHistoryRequest {
 }
 
 impl CompletionHistoryRequest {
-    pub(crate) fn capture(
-        policy: &dyn LoadBalancingPolicy,
-        workers: impl FnOnce() -> Vec<Arc<dyn Worker>>,
-        model: &str,
-    ) -> Option<Self> {
-        Some(kv_aware_policy(policy)?.capture_history_registrations(&workers(), model))
-    }
-
     pub(super) fn registration_id(
         &self,
         worker: &dyn Worker,
@@ -48,11 +69,7 @@ impl CompletionHistoryRequest {
     // A retry can reuse a URL-keyed render after both the Worker and its
     // registration changed. That render cannot prove zero for another hint.
     // Re-registering the same Worker does not change who prepared the input.
-    pub(super) fn owns_input(
-        &self,
-        binding: &RegisteredBinding,
-        tokens: KvRequestTokens<'_>,
-    ) -> bool {
+    fn owns_input(&self, binding: &RegisteredBinding, tokens: KvRequestTokens<'_>) -> bool {
         self.direct_ids
             || matches!(tokens, KvRequestTokens::Shared(_))
             || binding.history.as_ref().is_some_and(|current| {
@@ -72,27 +89,41 @@ impl HistoryObservation {
 
 pub(super) struct HistoryRegistration {
     pub(super) id: u64,
+    rank: u32,
     // Keep this allocation's address from being recycled.
     worker: Weak<dyn Worker>,
     current: Arc<dyn RankOwner>,
 }
 
 impl HistoryRegistration {
-    fn new(worker: &Arc<dyn Worker>, current: Arc<dyn RankOwner>) -> Self {
+    fn new(
+        worker: &Arc<dyn Worker>,
+        info: &WorkerKvInfo,
+        current: Arc<dyn RankOwner>,
+    ) -> Option<Self> {
+        let [rank] = info.ranks.as_slice() else {
+            return None;
+        };
         // Process-wide and never reused, including on re-registration of the same Worker.
         static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
-        Self {
+        Some(Self {
             id: NEXT_REGISTRATION
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .expect("registration identity exhausted"),
+            rank: *rank,
             worker: Arc::downgrade(worker),
             current,
-        }
+        })
+    }
+
+    /// A local slot can map to another publisher rank.
+    pub(super) fn for_rank(self, rank: u32) -> Option<Self> {
+        (self.rank == rank).then_some(self)
     }
 }
 
 impl RegisteredBinding {
-    pub(super) fn is_history_worker(&self, worker: &dyn Worker) -> bool {
+    fn is_history_worker(&self, worker: &dyn Worker) -> bool {
         self.history.as_ref().is_some_and(|history| {
             std::ptr::addr_eq(history.worker.as_ptr(), worker)
                 && self.history_registration_current()
@@ -129,21 +160,17 @@ impl KvAwarePolicy {
             .map_or(0, |hit| hit.len_at(now))
     }
 
-    /// Register the actual Worker and its owner atomically with its generation.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn register_history_worker(
         &self,
         worker: &Arc<dyn Worker>,
         info: Option<&WorkerKvInfo>,
-        matches: Option<Arc<dyn TieredMatchProvider>>,
+        matches: Option<Arc<dyn super::TieredMatchProvider>>,
         current: Option<Arc<dyn RankOwner>>,
     ) {
-        let history = current.and_then(|owner| {
-            let [rank] = info?.ranks.as_slice() else {
-                return None;
-            };
-            Some((*rank, HistoryRegistration::new(worker, owner)))
-        });
-        self.register_worker_slot(worker.as_ref(), info, matches, history);
+        let registration = current.and_then(|owner| HistoryRegistration::new(worker, info?, owner));
+        self.register_worker_slot(worker.as_ref(), info, matches, registration);
     }
 
     pub(crate) fn capture_history_registrations(
@@ -205,7 +232,7 @@ impl KvAwarePolicy {
         }
     }
 
-    pub(super) fn history_candidates<'a>(
+    fn history_candidates<'a>(
         &self,
         workers: &[Arc<dyn Worker>],
         input: QualifiedKvInput<'a>,
@@ -242,62 +269,188 @@ impl KvAwarePolicy {
     }
 }
 
-type Refinement<'a> = (
-    usize,
-    &'static str,
-    Option<smallvec::SmallVec<[SourceReadGuard<'a>; 1]>>,
-);
+pub(super) fn eligible(params: &CostParams, identity: &SelectionIdentity<'_>) -> bool {
+    params.router_temperature == 0.0
+        && identity.lora_name.is_none()
+        && identity.cache_salt.is_none()
+}
 
-/// Refine the ordinary unbound pick. The caller keeps the guards through
-/// reservation, including those for feasible workers outside the tie.
-pub(super) fn refine<'a>(
-    base: usize,
-    eligible: Option<&[usize]>,
-    (costs, components): (&[f64], &[CostComponents]),
-    candidates: &[CandidateView<'_>],
-    plan: &'a SelectionPlan,
-    inputs: &[Option<HistoryCandidate<'_>>],
-    current: impl Fn(usize) -> bool,
-) -> Refinement<'a> {
-    let feasible = (0..eligible.map_or(costs.len(), <[usize]>::len))
-        .map(|i| eligible.map_or(i, |indices| indices[i]));
-    let minimum = feasible
-        .clone()
-        .map(|i| costs[i])
-        .fold(f64::INFINITY, f64::min);
-    let now = Instant::now();
-    let credit = feasible.clone().map(|i| {
-        // A source can retire without replacing the policy snapshot.
-        plan.history_credit
-            .get(i)
-            .copied()
-            .flatten()
-            .filter(|_| current(i) && !plan.placement_for(i).any(PlacementEvidence::is_revoked))
-    });
-    let tied = feasible.clone().filter(|&i| {
-        costs[base] == minimum
-            && costs[i] == costs[base]
-            && components[i] == components[base]
-            && candidates[i].load.active_prefill_tokens
-                <= candidates[base].load.active_prefill_tokens
-    });
-    let (position, reason) = prefer(
-        base,
-        credit,
-        tied.map(|i| {
-            let length = inputs[i]
-                .as_ref()
-                .and_then(|(_, _, hit)| hit.as_ref())
-                .map_or(0, |hit| hit.len_at(now));
-            (i, length)
-        }),
-    );
-    if position == base {
-        return (base, reason, None);
+/// Per-lookup evidence for the optional tie-break. An empty vector disables
+/// collection, including layout tracking and extra single-prompt estimates.
+#[derive(Default)]
+pub(super) struct Evidence {
+    credits: Vec<Option<bool>>,
+}
+
+impl Evidence {
+    pub(super) fn new(enabled: bool, workers: usize) -> Self {
+        Self {
+            credits: if enabled {
+                vec![None; workers]
+            } else {
+                Vec::new()
+            },
+        }
     }
-    match PlacementEvidence::try_pin_require_layout(feasible.flat_map(|i| plan.placement_for(i))) {
-        Ok(pins) => (position, reason, Some(pins)),
-        Err(_) => (base, "missing_evidence", None),
+
+    pub(super) fn lookup(
+        &mut self,
+        position: usize,
+        track_single: bool,
+        tokens: KvRequestTokens<'_>,
+        worker: &dyn Worker,
+    ) -> Option<Credit<'_>> {
+        let slot = self.credits.get_mut(position)?;
+        (track_single && tokens.image_for(worker).is_none()).then_some(Credit(slot))
+    }
+
+    pub(super) fn invalidate(&mut self, position: usize) {
+        if let Some(slot) = self.credits.get_mut(position) {
+            *slot = None;
+        }
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn credits(&self) -> &[Option<bool>] {
+        &self.credits
+    }
+}
+
+pub(super) struct Credit<'a>(&'a mut Option<bool>);
+
+impl Credit<'_> {
+    pub(super) fn record(&mut self, prefix: &PrefixEstimate, coverage: &LookupCoverage) {
+        // The integer charge can hide fractional transfer credit. Only
+        // complete coverage, including a local observation, proves zero.
+        let positive = prefix.credited_tokens > 0.0;
+        *self.0 = (positive || (coverage.available && coverage.local)).then_some(positive);
+    }
+}
+
+/// Prepared outside the selection lock. Each retry gets its own candidates
+/// and rechecks ownership against the original input capture.
+pub(super) struct Attempt<'a> {
+    request: &'a CompletionHistoryRequest,
+    workers: &'a [Arc<dyn Worker>],
+    tokens: KvRequestTokens<'a>,
+    inputs: Vec<Option<HistoryCandidate<'a>>>,
+    reason: &'static str,
+}
+
+type Pins<'a> = smallvec::SmallVec<[SourceReadGuard<'a>; 1]>;
+
+impl<'a> Attempt<'a> {
+    pub(super) fn prepare(
+        request: &'a CompletionHistoryRequest,
+        policy: &KvAwarePolicy,
+        workers: &'a [Arc<dyn Worker>],
+        input: QualifiedKvInput<'a>,
+        plan: &SelectionPlan,
+    ) -> Self {
+        Self {
+            request,
+            workers,
+            tokens: input.tokens,
+            inputs: policy.history_candidates(workers, input, plan, request),
+            // Only an unbound pick calls refine.
+            reason: "session_binding",
+        }
+    }
+
+    /// Refine the ordinary unbound pick. An override pins every feasible
+    /// worker through reservation, including workers outside the exact tie.
+    pub(super) fn refine<'plan>(
+        &mut self,
+        base: usize,
+        eligible: Option<&[usize]>,
+        costs: &[f64],
+        components: &[CostComponents],
+        candidates: &[CandidateView<'_>],
+        plan: &'plan SelectionPlan,
+    ) -> (usize, Option<Pins<'plan>>) {
+        if self.inputs.iter().all(Option::is_none) {
+            self.reason = "missing_evidence";
+            return (base, None);
+        }
+        let feasible = (0..eligible.map_or(costs.len(), <[usize]>::len))
+            .map(|i| eligible.map_or(i, |indices| indices[i]));
+        let minimum = feasible
+            .clone()
+            .map(|i| costs[i])
+            .fold(f64::INFINITY, f64::min);
+        let now = Instant::now();
+        let credit = feasible.clone().map(|i| {
+            // A source can retire without replacing the policy snapshot.
+            plan.history.credits.get(i).copied().flatten().filter(|_| {
+                plan.bindings[i].registered().is_some_and(|binding| {
+                    binding.is_history_worker(self.workers[plan.healthy[i]].as_ref())
+                        && self.request.owns_input(binding, self.tokens)
+                }) && !plan.placement_for(i).any(PlacementEvidence::is_revoked)
+            })
+        });
+        let tied = feasible.clone().filter(|&i| {
+            costs[base] == minimum
+                && costs[i] == costs[base]
+                && components[i] == components[base]
+                && candidates[i].load.active_prefill_tokens
+                    <= candidates[base].load.active_prefill_tokens
+        });
+        let (position, reason) = prefer(
+            base,
+            credit,
+            tied.map(|i| {
+                let length = self.inputs[i]
+                    .as_ref()
+                    .and_then(|(_, _, hit)| hit.as_ref())
+                    .map_or(0, |hit| hit.len_at(now));
+                (i, length)
+            }),
+        );
+        self.reason = reason;
+        if position == base {
+            return (base, None);
+        }
+        match PlacementEvidence::try_pin_require_layout(
+            feasible.flat_map(|i| plan.placement_for(i)),
+        ) {
+            Ok(pins) => (position, Some(pins)),
+            Err(_) => {
+                self.reason = "missing_evidence";
+                (base, None)
+            }
+        }
+    }
+
+    /// Recheck ownership after releasing source pins, while the selection
+    /// lock still protects the chosen registration.
+    pub(super) fn selected(&self, position: usize, binding: &WorkerBinding) -> Decision<'a> {
+        let input = self.inputs[position]
+            .as_ref()
+            .filter(|_| {
+                binding
+                    .registered()
+                    .is_some_and(RegisteredBinding::history_registration_current)
+            })
+            .map(|(registration_id, ids, _)| (*registration_id, *ids));
+        Decision {
+            input,
+            reason: self.reason,
+        }
+    }
+}
+
+pub(super) struct Decision<'a> {
+    input: Option<(u64, &'a [u32])>,
+    reason: &'static str,
+}
+
+impl Decision<'_> {
+    /// Metrics and prefix allocation happen only for a committed selection,
+    /// outside the reservation lock.
+    pub(super) fn observation(self) -> Option<HistoryObservation> {
+        crate::metrics::RouterMetrics::record_history_decision("regular_history", self.reason);
+        self.input.map(|(id, ids)| HistoryObservation::new(id, ids))
     }
 }
 

@@ -135,6 +135,12 @@ impl KvIndexSupervisor {
             .map(|lifecycle| WorkerRegistration::snapshot(lifecycle, workers.get(worker_url)))
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn force_refresh_for_test(&self, url: &str) {
+        self.lifecycle_for_worker(url).state.lock().checked = None;
+    }
+
     /// Reconcile one pool outside its request path, sharing registration and trust.
     pub(crate) async fn refresh_workers(
         &self,
@@ -169,9 +175,6 @@ impl KvIndexSupervisor {
                 .filter_map(|base| {
                     let missing = !self.lifecycles.lock().contains_key(base);
                     let lifecycle = self.lifecycle_for_worker(base);
-                    if lifecycle.state.lock().pending_replacement {
-                        return None;
-                    }
                     (missing || lifecycle.refresh_due()).then(|| {
                         (
                             base.clone(),
@@ -197,10 +200,6 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    let pending_replacement = lifecycle.state.lock().pending_replacement;
-                    if pending_replacement {
-                        return false;
-                    }
                     let needs_probe = {
                         let state = lifecycle.state.lock();
                         state.retry_sources || state.hash_fence.is_active()

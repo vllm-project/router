@@ -504,6 +504,16 @@ impl KvIndexSupervisor {
             .map(|(info, _)| info)
     }
 
+    /// The registry already exposes this worker. Ensure reconciliation can
+    /// recover it even if the very first discovery future is cancelled.
+    pub(crate) fn worker_published(&self, url: &str) {
+        let lifecycle = self.lifecycle_for_worker(url);
+        let mut state = lifecycle.state.lock();
+        if state.info.is_none() {
+            state.retry_sources = true;
+        }
+    }
+
     /// Capture the indexed worker's owner at admission, not when the HTTP
     /// future is first polled. Replacement can happen between the two.
     pub(crate) fn on_worker_added_with_models<'a>(
@@ -517,6 +527,15 @@ impl KvIndexSupervisor {
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
+        // Once the add owns this base, reconciliation may recover a prior
+        // registration even if the caller drops the future during a probe.
+        // Successful installation replaces this state and disarms the retry.
+        {
+            let mut state = lifecycle.state.lock();
+            if state.info.is_none() && state.descriptor.is_some() {
+                state.retry_sources = true;
+            }
+        }
         self.discover_and_install(worker_url, observed, lifecycle)
     }
 
@@ -532,6 +551,12 @@ impl KvIndexSupervisor {
         let report = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
+        if fenced {
+            let state = lifecycle.state.lock();
+            if state.info.is_none() && state.readmission_hash(report.as_ref()).is_none() {
+                return Err("replacement has no verified new instance and prefix hash".into());
+            }
+        }
         discovery.native_startup = report.clone();
         let hashes = observed
             .as_ref()
@@ -551,9 +576,6 @@ impl KvIndexSupervisor {
                 self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
-        // This explicit add has taken responsibility for the pending
-        // replacement; a later background retry may now adopt it.
-        lifecycle.state.lock().pending_replacement = false;
         Ok((installation?, models))
     }
 

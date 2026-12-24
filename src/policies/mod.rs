@@ -42,7 +42,7 @@ pub use kv_aware::{
 pub(crate) use kv_aware::{
     register_kv_target_for_policy, select_with_kv_observation,
     select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
-    ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
     ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};

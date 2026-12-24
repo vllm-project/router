@@ -1,5 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod replacement;
+
 use super::runtime::hold_request_load_with_output_frame;
 use super::*;
 use crate::backend::outcome::EngineUsage;
@@ -432,7 +434,7 @@ async fn completion_history_http_without_event_source_stays_ordinary() {
     };
     let ctx = history_context(config);
     let router = Router::new(urls.clone(), &ctx).await.unwrap();
-    assert!(router.kv_aware_completion_history);
+    assert!(router.completion_history.is_some());
     let supervisor = router.kv_index_supervisor.as_ref().unwrap();
     let request: CompletionRequest =
         serde_json::from_value(json!({"model": "model", "prompt": vec![42; 33]})).unwrap();
@@ -524,7 +526,7 @@ async fn regular_history_startup_respects_policy_temperature_and_opt_in() {
         }
         let ctx = history_context(config);
         let router = Router::new(vec![], &ctx).await.unwrap();
-        assert_eq!(router.kv_aware_completion_history, enabled);
+        assert_eq!(router.completion_history.is_some(), enabled);
         assert!(
             crate::backend::classify_worker_urls(&router.get_worker_urls())
                 .unwrap()
@@ -539,7 +541,7 @@ async fn regular_history_startup_respects_policy_temperature_and_opt_in() {
             let pool = crate::backend::classify_worker_urls(&router.worker_registry.get_all_urls())
                 .unwrap();
             assert!(pool.is_some(), "{url}");
-            assert_eq!(router.kv_aware_completion_history, enabled, "{url}");
+            assert_eq!(router.completion_history.is_some(), enabled, "{url}");
             router.worker_registry.remove(&id);
         }
     }
@@ -822,7 +824,7 @@ async fn dynamic_add_binds_only_the_current_workers_recovered_source() {
             supervisor,
             &ctx.worker_registry,
             &ctx.policy_registry,
-            false,
+            None,
             |base| changed.contains_key(base),
         );
     };
@@ -980,7 +982,7 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
         );
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let router = Arc::new(Router::new(vec![], &ctx).await.unwrap());
-    assert_eq!(router.kv_aware_completion_history, history && !managed);
+    assert_eq!(router.completion_history.is_some(), history && !managed);
     let reconcile = router.kv_reconcile_handle.as_ref().unwrap().abort_handle();
     let manager = managed.then(|| {
         let manager = RouterManager::new(
@@ -1050,7 +1052,13 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
         let replacement: Arc<dyn Worker> =
             Arc::new(BasicWorker::new(worker.clone(), WorkerType::Regular));
         router.worker_registry.register(replacement.clone());
-        Router::attach_kv_provider(&ctx.policy_registry, &replacement, None, None, history);
+        Router::attach_kv_provider(
+            &ctx.policy_registry,
+            &replacement,
+            None,
+            None,
+            history.then_some(HistoryPlugin),
+        );
         assert!(!lookup().is_empty());
         assert_eq!(remaining(&policy, replacement.as_ref()), 9);
         router.register_kv_target(&replacement, Some(&info));
@@ -1111,7 +1119,7 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
                 supervisor,
                 &ctx.worker_registry,
                 &ctx.policy_registry,
-                router.kv_aware_completion_history,
+                router.completion_history,
                 |url| url == worker,
             );
         }
@@ -1147,7 +1155,13 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
             (None, worker.as_str()),
             (Some(&degraded), degraded.instance_id.as_str()),
         ] {
-            Router::attach_kv_provider(&ctx.policy_registry, &grpc, None, discovery, history);
+            Router::attach_kv_provider(
+                &ctx.policy_registry,
+                &grpc,
+                None,
+                discovery,
+                history.then_some(HistoryPlugin),
+            );
             assert_eq!(Arc::weak_count(&grpc), 0, "{target}");
             let candidates = std::slice::from_ref(&grpc);
             let history = kv.capture_history_registrations(candidates, "future-model");
@@ -1453,7 +1467,7 @@ async fn check_pinned_adds(order: AddOrder) {
                 supervisor,
                 &ctx.worker_registry,
                 &ctx.policy_registry,
-                router.kv_aware_completion_history,
+                router.completion_history,
                 |url| stale.contains_key(url),
             );
         }
@@ -1953,7 +1967,7 @@ async fn completion_retry_refreshes_only_the_reregistered_worker() {
 
 async fn assert_completion_retry_reuses_preparation(reregister: bool) {
     let mut router = create_test_kv_router();
-    router.kv_aware_completion_history = true;
+    router.completion_history = Some(HistoryPlugin);
     router.retry_config = RetryConfig {
         max_retries: 2,
         initial_backoff_ms: 0,
@@ -2957,7 +2971,7 @@ async fn http_chat_uses_rendered_image_for_prefix_placement() {
     let ids: Vec<u32> = (0..129).collect();
     let mut fixture =
         http_kv_fixture_with_media([vec![ids.clone()], vec![ids.clone()]], 0, true, true).await;
-    fixture.router.kv_aware_completion_history = true;
+    fixture.router.completion_history = Some(HistoryPlugin);
     let body = serde_json::json!({"model": "model", "messages": [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "https://example.com/image.png"}}
     ]}]});
@@ -3055,7 +3069,7 @@ async fn completion_history_http_tie_preserves_full_cost() {
         (true, false, 33, 32),
         (true, true, 35, 32),
     ] {
-        f.router.kv_aware_completion_history = enabled;
+        f.router.completion_history = enabled.then_some(HistoryPlugin);
         f.workers[0].set_healthy(echo);
         let ids = vec![42u32; tokens];
         let request = serde_json::from_value(serde_json::json!({
@@ -3116,7 +3130,7 @@ async fn regular_history_uses_effective_inputs_across_http_routes() {
     let ids = [vec![8; 33], vec![7; 33]];
     let inputs = ids.clone().map(|tokens| vec![tokens]);
     let mut f = http_kv_fixture(inputs, usize::MAX, true).await;
-    f.router.kv_aware_completion_history = true;
+    f.router.completion_history = Some(HistoryPlugin);
     let router = Arc::new(std::mem::replace(&mut f.router, create_test_kv_router()));
     let app = crate::server::build_app(
         Arc::new(crate::server::AppState {
@@ -3185,9 +3199,7 @@ fn prefill_sample(active_prefill_tokens: u64) -> LoadSample {
 
 async fn completion_history_response_fixture() -> CompletionResponseFixture {
     let mut f = completion_response_fixture().await;
-    Arc::get_mut(&mut f.router)
-        .unwrap()
-        .kv_aware_completion_history = true;
+    Arc::get_mut(&mut f.router).unwrap().completion_history = Some(HistoryPlugin);
     let policy = f.router.policy_registry.get_default_policy();
     let kv = kv_aware_policy(policy.as_ref()).unwrap();
     register_history_target(
@@ -4407,7 +4419,7 @@ fn create_test_regular_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
-        kv_aware_completion_history: false,
+        completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
         _program_observation_handle: None,
@@ -4448,7 +4460,7 @@ fn create_test_grpc_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
-        kv_aware_completion_history: false,
+        completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
         _program_observation_handle: None,
@@ -6406,7 +6418,7 @@ fn create_test_consistent_hash_router() -> Router {
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
-        kv_aware_completion_history: false,
+        completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
         program_scheduler: None,
         _program_observation_handle: None,
