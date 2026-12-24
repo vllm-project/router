@@ -264,6 +264,12 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
+For regular requests with session affinity disabled and no Program target,
+cache-aware routing counts an assignment before the next regular selection
+checks the same worker's load. Disjoint pools can select in parallel.
+The imbalance thresholds compare workers. They neither cap a worker's load
+nor reject requests.
+
 With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
 HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).

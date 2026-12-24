@@ -537,6 +537,8 @@ impl WorkerLoadGauge {
 /// The registry attaches the worker's metric binding at registration.
 #[derive(Default)]
 pub struct WorkerLoad {
+    /// Serializes regular cache-aware picks that share this load counter.
+    pub(crate) cache_selection: parking_lot::Mutex<()>,
     /// Per-rank scheduler width reported at registration. Not a queue limit.
     pub(crate) prefill_window: std::sync::OnceLock<usize>,
     prefill_queue: parking_lot::Mutex<Option<PrefillQueue>>,
