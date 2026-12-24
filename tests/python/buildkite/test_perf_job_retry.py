@@ -844,7 +844,8 @@ def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
     opted = [
         step
         for step in _steps(pipeline["steps"])
-        if "--perf-job-retry-suite" in str(step.get("command", ""))
+        if "--perf-job-retry-suite"
+        in str(step.get("command") or step.get("plugins", []))
     ]
     assert {step["key"] for step in opted} == {
         "grpc-perf-e2e",

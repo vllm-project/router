@@ -14,7 +14,7 @@ const REPLAY_END: i64 = -1;
 pub struct KvPublisher {
     live: zmq::Socket,
     replay: zmq::Socket,
-    seed: u64,
+    seed: String,
     pub endpoint: String,
     pub replay_endpoint: String,
 }
@@ -24,14 +24,14 @@ impl KvPublisher {
         Self::bind_with_seed(0)
     }
 
-    pub fn bind_with_seed(seed: u64) -> Self {
+    pub fn bind_with_seed(seed: impl ToString) -> Self {
         let context = zmq::Context::new();
         let (live, endpoint) = bind_socket(&context, zmq::XPUB);
         let (replay, replay_endpoint) = bind_socket(&context, zmq::ROUTER);
         Self {
             live,
             replay,
-            seed,
+            seed: seed.to_string(),
             endpoint,
             replay_endpoint,
         }
@@ -57,8 +57,9 @@ impl KvPublisher {
 
     fn root_hash_hex(&self) -> String {
         use std::fmt::Write;
-        let seed = self.seed.to_string();
-        // The decimal representation of a u64 uses the CBOR short string form.
+        let seed = &self.seed;
+        // Both numeric seeds and vLLM's default use the CBOR short string form.
+        assert!(seed.len() < 24);
         let mut encoded = vec![0x60 | seed.len() as u8];
         encoded.extend_from_slice(seed.as_bytes());
         let mut hex = String::with_capacity(64);
@@ -72,7 +73,7 @@ impl KvPublisher {
         let event = if tokens.is_empty() {
             KVEvent::AllBlocksCleared(AllBlocksCleared {})
         } else {
-            let block_hashes = BlockKeyGenerator::new(block_size as usize, self.seed)
+            let block_hashes = BlockKeyGenerator::from_seed(block_size as usize, &self.seed)
                 .generate_block_keys(tokens)
                 .into_iter()
                 .map(|hash| ExternalBlockHash::Bytes(hash.to_vec()))
