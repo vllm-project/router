@@ -159,7 +159,7 @@ impl AdmissionTransaction<'_> {
         if placement_invalidated || item.target_disappeared {
             if let Some(decision) = state.decisions.get_mut(program) {
                 let now = Instant::now();
-                decision.dispatched_private_tokens = 0.0;
+                decision.in_flight_private_tokens.clear();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
                 decision.ttl_deadline = None;

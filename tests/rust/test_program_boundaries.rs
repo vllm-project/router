@@ -1463,3 +1463,143 @@ async fn mixed_traffic_mid_observation_dispatch_and_cancel() {
         assert_eq!(usage(&scheduler), 3_000);
     }
 }
+
+#[tokio::test]
+async fn mixed_traffic_post_sample_dispatch_completing_into_acting() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // Set up an Active + Reasoning Program with an undispatched promoted head
+    // (`in_flight == 0, waiting == 1`) and a nonzero Acting TTL (`retain = true`).
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-acting", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut head = Box::pin(scheduler.acquire(
+        legacy_identity("p-acting", true),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut promoted = Box::pin(scheduler.acquire(
+        legacy_identity("p-acting", true),
+        ContextTokens::estimated(600),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut head).is_pending());
+    assert!(futures::poll!(&mut promoted).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    drop(head);
+
+    let epoch = scheduler.begin_observation(&ranks);
+    // Backend scrapes 3,000 tokens of ordinary traffic before `promoted` dispatches.
+    let pre_dispatch_sample = sample(0.30, 1);
+    let promoted = promoted.await.unwrap();
+    // `promoted` completes into Active + Acting (nonzero Acting TTL) before
+    // `apply_observations` runs, without changing its 700-token reservation.
+    scheduler.complete(&promoted, true, false, Some(600), None);
+    scheduler.apply_observations(epoch, [pre_dispatch_sample]);
+    assert_eq!(usage(&scheduler), 3_700);
+
+    // The next fresh observation must count the Acting Program once via
+    // `active_acting_private_tokens` without double-counting.
+    let fresh_epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(fresh_epoch, [sample(0.30, 1)]);
+    assert_eq!(usage(&scheduler), 3_700);
+}
+
+#[tokio::test]
+async fn mixed_traffic_overlapping_in_flight_recomputes_dispatched_demand() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // Queue a large turn R1 (2,100), a smaller turn R2 (200), and a medium turn
+    // R3 (1,600) for the same Program behind a capacity blocker.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-recompute", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut r1 = Box::pin(scheduler.acquire(
+        legacy_identity("p-recompute", false),
+        ContextTokens::estimated(2_000),
+        &ranks,
+        None,
+    ));
+    let mut r2 = Box::pin(scheduler.acquire(
+        legacy_identity("p-recompute", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut r3 = Box::pin(scheduler.acquire(
+        legacy_identity("p-recompute", false),
+        ContextTokens::estimated(1_500),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut r1).is_pending());
+    assert!(futures::poll!(&mut r2).is_pending());
+    assert!(futures::poll!(&mut r3).is_pending());
+
+    scheduler.complete(&blocker, true, true, None, None);
+    // Dispatch both R1 (2,100) and R2 (200); keep R3 (1,600) queued in RequestPool.
+    let r1 = r1.await.unwrap();
+    let r2 = r2.await.unwrap();
+    // Large turn R1 settles while smaller turn R2 remains in flight.
+    scheduler.complete(&r1, true, false, Some(2_000), None);
+
+    // Native scrape sees R2 (200) + ordinary traffic (3,000) = 3,200 (2 running).
+    // Queued R3 (1,600) must contribute `1,600 - 200 = 1,400` undispatched tokens
+    // rather than `0` from R1's settled 2,100-token reservation.
+    let epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(epoch, [sample(0.32, 2)]);
+    assert_eq!(usage(&scheduler), 4_600);
+
+    let r3 = r3.await.unwrap();
+    scheduler.complete(&r2, true, false, Some(100), None);
+    scheduler.complete(&r3, true, true, Some(1_500), None);
+    // Terminal release subtracts the Program's 2,100-token high-water reservation
+    // (`4,600 - 2,100 = 2,500`), and the next fresh observation rebases to ordinary traffic.
+    assert_eq!(usage(&scheduler), 2_500);
+
+    let fresh_epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(fresh_epoch, [sample(0.30, 1)]);
+    assert_eq!(usage(&scheduler), 3_000);
+}

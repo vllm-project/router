@@ -58,9 +58,9 @@ pub(crate) struct ProgramDecisionState {
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
-    /// Largest private-token reservation among currently in-flight dispatched
-    /// requests for this Program (native-visible on the backend).
-    pub(crate) dispatched_private_tokens: f64,
+    /// Per-attempt private-token reservations for currently in-flight
+    /// dispatched requests of this Program (native-visible on the backend).
+    pub(crate) in_flight_private_tokens: HashMap<u64, f64>,
     /// Monotonic counter incremented on every `claim_dispatch` for this Program.
     pub(crate) dispatch_seq: u64,
     /// Timestamp of the most recent `claim_dispatch` for this Program.
@@ -126,7 +126,7 @@ impl ProgramDecisionState {
             home_target,
             context,
             output_token_reservation: None,
-            dispatched_private_tokens: 0.0,
+            in_flight_private_tokens: HashMap::new(),
             dispatch_seq: 0,
             last_dispatched_at: None,
             context_shrink_observations: 0,
@@ -163,6 +163,13 @@ impl ProgramDecisionState {
             last_return_actual_seconds: None,
             last_output_actual_tokens: None,
         }
+    }
+
+    pub(crate) fn dispatched_private_tokens(&self) -> f64 {
+        self.in_flight_private_tokens
+            .values()
+            .copied()
+            .fold(0.0_f64, f64::max)
     }
 
     pub(crate) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {

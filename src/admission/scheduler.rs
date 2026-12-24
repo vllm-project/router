@@ -249,7 +249,7 @@ impl Admission {
                 decision.private_tokens_from_context(context_tokens, decode_buffer, expected_output)
             })
             .fold(0.0_f64, f64::max);
-        (waiting_max_private - decision.dispatched_private_tokens).max(0.0)
+        (waiting_max_private - decision.dispatched_private_tokens()).max(0.0)
     }
 
     /// Capture the Router ledger before a non-blocking metrics scrape begins.
@@ -397,9 +397,10 @@ impl Admission {
                                 .zip(decision)
                                 .filter(|(view, decision)| {
                                     view.state == ProgramState::Active
-                                        && view.status == ProgramStatus::Reasoning
                                         && view.placement.as_deref() == Some(target_id.as_str())
-                                        && view.in_flight_requests > 0
+                                        && ((view.status == ProgramStatus::Reasoning
+                                            && view.in_flight_requests > 0)
+                                            || view.status == ProgramStatus::Acting)
                                         && decision.dispatch_seq > checkpoint_dispatch_seq
                                         && decision.last_dispatched_at.is_some_and(
                                             |dispatched_at| dispatched_at > raw.observed_at,

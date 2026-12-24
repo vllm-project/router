@@ -468,7 +468,15 @@ impl Admission {
         {
             return None;
         }
-        state.runtime.restart_attempt(old, now)
+        let replacement = state.runtime.restart_attempt(old, now)?;
+        if let Some(decision) = state.decisions.get_mut(replacement.program()) {
+            if let Some(tokens) = decision.in_flight_private_tokens.remove(&old.attempt_id()) {
+                decision
+                    .in_flight_private_tokens
+                    .insert(replacement.attempt_id(), tokens);
+            }
+        }
+        Some(replacement)
     }
 
     fn activate_binding_only(&self, state: &mut ProgramSchedulerState, program: &ProgramRef) {
@@ -562,7 +570,7 @@ impl Admission {
                     now,
                 );
                 if let Some(decision) = state.decisions.get_mut(handle.program()) {
-                    decision.dispatched_private_tokens = 0.0;
+                    decision.in_flight_private_tokens.clear();
                     decision.paused_at = Some(now);
                     decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
                     decision.rounds_since_activation = 0;
@@ -1091,7 +1099,7 @@ impl Admission {
             if self.config.pd_mode {
                 decision.output_token_reservation = front_output;
             }
-            decision.dispatched_private_tokens = 0.0;
+            decision.in_flight_private_tokens.clear();
             decision.last_target = Some(target_id.to_string());
             decision.rounds_since_activation = 0;
             decision.acting_since = None;
@@ -1183,7 +1191,7 @@ impl Admission {
             return false;
         }
         if let Some(decision) = state.decisions.get_mut(program) {
-            decision.dispatched_private_tokens = 0.0;
+            decision.in_flight_private_tokens.clear();
             decision.paused_at = Some(now);
             decision.last_pause_reason = Some(reason);
             decision.rounds_since_activation = 0;
@@ -1300,8 +1308,9 @@ impl AdmissionTransaction<'_> {
                     None
                 },
             );
-            decision.dispatched_private_tokens =
-                decision.dispatched_private_tokens.max(dispatch_private);
+            decision
+                .in_flight_private_tokens
+                .insert(dispatch.attempt_id(), dispatch_private);
             decision.dispatch_seq = decision.dispatch_seq.saturating_add(1);
             decision.last_dispatched_at = Some(dispatch.dispatched_at());
         }
