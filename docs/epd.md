@@ -17,16 +17,26 @@ again, and that is the extra latency this handoff exists to remove.
 
 A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD.
 The encoder has no `PromptInfo.media` to send, the router treats the encode as
-failed and falls through to raw PD, and a Mooncake EC consumer then waits 60s
-for a push that never arrives. Text-only requests never call the encoder, so
-they still work without `--epd-config`. PD needs the expanded token ranges and
-the metadata-only kwargs, not only the EC cache.
+failed and falls through to raw PD, and a Mooncake EC consumer then waits its
+`push_wait_timeout_s` (default 60s) for a push that never arrives, so the
+request sticks and then times out. Without that gate, a mixed featured/raw
+reply that still carries `ec_transfer_params` hits the same wait. Text-only
+requests never call the encoder, so they still work without `--epd-config`.
+PD needs the expanded token ranges and the metadata-only kwargs, not only the
+EC cache.
 
 `--epd-config` therefore refuses startup, and refuses a later `add_worker`,
 `add_prefill_server`, or `add_decode_server`, when a gRPC encoder, PD, P, or D
 reports an engine version older than 0.36.0, or an empty or unreadable
 version. Start without `--epd-config` for text-only serving on an older
 worker.
+
+Plain gRPC P/D (no `--epd-config`) has a lower floor: workers older than
+v0.30.0 still pass the health probe, but integer connector fields such as
+ports reach the engine as floats, so decode finishes `abort` with no tokens.
+The router warns on those versions. That is a different failure from the EPD
+Mooncake wait above; EPD needs 0.36 because of `Prompt.Media`, not only because
+of KV.
 
 Workers speak the Rust `Inference` API on `--grpc-port`. On v0.36,
 `vllm serve --grpc-port` is that same Inference server: Python starts
@@ -114,6 +124,13 @@ output over gRPC.
 - No early metadata publication, encoder batching changes, or engine/scheduler changes.
 - Image E2E validation is performed separately; do not infer audio/video coverage
   or production readiness from the metadata rewrite code alone.
+- HTTP and gRPC share one encoder stage in `routers::http::epd` (assignment,
+  request id, Mooncake consumer lookup, fan-out, EC transfer entries,
+  `EpdHandoff`). Transport-specific work is in `epd/http.rs` and `epd/grpc.rs`.
+  gRPC wire construction and status mapping live in `backend::encoder`.
+  Media-part parsing is `protocols::media`. Encoder assignment is an
+  `EncoderPolicy` trait (round-robin today). Making that policy configurable
+  is a follow-up; it is not part of this change.
 
 ## HTTP workers
 
