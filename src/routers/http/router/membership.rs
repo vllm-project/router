@@ -47,6 +47,41 @@ impl Drop for DirectAdd<'_> {
     }
 }
 
+/// Managed workers are already visible when discovery starts. On cancellation
+/// keep the current worker routable by load and let reconciliation try again.
+struct ManagedProbe<'a> {
+    router: &'a Router,
+    worker: &'a Arc<dyn Worker>,
+    completed: bool,
+}
+
+impl ManagedProbe<'_> {
+    fn publish(&self, info: Option<&WorkerKvInfo>) {
+        let _membership = self.router.kv_membership.lock();
+        if self
+            .router
+            .worker_registry
+            .get_by_url(self.worker.url())
+            .is_some_and(|current| Arc::ptr_eq(&current, self.worker))
+        {
+            if !self.completed {
+                if let Some(supervisor) = &self.router.kv_index_supervisor {
+                    supervisor.retry_cancelled_probe(self.worker.base_url());
+                }
+            }
+            self.router.register_kv_target(self.worker, info);
+        }
+    }
+}
+
+impl Drop for ManagedProbe<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.publish(None);
+        }
+    }
+}
+
 impl Router {
     pub(super) async fn add_regular_worker(
         &self,
@@ -169,23 +204,19 @@ impl Router {
             // Retire the old publisher before the registry exposes its successor.
             self.retire_unshared_source(worker.base_url(), Some(worker.url()));
             let id = self.worker_registry.register(worker.clone());
-            if let Some(supervisor) = &self.kv_index_supervisor {
-                supervisor.worker_published(worker.base_url());
-            }
             let policy = self
                 .policy_registry
                 .on_worker_added(worker.model_id(), policy_hint);
             (id, policy, self.discover_kv_worker(worker.base_url()))
         };
+        let mut publication = ManagedProbe {
+            router: self,
+            worker,
+            completed: false,
+        };
         let info = probe.await;
-        let _membership = self.kv_membership.lock();
-        if self
-            .worker_registry
-            .get_by_url(worker.url())
-            .is_some_and(|current| Arc::ptr_eq(&current, worker))
-        {
-            self.register_kv_target(worker, info.as_ref().map(|(info, _)| info));
-        }
+        publication.completed = true;
+        publication.publish(info.as_ref().map(|(info, _)| info));
         (id, policy)
     }
 

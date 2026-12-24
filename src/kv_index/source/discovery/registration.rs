@@ -89,7 +89,11 @@ impl KvIndexSupervisor {
                 // Only a refresh can disarm it on an unsupported endpoint.
                 if full_attention_http && observed.is_none() && unavailable.probe.retryable() {
                     if let Some(lifecycle) = &expected_lifecycle {
-                        lifecycle.state.lock().retry_failed_sources();
+                        let mut state = lifecycle.state.lock();
+                        if !state.retry_sources && state.info.is_none() {
+                            state.retry_sources = true;
+                            state.checked = None;
+                        }
                     }
                 }
                 match unavailable.probe {

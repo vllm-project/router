@@ -273,6 +273,9 @@ impl KvIndexSupervisor {
             if !self.lifecycle_is_current(&base, &lifecycle) {
                 continue;
             }
+            // A fenced registration may have published metadata but no
+            // subscriber. Its changes still need to reach the policy.
+            let had_registration = owner.is_some() || lifecycle.state.lock().info.is_some();
             match lifecycle.observe_descriptor(probe.as_mut()) {
                 SourceAction::Keep => {}
                 SourceAction::Rebuild => {
@@ -289,7 +292,11 @@ impl KvIndexSupervisor {
                     if !installation.is_ok_and(|info| info.cache_key.is_some()) {
                         self.installed.retire_if_current(&base, &lifecycle);
                     }
-                    changed.insert(base);
+                    // A load-only retry that installed nothing must preserve
+                    // the original load slot and active session generation.
+                    if had_registration || !self.lifecycle_is_current(&base, &lifecycle) {
+                        changed.insert(base);
+                    }
                 }
                 SourceAction::Stop => {
                     self.installed.retire_if_current(&base, &lifecycle);

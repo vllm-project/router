@@ -504,9 +504,9 @@ impl KvIndexSupervisor {
             .map(|(info, _)| info)
     }
 
-    /// The registry already exposes this worker. Ensure reconciliation can
-    /// recover it even if the very first discovery future is cancelled.
-    pub(crate) fn worker_published(&self, url: &str) {
+    /// Only a cancelled managed probe needs a retry without an actual
+    /// failure report. An unsupported endpoint has no reason to retry.
+    pub(crate) fn retry_cancelled_probe(&self, url: &str) {
         let lifecycle = self.lifecycle_for_worker(url);
         let mut state = lifecycle.state.lock();
         if state.info.is_none() {
@@ -527,15 +527,6 @@ impl KvIndexSupervisor {
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
-        // Once the add owns this base, reconciliation may recover a prior
-        // registration even if the caller drops the future during a probe.
-        // Successful installation replaces this state and disarms the retry.
-        {
-            let mut state = lifecycle.state.lock();
-            if state.info.is_none() && state.descriptor.is_some() {
-                state.retry_sources = true;
-            }
-        }
         self.discover_and_install(worker_url, observed, lifecycle)
     }
 
@@ -547,7 +538,23 @@ impl KvIndexSupervisor {
     ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
         let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            // A previously usable layout may be temporarily unavailable.
+            // Keep its constraints and allow revalidation, but do not poll
+            // workers that advertise no source or lack the extension.
+            if state.info.is_none()
+                && state.descriptor.is_some()
+                && discovery.hybrid.is_none()
+                && discovery
+                    .sources
+                    .as_ref()
+                    .is_ok_and(|s| s.values().any(events_enabled))
+            {
+                state.retry_sources = true;
+            }
+            state.hash_fence.is_active()
+        };
         let report = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;

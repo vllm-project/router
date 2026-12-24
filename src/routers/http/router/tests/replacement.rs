@@ -11,6 +11,7 @@ async fn replacement_router(policy: PolicyConfig, managed: bool) -> (Arc<Router>
     let ctx = history_context(RouterConfig {
         policy,
         enable_igw: managed,
+        kv_aware_session_affinity_ttl_secs: Some(300),
         worker_startup_timeout_secs: 5,
         ..Default::default()
     });
@@ -34,11 +35,19 @@ fn request(url: &str) -> WorkerConfigRequest {
     .unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum SourceReply {
+    Available,
+    Empty,
+    Unsupported,
+    Failed,
+}
+
 struct Probes {
     pause: Arc<Mutex<Option<&'static str>>>,
     gates: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     layout_status: Arc<Mutex<StatusCode>>,
-    source_status: Arc<Mutex<StatusCode>>,
+    source_reply: Arc<Mutex<SourceReply>>,
     server: tokio::task::JoinHandle<()>,
     _publisher: NativePublisher,
 }
@@ -55,12 +64,12 @@ impl Probes {
         }
         let (paused, gates) = mpsc::unbounded_channel();
         let pause = Arc::new(Mutex::new(None::<&'static str>));
-        let source_status = Arc::new(Mutex::new(StatusCode::OK));
+        let source_reply = Arc::new(Mutex::new(SourceReply::Available));
         let layout_status = Arc::new(Mutex::new(StatusCode::OK));
         let app = axum::Router::new().fallback({
             let pause = pause.clone();
             let layout_status = layout_status.clone();
-            let source_status = source_status.clone();
+            let source_reply = source_reply.clone();
             move |uri: axum::http::Uri| async move {
                 let hold = pause.lock().take_if(|path| *path == uri.path()).is_some();
                 if hold {
@@ -75,7 +84,12 @@ impl Probes {
                         "model_id": "model", "instance_id": "same", "kv_block_size": 8
                     }))
                     .into_response(),
-                    "/kv_event_sources" => (*source_status.lock(), Json(sources)).into_response(),
+                    "/kv_event_sources" => match *source_reply.lock() {
+                        SourceReply::Available => Json(sources).into_response(),
+                        SourceReply::Empty => Json(json!({})).into_response(),
+                        SourceReply::Unsupported => StatusCode::NOT_FOUND.into_response(),
+                        SourceReply::Failed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    },
                     "/kv_routing_capabilities" if status.is_success() => {
                         Json(layout).into_response()
                     }
@@ -90,7 +104,7 @@ impl Probes {
             pause,
             gates,
             layout_status,
-            source_status,
+            source_reply,
             server,
             _publisher: publisher,
         };
@@ -160,9 +174,9 @@ async fn managed_cancel_recovers_even_without_a_previous_descriptor() {
     let supervisor = router.kv_index_supervisor.as_ref().unwrap();
     for failed_first_add in [false, true] {
         if failed_first_add {
-            *probes.source_status.lock() = StatusCode::SERVICE_UNAVAILABLE;
+            *probes.source_reply.lock() = SourceReply::Failed;
             manager.add_worker(request(&url)).await.unwrap();
-            *probes.source_status.lock() = StatusCode::OK;
+            *probes.source_reply.lock() = SourceReply::Available;
         }
         drop(
             probes
@@ -273,4 +287,72 @@ async fn managed_replacement_cannot_bypass_incompatible_hash_when_metrics_fail()
     }
     supervisor.shutdown();
     server.abort();
+}
+
+#[tokio::test]
+async fn unsupported_source_preserves_managed_affinity() {
+    check_load_only_affinity(SourceReply::Unsupported).await;
+}
+
+#[tokio::test]
+async fn empty_source_list_preserves_managed_affinity() {
+    check_load_only_affinity(SourceReply::Empty).await;
+}
+
+#[tokio::test]
+async fn failed_probe_followed_by_no_source_preserves_managed_affinity() {
+    check_load_only_affinity(SourceReply::Failed).await;
+}
+
+async fn check_load_only_affinity(reply: SourceReply) {
+    let (url, probes) = Probes::start(false).await;
+    *probes.source_reply.lock() = reply;
+    *probes.layout_status.lock() = StatusCode::NOT_FOUND;
+    let (router, manager) = replacement_router(test_kv_policy_config(), true).await;
+    manager.add_worker(request(&url)).await.unwrap();
+    let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+    let workers = [router.worker_registry.get_by_url(&url).unwrap()];
+    let policy = router.policy_registry.get_default_policy();
+    let kv = kv_aware_policy(policy.as_ref()).unwrap();
+    let request: CompletionRequest = serde_json::from_value(json!({
+        "model":"model", "prompt":[1], "session_id":"load-only"
+    }))
+    .unwrap();
+    let key = AffinityKey::from_identity(
+        resolve_affinity_identity(None, request.affinity_identity())
+            .unwrap()
+            .unwrap(),
+        "model",
+    );
+    let receipt = kv
+        .select_worker_with_receipt(&workers, Some(&[1]), None, None, Some(&key), &[])
+        .unwrap();
+    drop(RequestLoadGuard::from_selection(
+        workers[0].clone(),
+        Some((receipt, None)),
+        true,
+    ));
+    let bound = || {
+        kv_aware_ops(policy.as_ref())
+            .unwrap()
+            .has_affinity(&workers, None, None, &key)
+    };
+    assert!(bound(), "expected an initial binding");
+    if matches!(reply, SourceReply::Failed) {
+        // This time the retry really runs but has no provider to publish.
+        *probes.source_reply.lock() = SourceReply::Unsupported;
+    }
+    supervisor.force_refresh_for_test(&url);
+    let changed = supervisor.refresh_discovered_workers().await;
+    Router::publish_kv_changes(
+        supervisor,
+        &router.worker_registry,
+        &router.policy_registry,
+        router.completion_history,
+        |base| changed.contains_key(base),
+    );
+    assert!(bound(), "a no-op refresh invalidated an active session");
+    assert!(changed.is_empty());
+    supervisor.shutdown();
+    probes.server.abort();
 }

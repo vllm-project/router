@@ -142,13 +142,6 @@ impl LifecycleState {
         std::mem::replace(&mut self.trusted, false)
     }
 
-    pub(super) fn retry_failed_sources(&mut self) {
-        if self.info.is_none() && (!self.retry_sources || self.first_probe) {
-            self.retry_sources = true;
-            self.checked = None;
-        }
-    }
-
     pub(super) fn readmission_hash<'a>(
         &self,
         report: Option<&'a StartupHashReport>,
