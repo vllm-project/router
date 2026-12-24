@@ -246,6 +246,7 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    pause_next_call: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
 struct Engine {
     url: String,
@@ -280,6 +281,7 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        pause_next_call: Arc::new(Mutex::new(None)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -328,6 +330,11 @@ async fn generate(
     Json(r): Json<Value>,
 ) -> axum::response::Response {
     s.calls.lock().unwrap().push(r.clone());
+    let pause = s.pause_next_call.lock().unwrap().take();
+    if let Some(barrier) = pause {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     if r.pointer("/kv_transfer_params/pd_probe_only") == Some(&json!(true)) {
         return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0},"kv_transfer_params":{"pd_probe":true,"pd_instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"pd_feedback":{"local_cached_tokens":6}}})).into_response();
     }
@@ -782,6 +789,36 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
 }
 
 #[tokio::test]
+async fn retired_prefill_worker_cannot_receive_a_warm_read_retry() {
+    let p = engine(true, true, false).await;
+    let d = engine(false, false, false).await;
+    let r = router(&p, &d).await;
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let blocked = Arc::new(tokio::sync::Barrier::new(2));
+    *p.state.pause_next_call.lock().unwrap() = Some(blocked.clone());
+    let mut next = Box::pin(call(&r, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the warm read"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(3), blocked.wait()) => { started.unwrap(); }
+    }
+    assert!(p.state.calls.lock().unwrap()[1]
+        .pointer("/kv_transfer_params/remote_request_id")
+        .is_some());
+    let retired = r.worker_registry().remove_by_url(&p.url).unwrap();
+    blocked.wait().await;
+    let result = next.await;
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        2,
+        "a failed read cannot authorize new work on a retired P"
+    );
+    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(d.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(retired.load(), 0);
+    assert_eq!(r.worker_registry().get_decode_workers()[0].load(), 0);
+}
+
+#[tokio::test]
 async fn warm_read_failure_retries_cold_without_reusing_source() {
     let p = engine(true, true, false).await;
     let d = engine(false, false, false).await;
@@ -865,6 +902,67 @@ async fn calibrated_local_bypasses_p_and_actual_miss_rejection_retries_remote() 
 /// prefill selection. Before the fix the warm-remote probe asked the policy
 /// first and the cold path asked again, so with `round_robin` and two prefills
 /// every actual prefill landed on the second one.
+// A D probe is preparation, and a failed warm P read can only start a
+// fresh attempt inside the original budget. Neither path queues for a
+// new P permit, so the ordinary permit timeout cannot protect it.
+async fn delay_past_queue_budget(local: bool) {
+    let p = engine(true, !local, false).await;
+    let d = engine(false, false, false).await;
+    let policy = PolicyConfig::RoundRobin;
+    let (mut cfg, urls) = warm_router_config(&[&p], &d, &policy, local, json!({}));
+    cfg.program_scheduling
+        .as_mut()
+        .unwrap()
+        .queue_timeout_seconds = 1.0;
+    let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+    let select =
+        PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
+    let router = router_with_selection(&ctx, select, urls, &d).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let blocked = if local { &d } else { &p };
+    *blocked.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
+    let mut next = Box::pin(call(&router, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the probe or warm read"),
+        arrived = tokio::time::timeout(std::time::Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
+    }
+    let signal = if local {
+        "pd_probe_only"
+    } else {
+        "remote_request_id"
+    };
+    assert!(
+        blocked.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]
+            .get(signal)
+            .is_some()
+    );
+    // Resume before the probe's independent two-second transport timeout.
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    barrier.wait().await;
+    assert_eq!(next.await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        if local { 1 } else { 2 }
+    );
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        if local { 2 } else { 1 }
+    );
+    // The original turn released the sole D registration and its Program.
+    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn delayed_local_probe_cannot_start_decode_after_queue_timeout() {
+    delay_past_queue_budget(true).await;
+}
+
+#[tokio::test]
+async fn delayed_warm_failure_cannot_retry_cold_after_queue_timeout() {
+    delay_past_queue_budget(false).await;
+}
+
 #[tokio::test]
 async fn cold_fallback_consumes_one_prefill_selection_per_turn() {
     let p0 = engine(true, false, false).await;

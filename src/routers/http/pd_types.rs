@@ -387,7 +387,7 @@ impl PdLoadManager {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
     ) -> PdAttempt {
-        self.admit_bound_with_trace(prefill_worker, decode_worker, None)
+        self.admit_program(prefill_worker, decode_worker, false, None)
     }
 
     /// Charge a P/D pair the caller already bound.
@@ -396,19 +396,25 @@ impl PdLoadManager {
     /// so it cannot go through policy selection, but its occupancy must stay
     /// visible to native admission and to `/metrics`. The prefill token count is
     /// unknown here, so the attempt is charged as an unknown-size prefill.
-    pub(super) fn admit_bound_with_trace(
+    ///
+    /// A local append uses D alone. Keep the selected P as a fallback without
+    /// reporting execution, even transiently, until a remote retry owns P.
+    pub(super) fn admit_program(
         &self,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
+        local_append: bool,
         prefill_trace: Option<KvDecisionTrace>,
     ) -> PdAttempt {
         let prefill = PdEndpoint::for_worker(prefill_worker.as_ref());
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
         {
             let mut loads = self.loads.lock();
-            let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
-            p.charge_prefill(None);
-            p.publish(Stage::Prefill, &prefill);
+            if !local_append {
+                let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
+                p.charge_prefill(None);
+                p.publish(Stage::Prefill, &prefill);
+            }
             let d = loads.entry((Stage::Decode, decode.clone())).or_default();
             d.pending_decode_requests += 1;
             d.unknown_decode_requests += 1;
@@ -427,9 +433,9 @@ impl PdLoadManager {
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
-                prefill_worker: None,
+                prefill_worker: local_append.then(|| prefill_worker.clone()),
                 decode_worker: None,
-                prefill: true,
+                prefill: !local_append,
                 prefill_tokens: None,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
@@ -735,6 +741,26 @@ impl PdAttempt {
             && check(&self.0.loads.lock())
     }
 
+    pub(super) fn activate_local_fallback(&self) -> bool {
+        let mut state = self.0.state.lock();
+        if state.prefill || !matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
+            return false;
+        }
+        let Some(worker) = state.prefill_worker.as_ref() else {
+            return false;
+        };
+        let mut loads = self.0.loads.lock();
+        let key = &self.0.prefill;
+        let load = loads.entry((Stage::Prefill, key.clone())).or_default();
+        load.prefill_requests += 1;
+        load.unknown_prefill_requests += 1;
+        load.publish(Stage::Prefill, key);
+        worker.increment_load();
+        worker.increment_processed();
+        state.prefill = true;
+        true
+    }
+
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
     }
@@ -877,6 +903,30 @@ mod tests {
         attempt.attach_workers(p.clone(), d.clone());
         assert_eq!((p.load(), d.load()), (0, 0));
         assert_eq!((p.processed_requests(), d.processed_requests()), (1, 1));
+    }
+
+    #[test]
+    fn local_append_accounts_prefill_only_while_the_fallback_runs() {
+        use crate::core::{BasicWorker, WorkerType};
+        let p: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let d: Arc<dyn Worker> = Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
+        let manager = PdLoadManager::default();
+        let attempt = manager.admit_program(p.clone(), d.clone(), true, None);
+        attempt.begin_decode();
+        assert_eq!((p.load(), p.processed_requests(), d.load()), (0, 0, 1));
+        assert!(attempt.activate_local_fallback());
+        assert!(!attempt.activate_local_fallback());
+        assert_eq!((p.load(), p.processed_requests(), d.load()), (1, 1, 1));
+        attempt.finish_prefill();
+        assert_eq!((p.load(), d.load()), (0, 1));
+        attempt.release();
+        assert!(!attempt.activate_local_fallback());
+        assert_eq!((p.load(), d.load()), (0, 0));
     }
 
     // Simple custom error for testing error chains

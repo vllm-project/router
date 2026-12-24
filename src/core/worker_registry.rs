@@ -357,6 +357,13 @@ impl WorkerRegistry {
         self.url_to_id.get(url).and_then(|id| self.get(&id))
     }
 
+    /// A URL and WorkerId can both be reused by a replacement. Delayed
+    /// placement results are only valid for the exact registration scored.
+    pub(crate) fn is_current(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.get_by_url(worker.url())
+            .is_some_and(|current| Arc::ptr_eq(worker, &current))
+    }
+
     /// Get all workers for a model
     pub fn get_by_model(&self, model_id: &str) -> Vec<Arc<dyn Worker>> {
         self.get_by_model_fast(model_id)
@@ -798,6 +805,24 @@ mod tests {
                 .count(),
             8
         );
+    }
+
+    #[test]
+    fn same_url_replacement_invalidates_a_program_scoring_snapshot() {
+        let registry = WorkerRegistry::new();
+        let worker = || -> Arc<dyn Worker> {
+            Arc::new(BasicWorker::new(
+                "grpc://score:50051".into(),
+                WorkerType::Decode,
+            ))
+        };
+        let before = worker();
+        let id = registry.register(before.clone());
+        assert!(registry.is_current(&before));
+        let after = worker();
+        assert_eq!(registry.register(after.clone()), id);
+        assert!(!registry.is_current(&before));
+        assert!(registry.is_current(&after));
     }
 
     #[test]
