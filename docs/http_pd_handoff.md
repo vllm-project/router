@@ -12,6 +12,10 @@ can end the attempt earlier. Each attempt contributes at most one result.
 | `timeout` | Dispatch timed out or a worker returned 408 or 504 |
 | `failed` | Other transport, protocol, metadata or worker errors |
 
+When a cached push needs no Prefill metadata, a missing or non-object
+acknowledgement is optional. An explicit Prefill error or abort counts as
+`failed` even if Decode later times out. This does not change the HTTP status.
+
 For Responses, a `queued` or `in_progress` Prefill reply leaves the outcome
 open. A Decode failure still counts, but a successful Decode response alone
 cannot confirm a successful handoff.

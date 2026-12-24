@@ -3444,7 +3444,7 @@ impl VllmPDRouter {
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
-    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
+    ) -> Result<(Option<Value>, reqwest::Result<reqwest::Response>), PdDispatchError>
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
     {
@@ -3466,8 +3466,7 @@ impl VllmPDRouter {
                         drop(p.await);
                         profiler.stop(&url, generation).await;
                     });
-                    return result.map(|response| (None, response))
-                        .map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e).into());
+                    return Ok((None, result));
                 }
                 (p.await, Some(result))
             }
@@ -3485,12 +3484,7 @@ impl VllmPDRouter {
             }
         };
         match validated {
-            Ok(json) => {
-                let response = decode_result
-                    .await
-                    .map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?;
-                Ok((Some(json), response))
-            }
+            Ok(json) => Ok((Some(json), decode_result.await)),
             Err(error) => {
                 let profiler = self.profiler.clone();
                 let generation = profiling.decode.take();
@@ -3609,6 +3603,18 @@ impl VllmPDRouter {
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };
+        let result = result.and_then(|(json, decode)| {
+            // Mooncake requires Prefill JSON. Push acknowledgements are optional.
+            if let Some(reply) = json
+                .as_ref()
+                .filter(|reply| self.kv_connector == KvConnector::Mooncake || reply.is_object())
+            {
+                request_metrics.handoff.prefill(path, reply);
+            }
+            let response =
+                decode.map_err(|err| PdRequestError::from_reqwest(PdPhase::Decode, err))?;
+            Ok((json, response))
+        });
         // E/P/D always gates Decode errors on Prefill. Mooncake overlap is static only.
         let decode_failed = matches!(&result, Err(PdDispatchError::Classified(e)) if matches!(e.phase(), Some(PdPhase::Decode)));
         // Disarm only after the join: a client that leaves while Decode has
@@ -3625,7 +3631,6 @@ impl VllmPDRouter {
         }
         let (prefill_response_json, decode_response) = result?;
         if let Some(json) = prefill_response_json.as_ref() {
-            request_metrics.handoff.prefill(path, json);
             self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
 
