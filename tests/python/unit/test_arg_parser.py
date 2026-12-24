@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 from vllm_router.launch_router import RouterArgs, parse_router_args
+from vllm_router.mini_lb import MiniLoadBalancer
 from vllm_router.router import Router, policy_from_str
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -48,7 +49,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("allow_plaintext_grpc_worker_auth")
+            names.index("moriio_peer")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
@@ -188,6 +190,32 @@ def test_worker_canary_launcher_args(use_prefix):
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
+@pytest.mark.parametrize("mode", ["READ", "WRITE"])
+def test_static_moriio_peers_require_native_router(mode):
+    peers = [
+        f"http://p:8000={mode},127.0.0.1,9300,9500,1",
+        f"http://d:8001={mode},127.0.0.1,9301,9501,1",
+    ]
+    flags = [
+        "--vllm-pd-disaggregation",
+        "--prefill",
+        "http://p:8000",
+        "--decode",
+        "http://d:8001",
+        "--kv-connector",
+        "moriio",
+        "--moriio-peer",
+        peers[0],
+        "--moriio-peer",
+        peers[1],
+    ]
+    with pytest.raises(ValueError, match="--moriio-peer"):
+        MiniLoadBalancer(parse_router_args(["--mini-lb", *flags]))
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(parse_router_args(flags))
+    assert native_router.call_args.kwargs["moriio_peer"] == peers
+
+
 @pytest.mark.parametrize("use_prefix", [False, True])
 def test_plaintext_grpc_worker_auth_launcher_args(use_prefix):
     parser = argparse.ArgumentParser()
@@ -253,7 +281,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("allow_plaintext_grpc_worker_auth")
+            names.index("moriio_peer")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")

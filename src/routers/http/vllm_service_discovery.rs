@@ -3,6 +3,7 @@
 // connector coordination
 
 use crate::config::KvConnector;
+pub use crate::config::MoriIOTransferMode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -38,13 +39,6 @@ pub struct ServiceRegistration {
     pub zmq_address: String,
 }
 
-/// MoRI-IO transfer mode, determined from the first instance registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MoriIOTransferMode {
-    Read,
-    Write,
-}
-
 /// MoRI-IO-specific service registration data.
 #[derive(Debug, Clone, Deserialize)]
 pub struct MoriIOServiceRegistration {
@@ -63,11 +57,7 @@ fn default_one() -> usize {
 
 impl MoriIOServiceRegistration {
     pub fn parsed_transfer_mode(&self) -> Option<MoriIOTransferMode> {
-        match self.transfer_mode.as_str() {
-            "READ" => Some(MoriIOTransferMode::Read),
-            "WRITE" => Some(MoriIOTransferMode::Write),
-            _ => None,
-        }
+        MoriIOTransferMode::parse(&self.transfer_mode)
     }
 }
 
@@ -510,9 +500,7 @@ impl ServiceRegistry {
         guard.get(http_address).and_then(|(i, _)| i.dp_size)
     }
 
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(crate) fn register_test_instance(
+    pub(crate) fn register_static_instance(
         &self,
         http_address: String,
         zmq_address: String,

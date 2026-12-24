@@ -86,6 +86,7 @@ struct Router {
     mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
+    moriio_peer: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -270,6 +271,7 @@ impl Router {
             epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
+            moriio_peers: self.moriio_peer.clone(),
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
@@ -457,7 +459,8 @@ impl Router {
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
-        allow_plaintext_grpc_worker_auth = false
+        allow_plaintext_grpc_worker_auth = false,
+        moriio_peer = vec![]
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -552,6 +555,7 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        moriio_peer: Vec<String>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -613,6 +617,7 @@ impl Router {
             mooncake_store_events,
             kv_event_topic,
             pd_pair,
+            moriio_peer,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,

@@ -158,6 +158,10 @@ struct CliArgs {
     #[arg(long = "pd-pair", action = ArgAction::Append, value_name = "PREFILL=DECODE[,DECODE...]")]
     pd_pair: Vec<String>,
 
+    /// MoRI-IO peer metadata (MODE is READ or WRITE) for each static Prefill and Decode URL.
+    #[arg(long, value_name = "URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP")]
+    moriio_peer: Vec<String>,
+
     /// Static KV event publishers for KV-aware prefill or decode workers.
     /// Specify "URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]" once per worker in DP-rank
     /// order. Block size defaults to 16.
@@ -714,6 +718,7 @@ impl CliArgs {
                 })?,
             mode,
             pd_kv_event_sources: kv_sources.pd,
+            moriio_peers: self.moriio_peer.clone(),
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),

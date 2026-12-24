@@ -44,6 +44,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Static MoRI-IO metadata, one entry per P/D worker base URL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moriio_peers: Vec<String>,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -1055,6 +1058,23 @@ pub enum HistoryBackend {
     None,
 }
 
+/// MoRI-IO transfer mode, provided by static peers or service registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoriIOTransferMode {
+    Read,
+    Write,
+}
+
+impl MoriIOTransferMode {
+    pub(crate) fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "READ" => Some(MoriIOTransferMode::Read),
+            "WRITE" => Some(MoriIOTransferMode::Write),
+            _ => None,
+        }
+    }
+}
+
 /// KV connector type for PD disaggregation
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -1469,6 +1489,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
@@ -2403,6 +2424,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
@@ -2480,6 +2502,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
@@ -2557,6 +2580,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            moriio_peers: Default::default(),
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,

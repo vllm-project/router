@@ -283,6 +283,33 @@ can overlap both stages using P's cached identity. Static Mooncake V1 pools
 can do the same using P's bootstrap metadata and the shared transfer ID.
 Mooncake V2 still requires P's handoff.
 
+Static MoRI-IO pools use one mapping per worker base URL. Match the mode on
+both workers and the router. For example, with `read_mode=true`:
+
+```bash
+--kv-connector moriio \
+--prefill grpc://p:50051 --decode grpc://d:50052 \
+--moriio-peer grpc://p:50051=READ,10.0.0.1,9300,9500,1 \
+--moriio-peer grpc://d:50052=READ,10.0.0.2,9300,9500,1
+```
+
+The IPs and ports must be reachable between workers. Static mappings
+replace ZMQ discovery and also work with HTTP worker URLs. READ waits for
+P's block IDs and engine identity before sending D. For `read_mode=false`,
+use `WRITE` in both mappings. WRITE can overlap P and D using their shared
+transfer ID. Static WRITE requires the router-generated request ID and
+rejects HTTP `/v1/responses`, which generates its own ID. Static workers
+must use the same DP size on both stages. The TP field does not set DP
+size and a rank suffix only selects a rank within that size. Specify the
+full URL including its scheme and omit the rank suffix in the mapping.
+Static peers cannot be combined with IGW, service discovery or MiniLB.
+
+The handshake and notify ports are **base ports**. MoRI-IO adds a rank
+offset for each TP/DP rank. On each IP, reserve non-overlapping ranges
+for every worker's handshake and notify ports, including all rank offsets.
+For example, if a worker uses notify base 9500 with offsets 0 and 1,
+another worker on that IP cannot use 9501 as its notify base.
+
 **P/D workers must run vLLM ≥ 0.30.0.** v0.29.x passes integer connector
 fields such as ports to the engine as floats, so every decode finishes
 `abort` with no tokens. Those workers still pass the gRPC health probe.

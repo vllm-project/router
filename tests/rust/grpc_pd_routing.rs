@@ -130,6 +130,48 @@ async fn pd_router_with_kv_sources(
         intra_node_data_parallel_size: dp_size,
         ..config
     };
+    start_pd(config, prefill_urls, decode, prefill_policy).await
+}
+
+async fn moriio_router(p: &MockVllmRsServer, d: &MockVllmRsServer, mode: &str) -> VllmPDRouter {
+    moriio_router_with_config(p, d, mode, RouterConfig::default()).await
+}
+
+async fn moriio_router_with_config(
+    p: &MockVllmRsServer,
+    d: &MockVllmRsServer,
+    mode: &str,
+    config: RouterConfig,
+) -> VllmPDRouter {
+    metrics();
+    let prefill_urls = vec![(p.grpc_url.clone(), None)];
+    let config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: prefill_urls.clone(),
+            decode_urls: vec![d.grpc_url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        kv_connector: KvConnector::MoriIO,
+        moriio_peers: vec![
+            format!("{}={mode},127.0.0.1,9300,9500,2", p.grpc_url),
+            format!("{}={mode},127.0.0.1,9301,9501,4", d.grpc_url),
+        ],
+        policy: PolicyConfig::RoundRobin,
+        ..config
+    };
+    let router = start_pd(config, prefill_urls, d, PolicyConfig::RoundRobin).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    router
+}
+
+async fn start_pd(
+    config: RouterConfig,
+    prefill_urls: Vec<(String, Option<u16>)>,
+    decode: &MockVllmRsServer,
+    prefill_policy: PolicyConfig,
+) -> VllmPDRouter {
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let ctx = create_test_context(config);
     // Separate P and D policy instances, as `RouterFactory` installs them.
@@ -464,8 +506,13 @@ async fn grpc_pd_mooncake_decode_rejection_counts_both_workers_in_either_order()
 }
 
 #[tokio::test]
-async fn grpc_pd_mooncake_failure_keeps_each_leg_charged_until_abort_finishes() {
-    for fail_prefill in [true, false] {
+async fn grpc_pd_failure_keeps_each_leg_charged_until_abort_finishes() {
+    for (connector, fail_prefill) in [
+        (KvConnector::Mooncake, true),
+        (KvConnector::Mooncake, false),
+        (KvConnector::MoriIO, true),
+        (KvConnector::MoriIO, false),
+    ] {
         let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let failed_gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let failing = MockVllmRsServer::spawn_with_state(MockVllmRs {
@@ -484,10 +531,15 @@ async fn grpc_pd_mooncake_failure_keeps_each_leg_charged_until_abort_finishes() 
             ..Default::default()
         })
         .await;
-        let (router, _) = if fail_prefill {
-            mooncake_router(&failing, &peer).await
+        let (prefill, decode) = if fail_prefill {
+            (&failing, &peer)
         } else {
-            mooncake_router(&peer, &failing).await
+            (&peer, &failing)
+        };
+        let router = if connector == KvConnector::MoriIO {
+            moriio_router(prefill, decode, "WRITE").await
+        } else {
+            mooncake_router(prefill, decode).await.0
         };
         let worker = router.worker_registry().get_by_url(&peer.grpc_url).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -558,6 +610,122 @@ async fn grpc_pd_mooncake_v1_dispatches_with_bootstrap_and_cancels_both_legs() {
     assert_eq!(dkv["remote_engine_id"], "P");
     assert_eq!(dkv["remote_bootstrap_addr"], format!("http://{addr}"));
     send_chat_ok(&router).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_read_waits_for_handoff_and_preserves_rank() {
+    let mut kv = json!({"do_remote_prefill":true, "remote_engine_id":"P", "remote_block_ids":[[7,8]],
+        "remote_dp_rank":1, "remote_dp_size":2, "remote_dp_rank_override":true});
+    let p = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        finish_kv_transfer_params: Some(kv.clone()),
+        ..Default::default()
+    })
+    .await;
+    let d = MockVllmRsServer::spawn().await;
+    let router = moriio_router(&p, &d, "READ").await;
+    disconnect_during_prefill(&router, &p).await;
+    assert!(d.captured().is_empty());
+    send_chat_ok(&router).await;
+    let requests = d.captured();
+    assert_eq!(requests.len(), 1);
+    kv["transfer_id"] = p
+        .captured()
+        .last()
+        .unwrap()
+        .kv_transfer_params
+        .as_ref()
+        .unwrap()["transfer_id"]
+        .clone();
+    assert!(kv["transfer_id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(requests[0].kv_transfer_params.as_ref(), Some(&kv));
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_read_rejects_missing_handoff() {
+    let p = MockVllmRsServer::spawn().await;
+    let d = MockVllmRsServer::spawn().await;
+    let router = moriio_router(&p, &d, "READ").await;
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    assert!(d.captured().is_empty());
+    assert_eq!(router.worker_registry().get_decode_workers()[0].load(), 0);
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_write_shares_transfer_id_and_cancels_both_legs() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        abort_gate: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0))),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: PREFILL_DELAY,
+        abort_gate: Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0))),
+        ..Default::default()
+    })
+    .await;
+    let router = moriio_router(&prefill, &decode, "WRITE").await;
+    disconnect_with_both_legs_active(&router, &prefill, &decode).await;
+    let (p, d) = (prefill.captured(), decode.captured());
+    assert_eq!((p.len(), d.len()), (1, 1));
+    assert_eq!(p[0].request_id, d[0].request_id);
+    assert!(p[0].request_id.contains("___prefill_addr_host:127.0.0.1,handshake:9300,notify:9500___decode_addr_host:127.0.0.1,handshake:9301,notify:9501_"));
+    let pkv = p[0].kv_transfer_params.as_ref().unwrap();
+    let dkv = d[0].kv_transfer_params.as_ref().unwrap();
+    assert_eq!(pkv["transfer_id"], dkv["transfer_id"]);
+    assert!(pkv["transfer_id"].as_str().unwrap().starts_with("tx-"));
+    assert_eq!(pkv["remote_tp_size"], 4);
+    assert_eq!(dkv["remote_tp_size"], 2);
+    assert_eq!(pkv["do_remote_decode"], true);
+    assert_eq!(dkv["do_remote_prefill"], true);
+    send_chat_ok(&router).await;
+}
+
+#[tokio::test]
+async fn grpc_pd_static_moriio_write_decode_timeout_after_headers() {
+    use std::time::Duration;
+    let p = MockVllmRsServer::spawn().await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let d = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        reply_delay: Duration::from_secs(30),
+        abort_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let router = moriio_router_with_config(
+        &p,
+        &d,
+        "WRITE",
+        RouterConfig {
+            request_timeout_secs: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let response = router.route_chat(None, &chat(false), None).await;
+    assert_eq!(response.status(), 504);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes, "gRPC stream exceeded request timeout");
+    let id = d.captured()[0].request_id.clone();
+    wait_for_abort(&d, &id).await;
+    let registry = router.worker_registry();
+    let worker = registry.get_by_url(&d.grpc_url).unwrap();
+    assert_eq!(registry.get_by_url(&p.grpc_url).unwrap().load(), 0);
+    assert_eq!(worker.load(), 1);
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while worker.load() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Decode load must clear after one post-header Abort");
+    assert_eq!(d.aborts(), vec![id]);
+    assert!(p.aborts().is_empty());
 }
 
 #[tokio::test]

@@ -184,6 +184,8 @@ pub enum Path {
     SplitPdSequential,
     /// Separate P and D workers (NIXL). P and D run at the same time.
     SplitPdConcurrent,
+    /// Static MoRI-IO WRITE starts both legs without a warm-up request.
+    MoriioWrite,
 }
 
 #[derive(Default)]
@@ -230,7 +232,7 @@ impl Rig {
                 Mock::new("P", Role::Prefill { push: false }),
                 Mock::new("D", Role::Decode),
             ),
-            Path::SplitPdConcurrent => (
+            Path::SplitPdConcurrent | Path::MoriioWrite => (
                 Mock::new("P", Role::Prefill { push: true }),
                 Mock::new("D", Role::Decode),
             ),
@@ -258,27 +260,36 @@ impl Rig {
             Path::CombinedPd => RoutingMode::Regular {
                 worker_urls: vec![consumer_url.clone()],
             },
-            Path::SplitPdSequential | Path::SplitPdConcurrent => RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![(consumer_url.clone(), None)],
-                decode_urls: vec![decode_url],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: None,
-            },
+            Path::SplitPdSequential | Path::SplitPdConcurrent | Path::MoriioWrite => {
+                RoutingMode::VllmPrefillDecode {
+                    prefill_urls: vec![(consumer_url.clone(), None)],
+                    decode_urls: vec![decode_url.clone()],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    discovery_address: None,
+                }
+            }
         };
-        let config = RouterConfig {
+        let mut config = RouterConfig {
             mode,
             policy: PolicyConfig::Random,
             kv_connector: KvConnector::Nixl,
             epd: Some(EpdConfig {
                 encoder_urls: vec![e0_url, e1_url],
-                consumer_zmq_addrs: HashMap::from([(consumer_url, ec.address.clone())]),
+                consumer_zmq_addrs: HashMap::from([(consumer_url.clone(), ec.address.clone())]),
             }),
             disable_retries: true,
             disable_circuit_breaker: true,
             worker_startup_timeout_secs: 5,
             ..RouterConfig::default()
         };
+        if path == Path::MoriioWrite {
+            config.kv_connector = KvConnector::MoriIO;
+            config.moriio_peers = vec![
+                format!("{consumer_url}=WRITE,127.0.0.1,9300,9500,1"),
+                format!("{decode_url}=WRITE,127.0.0.1,9301,9501,1"),
+            ];
+        }
         ConfigValidator::validate(&config).expect("valid E/P/D config");
         // Not `common::create_test_context`: its `Client::new()` has no timeout and can use a
         // proxy, which would hide the router's own connection from the mocks.

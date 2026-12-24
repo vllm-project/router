@@ -129,6 +129,7 @@ class RouterArgs:
     worker_metric_label: str = "slot"
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
+    moriio_peer: List[str] = dataclasses.field(default_factory=list)
 
     @staticmethod
     def add_cli_args(
@@ -365,6 +366,13 @@ class RouterArgs:
             default=[],
             metavar="PREFILL=DECODE[,DECODE...]",
             help="Explicit pairs for a mixed P/D pool.",
+        )
+        parser.add_argument(
+            f"--{prefix}moriio-peer",
+            action="append",
+            default=[],
+            metavar="URL=MODE,IP,HANDSHAKE_PORT,NOTIFY_PORT,TP",
+            help="MoRI-IO peer metadata (MODE is READ or WRITE) for each static Prefill and Decode URL.",
         )
         # PD-specific arguments
         parser.add_argument(
