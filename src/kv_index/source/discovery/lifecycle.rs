@@ -878,7 +878,14 @@ impl KvIndexSupervisor {
                 false,
                 state.descriptor.take(),
             );
-            next.state.get_mut().hash_fence = state.hash_fence.clone();
+            let inherited = next.state.get_mut();
+            // A transient failure may precede the first descriptor. Keep
+            // the existing retry deadline, including an immediate retry.
+            if state.retry_sources {
+                inherited.retry_sources = true;
+                inherited.checked = state.checked;
+            }
+            inherited.hash_fence = state.hash_fence.clone();
             lifecycles.insert(worker_url.to_owned(), Arc::new(next));
         }
         drop(lifecycles);

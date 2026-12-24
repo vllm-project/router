@@ -87,10 +87,15 @@ impl KvIndexSupervisor {
             Err(unavailable) => {
                 // A sibling add must not cancel or accelerate an existing retry.
                 // Only a refresh can disarm it on an unsupported endpoint.
-                if full_attention_http && observed.is_none() && unavailable.probe.retryable() {
+                if self.full_attention_http && observed.is_none() && unavailable.probe.retryable() {
                     if let Some(lifecycle) = &expected_lifecycle {
                         let mut state = lifecycle.state.lock();
-                        if !state.retry_sources && state.info.is_none() {
+                        // A previously verified static or gRPC source can also
+                        // fail revalidation transiently during replacement.
+                        if !state.retry_sources
+                            && state.info.is_none()
+                            && (full_attention_http || state.descriptor.is_some())
+                        {
                             state.retry_sources = true;
                             state.checked = None;
                         }

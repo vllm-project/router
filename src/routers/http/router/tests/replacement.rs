@@ -49,7 +49,7 @@ struct Probes {
     layout_status: Arc<Mutex<StatusCode>>,
     source_reply: Arc<Mutex<SourceReply>>,
     server: tokio::task::JoinHandle<()>,
-    _publisher: NativePublisher,
+    publisher: NativePublisher,
 }
 
 impl Probes {
@@ -106,7 +106,7 @@ impl Probes {
             layout_status,
             source_reply,
             server,
-            _publisher: publisher,
+            publisher,
         };
         (url, probes)
     }
@@ -257,19 +257,7 @@ async fn managed_replacement_cannot_bypass_incompatible_hash_when_metrics_fail()
         }
     });
     let (url, server) = spawn_mock_http_worker(app).await;
-    let mut policy = test_kv_policy_config();
-    if let PolicyConfig::KvAware {
-        static_kv_event_sources,
-        ..
-    } = &mut policy
-    {
-        **static_kv_event_sources = serde_json::from_value(json!({&url: {
-            "endpoints": [sources["0"]["endpoint"]],
-            "replay_endpoints": [sources["0"]["replay_endpoint"]],
-            "block_size": 16, "model": "model", "hybrid": plain_native_layout("model", 0, 16, topic)
-        }}))
-        .unwrap();
-    }
+    let policy = static_policy(&url, &sources, 16, topic);
     let (router, manager) = replacement_router(policy, true).await;
     let supervisor = router.kv_index_supervisor.as_ref().unwrap();
     for (boot, hash, expected) in [
@@ -353,6 +341,71 @@ async fn check_load_only_affinity(reply: SourceReply) {
     );
     assert!(bound(), "a no-op refresh invalidated an active session");
     assert!(changed.is_empty());
+    supervisor.shutdown();
+    probes.server.abort();
+}
+
+fn static_policy(
+    url: &str,
+    sources: &serde_json::Value,
+    block_size: u32,
+    topic: &str,
+) -> PolicyConfig {
+    let mut policy = test_kv_policy_config();
+    if let PolicyConfig::KvAware {
+        static_kv_event_sources,
+        ..
+    } = &mut policy
+    {
+        **static_kv_event_sources = serde_json::from_value(json!({(url): {
+            "endpoints": [sources["0"]["endpoint"]],
+            "replay_endpoints": [sources["0"]["replay_endpoint"]],
+            "block_size": block_size, "model": "model", "hybrid": plain_native_layout("model", 0, block_size, topic)
+        }}))
+        .unwrap();
+    }
+    policy
+}
+
+#[tokio::test]
+async fn managed_static_source_recovers_after_a_failed_verification() {
+    let (url, probes) = Probes::start(false).await;
+    let topic = "kv/replacement";
+    let policy = static_policy(&url, &probes.publisher.sources(0, topic), 8, topic);
+    let (router, manager) = replacement_router(policy, true).await;
+    let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+    let bound = || supervisor.match_provider_for_worker(&url).is_some();
+    manager.add_worker(request(&url)).await.unwrap();
+    assert!(bound());
+    *probes.source_reply.lock() = SourceReply::Failed;
+    manager.add_worker(request(&url)).await.unwrap();
+    assert!(!bound(), "the replacement must not inherit old credit");
+    *probes.source_reply.lock() = SourceReply::Available;
+    supervisor.force_refresh_for_test(&url);
+    supervisor.refresh_discovered_workers().await;
+    assert!(
+        bound(),
+        "a transient verification failure must be recoverable"
+    );
+    supervisor.shutdown();
+    probes.server.abort();
+}
+
+#[tokio::test]
+async fn managed_replacement_preserves_a_retry_until_the_first_layout() {
+    let (url, probes) = Probes::start(false).await;
+    let (router, manager) = replacement_router(test_kv_policy_config(), true).await;
+    let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+    *probes.source_reply.lock() = SourceReply::Failed;
+    manager.add_worker(request(&url)).await.unwrap();
+    *probes.source_reply.lock() = SourceReply::Available;
+    *probes.layout_status.lock() = StatusCode::SERVICE_UNAVAILABLE;
+    manager.add_worker(request(&url)).await.unwrap();
+    assert!(supervisor.match_provider_for_worker(&url).is_none());
+    *probes.layout_status.lock() = StatusCode::OK;
+    supervisor.force_refresh_for_test(&url);
+    supervisor.refresh_discovered_workers().await;
+    assert!(supervisor.match_provider_for_worker(&url).is_some());
     supervisor.shutdown();
     probes.server.abort();
 }
