@@ -59,6 +59,10 @@ pub fn init_metrics() {
         "vllm_router_mooncake_events_total",
         "Mooncake Store event and stream errors by result"
     );
+    describe_gauge!(
+        "vllm_router_active_requests",
+        "Active HTTP inference requests by registered worker model, including queueing and streaming"
+    );
     // Request metrics
     describe_counter!(
         "vllm_router_requests_total",

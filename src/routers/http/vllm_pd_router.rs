@@ -1,3 +1,4 @@
+use super::request_metrics;
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -1855,6 +1856,7 @@ impl VllmPDRouter {
                 "Program decode target left the pool",
             ));
         };
+        request_metrics::worker(decode_worker.as_ref());
         // Snapshot once per turn: upstream returns a Result now, and the
         // cold fallback below reuses the selection made from this snapshot.
         let prefill_candidates = match self.program_prefill_candidates() {
@@ -2615,6 +2617,7 @@ impl VllmPDRouter {
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PdRequestError> {
         if prefill_permit.is_none() {
+            request_metrics::worker(decode_worker.as_ref());
             let bypass_request = (&request, path, headers);
             let workers = (&prefill_worker, &decode_worker);
             let bypass = self.try_prefill_bypass(bypass_request, workers, &attempt, commit, None);
@@ -3021,6 +3024,7 @@ impl VllmPDRouter {
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
         attempt.begin_decode();
+        request_metrics::worker(decode_worker.as_ref());
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
         let decode_response = match sent
@@ -4020,6 +4024,7 @@ impl RouterTrait for VllmPDRouter {
             return response;
         }
         if !self.use_discovery && self.uses_grpc_pools() {
+            request_metrics::disable();
             return self.route_grpc_chat(headers, body).await;
         }
         if self.program_turn_enabled(headers, &body.other) {
@@ -4077,6 +4082,7 @@ impl RouterTrait for VllmPDRouter {
         }
         match serde_json::to_value(body) {
             Ok(request_json) if !self.use_discovery && self.uses_grpc_pools() => {
+                request_metrics::disable();
                 self.route_grpc_completion(headers, body, request_json)
                     .await
             }

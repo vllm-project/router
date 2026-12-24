@@ -38,6 +38,7 @@ impl WorkerAttempt {
         program: bool,
     ) -> Self {
         let SelectedWorker { worker, kv_receipt } = selection;
+        crate::routers::http::request_metrics::worker(worker.as_ref());
         let (kv_receipt, decision_trace) = kv_receipt
             .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
             .unzip();

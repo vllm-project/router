@@ -1794,6 +1794,9 @@ impl Router {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
             }
         };
+        if pool == Some(crate::backend::WorkerPoolKind::Grpc) {
+            super::request_metrics::disable();
+        }
         let is_http = matches!(pool, Some(crate::backend::WorkerPoolKind::Http));
         let raw_body = if is_http {
             raw_body

@@ -1022,8 +1022,9 @@ pub fn build_app_with_wasm_middleware(
     enable_request_tracing: bool,
     wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
 ) -> Router {
-    // Layer order on the request path (outer → inner):
-    //   concurrency_limit → optional WASM OnRequest → handler
+    // Request metrics include time spent waiting for admission.
+    // Protected routes (outer → inner):
+    //   request_metrics → concurrency_limit → optional WASM OnRequest → handler
     let mut protected_routes = Router::new()
         .route("/generate", post(generate))
         .route("/inference/v1/generate", post(inference_generate))
@@ -1065,6 +1066,11 @@ pub fn build_app_with_wasm_middleware(
     let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
         app_state.clone(),
         middleware::concurrency_limit_middleware,
+    ));
+
+    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
+        app_state.context.clone(),
+        crate::routers::http::request_metrics::middleware,
     ));
 
     let public_routes = Router::new()
