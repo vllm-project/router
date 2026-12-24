@@ -5744,6 +5744,129 @@ async fn typed_retry_leaves_the_pin_and_uses_another_worker() {
     healthy_server.abort();
 }
 
+#[tokio::test]
+async fn typed_retry_refreshes_placement_when_replacement_changes_policy() {
+    use crate::config::PolicyConfig;
+
+    for (original, next) in [
+        ("round_robin", "kv_aware"),
+        ("cache_aware", "kv_aware"),
+        ("kv_aware", "round_robin"),
+    ] {
+        let mut first = completion_response_fixture().await;
+        let mut replacement = completion_response_fixture().await;
+        let router = Arc::get_mut(&mut first.router).unwrap();
+        let ttl = Duration::from_secs(60);
+        router.kv_aware_session_affinity_ttl_secs = Some(ttl.as_secs());
+        router.policy_registry = Arc::new(
+            PolicyRegistry::new_with_affinity_ttl(PolicyConfig::RoundRobin, Some(ttl))
+                .with_session_affinity(Arc::new(crate::session_affinity::SessionAffinity::hard(
+                    ttl.as_secs(),
+                ))),
+        );
+        router.retry_config = RetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 0,
+            max_backoff_ms: 0,
+            jitter_factor: 0.0,
+            ..Default::default()
+        };
+        let model = first.worker.model_id();
+        assert_eq!(replacement.worker.model_id(), model);
+        assert_eq!(
+            router
+                .policy_registry
+                .on_worker_added(model, Some(original))
+                .name(),
+            original
+        );
+        router.register_kv_target(&first.worker);
+        let router = first.router.clone();
+
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": model, "prompt": [1, 2, 3], "skip_reading_prefix_cache": true,
+        }))
+        .unwrap();
+        let headers = session_header("rollout");
+        let identity = resolve_affinity_identity(Some(&headers), request.affinity_identity())
+            .unwrap()
+            .unwrap();
+        let key = AffinityKey::from_identity(identity, model);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+
+        let (response, policy) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                router.route_typed_request(Some(&headers), &request, "/v1/completions", None),
+                async {
+                    first.requests.recv().await.unwrap();
+                    // Hold the first response until the last registration and its policy
+                    // have been replaced. This orders the change before the retry.
+                    router
+                        .worker_registry
+                        .remove_by_url(first.worker.url())
+                        .unwrap();
+                    router.remove_kv_workers(std::slice::from_ref(&first.worker));
+                    router.policy_registry.on_worker_removed(model);
+                    router.worker_registry.register(replacement.worker.clone());
+                    let policy = router.policy_registry.on_worker_added(model, Some(next));
+                    assert_eq!(policy.name(), next);
+                    router.register_kv_target(&replacement.worker);
+                    first
+                        .responses
+                        .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                        .unwrap();
+                    replacement.requests.recv().await.unwrap();
+                    replacement
+                        .responses
+                        .send(Json(serde_json::json!({"choices": []})).into_response())
+                        .unwrap();
+                    policy
+                }
+            )
+        })
+        .await
+        .expect("the retry must reach the replacement worker");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(first.worker.load(), 0);
+        assert_eq!(replacement.worker.load(), 0);
+        if let Some(kv) = kv_aware_ops(policy.as_ref()) {
+            let bound =
+                kv.has_affinity(std::slice::from_ref(&replacement.worker), None, None, &key);
+            let scrape = metrics.render();
+            let skip_cache = scrape.lines().any(|line| {
+                line == r#"vllm_router_kv_placement_lookups_total{result="skip_prefix_cache"} 1"#
+            });
+            assert_eq!(
+                (bound, skip_cache),
+                (true, true),
+                "retry must use the KV affinity key and honor the cache-read fallback: {scrape}"
+            );
+            if original == "cache_aware" {
+                assert!(
+                    scrape.lines().any(|line| {
+                        line.starts_with("vllm_router_kv_routing_inputs_total{")
+                            && line.contains(r#"result="token_ids""#)
+                            && line.contains(r#"transport="http""#)
+                            && line.ends_with("} 2")
+                    }),
+                    "KV-aware must prepare inputs for the replacement worker: {scrape}"
+                );
+            }
+        } else {
+            assert_eq!(
+                router
+                    .policy_registry
+                    .session_affinity()
+                    .active_sessions(replacement.worker.as_ref()),
+                1,
+                "retry must pin the session under the replacement policy",
+            );
+        }
+    }
+}
+
 #[test]
 fn a_pinned_cache_aware_turn_still_records_its_prompt() {
     use crate::core::{BasicWorker, WorkerType};

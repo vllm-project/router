@@ -36,7 +36,7 @@ use crate::protocols::spec::{
     GrpcRequestRef, InferenceGenerateRequest, RerankRequest, RerankResponse, RerankResult,
     ResponsesRequest,
 };
-use crate::request_identity::IdentityFields;
+use crate::request_identity::{resolve_affinity_identity, IdentityFields};
 use crate::routers::header_utils;
 use crate::routers::http::dp_utils;
 use crate::routers::program::ProgramScheduler;
@@ -3065,8 +3065,11 @@ impl RouterTrait for Router {
         let keys = self.placement_keys(
             policy.as_ref(),
             pin.is_some(),
-            headers,
-            || IdentityFields::from_body(&body),
+            || {
+                resolve_affinity_identity(headers, IdentityFields::from_body(&body))
+                    .ok()
+                    .flatten()
+            },
             routing_model,
             model_id,
         );

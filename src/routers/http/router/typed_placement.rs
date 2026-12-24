@@ -1,9 +1,6 @@
 //! Inputs shared across attempts of one typed request. Each retry still
 //! resolves the live policy, target and exclusions after admission.
-use super::{
-    placement::{Destination, PlacementKeys},
-    Router,
-};
+use super::{placement::Destination, Router};
 use crate::backend::preprocess::{
     http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
 };
@@ -16,14 +13,16 @@ use crate::policies::{
     KvRequestTokens, LoadBalancingPolicy, WorkerTokenInputs,
 };
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
+use crate::request_identity::{resolve_affinity_identity, StableIdentity};
 use crate::routers::http::completion_route::CompletionRoute;
 use crate::session_affinity::SessionAffinity;
 use axum::http::HeaderMap;
+use parking_lot::Mutex;
 use std::{
     borrow::Cow,
+    collections::HashMap,
     sync::{Arc, OnceLock},
 };
-use tokio::sync::OnceCell;
 use tracing::debug;
 
 pub(super) struct TypedPlacement<'a, T> {
@@ -33,11 +32,18 @@ pub(super) struct TypedPlacement<'a, T> {
     route: &'a str,
     model_id: Option<&'a str>,
     grpc_tokens: Option<&'a [u32]>,
-    keys: PlacementKeys,
-    cache_read_fallback: Option<&'static str>,
+    completion: Option<&'a CompletionRoute>,
+    identity: OnceLock<Option<StableIdentity>>,
+    cache_read_fallback: OnceLock<Option<&'static str>>,
     routing_text: OnceLock<String>,
     cache_key: OnceLock<String>,
-    http_inputs: OnceCell<Option<WorkerTokenInputs>>,
+    http_inputs: Mutex<Option<PreparedHttpInputs>>,
+}
+
+struct PreparedHttpInputs {
+    workers: HashMap<String, Arc<dyn Worker>>,
+    render_images: bool,
+    inputs: Option<Arc<WorkerTokenInputs>>,
 }
 
 impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
@@ -48,26 +54,8 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         route: &'a str,
         model_id: Option<&'a str>,
         grpc_tokens: Option<&'a [u32]>,
-        completion: Option<&CompletionRoute>,
+        completion: Option<&'a CompletionRoute>,
     ) -> Self {
-        let policy = router.policy_for_model(model_id);
-        let fallback = kv_aware_ops(policy.as_ref()).and_then(|_| match completion {
-            Some(completion) => completion.cache_read_fallback,
-            None => serde_json::to_value(request)
-                .map(|body| http_cache_read_fallback(&body))
-                .unwrap_or(Some("unsupported_cache_read")),
-        });
-        if let Some(reason) = fallback {
-            RouterMetrics::record_kv_placement_lookup(reason);
-        }
-        let keys = router.placement_keys(
-            policy.as_ref(),
-            router.session_pin(policy.as_ref()).is_some(),
-            headers,
-            || request.affinity_identity(),
-            model_id,
-            model_id.or_else(|| request.get_model()),
-        );
         Self {
             router,
             request,
@@ -75,12 +63,28 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             route,
             model_id,
             grpc_tokens,
-            keys,
-            cache_read_fallback: fallback,
+            completion,
+            identity: OnceLock::new(),
+            cache_read_fallback: OnceLock::new(),
             routing_text: OnceLock::new(),
             cache_key: OnceLock::new(),
-            http_inputs: OnceCell::new(),
+            http_inputs: Mutex::new(None),
         }
+    }
+
+    fn cache_read_fallback(&self) -> Option<&'static str> {
+        *self.cache_read_fallback.get_or_init(|| {
+            let fallback = match self.completion {
+                Some(completion) => completion.cache_read_fallback,
+                None => serde_json::to_value(self.request)
+                    .map(|body| http_cache_read_fallback(&body))
+                    .unwrap_or(Some("unsupported_cache_read")),
+            };
+            if let Some(reason) = fallback {
+                RouterMetrics::record_kv_placement_lookup(reason);
+            }
+            fallback
+        })
     }
 
     /// Legacy text is unused for forced targets, native pins and KV policies.
@@ -104,69 +108,65 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         }))
     }
 
-    async fn tokens(
+    async fn http_tokens(
         &self,
-        policy: &dyn LoadBalancingPolicy,
         workers: &[Arc<dyn Worker>],
-        lora_name: Option<&str>,
-        cache_salt: Option<&str>,
-        excluded: &[String],
-    ) -> KvRequestTokens<'_> {
-        let kv = kv_aware_ops(policy);
-        // HTTP exact-text facts are for admission only. The gRPC wire input
-        // is already tokenized, while HTTP must use the Engine's tokenizer.
-        if let Some(ids) = self.grpc_tokens {
-            if kv.is_some() {
-                RouterMetrics::record_kv_routing_input("grpc", "prepared");
-            }
-            return KvRequestTokens::Shared(Some(ids));
-        }
-        if kv.is_none() && !policy.needs_cache_routing_key() {
-            return KvRequestTokens::Shared(None);
-        }
-        // A valid affinity binding can skip the RPC. Do not cache an absent
-        // input here: a retry excluding this worker might still need a render.
-        let skip_rpc = excluded.is_empty()
-            && self.keys.kv.as_ref().is_some_and(|key| {
-                kv.is_some_and(|ops| ops.has_affinity(workers, lora_name, cache_salt, key))
-            });
-        let inputs = if skip_rpc {
-            if self.http_inputs.get().is_none() && self.route == "/v1/completions" {
-                if let Some(GrpcRequestRef::Completion(request)) = self.request.grpc_request() {
-                    if request.prompt.is_token_based() {
-                        if let Some(direct) = prepare_completion_direct_inputs(request, workers) {
-                            self.http_inputs
-                                .get_or_init(|| async { Some(direct) })
-                                .await;
-                        }
-                    }
-                }
-            }
-            self.http_inputs.get().and_then(Option::as_ref)
-        } else {
-            self.http_inputs
-                .get_or_init(|| async {
-                    let body = serde_json::to_value(self.request).ok()?;
-                    Some(
-                        prepare_http_kv_inputs(
-                            &self.router.client,
-                            workers,
-                            self.headers,
-                            &body,
-                            self.route,
-                            self.router.api_key.as_deref(),
-                            self.router.prefix_preparation_timeout,
-                            kv.is_some(),
-                        )
-                        .await,
-                    )
+        render_images: bool,
+        skip_rpc: bool,
+    ) -> Option<Arc<WorkerTokenInputs>> {
+        // HTTP preparation belongs to specific worker registrations and render
+        // options. A retry may replace workers or switch from cache-aware to
+        // KV-aware, which needs rendered images. A retry with fewer
+        // candidates can reuse the preparation for those still registered.
+        if let Some(cached) = self.http_inputs.lock().as_ref().filter(|cached| {
+            cached.render_images == render_images
+                && workers.iter().all(|worker| {
+                    cached
+                        .workers
+                        .get(worker.url())
+                        .is_some_and(|prepared| Arc::ptr_eq(prepared, worker))
                 })
-                .await
-                .as_ref()
+        }) {
+            return cached.inputs.clone();
+        }
+
+        let inputs = if skip_rpc {
+            // An affinity hit can skip a render. Keep a direct token plan if
+            // available, but leave the retry free to render otherwise.
+            let Some(GrpcRequestRef::Completion(request)) = self.request.grpc_request() else {
+                return None;
+            };
+            if self.route != "/v1/completions" || !request.prompt.is_token_based() {
+                return None;
+            }
+            Some(prepare_completion_direct_inputs(request, workers)?)
+        } else if let Ok(body) = serde_json::to_value(self.request) {
+            Some(
+                prepare_http_kv_inputs(
+                    &self.router.client,
+                    workers,
+                    self.headers,
+                    &body,
+                    self.route,
+                    self.router.api_key.as_deref(),
+                    self.router.prefix_preparation_timeout,
+                    render_images,
+                )
+                .await,
+            )
+        } else {
+            None
         };
+        let inputs = inputs.map(Arc::new);
+        *self.http_inputs.lock() = Some(PreparedHttpInputs {
+            workers: workers
+                .iter()
+                .map(|worker| (worker.url().to_owned(), worker.clone()))
+                .collect(),
+            render_images,
+            inputs: inputs.clone(),
+        });
         inputs
-            .map(KvRequestTokens::PerWorker)
-            .unwrap_or(KvRequestTokens::Shared(None))
     }
 
     pub(super) async fn select(
@@ -178,16 +178,51 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         attempt: u32,
     ) -> Option<SelectedWorker> {
         let workers = self.router.available_workers(self.model_id);
+        let kv = kv_aware_ops(policy);
+        let keys = self.router.placement_keys(
+            policy,
+            pin.is_some(),
+            || {
+                self.identity
+                    .get_or_init(|| {
+                        resolve_affinity_identity(self.headers, self.request.affinity_identity())
+                            .ok()
+                            .flatten()
+                    })
+                    .clone()
+            },
+            self.model_id,
+            self.model_id.or_else(|| self.request.get_model()),
+        );
+        let cache_read_fallback = kv.and_then(|_| self.cache_read_fallback());
         let (declared_lora, cache_salt) = self.request.cache_identity();
         let lora_name = declared_lora.or_else(|| {
-            if self.grpc_tokens.is_some() || kv_aware_ops(policy).is_none() {
+            if self.grpc_tokens.is_some() || kv.is_none() {
                 return None;
             }
             inferred_lora_name(&workers, self.request.get_model()?)
         });
-        let tokens = self
-            .tokens(policy, &workers, lora_name, cache_salt, excluded)
-            .await;
+        let http_inputs;
+        let tokens = if let Some(ids) = self.grpc_tokens {
+            // Only gRPC already owns the token IDs it sends. HTTP exact-token
+            // facts are for admission and do not replace worker preparation.
+            if kv.is_some() {
+                RouterMetrics::record_kv_routing_input("grpc", "prepared");
+            }
+            KvRequestTokens::Shared(Some(ids))
+        } else if kv.is_some() || policy.needs_cache_routing_key() {
+            let skip_rpc = excluded.is_empty()
+                && keys.kv.as_ref().is_some_and(|key| {
+                    kv.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
+                });
+            http_inputs = self.http_tokens(&workers, kv.is_some(), skip_rpc).await;
+            http_inputs
+                .as_deref()
+                .map(KvRequestTokens::PerWorker)
+                .unwrap_or(KvRequestTokens::Shared(None))
+        } else {
+            KvRequestTokens::Shared(None)
+        };
         let destination = match target {
             Some(target) => Destination::Program {
                 target,
@@ -197,7 +232,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 workers: &workers,
                 excluded,
                 pin,
-                session: self.keys.session.as_deref(),
+                session: keys.session.as_deref(),
             },
         };
         let selection = self.router.place(
@@ -207,8 +242,8 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 tokens,
                 lora_name,
                 cache_salt,
-                affinity_key: self.keys.kv.as_ref(),
-                cache_read_fallback: self.cache_read_fallback,
+                affinity_key: keys.kv.as_ref(),
+                cache_read_fallback,
             },
             destination,
             self.request.get_model(),

@@ -8,7 +8,7 @@ use crate::policies::{
     regular::{LegacyText, RegularRequest, SelectedWorker},
     AffinityKey, LoadBalancingPolicy,
 };
-use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+use crate::request_identity::StableIdentity;
 use crate::session_affinity::{pin_key, SessionAffinity};
 use axum::http::HeaderMap;
 use std::{borrow::Cow, sync::Arc};
@@ -116,24 +116,17 @@ impl Router {
 
     /// Only parse the identity when needed. Native pins use the registered
     /// model pool, while KV affinity preserves an explicitly named alias.
-    pub(super) fn placement_keys<'a>(
+    pub(super) fn placement_keys(
         &self,
         policy: &dyn LoadBalancingPolicy,
         use_pin: bool,
-        headers: Option<&HeaderMap>,
-        identity: impl FnOnce() -> IdentityFields<'a>,
+        identity: impl FnOnce() -> Option<StableIdentity>,
         routing_model: Option<&str>,
         affinity_model: Option<&str>,
     ) -> PlacementKeys {
         let use_kv =
             self.kv_aware_session_affinity_ttl_secs.is_some() && kv_aware_ops(policy).is_some();
-        let identity = (use_kv || use_pin)
-            .then(|| {
-                resolve_affinity_identity(headers, identity())
-                    .ok()
-                    .flatten()
-            })
-            .flatten();
+        let identity = (use_kv || use_pin).then(identity).flatten();
         let session = identity.as_ref().filter(|_| use_pin).map(|id| {
             pin_key(
                 id.source.as_str(),
