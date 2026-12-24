@@ -27,6 +27,7 @@ use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
+use crate::policies::pd;
 use crate::policies::{
     kv_aware_ops, AffinityKey, LoadBalancingPolicy, PolicyRegistry, WorkerTokenInputs,
 };
@@ -1428,7 +1429,7 @@ impl VllmPDRouter {
             .iter()
             .filter(|worker| {
                 worker.is_available()
-                    && super::pd_router::model_eligible(
+                    && pd::model_eligible(
                         worker.as_ref(),
                         request.get("model").and_then(Value::as_str),
                     )
@@ -1592,20 +1593,6 @@ impl VllmPDRouter {
         )
     }
 
-    /// Keep only workers the commitment may dispatch to: live, available,
-    /// serving the request model, and the push-pinned Decode when one exists.
-    fn retain_commit_candidates(
-        candidates: &mut Vec<Arc<dyn Worker>>,
-        model_id: Option<&str>,
-        pin: Option<&PdEndpoint>,
-    ) {
-        candidates.retain(|worker| {
-            worker.is_available() && super::pd_router::model_eligible(worker.as_ref(), model_id)
-        });
-        if let Some(pin) = pin {
-            candidates.retain(|worker| &PdEndpoint::for_worker(worker.as_ref()) == pin);
-        }
-    }
     /// Charge the decode stage chosen against live occupancy.
     ///
     /// Runs after the Prefill response has been parsed and before the decode
@@ -1636,7 +1623,7 @@ impl VllmPDRouter {
         // Price only what could actually be selected: an unavailable member of the live
         // pool made the whole pool refuse credit, because pricing requires every candidate
         // to succeed.
-        Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         // Tokenize only new, eligible endpoints; refresh prefix hits for every
         // live candidate immediately before selecting against the current
         // loads. An unavailable or model-mismatched worker must not consume the
@@ -1665,7 +1652,7 @@ impl VllmPDRouter {
                 // The pool can change while that await runs: re-read it and
                 // reapply the same health/model/pin filters used above.
                 candidates = self.live_decode_candidates(input.pool);
-                Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+                pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
             }
         }
         let decode_cache = tokens.as_ref().and_then(|tokens| {
@@ -1700,7 +1687,7 @@ impl VllmPDRouter {
         // Pricing can wait on a slow backend. Re-read the pool so a removed
         // worker cannot be committed and a new one has no stale price.
         candidates = self.live_decode_candidates(input.pool);
-        Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let pricing = (&decode_policy, decode_cache, decode_prices);
         self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
             .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
@@ -1749,12 +1736,7 @@ impl VllmPDRouter {
                         .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
-                super::pd_router::select_decode_stage(
-                    loads,
-                    candidates,
-                    decode_policy.as_ref(),
-                    &context,
-                )
+                pd::select_decode(loads, candidates, decode_policy.as_ref(), &context)
             })
         };
         let Some(decision) = committed else {
@@ -2086,11 +2068,6 @@ impl VllmPDRouter {
         // is charged. The unit is request count; unlike `select_stage`, Program
         // does not rank kv_aware prefill by tokens.
         let loads = self.pd_router.pd_load.prefill_loads(workers);
-        let projected = workers
-            .iter()
-            .zip(loads)
-            .map(|(worker, load)| super::pd_router::with_sampled_load(worker.clone(), load))
-            .collect::<Vec<_>>();
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -2103,25 +2080,13 @@ impl VllmPDRouter {
         let policy_headers = policy
             .needs_headers()
             .then(|| header_utils::to_policy_headers(headers).unwrap_or_default());
-        // Both callers index the worker slice with this value. A policy that
-        // returns an out-of-range index is a policy bug, but it must degrade to
-        // the same "no feasible P" 503 as an empty pool instead of panicking the
-        // request task.
-        let kv = kv_aware_ops(policy.as_ref());
-        let started = kv.map(|_| std::time::Instant::now());
-        // Call the configured selector once. A decorator can opt into KV
-        // observation by exposing its inner KvAwarePolicy via as_any().
-        let index = policy
-            .select_worker_with_headers(
-                &projected,
-                request_text.as_deref(),
-                policy_headers.as_ref(),
-            )
-            .filter(|index| *index < projected.len())?;
-        let trace = kv.zip(started).and_then(|(kv, started)| {
-            kv.observe_pure_selection(index, KvDecisionStage::Prefill, started)
-        });
-        Some((index, trace))
+        pd::select_prefill(
+            policy.as_ref(),
+            workers,
+            &loads,
+            request_text.as_deref(),
+            policy_headers.as_ref(),
+        )
     }
 
     /// Recheck the bound endpoints after a capacity wait: an expired
