@@ -67,6 +67,9 @@ class BaselineConfig:
             ):
                 raise ValueError(f"{label}.baseline must be a positive number or null")
             improvement = config.get("improvement_pct")
+            if baseline is None and improvement is None and "improvement_pct" in config:
+                # Both targets can stay unset while collecting calibration data.
+                improvement = 0
             if not _is_finite_number(improvement):
                 raise ValueError(f"{label}.improvement_pct must be a finite number")
             if direction == "lower" and improvement >= 100:
