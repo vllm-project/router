@@ -197,6 +197,7 @@ class GrpcKvWorker:
         events_enabled=True,
         adapters=None,
         cache_layout=None,
+        max_batched_tokens=0,
     ):
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
@@ -210,6 +211,7 @@ class GrpcKvWorker:
         self.model = model
         self.adapters = adapters or {}
         self.cache_layout = cache_layout
+        self.max_batched_tokens = max_batched_tokens
         self.failures_remaining = 0
         self.captured = []
         self.condition = threading.Condition()
@@ -236,7 +238,9 @@ class GrpcKvWorker:
 
     def GetServerInfo(self, request, context):
         return self.control.ServerInfo(
-            instance_id=self.worker_id, kv_block_size=self.block_size
+            instance_id=self.worker_id,
+            kv_block_size=self.block_size,
+            max_batched_tokens=self.max_batched_tokens,
         )
 
     def GetModelInfo(self, request, context):
@@ -377,7 +381,7 @@ class GrpcKvWorker:
                 gate.done.set()
 
     def Generate(self, request, context):
-        """Unary P/D prefill leg: capture the request and finish immediately.
+        """Unary P/D prefill leg: capture the request and honor an optional gate.
 
         The router sends the same ``GenerateRequest`` as ``GenerateStream`` and
         reads only ``PromptInfo`` plus the closing ``FinishInfo``; no
@@ -385,7 +389,14 @@ class GrpcKvWorker:
         """
         with self.condition:
             self.captured.append(request)
+            gate = self.gates.popleft() if self.gates else None
             self.condition.notify_all()
+        if gate:
+            gate.entered.set()
+            while not gate.output.wait(0.05):
+                if not context.is_active():
+                    break
+            gate.done.set()
         pb = self.inference
         return pb.GenerateResponse(
             prompt_info=pb.PromptInfo(num_prompt_tokens=len(request.token_ids.ids)),
@@ -448,6 +459,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--health-fail-after-ms", type=int, default=0)
     # P/D KV-aware routing: advertise KV events and publish blocks over ZMQ.
     p.add_argument("--kv-block-size", type=int, default=0)
+    p.add_argument("--max-batched-tokens", type=int, default=0)
     p.add_argument("--kv-model", default="test-model")
     return p.parse_args()
 
@@ -560,6 +572,8 @@ def create_app(args: argparse.Namespace) -> FastAPI:
             "cache": {"size": 0, "hit_rate": 0.0},
             "dp_size": int(args.dp_size),
         }
+        if args.max_batched_tokens:
+            payload["max_num_batched_tokens"] = args.max_batched_tokens
         if args.kv_block_size > 0:
             payload["kv_block_size"] = args.kv_block_size
             payload["model_id"] = args.kv_model

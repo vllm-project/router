@@ -28,16 +28,8 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
 
 
-@pytest.fixture(
-    params=(
-        "pd_merge_cache_aware",
-        "pd_merge_kv_aware",
-        "pd_merge_kv_aware_affinity",
-        "pd_disagg_cache_aware",
-        "pd_disagg_kv_aware",
-    )
-)
-def worker_case(request, monkeypatch, tmp_path):
+@pytest.fixture
+def replay_dependencies(tmp_path, monkeypatch):
     package = tmp_path / "vllm"
     package.mkdir()
     (package / "vllm-rs").touch()
@@ -49,6 +41,19 @@ def worker_case(request, monkeypatch, tmp_path):
         "packaged_replay_agentx_yaml",
         lambda trace_type: tmp_path / "replay.yaml",
     )
+
+
+@pytest.fixture(
+    params=(
+        "pd_merge_cache_aware",
+        "pd_merge_kv_aware",
+        "pd_merge_kv_aware_affinity",
+        "pd_disagg_cache_aware",
+        "pd_disagg_kv_aware",
+        "pd_disagg_kv_aware_bypass",
+    )
+)
+def worker_case(request, replay_dependencies):
     return case_loader.load_router_policy_case(
         SUITE / "cases" / f"{request.param}.json"
     )
@@ -95,6 +100,33 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
     restarted = engine_command(run, 0)
     events = json.loads(restarted[restarted.index("--kv-events-config") + 1])
     assert events["topic"] not in topics
+
+
+def test_pd_bypass_matches_kv_replay_except_for_bypass_flags(replay_dependencies):
+    ports = {"router": 30000, "metrics": 30001, "grpc": [31000, 31001, 31002, 31003]}
+
+    def load(scenario):
+        path = SUITE / "cases" / f"{scenario}.json"
+        case = case_loader.load_router_policy_case(path)
+        assert case.scenario == scenario
+        return case_loader.load_case(path), stack_launcher.router_command(
+            SimpleNamespace(case=case, ports=ports)
+        )
+
+    off, off_cmd = load("pd_disagg_kv_aware")
+    on, on_cmd = load("pd_disagg_kv_aware_bypass")
+    for field in ("runtime", "workers", "benchmark_params"):
+        assert on[field] == off[field]
+    assert off_cmd[off_cmd.index("--policy") + 1] == "kv_aware"
+    assert not any(arg.startswith("--pd-bypass") for arg in off_cmd)
+    for flag, value in (
+        ("--pd-bypass-policy", "short_suffix"),
+        ("--pd-bypass-d-max-tokens", "4096"),
+    ):
+        index = on_cmd.index(flag)
+        assert on_cmd[index + 1] == value
+        del on_cmd[index : index + 2]
+    assert on_cmd == off_cmd
 
 
 @pytest.mark.parametrize(

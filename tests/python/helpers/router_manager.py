@@ -201,6 +201,13 @@ class RouterManager:
                 "kv_penalty_host": "--kv-penalty-host",
                 "kv_penalty_external": "--kv-penalty-external",
                 "kv_penalty_disk": "--kv-penalty-disk",
+                "pd_bypass_policy": "--pd-bypass-policy",
+                "pd_bypass_p_busy_ratio": "--pd-bypass-p-busy-ratio",
+                "pd_kv_events": "--pd-kv-events",
+                "kv_event_replay_source": "--kv-event-replay-source",
+                "kv_event_topic": "--kv-event-topic",
+                "kv_event_model": "--kv-event-model",
+                "kv_event_block_size": "--kv-event-block-size",
                 # kv_aware decode session affinity
                 "kv_aware_session_affinity_ttl_secs": "--kv-aware-session-affinity-ttl-secs",
                 "session_affinity": "--session-affinity",
