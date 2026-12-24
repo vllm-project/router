@@ -18,6 +18,7 @@ mod program_adapter;
 mod response_usage;
 pub mod router;
 mod sse;
+pub(crate) mod stage_metrics;
 mod usage_merge;
 mod usage_stream;
 pub mod vllm_pd_router;

@@ -68,6 +68,14 @@ pub fn init_metrics() {
         "vllm_router_request_duration_seconds",
         "Request duration in seconds by route"
     );
+    describe_gauge!(
+        "vllm_router_stage_requests",
+        "HTTP operations currently running in each request stage"
+    );
+    describe_histogram!(
+        "vllm_router_stage_duration_seconds",
+        "Elapsed time per HTTP request stage, excluding admission waits"
+    );
     describe_counter!(
         "vllm_router_request_errors_total",
         "Total number of request errors by route and error type"
