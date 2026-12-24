@@ -160,6 +160,9 @@ pub(super) struct DecodeCommitInput {
     /// Prompts admission already tokenized for the policy.
     pub router_prompts: Option<Arc<[Vec<u32>]>>,
     pub affinity_key: Option<AffinityKey>,
+    /// Stage-pin key resolved at admission, so the commitment does not re-read
+    /// the headers and body.
+    pub session_key: Option<String>,
     pub cache_salt: Option<String>,
     pub model_id: Option<String>,
     pub route: String,
@@ -175,6 +178,7 @@ impl DecodeCommitInput {
         provisional_endpoint: PdEndpoint,
         decode_tokens: Option<WorkerTokenInputs>,
         affinity_key: Option<AffinityKey>,
+        session_key: Option<String>,
         request: &Value,
         route: &str,
         router_prompts: Option<Arc<[Vec<u32>]>>,
@@ -185,6 +189,7 @@ impl DecodeCommitInput {
             decode_tokens,
             router_prompts,
             affinity_key,
+            session_key,
             cache_salt: request
                 .get("cache_salt")
                 .and_then(Value::as_str)
@@ -225,6 +230,8 @@ struct Admission {
     /// Resolved once at admission so the commitment does not re-read the
     /// headers and body.
     affinity_key: Option<AffinityKey>,
+    /// Stage-pin key resolved once at admission, beside `affinity_key`.
+    session_key: Option<String>,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -1544,6 +1551,7 @@ impl VllmPDRouter {
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
             affinity_key,
+            session_key,
         })
     }
 
@@ -1622,7 +1630,8 @@ impl VllmPDRouter {
     /// KV the Prefill just produced.
     ///
     /// The body and headers are borrowed from the caller instead of being
-    /// carried in the input: only the cache refresh below reads them.
+    /// carried in the input: only the cache refresh and decode pricing below
+    /// read them. The stage-pin key is already on `input`.
     async fn select_and_commit_decode(
         &self,
         attempt: &PdAttempt,
@@ -1706,25 +1715,15 @@ impl VllmPDRouter {
         candidates = self.live_decode_candidates(input.pool);
         Self::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let pricing = (&decode_policy, decode_cache, decode_prices);
-        self.commit_decode(
-            attempt,
-            input,
-            request,
-            headers,
-            &candidates,
-            pricing,
-            |_, _| true,
-        )
-        .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
+            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_decode(
         &self,
         attempt: &PdAttempt,
         input: &DecodeCommitInput,
         request: &Value,
-        headers: Option<&HeaderMap>,
         candidates: &[Arc<dyn Worker>],
         pricing: (
             &Arc<dyn LoadBalancingPolicy>,
@@ -1734,13 +1733,12 @@ impl VllmPDRouter {
         allow: impl FnOnce(&super::pd_types::Loads, &PdRequestContext<'_>) -> bool,
     ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
         let (decode_policy, decode_cache, decode_prices) = pricing;
-        let session_key = self.stage_session_key(headers, request, input.model_id.as_deref());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
-            session: self.stage_session(session_key.as_deref()),
+            session: self.stage_session(input.session_key.as_deref()),
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -2223,6 +2221,7 @@ impl VllmPDRouter {
                 attempt,
                 decode_tokens,
                 affinity_key,
+                session_key,
                 ..
             },
         ) = match self.admit_discovered_pair(&request, path, headers).await {
@@ -2244,6 +2243,7 @@ impl VllmPDRouter {
                 PdEndpoint::for_worker(decode_worker.as_ref()),
                 decode_tokens,
                 affinity_key,
+                session_key,
                 &request,
                 path,
                 None,
@@ -2551,6 +2551,7 @@ impl VllmPDRouter {
             attempt,
             decode_tokens,
             affinity_key,
+            session_key,
         }) = self
             .admit_pair_with_tokens(
                 &prefill_workers,
@@ -2584,6 +2585,7 @@ impl VllmPDRouter {
                 selection.decode.endpoint.clone(),
                 decode_tokens,
                 affinity_key,
+                session_key,
                 &request_json,
                 path,
                 Some(router_prompts.clone()),
@@ -4276,6 +4278,7 @@ impl RouterTrait for VllmPDRouter {
                 attempt,
                 decode_tokens,
                 affinity_key,
+                session_key,
             } = match self
                 .admit_pair(
                     &prefill_workers,
@@ -4309,6 +4312,7 @@ impl RouterTrait for VllmPDRouter {
                     selection.decode.endpoint.clone(),
                     decode_tokens,
                     affinity_key,
+                    session_key,
                     &request_json,
                     path,
                     None,
@@ -4572,8 +4576,6 @@ mod tests {
         };
 
         let request = json!({"model": "m", "prompt": "hello"});
-        let mut session = HeaderMap::new();
-        session.insert("x-session-id", "s1".parse().unwrap());
         let context = PdRequestContext {
             worker_pairs: None,
             prefill_inputs: None,
@@ -4612,12 +4614,14 @@ mod tests {
                 selection.decode.endpoint,
                 Some(tokens(turn)),
                 None,
+                Some("framework_header|s1:lead|m".to_string()),
                 &request,
                 "/v1/completions",
                 None,
             );
+            // Headers stay off: the commitment must use the key admission stored.
             let worker = router
-                .select_and_commit_decode(&attempt, &input, &request, Some(&session), false)
+                .select_and_commit_decode(&attempt, &input, &request, None, false)
                 .await
                 .unwrap();
             assert_eq!(pin.active_sessions(worker.as_ref()), 1);

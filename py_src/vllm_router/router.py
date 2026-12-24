@@ -94,9 +94,11 @@ class Router:
         session_affinity_ttl_secs: Idle seconds before a hard session pin is
             forgotten (1-31536000). Default: 7200
         prefill_session_affinity: P/D prefill pin, 'off' or 'hard'. None inherits
-            session_affinity. Ignored with a warning outside P/D. Default: None
+            session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
         decode_session_affinity: P/D decode pin, 'off' or 'hard'. None inherits
-            session_affinity. Ignored with a warning outside P/D. Default: None
+            session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
         prefill_session_affinity_ttl_secs: Idle seconds for the P/D prefill pin
             (1-31536000). None inherits session_affinity_ttl_secs. Default: None
         decode_session_affinity_ttl_secs: Idle seconds for the P/D decode pin

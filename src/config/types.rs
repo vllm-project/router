@@ -132,11 +132,11 @@ pub struct RouterConfig {
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
     /// P/D prefill session pin. Unset inherits [`Self::session_affinity`].
-    /// Ignored with a warning outside P/D.
+    /// Ignored with a warning without P/D or IGW.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill_session_affinity: Option<SessionAffinityMode>,
     /// P/D decode session pin. Unset inherits [`Self::session_affinity`].
-    /// Ignored with a warning outside P/D.
+    /// Ignored with a warning without P/D or IGW.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_session_affinity: Option<SessionAffinityMode>,
     /// Idle seconds for the P/D prefill pin. Unset inherits
@@ -1606,6 +1606,8 @@ impl RouterConfig {
     }
 
     /// The prefill and decode policies. IGW keeps its overrides outside `mode`.
+    /// `RouterFactory::create_igw_pd_router` reads this when it builds the P/D
+    /// router.
     pub fn stage_policies(&self) -> (&PolicyConfig, &PolicyConfig) {
         if self.enable_igw {
             (

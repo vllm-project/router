@@ -79,14 +79,22 @@ pub struct ServiceInstance {
     pub expires_at: u64, // Unix timestamp
     pub tp_size: usize,
     pub dp_size: Option<usize>,
+}
+
+/// One live registration. `generation` stays off [`ServiceInstance`] so a
+/// caller that builds that public struct does not have to name it.
+#[derive(Debug)]
+struct RegisteredInstance {
+    instance: ServiceInstance,
+    sender: Arc<[u8]>,
     /// Changes when this address leaves the registry and registers again.
     /// A heartbeat updates the same entry and keeps this value, and so does an
     /// engine that restarts before its entry expires.
-    pub generation: u64,
+    generation: u64,
 }
 
 // Each registration owns its sender handle until replacement, including across heartbeats.
-type Instances = Mutex<HashMap<String, (ServiceInstance, Arc<[u8]>)>>;
+type Instances = Mutex<HashMap<String, RegisteredInstance>>;
 /// `(http_address, value, registered DP size)` of one registration.
 pub(super) type Snapshot<T> = (String, T, Option<usize>);
 
@@ -199,17 +207,26 @@ impl ServiceRegistry {
     /// the only place that assigns a generation: an address that is already
     /// present keeps its own, an absent one gets the next.
     fn store_instance(
-        instances: &mut HashMap<String, (ServiceInstance, Arc<[u8]>)>,
+        instances: &mut HashMap<String, RegisteredInstance>,
         next_generation: &AtomicU64,
         http_address: String,
-        mut instance: ServiceInstance,
+        instance: ServiceInstance,
         sender: Arc<[u8]>,
     ) -> bool {
-        instance.generation = match instances.get(&http_address) {
-            Some((existing, _)) => existing.generation,
+        let generation = match instances.get(&http_address) {
+            Some(existing) => existing.generation,
             None => next_generation.fetch_add(1, Ordering::Relaxed),
         };
-        instances.insert(http_address, (instance, sender)).is_none()
+        instances
+            .insert(
+                http_address,
+                RegisteredInstance {
+                    instance,
+                    sender,
+                    generation,
+                },
+            )
+            .is_none()
     }
 
     /// Start the ZMQ service discovery listener
@@ -321,7 +338,6 @@ impl ServiceRegistry {
             expires_at: current_time + DEFAULT_PING_SECONDS,
             tp_size,
             dp_size,
-            generation: 0,
         };
 
         let remote_addr_str = String::from_utf8_lossy(remote_address);
@@ -340,14 +356,14 @@ impl ServiceRegistry {
 
         let register = |instances: &Instances| {
             let mut instances = instances.lock().unwrap();
-            if let Some((old, sender)) = instances.get_mut(&data.http_address) {
-                if old.expires_at > current_time
-                    && sender.as_ref() == remote_address
-                    && old.zmq_address == instance.zmq_address
-                    && old.tp_size == tp_size
-                    && old.dp_size == dp_size
+            if let Some(old) = instances.get_mut(&data.http_address) {
+                if old.instance.expires_at > current_time
+                    && old.sender.as_ref() == remote_address
+                    && old.instance.zmq_address == instance.zmq_address
+                    && old.instance.tp_size == tp_size
+                    && old.instance.dp_size == dp_size
                 {
-                    old.expires_at = instance.expires_at;
+                    old.instance.expires_at = instance.expires_at;
                     return false;
                 }
             }
@@ -410,15 +426,15 @@ impl ServiceRegistry {
             let mut prefill = prefill_instances.lock().unwrap();
             let expired_keys: Vec<_> = prefill
                 .iter()
-                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
+                .filter(|(_, registered)| registered.instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some((instance, _)) = prefill.remove(&key) {
+                if let Some(registered) = prefill.remove(&key) {
                     info!(
                         "🔴Remove Prefill [HTTP:{}, ZMQ:{}, expired]",
-                        key, instance.zmq_address
+                        key, registered.instance.zmq_address
                     );
                 }
             }
@@ -429,15 +445,15 @@ impl ServiceRegistry {
             let mut decode = decode_instances.lock().unwrap();
             let expired_keys: Vec<_> = decode
                 .iter()
-                .filter(|(_, (instance, _))| instance.expires_at <= current_time)
+                .filter(|(_, registered)| registered.instance.expires_at <= current_time)
                 .map(|(key, _)| key.clone())
                 .collect();
 
             for key in expired_keys {
-                if let Some((instance, _)) = decode.remove(&key) {
+                if let Some(registered) = decode.remove(&key) {
                     info!(
                         "🔴Remove Decode [HTTP:{}, ZMQ:{}, expired]",
-                        key, instance.zmq_address
+                        key, registered.instance.zmq_address
                     );
                 }
             }
@@ -461,7 +477,6 @@ impl ServiceRegistry {
             expires_at: current_time + DEFAULT_PING_SECONDS,
             tp_size: 1,
             dp_size: Some(1),
-            generation: 0,
         };
         match service_type {
             ServiceType::Prefill => {
@@ -502,7 +517,12 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|(i, _)| (i.tp_size, i.dp_size.unwrap_or(1)))
+            .map(|registered| {
+                (
+                    registered.instance.tp_size,
+                    registered.instance.dp_size.unwrap_or(1),
+                )
+            })
             .unwrap_or((1, 1))
     }
 
@@ -512,22 +532,24 @@ impl ServiceRegistry {
         &self,
         service_type: ServiceType,
     ) -> Vec<(String, String, Option<usize>)> {
-        self.snapshots(service_type, |i, _| i.zmq_address.clone())
+        self.snapshots(service_type, |registered| {
+            registered.instance.zmq_address.clone()
+        })
     }
 
     /// The same endpoints with their registration generation.
     pub(super) fn generations(&self, service_type: ServiceType) -> Vec<Snapshot<u64>> {
-        self.snapshots(service_type, |i, _| i.generation)
+        self.snapshots(service_type, |registered| registered.generation)
     }
 
     pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
-        self.snapshots(role, |_, sender| Arc::downgrade(sender))
+        self.snapshots(role, |registered| Arc::downgrade(&registered.sender))
     }
 
     fn snapshots<T>(
         &self,
         service_type: ServiceType,
-        value: impl Fn(&ServiceInstance, &Arc<[u8]>) -> T,
+        value: impl Fn(&RegisteredInstance) -> T,
     ) -> Vec<Snapshot<T>> {
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
@@ -536,7 +558,9 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .iter()
-            .map(|(http, (i, sender))| (http.clone(), value(i, sender), i.dp_size))
+            .map(|(http, registered)| {
+                (http.clone(), value(registered), registered.instance.dp_size)
+            })
             .collect()
     }
 
@@ -572,7 +596,9 @@ impl ServiceRegistry {
             ServiceType::Decode => &self.decode_instances,
         };
         let guard = instances.lock().unwrap();
-        guard.get(http_address).and_then(|(i, _)| i.dp_size)
+        guard
+            .get(http_address)
+            .and_then(|registered| registered.instance.dp_size)
     }
 
     #[cfg(test)]
@@ -590,7 +616,6 @@ impl ServiceRegistry {
             expires_at: u64::MAX,
             tp_size,
             dp_size,
-            generation: 0,
         };
         let instances = match service_type {
             ServiceType::Prefill => &self.prefill_instances,
@@ -627,7 +652,7 @@ impl ServiceRegistry {
         let guard = instances.lock().unwrap();
         guard
             .get(http_address)
-            .map(|(instance, _)| instance.zmq_address.clone())
+            .map(|registered| registered.instance.zmq_address.clone())
     }
 
     /// Get instance count for debugging

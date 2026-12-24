@@ -321,6 +321,26 @@ class TestSessionAffinityArgs:
         assert "Configuration validation failed" in result.stderr
         assert "prefill_session_affinity_ttl_secs" in result.stderr
 
+    def test_stage_ttl_reaches_native_config(self):
+        # Swapping the two pyo3 TTL fields names the decode field instead.
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router_rs import Router\n"
+                "Router([], vllm_pd_disaggregation=True, "
+                "prefill_urls=[('http://p:8000', None)], decode_urls=['http://d:8000'], "
+                "session_affinity='hard', prefill_session_affinity_ttl_secs=0).start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "Configuration validation failed" in result.stderr
+        assert "prefill_session_affinity_ttl_secs" in result.stderr
+
     def test_native_router_parses_stage_modes(self):
         from vllm_router_rs import Router as NativeRouter
 

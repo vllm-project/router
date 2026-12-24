@@ -200,4 +200,27 @@ mod tests {
             r#"vllm_router_policy_decisions_total{policy="round_robin",worker="http://a:1@1"} 2"#;
         assert!(handle.render().lines().any(|sample| sample == line));
     }
+
+    #[test]
+    fn rankless_discovery_workers_carry_the_discovery_label() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let cached = DiscoveredWorkerCache::default()
+            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .unwrap();
+        let fresh = expand(
+            vec![registration("a:1", 1)],
+            ServiceType::Decode,
+            1,
+            |_, _| {},
+        )
+        .unwrap();
+        for worker in [&cached[0], &fresh[0]] {
+            worker.record_policy_decision("round_robin");
+        }
+        let line =
+            r#"vllm_router_policy_decisions_total{policy="round_robin",worker="http://a:1"} 2"#;
+        assert!(handle.render().lines().any(|sample| sample == line));
+    }
 }
