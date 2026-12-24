@@ -245,14 +245,12 @@ def allocate_ports(run: RouterPolicyStack) -> None:
     kv_holders: list[socket.socket | None] = []
     n = run.case.worker_count
 
-    def reserve() -> int:
-        return reserve_port(holders)
-
     alloc: dict[str, Any] = {
-        name: [reserve() for _ in range(n)] for name in ["http", "grpc"]
+        name: [reserve_port(holders, listen=True) for _ in range(n)]
+        for name in ["http", "grpc"]
     }
-    alloc["router"] = reserve()
-    alloc["metrics"] = reserve()
+    alloc["router"] = reserve_port(holders)
+    alloc["metrics"] = reserve_port(holders)
     if run.case.prefill_count:
         alloc["nixl_side"] = [reserve_port(run.nixl_port_holders) for _ in range(n)]
     kv_pub: list[int] = []

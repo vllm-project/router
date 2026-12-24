@@ -144,8 +144,8 @@ def launch_stack(case: BackendCaseFile, model: str) -> PerfStack:
     if backend == "rust_grpc":
         holders = []
         try:
-            reserve_port(holders, host, port=wp)
-            reserve_port(holders, host, port=gp)
+            reserve_port(holders, host, port=wp, listen=True)
+            reserve_port(holders, host, port=gp, listen=True)
             worker = launch_vllm_rs_worker(
                 worker_cmd,
                 http_socket=holders[0],

@@ -290,6 +290,7 @@ def reserve_port(
     host: str = "127.0.0.1",
     *,
     port: int = 0,
+    listen: bool = False,
 ) -> int:
     """Bind a requested or OS-assigned port and keep its socket in ``holders``.
 
@@ -301,7 +302,11 @@ def reserve_port(
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     try:
+        if listen and os.name == "posix":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
+        if listen:
+            sock.listen()
     except BaseException:
         sock.close()
         raise
@@ -598,13 +603,14 @@ def launch_worker(
 
 
 @cache
-def _supports_listener_fds(binary: str) -> bool:
+def _supports_listener_fds(binary: str, env_items: tuple[tuple[str, str], ...]) -> bool:
     result = subprocess.run(
         [binary, "serve", "--help"],
         capture_output=True,
         text=True,
         timeout=30,
         check=True,
+        env=dict(env_items),
     )
     return all(
         flag in result.stdout.split() for flag in ("--listen-fd", "--grpc-listen-fd")
@@ -625,7 +631,10 @@ def launch_vllm_rs_worker(
     """
     sockets = (http_socket, grpc_socket)
     try:
-        if os.name == "posix" and _supports_listener_fds(cmd[0]):
+        effective_env = os.environ | (kwargs.get("env") or {})
+        if os.name == "posix" and _supports_listener_fds(
+            cmd[0], tuple(sorted(effective_env.items()))
+        ):
             replacements = {
                 "--port": ("--listen-fd", str(http_socket.fileno())),
                 "--grpc-port": ("--grpc-listen-fd", str(grpc_socket.fileno())),

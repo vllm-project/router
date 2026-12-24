@@ -23,6 +23,46 @@ from tests.python.helpers.worker_manager import MockWorkerManager
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX socket reuse semantics")
+def test_listener_reservation_reuses_time_wait_without_allowing_a_second_binder():
+    holders = []
+    try:
+        port = reserve_port(holders, listen=True)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            with holders[0].accept()[0] as accepted:
+                accepted.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b""
+        holders[0].close()
+        reserve_port(holders, port=port, listen=True)
+        with socket.socket() as competitor:
+            competitor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            with pytest.raises(OSError):
+                competitor.bind(("127.0.0.1", port))
+    finally:
+        for holder in holders:
+            holder.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX executable help probe")
+def test_listener_capability_probe_uses_the_worker_environment(tmp_path):
+    executable = tmp_path / "vllm-rs"
+    executable.write_text(
+        '#!/bin/sh\n[ "$WORKER_PROBE_LIBRARY" = ready ] || exit 47\n'
+        'echo "--listen-fd --grpc-listen-fd"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    env = os.environ | {"WORKER_PROBE_LIBRARY": "ready"}
+    assert process_helpers._supports_listener_fds(
+        str(executable), tuple(sorted(env.items()))
+    )
+    env["WORKER_PROBE_LIBRARY"] = "missing"
+    with pytest.raises(subprocess.CalledProcessError):
+        process_helpers._supports_listener_fds(
+            str(executable), tuple(sorted(env.items()))
+        )
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX inherited file descriptors")
 def test_worker_handoff_holds_both_ports_until_child_exit(tmp_path, monkeypatch):
     script = tmp_path / "worker.py"
@@ -59,7 +99,7 @@ with socket.socket(socket.AF_UNIX) as control:
     holders = []
     ports = [reserve_port(holders) for _ in range(2)]
     reserve_port(holders)
-    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda _: True)
+    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda *_: True)
     control_path = str(tmp_path / "control.sock")
     running = None
     with socket.socket(socket.AF_UNIX) as control:
@@ -120,7 +160,7 @@ with socket.socket(socket.AF_UNIX) as control:
 def test_handoff_spawn_failure_releases_both_reservations(monkeypatch, supported):
     holders = []
     ports = [reserve_port(holders) for _ in range(2)]
-    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda _: supported)
+    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda *_: supported)
 
     def fail(*args, **kwargs):
         raise OSError("spawn failed")

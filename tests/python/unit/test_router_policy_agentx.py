@@ -393,7 +393,7 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
         return True
 
     monkeypatch.setattr(subprocess, "Popen", Worker)
-    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda _: False)
+    monkeypatch.setattr(process_helpers, "_supports_listener_fds", lambda *_: False)
     monkeypatch.setattr(process_helpers, "_http_ok", health)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     run = open_cell(worker_case, out_dir=tmp_path)
