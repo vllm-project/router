@@ -30,5 +30,6 @@ RUN uv pip install 'vllm==0.30.0' --torch-backend=cu130 \
     && uv pip install 'mooncake-transfer-engine-cuda13==0.3.14' pyzmq msgpack cbor2 prometheus-client setuptools wheel \
     && python -c 'import torch, nixl, agentinfer; from mooncake.store import MooncakeDistributedStore; from importlib.metadata import version; assert version("vllm") == "0.30.0"; assert torch.version.cuda and torch.version.cuda.startswith("13."), torch.version.cuda; assert nixl._api.__name__.startswith("nixl_cu13."), nixl._api.__name__'
 
-COPY target/release/vllm-router /usr/local/bin/vllm-router
-RUN chmod +x /usr/local/bin/vllm-router
+# Set the mode on the host. Some BuildKit versions disable linking with
+# --chmod, and a later RUN would unpack the cached CUDA and vLLM layers.
+COPY --link target/release/vllm-router /usr/local/bin/vllm-router

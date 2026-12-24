@@ -1,5 +1,5 @@
 use super::*;
-use crate::program_scheduling::ProgramBindingStrategy;
+use crate::program_core::ProgramBindingStrategy;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -57,6 +57,12 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let Some(policy) = &config.prefill_policy {
+            Self::validate_policy(policy)?;
+        }
+        if let Some(policy) = &config.decode_policy {
+            Self::validate_policy(policy)?;
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -263,7 +269,7 @@ impl ConfigValidator {
                         reason: format!("Unable to read prediction profile '{path}': {error}"),
                     }
                 })?;
-                crate::program_scheduling::prediction_profile::validate_profile_json(
+                crate::program_core::prediction_profile::validate_profile_json(
                     &raw,
                     &prediction.return_time_bucket_bounds_seconds,
                     &prediction.output_length_bucket_bounds_tokens,
@@ -1122,28 +1128,28 @@ mod tests {
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     linear_seconds_per_1k_tokens: f64::NAN,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     decode_throughput_alpha: 1.1,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     fixed_step_seconds: 0.0,
                     ..valid.decode_throughput_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     context_step_seconds_per_token: -1.0,
                     ..valid.decode_throughput_model
                 },
@@ -1393,6 +1399,29 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn igw_validates_both_stage_overrides() {
+        let invalid = PolicyConfig::CacheAware {
+            cache_threshold: 2.0,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1_000_000,
+        };
+        for (prefill_policy, decode_policy) in
+            [(Some(invalid.clone()), None), (None, Some(invalid))]
+        {
+            let config = RouterConfig {
+                enable_igw: true,
+                prefill_policy,
+                decode_policy,
+                ..RouterConfig::default()
+            };
+            let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+            assert!(error.contains("cache_threshold"), "{error}");
+        }
     }
 
     #[test]

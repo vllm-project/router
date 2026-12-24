@@ -9,6 +9,7 @@ use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
     HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
     ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    WorkerMetricLabel,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, PdPrefillBypassConfig, PdPrefillBypassPolicy, ServerConfig};
@@ -167,11 +168,12 @@ struct CliArgs {
         value_name = "URL=ENDPOINT[,ENDPOINT...]"
     )]
     pd_kv_events: Vec<String>,
-    /// Specific policy for prefill nodes in PD mode. kv_aware uses the prefill load profile.
+    /// Prefill policy for the PD router, including IGW mode (defaults to --policy).
+    /// kv_aware uses the prefill load profile.
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     prefill_policy: Option<String>,
 
-    /// Specific policy for decode nodes in PD mode (defaults to --policy).
+    /// Decode policy for the PD router, including IGW mode (defaults to --policy).
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "kv_aware", "power_of_two", "consistent_hash", "sticky_least_loaded", "least_load", "rendezvous_hash"])]
     decode_policy: Option<String>,
 
@@ -230,10 +232,10 @@ struct CliArgs {
     /// prepared tokens for that request.
     #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     prefix_preparation_timeout_ms: u64,
-    /// Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.
+    /// Exclusive threshold for estimated uncached tokens on D (minimum 2). Requires a cached prefix.
     #[arg(long, default_value_t = 2048)]
     pd_bypass_d_max_tokens: usize,
-    /// D-side uncached prompt fraction limit for short-suffix checks (exclusive).
+    /// Exclusive threshold for the estimated uncached prompt fraction on D in short-suffix checks.
     #[arg(long, default_value_t = 0.7)]
     pd_bypass_d_max_ratio: f64,
     /// Router bypass policy. Unset leaves bypass off.
@@ -298,6 +300,10 @@ struct CliArgs {
     /// API key for worker authorization
     #[arg(long)]
     api_key: Option<String>,
+
+    /// Allow the worker API key on configured plaintext gRPC transports
+    #[arg(long)]
+    allow_plaintext_grpc_worker_auth: bool,
 
     /// API key validation URLs (defaults to env file)
     #[arg(long, num_args = 0..)]
@@ -366,6 +372,10 @@ struct CliArgs {
     /// Host address to bind the Prometheus metrics server
     #[arg(long, default_value = "127.0.0.1")]
     prometheus_host: String,
+
+    /// Label registered worker metrics by reusable slot or worker URL
+    #[arg(long, value_enum, default_value = "slot")]
+    worker_metric_label: WorkerMetricLabel,
 
     /// Custom HTTP headers to check for request IDs
     #[arg(long, num_args = 0..)]
@@ -668,6 +678,7 @@ impl CliArgs {
 
         // Metrics configuration
         let metrics = Some(MetricsConfig {
+            worker_metric_label: self.worker_metric_label,
             port: self.prometheus_port,
             host: self.prometheus_host.clone(),
         });
@@ -707,6 +718,8 @@ impl CliArgs {
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
+            prefill_policy: self.prefill_policy.as_ref().map(|p| self.parse_policy(p)),
+            decode_policy: self.decode_policy.as_ref().map(|p| self.parse_policy(p)),
             connection_mode,
             host: self.host.clone(),
             port: self.port,
@@ -717,6 +730,7 @@ impl CliArgs {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             discovery,
             metrics,
@@ -951,6 +965,26 @@ mod tests {
             CliArgs::parse_from(["vllm-router"]).worker_canary_interval_secs,
             0
         );
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_requires_cli_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec![
+                "vllm-router",
+                "--worker-urls",
+                "grpc://worker:50051",
+                "--api-key",
+                "test-key",
+            ];
+            args.extend_from_slice(extra);
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap()
+        };
+        assert!(!parse(&[]).allow_plaintext_grpc_worker_auth);
+        assert!(parse(&["--allow-plaintext-grpc-worker-auth"]).allow_plaintext_grpc_worker_auth);
     }
 
     #[test]
@@ -1314,5 +1348,30 @@ mod tests {
                 "should reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn igw_stage_policies_survive_config_conversion() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--enable-igw",
+            "--prefill-policy",
+            "cache_aware",
+            "--decode-policy",
+            "consistent_hash",
+        ])
+        .unwrap();
+        let config = args.to_router_config(vec![]).unwrap();
+        assert!(
+            matches!(config.prefill_policy, Some(PolicyConfig::CacheAware { .. })),
+            "prefill_policy must survive IGW config conversion"
+        );
+        assert!(
+            matches!(
+                config.decode_policy,
+                Some(PolicyConfig::ConsistentHash { .. })
+            ),
+            "decode_policy must survive IGW config conversion"
+        );
     }
 }

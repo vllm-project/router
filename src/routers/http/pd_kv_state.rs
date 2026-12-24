@@ -5,6 +5,7 @@ use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
     router_token_inputs,
 };
+use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
@@ -65,7 +66,7 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
-        kv_probe_key: Option<String>,
+        kv_probe_auth: WorkerAuth,
         prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
         mooncake_endpoint: Option<String>,
@@ -90,7 +91,7 @@ impl PdKvState {
         state.allow_hybrid_layouts = allow_hybrid_layouts;
         state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(kv_probe_key);
+        state.supervisor.set_worker_auth(kv_probe_auth);
         state.supervisor.set_strict_recovery(strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
@@ -1063,6 +1064,22 @@ mod kv_input_tests {
         }
     }
 
+    #[test]
+    fn static_bypass_requires_http_and_plain_full_attention_publishers() {
+        let url = "http://decode:8000";
+        let mut source = TestPublisher::new("kv/boot").static_source("m");
+        assert!(source.supports_prefill_bypass(url));
+        assert!(!source.supports_prefill_bypass("grpc://decode:50051"));
+        let mut layout_only = source.clone();
+        layout_only.endpoints.clear();
+        layout_only.replay_endpoints = None;
+        assert!(!layout_only.supports_prefill_bypass(url));
+        source.hybrid.as_mut().unwrap().ranks[0].speculative_tokens = 1;
+        assert!(!source.supports_prefill_bypass(url));
+        source.hybrid = None;
+        assert!(!source.supports_prefill_bypass(url));
+    }
+
     #[tokio::test]
     async fn discovered_and_static_sources_enable_real_prefix_credit() {
         use crate::kv_index::source::test_support::full_store;
@@ -1088,7 +1105,6 @@ mod kv_input_tests {
                 }});
                 let mut layout = publisher.layout("engine-model");
                 layout["ranks"][0]["rank"] = json!(rank);
-                layout["nixl_pull_local_prefill"] = json!(true);
                 if rank != 0 {
                     app = app.route("/metrics", get(move || async move {
                         format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
@@ -1142,7 +1158,9 @@ mod kv_input_tests {
             };
             let mut state = PdKvState::new_with_statics(reqwest::Client::new(), sources);
             state.api_key = Some("pd-test-key".to_owned());
-            state.supervisor.set_api_key(state.api_key.clone());
+            state.supervisor.set_worker_auth(
+                WorkerAuth::new(state.api_key.as_deref(), std::iter::empty(), false).unwrap(),
+            );
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();
             let workers: Vec<Arc<dyn Worker>> = if rank == 0 {
@@ -1206,7 +1224,7 @@ mod kv_input_tests {
             assert!(work.placement_verified);
             drop(validated);
             let revision = state.local_prefill_revision(workers[0].as_ref());
-            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(revision.is_some(), "publisher rank {rank}");
             assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();
@@ -1330,7 +1348,7 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
-            None,
+            WorkerAuth::default(),
             Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
