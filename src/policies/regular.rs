@@ -13,6 +13,23 @@ use std::sync::Arc;
 pub(crate) struct SelectedWorker {
     pub worker: Arc<dyn Worker>,
     pub kv_receipt: Option<ObservedKvSelection>,
+    pub reservation: Option<RegularReservation>,
+}
+
+pub(crate) struct RegularReservation(Option<Arc<dyn Worker>>);
+
+impl RegularReservation {
+    pub fn into_worker(mut self) -> Arc<dyn Worker> {
+        self.0.take().expect("reservation owns its worker")
+    }
+}
+
+impl Drop for RegularReservation {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            worker.decrement_load();
+        }
+    }
 }
 
 /// The transparent proxy can defer building the cache key until a plain pick.
@@ -59,7 +76,11 @@ impl RegularRequest<'_> {
     pub fn bound(&self, worker: Arc<dyn Worker>, eligibility: Option<&[bool]>) -> SelectedWorker {
         let kv_receipt = kv_aware_ops(self.policy)
             .and_then(|_| self.observe(std::slice::from_ref(&worker), eligibility, &[]));
-        SelectedWorker { worker, kv_receipt }
+        SelectedWorker {
+            worker,
+            kv_receipt,
+            reservation: None,
+        }
     }
 
     pub fn select<'a>(
@@ -109,6 +130,24 @@ impl RegularRequest<'_> {
             return Some(SelectedWorker {
                 worker: available.get(receipt.0.worker_index)?.clone(),
                 kv_receipt: Some(receipt),
+                reservation: None,
+            });
+        } else if let Some(cache) = cache_aware_policy(self.policy) {
+            let prepared = cache.prepare_selection(
+                available,
+                self.tokens,
+                self.model_id,
+                self.lora_name,
+                self.cache_salt,
+            );
+            return cache.reserve_regular(available, prepared.as_ref(), |index| {
+                let worker = &available[index];
+                worker.increment_load();
+                SelectedWorker {
+                    worker: worker.clone(),
+                    kv_receipt: None,
+                    reservation: Some(RegularReservation(Some(worker.clone()))),
+                }
             });
         } else {
             self.pick(available, || {
@@ -122,6 +161,7 @@ impl RegularRequest<'_> {
         Some(SelectedWorker {
             worker: available.get(index)?.clone(),
             kv_receipt: None,
+            reservation: None,
         })
     }
 

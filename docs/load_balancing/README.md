@@ -251,6 +251,8 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
+For regular requests without session pinning or a Program target, the router counts the selected worker's request before the next cache-aware selection on the same policy instance. This keeps concurrent bursts from repeatedly using a stale load snapshot. The imbalance thresholds compare workers, not individual capacity limits: a worker can still receive more than `balance_abs_threshold` requests. No request is rejected by this check.
+
 HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).
 
 ### Best For
