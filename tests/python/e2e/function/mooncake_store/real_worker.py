@@ -887,7 +887,14 @@ class RealStorePair:
 
 
 class StoreLayoutProbe:
-    """A read-only worker extension, called through the dev-only RPC endpoint."""
+    """Read-only probe for vLLM 0.30.0's version-specific Store contract.
+
+    This test intentionally uses MooncakeStoreConnector and private worker
+    fields: token_dbs, _lookup_key_prefixes, _kv_cache_groups and
+    coord.enable_partial_hash_hits. On every vLLM upgrade, revalidate these
+    fields, their group/chunk/prefix semantics and the concrete connector
+    before updating the pin. Contract drift must fail loudly; no fallback.
+    """
 
     def mooncake_store_layout(self):
         from vllm.distributed.kv_transfer import get_kv_transfer_group
