@@ -4030,11 +4030,12 @@ impl RouterTrait for VllmPDRouter {
                         .into_response()
                 }
             };
+            let streaming = request["stream"].as_bool().unwrap_or(false);
             if let Some(response) = self
                 .process_program_request(request, "/v1/chat/completions", headers)
                 .await
             {
-                return response;
+                return super::usage_metrics::track(response, "/v1/chat/completions", streaming);
             }
         }
         match serde_json::to_value(body) {
@@ -4068,11 +4069,12 @@ impl RouterTrait for VllmPDRouter {
                         .into_response()
                 }
             };
+            let streaming = request["stream"].as_bool().unwrap_or(false);
             if let Some(response) = self
                 .process_program_request(request, "/v1/completions", headers)
                 .await
             {
-                return response;
+                return super::usage_metrics::track(response, "/v1/completions", streaming);
             }
         }
         match serde_json::to_value(body) {
@@ -4236,8 +4238,9 @@ impl RouterTrait for VllmPDRouter {
 
         // Body is already a serde_json::Value, use it directly
         let request_json = body;
+        let streaming = request_json["stream"].as_bool().unwrap_or(false);
 
-        if self.use_discovery {
+        let response = if self.use_discovery {
             // Discovery mode - use vLLM-specific two-stage processing
             self.process_vllm_request(request_json, path, headers).await
         } else {
@@ -4336,7 +4339,8 @@ impl RouterTrait for VllmPDRouter {
                 Ok(response) => attempt.track_response(response),
                 Err(error) => error.into_response(),
             }
-        }
+        };
+        super::usage_metrics::track(response, path, streaming)
     }
 }
 

@@ -322,7 +322,7 @@ impl super::super::RouterTrait for OpenAIRouter {
         let status = StatusCode::from_u16(resp.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
-        if !body.stream {
+        let response = if !body.stream {
             // Capture Content-Type before consuming response body
             let content_type = resp.headers().get(CONTENT_TYPE).cloned();
             match resp.bytes().await {
@@ -377,7 +377,8 @@ impl super::super::RouterTrait for OpenAIRouter {
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             response
-        }
+        };
+        super::usage_metrics::track(response, "/v1/chat/completions", body.stream)
     }
 
     async fn route_completion(

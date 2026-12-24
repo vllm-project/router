@@ -77,6 +77,14 @@ pub fn init_metrics() {
         "Total number of request retries by route"
     );
     describe_histogram!(
+        "vllm_router_input_tokens",
+        "Input tokens reported in final HTTP usage by route"
+    );
+    describe_histogram!(
+        "vllm_router_output_tokens",
+        "Output tokens reported in final HTTP usage by route"
+    );
+    describe_histogram!(
         "vllm_router_retry_backoff_duration_seconds",
         "Backoff duration in seconds by attempt index"
     );
@@ -674,6 +682,8 @@ fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuild
         "vllm_router_agent_aware_admission_used_tokens",
         "vllm_router_agent_aware_admission_required_tokens",
         "vllm_router_agent_aware_admission_growth_reserve_tokens",
+        "vllm_router_input_tokens",
+        "vllm_router_output_tokens",
         "vllm_router_pd_new_prefill_tokens",
     ] {
         builder = set(builder, name, TOKEN_BUCKETS);
