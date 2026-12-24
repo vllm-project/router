@@ -15,7 +15,8 @@ use std::sync::Arc;
 // Custom error type for PD router operations
 #[derive(Debug, thiserror::Error)]
 pub enum PDRouterError {
-    #[error("Worker already exists: {url}")]
+    /// The registered URL may differ from the requested URL by a DP rank.
+    #[error("P/D endpoint already in use by registered worker {url}")]
     WorkerAlreadyExists { url: String },
 
     #[error("Worker not found: {url}")]

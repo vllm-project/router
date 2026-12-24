@@ -20,6 +20,46 @@ fn with_decode_label(mut pod: Pod) -> Pod {
     pod
 }
 
+fn capture_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn startup_warns_once_only_for_overlapping_pd_selectors() {
+    let router = create_test_router().await;
+    let mut broad = create_pd_config();
+    broad.prefill_selector.remove("component");
+    let mut single = create_pd_config();
+    single.decode_selector.clear();
+
+    for (config, expected) in [(broad, 1), (create_pd_config(), 0), (single, 0)] {
+        let (log, _guard) = capture_warnings();
+        // The warning precedes client setup. On hosts with a kubeconfig, stop
+        // the watcher before yielding to it on this current-thread runtime.
+        match start_service_discovery(config, router.clone()).await {
+            Ok(watcher) => watcher.abort(),
+            Err(kube::Error::Api(e)) => panic!("valid selectors rejected: {e:?}"),
+            Err(_) => {} // No Kubernetes credentials required.
+        }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let messages: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("may overlap"))
+            .collect();
+        assert_eq!(messages.len(), expected, "{output}");
+        assert!(
+            messages.iter().all(|line| line.contains("WARN")),
+            "{output}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn identical_selectors_fail_before_kubernetes_client_setup() {
     let mut config = create_pd_config();
@@ -101,6 +141,21 @@ async fn pd_pool() -> (
 }
 
 #[tokio::test]
+async fn endpoint_conflict_names_the_registered_rank() {
+    let port = start_worker_with_metrics(4, 2).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let pin = format!("{base}@3");
+    let ctx = test_context();
+    let router = VllmPDRouter::new(vec![(pin.clone(), None)], vec![], None, &ctx)
+        .await
+        .unwrap();
+    let original_counts = ctx.policy_registry.get_worker_counts();
+    let error = router.add_prefill_server(base, None).await.unwrap_err();
+    assert!(error.to_string().contains(&pin), "{error}");
+    assert_eq!(ctx.policy_registry.get_worker_counts(), original_counts);
+}
+
+#[tokio::test]
 async fn overlapping_pod_cannot_withdraw_static_prefill_ranks() {
     let port = start_dp_worker().await;
     let config = pd_config(port);
@@ -151,6 +206,7 @@ async fn discovery_cannot_claim_a_static_endpoint_across_roles_or_dp_sizes() {
                 .unwrap(),
         );
         let original = ctx.worker_registry.get_prefill_workers();
+        let original_counts = ctx.policy_registry.get_worker_counts();
         assert_eq!(
             original.len(),
             if suffix.is_empty() { initial.max(1) } else { 1 }
@@ -174,6 +230,7 @@ async fn discovery_cannot_claim_a_static_endpoint_across_roles_or_dp_sizes() {
                 "initial engine metrics {initial}{suffix}, discovered DP {subsequent}"
             );
             assert!(ctx.worker_registry.get_decode_workers().is_empty());
+            assert_eq!(ctx.policy_registry.get_worker_counts(), original_counts);
             for worker in &original {
                 assert!(Arc::ptr_eq(
                     worker,
@@ -215,6 +272,7 @@ async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
         process_watch_event(event, &mut state, &config, &tracked, &router).await;
         let mut workers = ctx.worker_registry.get_prefill_workers();
         workers.extend(ctx.worker_registry.get_decode_workers());
+        let counts = ctx.policy_registry.get_worker_counts();
         // One discovery registration owns both DP ranks.
         assert_eq!(
             tracked.lock().unwrap().len(),
@@ -222,11 +280,13 @@ async fn role_changes_and_ambiguity_reconcile_the_actual_pd_pools() {
         );
         if let Some(role) = expected {
             assert_eq!(workers.len(), 2);
+            assert_eq!(counts.get(workers[0].model_id()), Some(&2));
             assert!(workers.iter().all(|worker| worker.worker_type() == role));
             let ranks: BTreeSet<_> = workers.iter().map(|worker| worker.dp_rank()).collect();
             assert_eq!(ranks, BTreeSet::from([Some(0), Some(1)]));
         } else {
             assert!(workers.is_empty());
+            assert!(counts.is_empty());
         }
     }
 }
@@ -296,13 +356,7 @@ async fn unready_dual_match_warns_once_and_withdraws_all_ranks() {
     assert_eq!(ctx.worker_registry.get_prefill_workers().len(), 2);
 
     pod.status.as_mut().unwrap().conditions = None;
-    let log = tempfile::NamedTempFile::new().unwrap();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(log.reopen().unwrap())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (log, _guard) = capture_warnings();
     process_watch_event(
         Event::Apply(with_decode_label(pod)),
         &mut state,

@@ -1204,12 +1204,11 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
-        if !self
-            .worker_registry
+        self.worker_registry
             .try_register_pd(&url, &workers, before_publish)
-        {
-            return Err(PDRouterError::WorkerAlreadyExists { url });
-        }
+            .map_err(|owner| PDRouterError::WorkerAlreadyExists {
+                url: owner.url().to_owned(),
+            })?;
 
         info!(
             "Added {} server {} as {} worker(s)",

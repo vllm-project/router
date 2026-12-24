@@ -76,8 +76,9 @@ impl WorkerLoadSlots {
 #[derive(Debug, Default)]
 struct RegisteredRanks {
     ids: HashSet<WorkerId>,
-    // A bare P/D add owns the entire endpoint. Explicit pins can share a base
-    // with other pins, but must not join a group removed by its bare URL.
+    // Only a dynamic bare P/D add reserves the endpoint against new pins.
+    // Static startup uses register() per rank, so distinct pins can coexist.
+    // Either kind blocks a bare add and is removed by a bare URL withdrawal.
     whole_endpoint: bool,
 }
 
@@ -164,6 +165,7 @@ impl WorkerRegistry {
 
     /// Admit one dynamic P/D add, after health and DP probes. Serialize the
     /// conflict check and every rank insertion with other registry writers.
+    /// On conflict return a registered worker from the same locked snapshot.
     /// The synchronous hook runs only on success, before any rank is visible.
     /// It must not re-enter registry mutation methods.
     pub(crate) fn try_register_pd(
@@ -171,18 +173,28 @@ impl WorkerRegistry {
         url: &str,
         workers: &[Arc<dyn Worker>],
         before_publish: impl FnOnce(&str),
-    ) -> bool {
+    ) -> Result<(), Arc<dyn Worker>> {
         let mut state = self.mutation_lock.lock();
         let base = strip_dp_suffix(url);
         let whole_endpoint = base == url;
-        if self.url_to_id.contains_key(base)
-            || (!whole_endpoint && workers.iter().any(|w| self.url_to_id.contains_key(w.url())))
-            || state
-                .ranks
-                .get(base)
-                .is_some_and(|ranks| whole_endpoint || ranks.whole_endpoint)
+        if let Some(owner) = self.get_by_url(base) {
+            return Err(owner);
+        }
+        // Expanded worker URLs normalize explicit pins (e.g. @03 to @3).
+        if !whole_endpoint {
+            if let Some(owner) = workers.iter().find_map(|w| self.get_by_url(w.url())) {
+                return Err(owner);
+            }
+        }
+        // A sparse group may have no @0. Report one of its actual ranks.
+        if let Some(owner) = state
+            .ranks
+            .get(base)
+            .filter(|ranks| whole_endpoint || ranks.whole_endpoint)
+            .and_then(|ranks| ranks.ids.iter().next())
+            .and_then(|id| self.get(id))
         {
-            return false;
+            return Err(owner);
         }
         before_publish(url);
         for worker in workers {
@@ -191,7 +203,7 @@ impl WorkerRegistry {
         if let Some(ranks) = state.ranks.get_mut(base) {
             ranks.whole_endpoint = whole_endpoint;
         }
-        true
+        Ok(())
     }
 
     fn register_locked(&self, worker: Arc<dyn Worker>, state: &mut RegistryMutations) -> WorkerId {
@@ -790,6 +802,7 @@ mod tests {
                         start.wait();
                         registry
                             .try_register_pd(url, workers, |_| {})
+                            .is_ok()
                             .then_some(workers)
                     })
                 })
@@ -806,16 +819,28 @@ mod tests {
             assert!(removed.iter().any(|w| Arc::ptr_eq(w, worker)));
         }
         assert!(registry.get_all().is_empty());
-        assert!(registry.try_register_pd(base, &contenders[1].1, |url| {
-            assert_eq!(url, base);
-            assert!(registry.get_by_url("http://worker:8000@0").is_none());
-            assert!(registry.get_by_url("http://worker:8000@1").is_none());
-        }));
-        assert!(
-            !registry.try_register_pd(contenders[2].0, &contenders[2].1, |_| panic!(
-                "rejected add ran the publish hook"
-            ))
-        );
+        let (bare_url, bare_workers) = &contenders[0];
+        registry
+            .try_register_pd(bare_url, bare_workers, |_| {})
+            .unwrap();
+        let owner = registry
+            .try_register_pd(contenders[2].0, &contenders[2].1, |_| {})
+            .unwrap_err();
+        assert!(Arc::ptr_eq(&bare_workers[0], &owner));
+        registry.remove_by_url(base).unwrap();
+        registry
+            .try_register_pd(base, &contenders[1].1, |url| {
+                assert_eq!(url, base);
+                assert!(registry.get_by_url("http://worker:8000@0").is_none());
+                assert!(registry.get_by_url("http://worker:8000@1").is_none());
+            })
+            .unwrap();
+        let owner = registry
+            .try_register_pd(contenders[2].0, &contenders[2].1, |_| {
+                panic!("rejected add ran the publish hook")
+            })
+            .unwrap_err();
+        assert!(contenders[1].1.iter().any(|w| Arc::ptr_eq(w, &owner)));
     }
 
     #[test]
@@ -829,13 +854,23 @@ mod tests {
         };
         let id = registry.register(pin(3));
         assert_eq!(registry.register(pin(3)), id);
-        assert!(!registry.try_register_pd("http://worker:8000@03", &[pin(3)], |_| {}));
-        assert!(registry.try_register_pd("http://worker:8000@5", &[pin(5)], |_| {}));
+        let duplicate = registry
+            .try_register_pd("http://worker:8000@03", &[pin(3)], |_| {})
+            .unwrap_err();
+        assert_eq!(duplicate.url(), "http://worker:8000@3");
+        registry
+            .try_register_pd("http://worker:8000@5", &[pin(5)], |_| {})
+            .unwrap();
         registry.remove(&id).unwrap();
-        assert!(!registry.try_register_pd(base, &[pin(0), pin(1)], |_| {}));
+        let owner = registry
+            .try_register_pd(base, &[pin(0), pin(1)], |_| {})
+            .unwrap_err();
+        assert_eq!(owner.url(), "http://worker:8000@5");
         assert!(registry.get_by_url("http://worker:8000@0").is_none());
         registry.remove_by_url("http://worker:8000@5").unwrap();
-        assert!(registry.try_register_pd(base, &[pin(0), pin(1)], |_| {}));
+        registry
+            .try_register_pd(base, &[pin(0), pin(1)], |_| {})
+            .unwrap();
         assert_eq!(registry.remove_pd_endpoint(base).len(), 2);
     }
 
