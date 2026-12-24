@@ -338,6 +338,7 @@ See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout 
 | `src/backend/vllm_frontend.rs` | Adapter around `vllm-chat`, `vllm-tokenizer`, and `vllm-text` |
 | `src/backend/convert.rs` | OpenAI request fields to `GenerateRequest`; `prepare_grpc_completion` lowers `/v1/completions` onto the chat shape (token ids only, shared with the gRPC P/D route); `prepare_grpc_completion_prompts` is the regular-pool text lower, used only by `EngineFrontend::prepare_completions` |
 | `src/backend/grpc.rs` | Cached tonic `InferenceClient` and `GenerateStream` |
+| `src/backend/encoder.rs` | gRPC EPD encoder call and reply, and splicing encoder features into the PD request |
 | `src/backend/openai.rs` | Proto chunks to OpenAI JSON/SSE for clients |
 
 `engine_ms` is a first-output residual diagnostic, not direct EngineCore

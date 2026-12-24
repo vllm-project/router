@@ -24,6 +24,7 @@ use super::vllm_frontend::{
     chat_request_from_openai, system_text, tool_text, user_parts, user_text, MediaPartSource,
     OpenAiChatRequest, UpstreamContentPart, VllmFrontend,
 };
+use crate::protocols::media::{media_part_kind, MediaModality, MediaPartKind};
 use crate::protocols::spec::{
     ChatCompletionRequest, ChatMessage as SpecChatMessage, CompletionRequest, LoRAPath,
     PromptInput, ToolChoice as SpecToolChoice, ToolChoiceValue, UserMessageContent,
@@ -1113,14 +1114,14 @@ impl FrontendHandle {
     }
 
     /// See [`VllmFrontend::media_marker`].
-    pub fn media_marker(&self, modality: super::vllm_frontend::MediaModality) -> Option<Vec<u32>> {
+    pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
         match &self.0 {
             Frontend::Vllm(frontend) => frontend.media_marker(modality),
             // Pinned test prompts use 1 for an image pad and 2 for a video pad.
             Frontend::TestIds(_) => match modality {
-                super::vllm_frontend::MediaModality::Image => Some(vec![1]),
-                super::vllm_frontend::MediaModality::Video => Some(vec![2]),
-                _ => None,
+                MediaModality::Image => Some(vec![1]),
+                MediaModality::Video => Some(vec![2]),
+                MediaModality::Audio => None,
             },
         }
     }
@@ -1515,7 +1516,7 @@ fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmR
 }
 
 /// Template view of user media for gRPC EPD; the payload itself travels as
-/// `MediaItem`s (see `routers::http::epd::grpc`).
+/// `MediaItem`s (see `backend::encoder`).
 fn user_content_parts(parts: &[serde_json::Value]) -> Result<Vec<UpstreamContentPart>> {
     let url = |part: &serde_json::Value, kind: &str| -> Result<String> {
         part.get(kind)
@@ -1527,6 +1528,27 @@ fn user_content_parts(parts: &[serde_json::Value]) -> Result<Vec<UpstreamContent
     parts
         .iter()
         .map(|part| {
+            if let Some(kind) = media_part_kind(part) {
+                let name = kind.type_name();
+                return Ok(match kind {
+                    MediaPartKind::ImageUrl => UpstreamContentPart::image_url(url(part, name)?),
+                    MediaPartKind::VideoUrl => UpstreamContentPart::video_url(url(part, name)?),
+                    MediaPartKind::AudioUrl => UpstreamContentPart::audio_url(url(part, name)?),
+                    MediaPartKind::InputAudio => UpstreamContentPart::input_audio(
+                        part.pointer("/input_audio/data")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| anyhow!("input_audio content part is missing data"))?,
+                        None,
+                    ),
+                    MediaPartKind::ImageEmbeds
+                    | MediaPartKind::VideoEmbeds
+                    | MediaPartKind::AudioEmbeds => {
+                        return Err(anyhow!(
+                            "content part `{name}` is not supported by experimental gRPC EPD"
+                        ))
+                    }
+                });
+            }
             Ok(match part.get("type").and_then(serde_json::Value::as_str) {
                 Some("text") => UpstreamContentPart::text(
                     part.get("text")
@@ -1534,15 +1556,6 @@ fn user_content_parts(parts: &[serde_json::Value]) -> Result<Vec<UpstreamContent
                         .ok_or_else(|| {
                             anyhow!("text content part is missing a string `text` field")
                         })?,
-                ),
-                Some("image_url") => UpstreamContentPart::image_url(url(part, "image_url")?),
-                Some("video_url") => UpstreamContentPart::video_url(url(part, "video_url")?),
-                Some("audio_url") => UpstreamContentPart::audio_url(url(part, "audio_url")?),
-                Some("input_audio") => UpstreamContentPart::input_audio(
-                    part.pointer("/input_audio/data")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| anyhow!("input_audio content part is missing data"))?,
-                    None,
                 ),
                 Some(other) => {
                     return Err(anyhow!(

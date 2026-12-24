@@ -1,7 +1,12 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
 use super::*;
+use crate::backend::pb;
 use crate::backend::pb::inference_server::{Inference, InferenceServer};
+use crate::config::EpdConfig;
+use crate::protocols::media::MediaModality;
+use crate::protocols::spec::ChatCompletionRequest;
+use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,16 +15,9 @@ use std::time::Duration;
 const IMAGE: u32 = 1;
 const VIDEO: u32 = 2;
 
-fn item(modality: pb::Modality, uuid: &str) -> Item {
+fn item(modality: MediaModality, uuid: &str) -> Item {
     Item {
-        message_index: 0,
-        content_index: 0,
-        raw: pb::MediaItem {
-            modality: modality as i32,
-            source: Some(pb::media_item::Source::Url(format!("http://x/{uuid}"))),
-            uuid: uuid.into(),
-            ..Default::default()
-        },
+        part: MediaPart::test_url(modality, uuid),
         transfer_id: format!("t-{uuid}"),
     }
 }
@@ -41,78 +39,20 @@ fn features(media: &pb::MediaItem) -> &pb::PreprocessedMediaFeatures {
     }
 }
 
-#[test]
-fn items_forward_only_caller_uuids_and_reject_embeds() {
-    let body = json!({"messages": [
-        {"role": "system", "content": "be brief"},
-        {"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
-            {"type": "text", "text": "and"},
-            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "ogg"}},
-            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA"}, "uuid": "vid"},
-        ]}
-    ]});
-    let items = collect_items(&body).unwrap();
-    assert_eq!(items.len(), 3);
-    assert_eq!(
-        items
-            .iter()
-            .map(|item| item.raw.uuid.as_str())
-            .collect::<Vec<_>>(),
-        ["", "", "vid"]
-    );
-    assert_eq!((items[0].message_index, items[0].content_index), (1, 0));
-    let detailed = json!({"messages": [{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "http://x/a.png", "detail": "low"}}
-    ]}]});
-    assert_eq!(
-        collect_items(&detailed).unwrap_err().0,
-        StatusCode::BAD_REQUEST
-    );
-    let frames = json!({"messages": [{"role": "user", "content": [
-        {"type": "video_url", "video_url": {"url": "http://x/a.mp4", "num_frames": 8}}
-    ]}]});
-    let frames_err = collect_items(&frames).unwrap_err();
-    assert_eq!(frames_err.0, StatusCode::BAD_REQUEST);
-    assert!(
-        frames_err.1.contains("video.num_frames"),
-        "{}",
-        frames_err.1
-    );
-    assert_eq!(items[1].modality(), pb::Modality::Audio);
-    assert!(matches!(
-        &items[1].raw.source,
-        Some(pb::media_item::Source::DataUri(uri)) if uri == "data:audio/ogg;base64,AAAA"
-    ));
-    assert_ne!(items[0].transfer_id, items[2].transfer_id);
-
-    let embeds = json!({"messages": [{"role": "user", "content": [
-        {"type": "image_embeds", "image_embeds": {"image_grid_thw": [1, 2, 2]}, "uuid": "u"}
-    ]}]});
-    assert_eq!(
-        collect_items(&embeds).unwrap_err().0,
-        StatusCode::BAD_REQUEST
-    );
-    let file = json!({"messages": [{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "file:///media/x.png"}}
-    ]}]});
-    assert!(matches!(
-        &collect_items(&file).unwrap()[0].raw.source,
-        Some(pb::media_item::Source::Url(url)) if url == "file:///media/x.png"
-    ));
-    let ftp = json!({"messages": [{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "ftp://host/x.png"}}
-    ]}]});
-    assert_eq!(collect_items(&ftp).unwrap_err().0, StatusCode::BAD_REQUEST);
+fn encoded(prepared: &PreparedRequest) -> &GrpcMedia {
+    match prepared.media() {
+        Some(MediaState::Encoded(media)) => media,
+        other => panic!("expected encoded media, got {other:?}"),
+    }
 }
 
 #[test]
 fn renderer_order_reorders_drops_and_rejects_unknown_parts() {
     let mut items = vec![
-        item(pb::Modality::Image, "a"),
-        item(pb::Modality::Video, "v"),
+        item(MediaModality::Image, "a"),
+        item(MediaModality::Video, "v"),
     ];
-    items[1].content_index = 3;
+    items[1].part.content_index = 3;
     let order = [
         MediaPartSource {
             message_index: 0,
@@ -124,8 +64,8 @@ fn renderer_order_reorders_drops_and_rejects_unknown_parts() {
         },
     ];
     let placed = place_items(items.clone(), Some(&order)).unwrap();
-    assert_eq!(placed[0].raw.uuid, "v");
-    assert_eq!(placed[1].raw.uuid, "a");
+    assert_eq!(placed[0].part.raw().uuid, "v");
+    assert_eq!(placed[1].part.raw().uuid, "a");
     assert_eq!(
         place_items(items.clone(), Some(&order[..1])).unwrap().len(),
         1
@@ -135,25 +75,6 @@ fn renderer_order_reorders_drops_and_rejects_unknown_parts() {
         content_part_index: 1,
     }];
     assert!(place_items(items, Some(&unknown)).is_err());
-}
-
-#[test]
-fn images_batch_per_encoder_and_audio_video_stay_singleton() {
-    let items = [
-        item(pb::Modality::Image, "a"),
-        item(pb::Modality::Image, "b"),
-        item(pb::Modality::Video, "v"),
-        item(pb::Modality::Image, "c"),
-        item(pb::Modality::Audio, "s"),
-    ];
-    assert_eq!(
-        encoder_groups(&items, 2, 0),
-        [(0, vec![0]), (1, vec![1, 3]), (0, vec![2]), (0, vec![4])]
-    );
-    assert_eq!(
-        encoder_groups(&items, 1, 7),
-        [(0, vec![0, 1, 3]), (0, vec![2]), (0, vec![4])]
-    );
 }
 
 #[test]
@@ -179,91 +100,14 @@ fn markers_fill_per_modality_lanes_left_to_right() {
     }
 }
 
-fn reply(
-    token_ids: Vec<u32>,
-    spans: &[(&str, u64, u64, Option<Vec<u8>>)],
-    params: Value,
-) -> pb::GenerateResponse {
-    pb::GenerateResponse {
-        prefill_progress: None,
-        prompt_info: Some(pb::PromptInfo {
-            token_ids,
-            media: spans
-                .iter()
-                .map(|(id, offset, length, kwargs)| pb::MediaItem {
-                    modality: pb::Modality::Image as i32,
-                    source: Some(pb::media_item::Source::Features(
-                        pb::PreprocessedMediaFeatures {
-                            kwargs: kwargs.clone(),
-                            identifier: (*id).into(),
-                            offset: *offset,
-                            length: *length,
-                            mm_hash: Some(format!("h-{id}")),
-                            ..Default::default()
-                        },
-                    )),
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        }),
-        outputs: Some(pb::SequenceOutput {
-            finish_info: Some(pb::FinishInfo {
-                ec_transfer_params: crate::backend::convert::json_to_proto_struct(&params).ok(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-    }
-}
-
-#[test]
-fn encoder_reply_splits_by_placeholder_ranges() {
-    let params = json!({
-        "a": {"item_indices": [0]},
-        "b": {"item_indices": [1]},
-    });
-    let grid = Some(b"grid".to_vec());
-    // Out-of-order ranges are sorted. "c" has no kwargs, so it cannot skip
-    // preprocessing.
-    let response = reply(
-        vec![1, 1, 1, 1, 1, 1, 1],
-        &[
-            ("b", 2, 3, grid.clone()),
-            ("a", 0, 2, grid.clone()),
-            ("c", 5, 2, None),
-        ],
-        params,
-    );
-    let (items, handles) = split_reply(&response, 3).unwrap();
-    assert_eq!(items[0], published("a", Some(vec![1, 1]), Some(b"grid")));
-    assert_eq!(items[1], published("b", Some(vec![1, 1, 1]), Some(b"grid")));
-    assert_eq!(items[2], published("c", Some(vec![1, 1]), None));
-    assert_eq!(handles.len(), 2);
-
-    // Ranges that do not tile the prompt give no expansion, only the report.
-    let gap = reply(
-        vec![1, 1, 9, 1],
-        &[("a", 0, 2, grid.clone()), ("b", 3, 1, grid)],
-        json!({"a": {}, "b": {}}),
-    );
-    let (items, _) = split_reply(&gap, 2).unwrap();
-    assert!(items.iter().all(|p| p.as_ref().unwrap().tokens.is_none()));
-
-    let short = reply(vec![1], &[("a", 0, 1, Some(b"grid".to_vec()))], json!({}));
-    assert!(split_reply(&short, 2)
-        .unwrap_err()
-        .contains("1 media features for 2"));
-}
-
 #[test]
 fn featured_items_splice_the_expanded_prompt() {
     // [text, image a, text, video v, text, image b]
     let prompt = [50, IMAGE, 51, VIDEO, 52, IMAGE];
     let items = [
-        item(pb::Modality::Image, "a"),
-        item(pb::Modality::Video, "v"),
-        item(pb::Modality::Image, "b"),
+        item(MediaModality::Image, "a"),
+        item(MediaModality::Video, "v"),
+        item(MediaModality::Image, "b"),
     ];
     let markers = [vec![IMAGE], vec![VIDEO], vec![IMAGE]];
     let positions = marker_positions(&prompt, &markers).unwrap();
@@ -284,20 +128,20 @@ fn featured_items_splice_the_expanded_prompt() {
     let expanded = [
         50, IMAGE, IMAGE, IMAGE, IMAGE, 51, 60, VIDEO, VIDEO, 61, 52, IMAGE, IMAGE,
     ];
-    assert_eq!(assembled.prompt_token_ids.as_deref().unwrap(), expanded);
-    assert_eq!(assembled.routing_token_ids.as_deref().unwrap(), expanded);
-    let a = features(&assembled.media[0]);
+    assert_eq!(assembled.media.prompt_token_ids().unwrap(), expanded);
+    assert_eq!(assembled.media.routing_token_ids().unwrap(), expanded);
+    let a = features(&assembled.media.items()[0]);
     assert_eq!((a.offset, a.length), (1, 4));
     assert_eq!(a.kwargs.as_deref(), Some(b"grid-a".as_slice()));
     assert_eq!(a.mm_hash.as_deref(), Some("h-a"));
-    assert_eq!(features(&assembled.media[1]).offset, 6);
+    assert_eq!(features(&assembled.media.items()[1]).offset, 6);
     assert_eq!(
-        features(&assembled.media[1]).kwargs.as_deref(),
+        features(&assembled.media.items()[1]).kwargs.as_deref(),
         Some(b"grid-v".as_slice())
     );
-    assert_eq!(features(&assembled.media[2]).offset, 11);
+    assert_eq!(features(&assembled.media.items()[2]).offset, 11);
     assert_eq!((assembled.reported, assembled.featured), (3, 3));
-    let params = assembled.ec_transfer_params.unwrap();
+    let params = assembled.media.ec_transfer_params().unwrap();
     assert_eq!(
         params["ec_items"],
         json!([
@@ -325,13 +169,14 @@ fn featured_items_splice_the_expanded_prompt() {
         Map::new(),
     );
     assert_eq!(assembled.featured, 0);
-    assert!(assembled.prompt_token_ids.is_none());
-    assert_eq!(assembled.routing_token_ids.as_deref().unwrap(), expanded);
+    assert!(assembled.media.prompt_token_ids().is_none());
+    assert_eq!(assembled.media.routing_token_ids().unwrap(), expanded);
     assert!(assembled
         .media
+        .items()
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
-    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.media.ec_transfer_params().is_none());
     assert!(assembled.used_transfer_ids.is_empty());
 }
 
@@ -339,8 +184,8 @@ fn featured_items_splice_the_expanded_prompt() {
 fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
     let prompt = [50, IMAGE, IMAGE];
     let items = [
-        item(pb::Modality::Image, "a"),
-        item(pb::Modality::Image, "b"),
+        item(MediaModality::Image, "a"),
+        item(MediaModality::Image, "b"),
     ];
     let markers = [vec![IMAGE], vec![IMAGE]];
     let outcomes = [published("a", Some(vec![IMAGE; 4]), Some(b"grid")), None];
@@ -352,13 +197,14 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
         &outcomes,
         Map::new(),
     );
-    assert!(assembled.prompt_token_ids.is_none());
-    assert!(assembled.routing_token_ids.is_none());
+    assert!(assembled.media.prompt_token_ids().is_none());
+    assert!(assembled.media.routing_token_ids().is_none());
     assert!(assembled
         .media
+        .items()
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
-    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.media.ec_transfer_params().is_none());
     assert!(assembled.used_transfer_ids.is_empty());
     assert_eq!(assembled.reported, 0);
 
@@ -370,9 +216,12 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
         &[None, None],
         Map::new(),
     );
-    assert!(nothing.ec_transfer_params.is_none() && nothing.prompt_token_ids.is_none());
+    assert!(
+        nothing.media.ec_transfer_params().is_none() && nothing.media.prompt_token_ids().is_none()
+    );
     assert!(nothing
         .media
+        .items()
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
 }
@@ -380,8 +229,8 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
 #[test]
 fn unplaceable_raw_items_send_every_item_raw() {
     let items = [
-        item(pb::Modality::Image, "a"),
-        item(pb::Modality::Video, "v"),
+        item(MediaModality::Image, "a"),
+        item(MediaModality::Video, "v"),
     ];
     let outcomes = [published("a", Some(vec![IMAGE; 4]), Some(b"grid")), None];
     // A raw item behind a two-token marker cannot ride next to features.
@@ -395,13 +244,14 @@ fn unplaceable_raw_items_send_every_item_raw() {
         Map::new(),
     );
     assert_eq!(assembled.featured, 0);
-    assert!(assembled.prompt_token_ids.is_none());
+    assert!(assembled.media.prompt_token_ids().is_none());
     assert!(assembled
         .media
+        .items()
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
     assert_eq!(assembled.reported, 0);
-    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.media.ec_transfer_params().is_none());
     assert!(assembled.used_transfer_ids.is_empty());
 
     // Markers missing from PD's prompt: raw, and the handles stay off so a
@@ -409,9 +259,9 @@ fn unplaceable_raw_items_send_every_item_raw() {
     let markers = [vec![IMAGE], vec![VIDEO]];
     let assembled = assemble(&[50], &items, &markers, None, &outcomes, Map::new());
     assert_eq!(assembled.featured, 0);
-    assert!(assembled.routing_token_ids.is_none());
-    assert_eq!(assembled.media[0], items[0].raw);
-    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.media.routing_token_ids().is_none());
+    assert_eq!(assembled.media.items()[0], *items[0].part.raw());
+    assert!(assembled.media.ec_transfer_params().is_none());
     assert!(assembled.used_transfer_ids.is_empty());
 }
 
@@ -551,6 +401,18 @@ async fn spawn_encoder(mode: &'static str) -> (String, Arc<Mutex<Vec<pb::Generat
     (url, seen)
 }
 
+fn items_of(prepared: &PreparedRequest) -> Vec<Item> {
+    let body = serde_json::to_value(prepared.request.as_ref()).unwrap();
+    collect_media_parts(&body)
+        .unwrap()
+        .into_iter()
+        .map(|part| Item {
+            part,
+            transfer_id: new_transfer_id(),
+        })
+        .collect()
+}
+
 async fn prepared(prompt: Vec<u32>, body: Value) -> (EngineFrontend, PreparedRequest) {
     let frontend = EngineFrontend::new();
     frontend.pin_test_token_ids(prompt);
@@ -581,8 +443,7 @@ async fn run(
         encoder_urls: encoders,
         consumer_zmq_addrs: Default::default(),
     });
-    let body = serde_json::to_value(prepared.request.as_ref()).unwrap();
-    let items = collect_items(&body).unwrap();
+    let items = items_of(&prepared);
     let markers = [Some(vec![IMAGE]), Some(vec![VIDEO]), Some(vec![IMAGE])];
     let result = stage
         .encode_items(&frontend, &mut prepared, items, &markers, "", "req")
@@ -617,8 +478,7 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
     assert_eq!(video.media[0].uuid, "vid");
     assert!(video.media_io_kwargs.is_some());
 
-    let media = prepared.media.as_ref().unwrap();
-    assert!(media.encoded);
+    let media = encoded(&prepared);
     let expected: Vec<u32> = [
         vec![50],
         vec![IMAGE; 3],
@@ -627,12 +487,12 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
         vec![51],
     ]
     .concat();
-    assert_eq!(media.prompt_token_ids.as_deref().unwrap(), expected);
-    assert_eq!(media.routing_token_ids.as_deref().unwrap(), expected);
-    let offsets: Vec<u64> = media.items.iter().map(|m| features(m).offset).collect();
+    assert_eq!(media.prompt_token_ids().unwrap(), expected);
+    assert_eq!(media.routing_token_ids().unwrap(), expected);
+    let offsets: Vec<u64> = media.items().iter().map(|m| features(m).offset).collect();
     assert_eq!(offsets, [1, 4, 7]);
-    assert_eq!(features(&media.items[1]).identifier, "vid");
-    let params = media.ec_transfer_params.as_ref().unwrap();
+    assert_eq!(features(&media.items()[1]).identifier, "vid");
+    let params = media.ec_transfer_params().unwrap();
     let hashes: Vec<&str> = params["ec_items"]
         .as_array()
         .unwrap()
@@ -651,7 +511,7 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
         "r".into(),
     )
     .unwrap();
-    media.apply(&mut proto).unwrap();
+    prepared.media().unwrap().apply(&mut proto).unwrap();
     assert!(matches!(
         proto.prompt,
         Some(pb::generate_request::Prompt::TokenIds(ref ids)) if ids.ids == expected
@@ -673,15 +533,15 @@ async fn unavailable_encoders_leave_their_items_to_pd() {
     // Round-robin from 0: images a and a' on encoder 0 and 0, video on 1.
     let (prepared, result) = run(vec![down, up]).await;
     assert!(result.unwrap().is_none());
-    let media = prepared.media.as_ref().unwrap();
+    let media = encoded(&prepared);
     // One failed encoder item sends every item raw. The video was published.
-    assert!(media.items.iter().all(|item| matches!(
+    assert!(media.items().iter().all(|item| matches!(
         item.source,
         Some(pb::media_item::Source::Url(_)) | Some(pb::media_item::Source::DataUri(_))
     )));
-    assert!(media.prompt_token_ids.is_none());
-    assert!(media.routing_token_ids.is_none());
-    assert!(media.ec_transfer_params.is_none());
+    assert!(media.prompt_token_ids().is_none());
+    assert!(media.routing_token_ids().is_none());
+    assert!(media.ec_transfer_params().is_none());
 }
 
 #[tokio::test]
@@ -735,7 +595,7 @@ async fn encoder_rejections_fail_the_request() {
     let error = result.err().unwrap();
     assert_eq!(error.0, StatusCode::BAD_REQUEST);
     assert!(error.1.contains("bad image"));
-    assert!(!prepared.media.as_ref().unwrap().encoded);
+    assert!(matches!(prepared.media(), Some(MediaState::Pending { .. })));
 }
 
 #[tokio::test]
@@ -745,11 +605,11 @@ async fn unreachable_encoders_degrade_to_raw_media() {
     drop(listener);
     let (prepared, result) = run(vec![url]).await;
     assert!(result.unwrap().is_none());
-    let media = prepared.media.as_ref().unwrap();
-    assert!(media.ec_transfer_params.is_none());
-    assert!(media.prompt_token_ids.is_none());
+    let media = encoded(&prepared);
+    assert!(media.ec_transfer_params().is_none());
+    assert!(media.prompt_token_ids().is_none());
     assert!(media
-        .items
+        .items()
         .iter()
         .all(|item| !matches!(item.source, Some(pb::media_item::Source::Features(_)))));
 }
@@ -778,8 +638,7 @@ async fn mooncake_pushes_to_the_selected_dp_rank() {
                 }),
             )
             .await;
-            let body = serde_json::to_value(prepared.request.as_ref()).unwrap();
-            let items = collect_items(&body).unwrap();
+            let items = items_of(&prepared);
             stage
                 .encode_items(
                     &frontend,

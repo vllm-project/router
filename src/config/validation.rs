@@ -1,5 +1,22 @@
 use super::*;
+use crate::backend::WorkerPoolKind;
 use crate::program_core::ProgramBindingStrategy;
+
+impl EpdConfig {
+    /// The transport the encoders, and so the whole EPD pool, speak. `None`
+    /// when there are no encoders or they mix schemes; validation refuses
+    /// both.
+    pub fn transport(&self) -> Option<WorkerPoolKind> {
+        crate::backend::classify_worker_urls(&self.encoder_urls)
+            .ok()
+            .flatten()
+    }
+
+    /// gRPC EPD: the encoder stage runs on the typed chat handler.
+    pub fn is_grpc(&self) -> bool {
+        self.transport() == Some(WorkerPoolKind::Grpc)
+    }
+}
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -311,15 +328,16 @@ impl ConfigValidator {
             });
         }
         Self::validate_urls(&epd.encoder_urls)?;
-        let all_grpc = epd
-            .encoder_urls
-            .iter()
-            .chain(worker_urls.iter().copied())
-            .all(|url| url.starts_with("grpc://"));
+        let workers: Vec<String> = worker_urls.iter().map(|url| (*url).clone()).collect();
+        let all_grpc = epd.transport() == Some(WorkerPoolKind::Grpc)
+            && matches!(
+                crate::backend::classify_worker_urls(&workers),
+                Ok(None | Some(WorkerPoolKind::Grpc))
+            );
         if all_grpc {
-            // PodInfo::worker_url registers http:// consumers. grpc_epd()
-            // already selected the typed handler from the encoder URLs, so
-            // those requests would skip the encoder stage.
+            // PodInfo::worker_url registers http:// consumers. The router
+            // already picked the typed handler from `EpdConfig::transport`,
+            // so those requests would skip the encoder stage.
             if config.discovery.as_ref().is_some_and(|d| d.enabled) {
                 return Err(ConfigError::ValidationFailed {
                     reason: "Experimental gRPC EPD cannot be combined with service discovery, which registers http:// workers".into(),

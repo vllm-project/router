@@ -216,5 +216,5 @@ cargo test --features cpu,ready --test grpc_epd_routing
 Focused tests:
 
 ```bash
-cargo test --features cpu,ready --lib routers::http::epd::tests
+cargo test --features cpu,ready --lib -- routers::http::epd backend::encoder protocols::media
 ```

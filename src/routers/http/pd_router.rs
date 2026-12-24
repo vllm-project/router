@@ -1648,7 +1648,7 @@ impl PdRouterBase {
                 .router_config
                 .epd
                 .as_ref()
-                .is_some_and(super::epd::EncoderStage::grpc_handoff),
+                .is_some_and(crate::config::EpdConfig::is_grpc),
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
