@@ -37,15 +37,24 @@ impl WorkerAttempt {
         policy: &dyn LoadBalancingPolicy,
         program: bool,
     ) -> Self {
-        let SelectedWorker { worker, kv_receipt } = selection;
+        let SelectedWorker {
+            worker,
+            kv_receipt,
+            reservation,
+        } = selection;
         let (kv_receipt, decision_trace) = kv_receipt
             .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
             .unzip();
-        let load = RequestLoadGuard::from_selection(
-            worker.clone(),
-            kv_receipt,
-            program || policy.tracks_request_load(),
-        );
+        let load = match reservation {
+            Some(reserved) => {
+                RequestLoadGuard::with_attempt(Some(reserved.into_worker()), None, None)
+            }
+            None => RequestLoadGuard::from_selection(
+                worker.clone(),
+                kv_receipt,
+                program || policy.tracks_request_load(),
+            ),
+        };
         Self {
             worker,
             load,
@@ -290,6 +299,115 @@ mod tests {
     };
 
     #[test]
+    fn regular_cache_reserves_before_dispatch_and_releases_once() {
+        let policy =
+            crate::policies::CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
+                balance_abs_threshold: 64,
+                balance_rel_threshold: 1.5,
+                cache_threshold: 0.3,
+                eviction_interval_secs: 0,
+                ..Default::default()
+            });
+        let workers: Vec<Arc<dyn Worker>> = (0..3)
+            .map(|index| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{index}"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let request = RegularRequest {
+            policy: &policy,
+            model_id: None,
+            tokens: KvRequestTokens::Shared(Some(&[1, 2, 3])),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            cache_read_fallback: None,
+        };
+        let select = || {
+            request
+                .select(&workers, None, &[], None, None, |_| unreachable!())
+                .unwrap()
+        };
+        let first = select();
+        let hot = first.worker.clone();
+        assert_eq!(hot.load(), 1);
+        let attempt = WorkerAttempt::start(first, &policy, false);
+        assert_eq!(hot.load(), 1);
+        let pending = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| (0..12).map(|_| select()).collect::<Vec<_>>()))
+                .collect();
+            threads
+                .into_iter()
+                .flat_map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            workers.iter().map(|worker| worker.load()).sum::<usize>(),
+            97
+        );
+        let minimum = workers.iter().map(|worker| worker.load()).min().unwrap();
+        assert!(hot.load() >= 65);
+        assert!(workers.iter().all(|worker| worker.load() <= minimum + 65));
+        drop(pending);
+        assert_eq!(hot.load(), 1);
+        let stream = attempt.load.clone();
+        drop(attempt);
+        drop(stream);
+        assert!(workers.iter().all(|worker| worker.load() == 0));
+    }
+
+    #[test]
+    fn missing_tokens_retry_preserves_unrelated_load() {
+        let policy =
+            crate::policies::CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
+                eviction_interval_secs: 0,
+                ..Default::default()
+            });
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://retry".to_owned(),
+            WorkerType::Regular,
+        ));
+        worker.increment_load();
+        let request = RegularRequest {
+            policy: &policy,
+            model_id: None,
+            tokens: KvRequestTokens::Shared(None),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            cache_read_fallback: None,
+        };
+        let select = || {
+            request
+                .select(
+                    std::slice::from_ref(&worker),
+                    None,
+                    &[],
+                    None,
+                    None,
+                    |_| unreachable!(),
+                )
+                .unwrap()
+        };
+        let cancelled = select();
+        assert_eq!(worker.load(), 2);
+        drop(cancelled);
+        assert_eq!(worker.load(), 1);
+        let failed = WorkerAttempt::start(select(), &policy, false);
+        failed.load.release();
+        assert_eq!(worker.load(), 1);
+        let retry = WorkerAttempt::start(select(), &policy, false);
+        drop(failed);
+        assert_eq!(worker.load(), 2);
+        drop(retry);
+        assert_eq!(worker.load(), 1);
+        worker.decrement_load();
+    }
+
+    #[test]
     fn program_adopts_kv_receipt_and_cancellation_frees_only_its_slot() {
         let policy = KvAwarePolicy::default();
         let slots = policy.slot_manager().unwrap();
@@ -345,6 +463,7 @@ mod tests {
             let selection = SelectedWorker {
                 worker: worker.clone(),
                 kv_receipt: None,
+                reservation: None,
             };
             let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program);
             assert_eq!(attempt.load.tracks_worker(), program);

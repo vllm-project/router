@@ -107,6 +107,7 @@ pub struct PreparedCacheSelection {
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
+    regular_selection: SelectionContext,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
@@ -145,6 +146,7 @@ impl CacheAwarePolicy {
 
         Self {
             config,
+            regular_selection: SelectionContext::default(),
             trees,
             eviction_handle,
         }
@@ -381,6 +383,33 @@ impl CacheAwarePolicy {
         prepared: Option<&PreparedCacheSelection>,
         stage: &'static str,
     ) -> Option<usize> {
+        self.commit_prepared(workers, prepared, stage, None, |index| index)
+    }
+
+    pub(super) fn reserve_regular<T>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        reserve: impl FnOnce(usize) -> T,
+    ) -> Option<T> {
+        self.commit_prepared(
+            workers,
+            prepared,
+            "regular",
+            Some(&self.regular_selection),
+            reserve,
+        )
+    }
+
+    fn commit_prepared<T>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+        context: Option<&SelectionContext>,
+        commit: impl FnOnce(usize) -> T,
+    ) -> Option<T> {
+        let selection = context.map(|context| context.lock.lock());
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
@@ -395,8 +424,10 @@ impl CacheAwarePolicy {
         let Some((prepared, matches)) = prepared.zip(matches) else {
             RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "missing_tokens");
             let index = Self::least_loaded(workers, &healthy)?;
+            let result = commit(index);
+            drop(selection);
             Self::record_selection(workers, index);
-            return Some(index);
+            return Some(result);
         };
         let best_rate = matches
             .iter()
@@ -409,6 +440,8 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
+        let result = commit(index);
+        drop(selection);
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
         }
@@ -431,7 +464,7 @@ impl CacheAwarePolicy {
             "Cache prefix decision"
         );
         Self::record_selection(workers, index);
-        Some(index)
+        Some(result)
     }
 
     fn select_worker_min_load(
