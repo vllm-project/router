@@ -466,3 +466,81 @@ async fn empty_pool_accepts_only_the_encoder_transport() {
     assert!(error.contains("need an http(s):// worker"), "{error}");
     http.abort();
 }
+
+fn mock_reporting(version: &str) -> MockVllmRs {
+    let mut server_info = MockVllmRs::default().server_info;
+    server_info.engine_version = version.into();
+    MockVllmRs {
+        server_info,
+        ..Default::default()
+    }
+}
+
+fn mock_requiring_key(key: &str) -> MockVllmRs {
+    MockVllmRs {
+        authorization: common::mock_vllm_rs::AuthorizationCheck::Bearer(key.into()),
+        ..Default::default()
+    }
+}
+
+/// `--epd-config` must not start against a worker that cannot return
+/// `PromptInfo.media`. A 0.30 encoder would otherwise fall through to raw PD
+/// and leave a Mooncake consumer waiting 60s.
+#[tokio::test]
+async fn epd_startup_refuses_an_encoder_older_than_0_36() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
+    let pd = MockVllmRsServer::spawn().await;
+    let error = Router::new(
+        vec![pd.grpc_url.clone()],
+        &create_test_context(epd_config(&encoder, None)),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("0.36.0"), "{error}");
+    assert!(error.contains("PromptInfo.media"), "{error}");
+    assert!(error.contains("0.30.0"), "{error}");
+}
+
+#[tokio::test]
+async fn epd_startup_refuses_a_consumer_older_than_0_36() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn_with_state(mock_reporting("0.35.0")).await;
+    let error = Router::new(
+        vec![pd.grpc_url.clone()],
+        &create_test_context(epd_config(&encoder, None)),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("0.36.0"), "{error}");
+    assert!(error.contains(&pd.grpc_url), "{error}");
+}
+
+/// v0.36.0rc0 reports that version and is the build that returns the handoff.
+#[tokio::test]
+async fn epd_startup_accepts_v0_36_workers() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let pd = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let router = combined_router(&encoder, &pd, None).await;
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert_features(&last_request(&pd));
+}
+
+/// Encoder URLs are operator-configured gRPC transports, so they receive the
+/// shared worker API key the same way P/PD/D do.
+#[tokio::test]
+async fn epd_encoder_receives_the_configured_api_key() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_requiring_key("secret")).await;
+    let pd = MockVllmRsServer::spawn_with_state(mock_requiring_key("secret")).await;
+    let mut config = epd_config(&encoder, None);
+    config.api_key = Some("secret".into());
+    config.allow_plaintext_grpc_worker_auth = true;
+    let router = Router::new(vec![pd.grpc_url.clone()], &create_test_context(config))
+        .await
+        .unwrap();
+    router.pin_test_token_ids(PROMPT.to_vec());
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    encoder.assert_control_authorization(&["GetServerInfo"]);
+    pd.assert_control_authorization(&["GetServerInfo"]);
+}

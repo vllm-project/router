@@ -698,9 +698,18 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
-            worker_urls.iter().map(String::as_str),
+            worker_urls
+                .iter()
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         let default_policy = ctx.policy_registry.get_default_policy();
@@ -892,6 +901,20 @@ impl Router {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_by_type(&WorkerType::Regular)
+                .iter()
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Setup load monitoring for PowerOfTwo policy

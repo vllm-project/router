@@ -6,8 +6,31 @@ connector. The router forwards the expanded prompt token ids and `PromptInfo.med
 (placeholder range, CPU-side kwargs, and hash) plus the connector handles.
 No PyTorch dependency or tensor deserialization is needed in the router.
 
-Requires vLLM v0.36.0rc0 or later, which returns that handoff from
-`ResponseOptions.prompt_media`. Configure E workers as EC producers and PD or P
+Rust gRPC EPD support with `Prompt.Media` starts at vLLM v0.36.0. That release
+is not published yet; v0.36.0rc0 is the build that returns the handoff from
+`ResponseOptions.prompt_media`. A v0.30 frontend does not compile this path:
+`PromptInfo` has no `media` field and `ResponseOptions` has no `prompt_media`.
+Dropping those fields would send the raw pixels to PD, PD would preprocess
+again, and that is the extra latency this handoff exists to remove.
+
+A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD.
+The encoder has no `PromptInfo.media` to send, the router treats the encode as
+failed and falls through to raw PD, and a Mooncake EC consumer then waits 60s
+for a push that never arrives. Text-only requests never call the encoder, so
+they still work without `--epd-config`. PD needs the expanded token ranges and
+the metadata-only kwargs, not only the EC cache.
+
+`--epd-config` therefore refuses startup when a gRPC encoder, PD, P, or D
+reports an engine version older than 0.36.0, or when that version cannot be
+read. Start without `--epd-config` for text-only serving on an older worker.
+
+Workers speak the Rust `Inference` API on `--grpc-port`. On v0.36,
+`vllm serve --grpc-port` is that same Inference server: Python starts
+`vllm-rs` for you. `vllm-rs serve --grpc-port` is the same service started
+directly. `vllm serve --grpc` is the Python SMG `VllmEngine` server and is a
+different API; this router does not talk to it.
+
+Configure E workers as EC producers and PD or P
 workers as matching EC consumers, as for the vLLM encoder disaggregation example.
 The example connector needs a shared filesystem; NIXL and Mooncake need their
 usual backend dependencies and network connectivity. D is a KV consumer: it
@@ -64,6 +87,8 @@ output over gRPC.
 
 - Native binary CLI only; the Python launcher does not expose `--epd-config` yet.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
+- Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
+  refuses startup when a gRPC encoder or consumer is older than that.
 - `grpc://` encoder, prefill, decode, and combined PD workers. The client still
   speaks HTTP to the router.
 - Encoder TP/PP constraints remain backend-specific and unchanged.

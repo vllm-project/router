@@ -96,21 +96,35 @@ pub fn model_info_json(info: &ModelInfo) -> Value {
     })
 }
 
-/// True when `version` is a dotted release older than 0.30.0.
-/// Values that are not a release, such as the test mock's `"mock"`, are false.
-pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
+/// Dotted `major.minor.patch` from a vLLM engine version string.
+/// Values that are not a release, such as the test mock's `"mock"`, are `None`.
+fn grpc_engine_release(version: &str) -> Option<(u64, u64, u64)> {
     let raw = version.trim().trim_start_matches(['v', 'V']);
     if !raw.starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let mut numbers = raw
         .split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
         .map(|part| part.parse::<u64>().unwrap_or(0));
-    let major = numbers.next().unwrap_or(0);
-    let minor = numbers.next().unwrap_or(0);
-    let patch = numbers.next().unwrap_or(0);
-    (major, minor, patch) < (0, 30, 0)
+    Some((
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+    ))
+}
+
+/// True when `version` is a dotted release older than 0.30.0.
+/// Values that are not a release, such as the test mock's `"mock"`, are false.
+pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
+    grpc_engine_release(version).is_some_and(|release| release < (0, 30, 0))
+}
+
+/// True when `version` is a dotted release older than 0.36.0.
+/// `PromptInfo.media` and `ResponseOptions.prompt_media` landed in that line.
+/// Values that are not a release, such as the test mock's `"mock"`, are false.
+pub fn grpc_engine_version_older_than_0_36(version: &str) -> bool {
+    grpc_engine_release(version).is_some_and(|release| release < (0, 36, 0))
 }
 
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
@@ -151,6 +165,42 @@ pub(crate) async fn warn_old_grpc_pd_workers_with_auth<'a>(
             }
         }
     }
+}
+
+/// Refuse `--epd-config` when a gRPC encoder or consumer cannot speak the
+/// `PromptInfo.media` handoff. A v0.30 encoder returns no media features, the
+/// router falls through to raw PD, and a Mooncake consumer then waits 60s for
+/// a push that never arrives. Text-only serving does not use this path.
+pub(crate) async fn refuse_grpc_epd_without_prompt_media<'a>(
+    urls: impl IntoIterator<Item = &'a str>,
+    auth: &super::WorkerAuth,
+) -> Result<(), String> {
+    for url in urls {
+        if !crate::backend::is_grpc_url(url) {
+            continue;
+        }
+        match get_grpc_server_info_with_auth(
+            url,
+            auth.key_for(url).as_deref(),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(info) if grpc_engine_version_older_than_0_36(&info.engine_version) => {
+                return Err(format!(
+                    "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later so the encoder can return PromptInfo.media and the consumer can accept ResponseOptions.prompt_media. {url} reports engine version {}. Start without --epd-config for text-only serving, or upgrade the worker.",
+                    info.engine_version
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "Rust gRPC EPD with Prompt.Media could not read the engine version of {url}: {error}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn server_info_json(info: &ServerInfo) -> Value {
@@ -291,5 +341,17 @@ mod tests {
         assert!(!grpc_engine_version_older_than_0_30("0.32.0"));
         assert!(!grpc_engine_version_older_than_0_30("mock"));
         assert!(!grpc_engine_version_older_than_0_30(""));
+    }
+
+    #[test]
+    fn grpc_epd_engine_versions_before_0_36_are_the_ones_without_prompt_media() {
+        assert!(grpc_engine_version_older_than_0_36("0.30.0"));
+        assert!(grpc_engine_version_older_than_0_36("v0.35.1"));
+        assert!(grpc_engine_version_older_than_0_36("0.35.0+cu129"));
+        assert!(!grpc_engine_version_older_than_0_36("0.36.0"));
+        assert!(!grpc_engine_version_older_than_0_36("0.36.0rc0"));
+        assert!(!grpc_engine_version_older_than_0_36("v0.36.0rc0"));
+        assert!(!grpc_engine_version_older_than_0_36("mock"));
+        assert!(!grpc_engine_version_older_than_0_36(""));
     }
 }

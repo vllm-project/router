@@ -137,7 +137,7 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration configuration for Rust E+PD or E/P/D routing. |
+| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration for Rust E+PD or E/P/D routing. Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. Startup refuses a gRPC encoder or consumer older than that. See [EPD routing](epd.md). |
 | `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable vLLM prefill/decode (PD) routing. |
 | `--prefill` | `URL [PORT or none] (repeatable)` | `[]` | `string [1..] (repeatable)` | `unset` | Add one prefill URL and optional bootstrap port: `--prefill URL [PORT]`. Omit the port or pass `none` for no bootstrap port. |
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |

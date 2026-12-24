@@ -141,6 +141,42 @@ impl EncoderStage {
         }
     }
 
+    /// gRPC EPD needs `PromptInfo.media`. HTTP EPD does not use that handoff.
+    pub(super) fn grpc_handoff(config: &EpdConfig) -> bool {
+        !config.encoder_urls.is_empty()
+            && config
+                .encoder_urls
+                .iter()
+                .all(|url| crate::backend::is_grpc_url(url))
+    }
+
+    /// Wait until each gRPC encoder answers health, then refuse a worker that
+    /// cannot return `PromptInfo.media` or accept `ResponseOptions.prompt_media`.
+    pub(super) async fn refuse_without_prompt_media(
+        config: &EpdConfig,
+        consumer_urls: &[String],
+        worker_startup_timeout_secs: u64,
+        worker_startup_check_interval_secs: u64,
+        auth: &crate::backend::WorkerAuth,
+    ) -> Result<(), String> {
+        if !Self::grpc_handoff(config) {
+            return Ok(());
+        }
+        crate::routers::http::router::Router::wait_for_healthy_workers_with_auth(
+            &config.encoder_urls,
+            worker_startup_timeout_secs,
+            worker_startup_check_interval_secs,
+            |url| auth.key_for(url),
+        )
+        .await?;
+        let urls = config
+            .encoder_urls
+            .iter()
+            .chain(consumer_urls.iter())
+            .map(String::as_str);
+        crate::backend::control::refuse_grpc_epd_without_prompt_media(urls, auth).await
+    }
+
     pub(super) async fn prepare(
         &self,
         client: &Client,

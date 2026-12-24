@@ -2536,6 +2536,30 @@ impl VllmPDRouter {
         Arc::from([prepared.routing_token_ids().to_vec()])
     }
 
+    /// After P answers a raw fallback, the deferred Decode commit must score
+    /// P's expanded prompt rather than the marker snapshot taken at admission.
+    async fn refresh_grpc_decode_commit_from_prepared(
+        &self,
+        input: &mut DecodeCommitInput,
+        prepared: &crate::backend::PreparedRequest,
+        request: &Value,
+        headers: Option<&HeaderMap>,
+    ) {
+        let prompts = Self::grpc_pd_decode_commit_prompts(prepared);
+        if input.router_prompts.as_ref() == Some(&prompts) {
+            return;
+        }
+        input.router_prompts = Some(prompts.clone());
+        if input.decode_tokens.is_some() {
+            let candidates = self.live_decode_candidates(input.pool);
+            input.decode_tokens = self
+                .pd_router
+                .prepare_decode_inputs(&candidates, request, &input.route, headers, Some(&prompts))
+                .await
+                .or_else(|| input.decode_tokens.clone());
+        }
+    }
+
     /// Shared gRPC P/D admission and dispatch for an already prepared request.
     async fn route_grpc_prepared(
         &self,
@@ -2640,7 +2664,7 @@ impl VllmPDRouter {
         };
         // The gRPC handshake carries the same connector JSON as HTTP, so a
         // connector that tolerates a late decode choice gets one here too.
-        let commit = attempt.decode_pending_commit().then(|| {
+        let mut commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
                 selection.decode.endpoint.clone(),
@@ -2666,7 +2690,7 @@ impl VllmPDRouter {
                 path,
                 ec_transfers,
                 &attempt,
-                commit.as_ref(),
+                commit.as_mut(),
                 &request_json,
                 headers,
             )
@@ -3138,7 +3162,7 @@ impl VllmPDRouter {
         path: &str,
         mut ec_transfers: Option<super::epd::EcTransferGuard>,
         attempt: &PdAttempt,
-        commit: Option<&DecodeCommitInput>,
+        mut commit: Option<&mut DecodeCommitInput>,
         request: &Value,
         headers: Option<&HeaderMap>,
     ) -> Response {
@@ -3231,6 +3255,13 @@ impl VllmPDRouter {
         if let Some(media) = prefill_reply.media {
             prepared.media = Some(media);
         }
+        // Raw fallback learns the expanded prompt only from P. The deferred
+        // Decode commit was built from the marker snapshot, so refresh it
+        // before live candidates are priced or cache-ranked.
+        if let Some(input) = commit.as_deref_mut() {
+            self.refresh_grpc_decode_commit_from_prepared(input, &prepared, request, headers)
+                .await;
+        }
         // Same shape as an HTTP prefill body, so the connector helpers apply.
         let prefill_response_json = match prefill_reply.kv_transfer_params {
             Some(kv) => json!({ "kv_transfer_params": kv }),
@@ -3252,7 +3283,7 @@ impl VllmPDRouter {
                     Some(&prefill_response_json),
                 );
                 match self
-                    .select_and_commit_decode(attempt, input, request, headers, pinned)
+                    .select_and_commit_decode(attempt, &*input, request, headers, pinned)
                     .await
                 {
                     Ok(worker) => worker,
@@ -10104,5 +10135,82 @@ mod tests {
         let commit = VllmPDRouter::grpc_pd_decode_commit_prompts(&prepared);
         assert_eq!(commit.as_ref(), &[vec![50, 1, 1, 1, 51]]);
         assert_ne!(commit.as_ref(), &[marker]);
+    }
+
+    /// Encoder unavailable: P is the first place the expanded prompt is known.
+    /// The deferred Decode commit still holds the marker snapshot until this
+    /// refresh. Distinct marker and P-expanded ids; fails if the refresh is
+    /// removed or still scores the marker prompt.
+    #[tokio::test]
+    async fn grpc_decode_commit_refreshes_after_prefill_raw_fallback() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+
+        let mut commit = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            PdEndpoint {
+                http_url: "grpc://decode:50051".into(),
+                dp_rank: None,
+            },
+            None,
+            None,
+            &json!({"model": "m"}),
+            "/v1/chat/completions",
+            Some(Arc::from([marker.clone()])),
+        );
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([marker.clone()].as_slice())
+        );
+
+        prepared.media = Some(
+            crate::backend::frontend::GrpcMedia::from_prefill(
+                crate::backend::pb::PromptInfo {
+                    token_ids: vec![50, 1, 1, 1, 51],
+                    media: vec![crate::backend::pb::MediaItem {
+                        source: Some(crate::backend::pb::media_item::Source::Features(
+                            crate::backend::pb::PreprocessedMediaFeatures {
+                                kwargs: Some(b"grid".to_vec()),
+                                identifier: "img".into(),
+                                offset: 1,
+                                length: 3,
+                                mm_hash: Some("mm-img".into()),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap(),
+        );
+        let router = test_vllm_pd_router().await;
+        router
+            .refresh_grpc_decode_commit_from_prepared(
+                &mut commit,
+                &prepared,
+                &json!({"model": "m"}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([vec![50, 1, 1, 1, 51]].as_slice())
+        );
+        assert_ne!(commit.router_prompts.as_deref(), Some([marker].as_slice()));
     }
 }
