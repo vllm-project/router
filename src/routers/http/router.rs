@@ -2489,7 +2489,9 @@ impl Router {
                             if self.worker_registry.get_by_url(worker_url).is_some() {
                                 return Err(format!("Worker {} already exists", worker_url));
                             }
-                            self.retire_unshared_source(&base, None);
+                            // A superseded add can already have installed a source
+                            // while waiting for labels, before it enters the registry.
+                            self.retire_unshared_source(&base, Some(worker_url));
                             let probe = self.discover_kv_worker(worker_url);
                             (probe, current_admission())
                         };

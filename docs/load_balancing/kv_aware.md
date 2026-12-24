@@ -479,7 +479,8 @@ some health checks use the same HTTP client without selecting a KV target.
 **Before you start**
 
 - Use [Regular mode (colocated prefill and decode)](#colocated-prefill-and-decode) with at least two workers serving the same model. Enable [prefix caching and KV events](#worker-requirements) on each.
-- Keep `--intra-node-data-parallel-size` at `1` and use one KV publisher per worker. If the engine reports multiple ranks, configuring only one static source does not enable history. Leave Inference Gateway and Program scheduling off.
+- Keep `--intra-node-data-parallel-size` at `1`. Leave Inference Gateway and Program scheduling off.
+- Each worker URL must route to a single publisher rank. If the KV event source list reports multiple ranks, configuring only one static source does not enable history. If the engine has no source discovery endpoint, verify the rank mapping before enabling history.
 
 ```bash
 vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-history \

@@ -693,6 +693,68 @@ async fn failed_rediscovery_must_not_reuse_live_credit_without_history() {
 }
 
 #[tokio::test]
+async fn superseding_a_pending_add_preserves_the_known_layout() {
+    use serde_json::json;
+    let publisher = NativePublisher::new();
+    let topic = "kv/tail";
+    let sources = publisher.sources(0, topic);
+    let mut layout = plain_native_layout("model", 0, 8, topic);
+    layout["ranks"][0]["speculative_tokens"] = json!(1);
+    layout["ranks"][0]["tail_drop_groups"] = json!([0]);
+    let layout = Arc::new(Mutex::new(Some(layout)));
+    let (paused, wait) = tokio::sync::oneshot::channel();
+    let paused = Arc::new(Mutex::new(Some(paused)));
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| async move {
+        match uri.path() {
+            "/health" => StatusCode::OK.into_response(),
+            "/get_server_info" => Json(json!({
+                "model_id": "model", "instance_id": "same", "kv_block_size": 8
+            }))
+            .into_response(),
+            "/kv_event_sources" => Json(sources).into_response(),
+            "/kv_routing_capabilities" => layout.lock().take().map_or_else(
+                || StatusCode::NOT_FOUND.into_response(),
+                |value| Json(value).into_response(),
+            ),
+            "/v1/models" => {
+                let first = paused.lock().take();
+                if let Some(first) = first {
+                    let (resume, wait) = tokio::sync::oneshot::channel();
+                    first.send(resume).unwrap();
+                    wait.await.unwrap();
+                }
+                Json(json!({"data": []})).into_response()
+            }
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    });
+    let (url, server) = spawn_mock_http_worker(app).await;
+    let ctx = history_context(crate::config::RouterConfig {
+        policy: test_kv_policy_config(),
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    });
+    let router = Router::new(vec![], &ctx).await.unwrap();
+    router.kv_reconcile_handle.as_ref().unwrap().abort();
+    let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+    // The first add has installed a source but has not published the worker.
+    let mut old = std::pin::pin!(router.add_worker(&url));
+    let resume = tokio::select! {
+        result = &mut old => panic!("expected a pending add, got {result:?}"),
+        resume = wait => resume.unwrap(),
+    };
+    assert!(supervisor.match_provider_for_worker(&url).is_some());
+    assert!(ctx.worker_registry.get_by_url(&url).is_none());
+    router.add_worker(&url).await.unwrap();
+    resume.send(()).unwrap();
+    assert!(old.await.is_err());
+    assert!(ctx.worker_registry.get_by_url(&url).is_some());
+    // The same boot now returns 404. Do not synthesize plain attention.
+    assert!(supervisor.match_provider_for_worker(&url).is_none());
+    server.abort();
+}
+
+#[tokio::test]
 async fn dynamic_add_binds_only_the_current_workers_recovered_source() {
     use crate::kv_index::source::test_support::{event_payload, full_store};
     use crate::kv_index::KVEvent;
