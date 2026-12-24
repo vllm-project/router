@@ -70,7 +70,7 @@ In-process `ProgramScheduler`, one rank, `max_active_programs_per_target = 1`, `
 4. Full admission sleeps 150 ms, then calls `tick()`. The queued program is admitted and its `queued_seconds` is cleared.
 5. Agent turn 2 arrives while the other program is still in flight. Full admission queues it through an injected 80 ms hold, then the other program is terminated.
 
-Binding-only does not sleep for the TTL. Its agent span therefore does not include the 150 ms or 80 ms injections. Compare `competitor_queue_s` and `turn2_queue_s`, not the raw agent spans, when judging the scheduling difference.
+Binding-only skips the 150 ms TTL sleep. Both modes still sleep the 80 ms worker hold, so a binding-only agent span can include that hold. Compare `competitor_queue_s` and `turn2_queue_s`, not the raw agent spans, when judging the scheduling difference.
 
 No GPU worker is started. No HTTP mock worker is started. Prometheus is not scraped.
 
@@ -91,7 +91,7 @@ agent-serving-probe mode=program_admission agent_span_s=0.2373 competitor_queue_
 | Competitor acquire wall time | 0.0002 s | 0.1539 s | The whole `acquire` call. Close to the queue interval on this run. |
 | Agent turn 2 queue | 0.0003 s | 0.0827 s | Printed only. Full admission waits through the injected 80 ms hold of the other program. |
 | Agent turn 2 acquire wall time | 0.0003 s | 0.0828 s | The whole `acquire` call. |
-| Agent span until turn 2 dispatch | 0.0082 s | 0.2373 s | Not comparable as job completion time. The binding-only path never sleeps for the TTL. |
+| Agent span until turn 2 dispatch | 0.0082 s | 0.2373 s | Not comparable as job completion time. Binding-only skips the TTL sleep, and a later run can still include the 80 ms hold. |
 | Non-blocked acquire and complete | 0.0061 s | 0.0006 s | One debug sample. Binding-only ran first. This is not a router-overhead result. |
 | `queued_seconds` while the second program is waiting, sampled immediately after turn 1 completes | absent | 0.00015 s | The live sample is the age at that instant, not the 0.1539 s the acquire later spent. |
 | `queued_seconds` after that program is admitted | null | null | The wait is gone from the program row. |
@@ -106,7 +106,7 @@ The acting-TTL assumption held: after turn 1 completed, the agent stayed `active
 
 ## Test command
 
-Run this from the repository root on a revision that contains the probe. `agent-serving-checkpoint.md` is a local recovery note, not these reproduction steps.
+Run this from the repository root on a revision that contains the probe.
 
 ```bash
 cargo test --features cpu,ready --lib multi_turn_tool_wait_drops_queue_cause_from_snapshot -- --nocapture --test-threads=1
@@ -138,4 +138,4 @@ Not met, and not attempted:
 
 A useful follow-up is a bounded, redacted decision record kept after admission: queue duration, the hold reason (in-flight turn, acting TTL, or program-count guard), and the chosen target. It should not add program ids or prompts to Prometheus labels, and it should not store request bodies.
 
-The new unit test is a local characterization of the current snapshot. It should not land as a permanent assertion that those receipt fields stay missing. An upstream PR still needs the contributor intent gate and an independent review score of at least 80/100 in `.agents/skills/precheck-pr/SKILL.md`. This pass does not open one.
+The new unit test is a characterization of the current snapshot. It does not assert that those receipt fields stay missing.
