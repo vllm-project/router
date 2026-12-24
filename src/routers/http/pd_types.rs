@@ -622,6 +622,19 @@ impl Drop for AttemptInner {
 #[derive(Clone)]
 pub struct PdAttempt(Arc<AttemptInner>);
 
+/// A Program error body still owns P while the request releases its other leg.
+/// Cancellation drops the body, its load and its single admission permit together.
+pub(super) struct PendingPrefill {
+    attempt: PdAttempt,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for PendingPrefill {
+    fn drop(&mut self) {
+        self.attempt.finish_prefill();
+    }
+}
+
 impl std::fmt::Debug for AttemptInner {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -763,6 +776,16 @@ impl PdAttempt {
 
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
+    }
+    pub(super) fn hold_prefill_body(
+        &self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> PendingPrefill {
+        self.0.state.lock().draining_prefill = true;
+        PendingPrefill {
+            attempt: self.clone(),
+            _permit: permit,
+        }
     }
     pub fn begin_decode(&self) {
         self.0.begin_decode();

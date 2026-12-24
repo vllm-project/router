@@ -2593,6 +2593,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_program_rejects_decode_rank_lost_during_prefill_wait() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.use_discovery = true;
+        router.runtime.intra_node_data_parallel_size = 2;
+        let runtime = &router.runtime;
+        let registry = &runtime.service_registry;
+        registry.register_service("p:8000".into(), "p-zmq".into(), ServiceType::Prefill);
+        let register = |address: &str, size| {
+            registry.register_test_instance(
+                address.into(),
+                "d-zmq".into(),
+                ServiceType::Decode,
+                1,
+                Some(size),
+            );
+        };
+        register("d:8000@1", 2);
+        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let decode_id = pd_program_adapter::discovered_target("d:8000@1").id;
+        let decode = runtime.program_decode_worker(&decode_id).unwrap();
+        let live = || runtime.live_program_targets(&prefill_id, &decode_id, &prefill, &decode);
+        assert!(live().is_some());
+
+        // The same pinned address now reports a smaller DP size than the router default.
+        register("d:8000@1", 1);
+        register("other:8000@0", 1);
+        assert!(live().is_none(), "the admitted rank no longer exists");
+        assert_eq!(
+            pd_program_adapter::discovered_decode_instances(registry, 2),
+            [("other:8000@0".to_owned(), "d-zmq".to_owned())]
+        );
+    }
+
+    #[tokio::test]
     async fn discovery_program_revalidation_ignores_unrelated_bad_prefill() {
         let mut router = test_vllm_pd_router().await;
         router.runtime.use_discovery = true;
@@ -7840,6 +7874,7 @@ mod tests {
             &prefill_url,
             &attempt,
             &mut profiling,
+            None,
         ));
         assert!(matches!(
             futures_util::poll!(&mut stage),

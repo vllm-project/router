@@ -1,5 +1,6 @@
 //! Request-level P/D failures and the dispatch boundary that defers their
 //! capture. Generic formatting omits upstream body data.
+use super::pd_types::PendingPrefill;
 use crate::metrics::RouterMetrics;
 use crate::program_scheduling::ScheduleError;
 use crate::routers::header_utils::preserve_response_headers;
@@ -444,13 +445,16 @@ pub(super) enum PdDispatchError {
     Http {
         phase: PdPhase,
         response: Box<reqwest::Response>,
+        prefill: Option<PendingPrefill>,
     },
 }
 impl std::fmt::Debug for PdDispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Classified(error) => error.fmt(f),
-            Self::Http { phase, response } => f
+            Self::Http {
+                phase, response, ..
+            } => f
                 .debug_struct("PendingUpstreamError")
                 .field("phase", phase)
                 .field("status", &response.status().as_u16())
@@ -468,12 +472,21 @@ impl PdDispatchError {
         Self::Http {
             phase,
             response: Box::new(response),
+            prefill: None,
         }
     }
     pub(super) async fn resolve(self) -> PdRequestError {
         match self {
             Self::Classified(error) => error,
-            Self::Http { phase, response } => capture_upstream_error(phase, *response).await,
+            Self::Http {
+                phase,
+                response,
+                prefill,
+            } => {
+                let error = capture_upstream_error(phase, *response).await;
+                drop(prefill);
+                error
+            }
         }
     }
 }

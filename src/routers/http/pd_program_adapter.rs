@@ -572,23 +572,9 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    services
-        .get_decode_instances()
+    decode_instance_entries(services, configured_dp)
         .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone()))
-                    .collect()
-            }
-        })
+        .map(|(address, zmq, _)| (address, zmq))
         .collect()
 }
 
@@ -628,24 +614,29 @@ fn decode_instance_entries(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String, usize)> {
-    services
-        .get_decode_instances()
-        .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq, size)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size))
-                    .collect()
+    let mut entries = Vec::new();
+    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
+        let size = decode_instance_size(reported_dp, configured_dp);
+        let ranks = match dp_utils::expand_dp_ranks(&address, size) {
+            Ok(ranks) => ranks,
+            Err(error) => {
+                warn!(%error, "Ignoring Decode registration with an invalid DP rank");
+                continue;
             }
-        })
-        .collect()
+        };
+        // A pinned registration and an unranked single engine keep their original IDs.
+        if ranks.len() == 1 {
+            entries.push((address, zmq, size));
+        } else {
+            entries.extend(
+                ranks
+                    .into_iter()
+                    .flatten()
+                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size)),
+            );
+        }
+    }
+    entries
 }
 
 fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {

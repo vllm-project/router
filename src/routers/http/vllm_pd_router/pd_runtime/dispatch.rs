@@ -321,17 +321,15 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
-        let finished_prefill = self
+        let prefill_bytes = self
             .finish_prefill_response(
                 prefill_response,
                 &prefill_base_url,
                 &attempt,
                 &mut profiling.prefill,
+                program_prefill.map(|program| program.permit),
             )
-            .await;
-        // Program permits cover successful Prefill body consumption, not Decode.
-        drop(program_prefill);
-        let prefill_bytes = finished_prefill?;
+            .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
@@ -484,8 +482,7 @@ impl PdRuntime {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
         let mut p = Box::pin(async move {
-            let _permit = prefill_permit;
-            Self::consume_prefill_response(prefill.await, &base, &pending).await
+            Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit).await
         });
         let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {
@@ -537,43 +534,6 @@ impl PdRuntime {
                     profiler.stop(&url, generation).await;
                 });
                 Err(error)
-            }
-        }
-    }
-
-    /// Prefill gates the result of a cold Program push. Cancel Decode on P
-    /// failure and keep the P permit through the bounded error body read.
-    async fn program_push<F>(
-        &self,
-        prefill: F,
-        decode: F,
-        base: &str,
-        permit: OwnedSemaphorePermit,
-        attempt: &PdAttempt,
-        profiling: &mut RequestProfiling,
-    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
-    where
-        F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
-    {
-        let mut permit = Some(permit);
-        let prefill = async {
-            let response = match prefill.await {
-                Ok(response) if !response.status().is_success() => {
-                    return Err(PdDispatchError::http(PdPhase::Prefill, response));
-                }
-                other => other,
-            };
-            let bytes = self
-                .finish_prefill_response(response, base, attempt, &mut profiling.prefill)
-                .await?;
-            drop(permit.take());
-            Ok(bytes)
-        };
-        match prefill_first(prefill, decode).await {
-            Ok((bytes, response)) => Ok((serde_json::from_slice(&bytes).ok(), response)),
-            Err(error) => {
-                attempt.finish_decode();
-                Err(error.resolve().await.into())
             }
         }
     }
@@ -665,7 +625,7 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
-        let mut prefill_permit = program_prefill.map(|program| program.permit);
+        let prefill_permit = program_prefill.map(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),
@@ -676,24 +636,14 @@ impl PdRuntime {
                 profiling,
             )
             .await
-        } else if let Some(permit) = prefill_permit.take_if(|_| ec_transfers.is_none()) {
-            self.program_push(
-                prefill,
-                decode,
-                &prefill_base_url,
-                permit,
-                &attempt,
-                profiling,
-            )
-            .await
         } else {
             let prefill_fut = async {
-                let _permit = prefill_permit;
                 self.finish_prefill_response(
                     prefill.await,
                     &prefill_base_url,
                     &attempt,
                     &mut profiling.prefill,
+                    prefill_permit,
                 )
                 .await
             };

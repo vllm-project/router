@@ -2,16 +2,17 @@
 use super::*;
 
 impl PdRuntime {
-    /// Consume successful control responses with the upstream bound. HTTP errors
-    /// stay unread until the caller releases local dispatch and admission state.
+    /// Leave HTTP errors unread so the caller can record the failure at headers
+    /// and stop profiling concurrently with bounded body capture.
     pub(in crate::routers::http::vllm_pd_router) async fn finish_prefill_response(
         &self,
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
         attempt: &PdAttempt,
         profiling: &mut Option<Uuid>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Bytes, PdDispatchError> {
-        let result = Self::consume_prefill_response(response, base, attempt).await;
+        let result = Self::consume_prefill_response(response, base, attempt, permit).await;
         if result.is_ok() {
             self.profiler.stop_detached(base, profiling.take());
         }
@@ -22,8 +23,9 @@ impl PdRuntime {
         response: Result<reqwest::Response, reqwest::Error>,
         base: &str,
         attempt: &PdAttempt,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Bytes, PdDispatchError> {
-        let result = async {
+        let mut result = async {
             let response = response.map_err(|error| {
                 if let Some(observation) = attempt.kv_observation() {
                     observe_unavailable(
@@ -60,7 +62,13 @@ impl PdRuntime {
             Ok(bytes)
         }
         .await;
-        attempt.finish_prefill();
+        // Only Program HTTP failures still have a P body to capture under a permit.
+        // Native errors retain their header-time release.
+        if let (Err(PdDispatchError::Http { prefill, .. }), Some(permit)) = (&mut result, permit) {
+            *prefill = Some(attempt.hold_prefill_body(permit));
+        } else {
+            attempt.finish_prefill();
+        }
         result
     }
 
