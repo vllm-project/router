@@ -149,6 +149,7 @@ struct Router {
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
     queue_size: usize,
+    queue_priority_levels: u8,
     queue_timeout_secs: u64,
     rate_limit_tokens_per_second: Option<usize>,
     // OpenTelemetry tracing
@@ -295,6 +296,7 @@ impl Router {
             request_id_headers: self.request_id_headers.clone(),
             max_concurrent_requests: self.max_concurrent_requests,
             queue_size: self.queue_size,
+            queue_priority_levels: self.queue_priority_levels,
             queue_timeout_secs: self.queue_timeout_secs,
             rate_limit_tokens_per_second: self.rate_limit_tokens_per_second,
             cors_allowed_origins: self.cors_allowed_origins.clone(),
@@ -457,7 +459,8 @@ impl Router {
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
-        allow_plaintext_grpc_worker_auth = false
+        allow_plaintext_grpc_worker_auth = false,
+        queue_priority_levels = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -552,6 +555,7 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        queue_priority_levels: u8,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -672,6 +676,7 @@ impl Router {
             worker_canary_interval_secs,
             enable_igw,
             queue_size,
+            queue_priority_levels,
             queue_timeout_secs,
             rate_limit_tokens_per_second,
             enable_trace,

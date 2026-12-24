@@ -16,7 +16,7 @@ similar, but they are not interchangeable. In particular:
 
 - Rust accepts `rendezvous_hash`; Python does not. Both support `kv_aware` in regular and P/D routing. Rust also exposes backend
   selection, tracing, API-key validation URLs, history storage and profiling.
-- Python exposes `--mini-lb`, queue settings and the token bucket refill rate.
+- Python exposes `--mini-lb`, queue size, queue timeout and the token bucket refill rate.
   The Rust CLI fixes queue size at `100`, queue timeout at `60` seconds, and
   leaves the refill rate unset (it falls back to `max_concurrent_requests`).
 - Cache eviction uses `--eviction-interval` in Rust and
@@ -58,6 +58,7 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
+| `--queue-priority-levels` | `u8` | `0` | `integer` | `0` | Number of HTTP admission classes from a trusted ingress. Zero keeps the existing limiter. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
 | `--queue-timeout-secs` | — | — | `integer` | `60` | Maximum time in seconds spent waiting in the request queue. |
 | `--rate-limit-tokens-per-second` | — | — | `integer` | `unset` | Token bucket refill rate for request admission; unset uses `max_concurrent_requests`. These are admission tokens, not generated model tokens. |
@@ -69,6 +70,28 @@ launcher; there are no corresponding Rust CLI flags.
 
 Admission tokens refill with elapsed time, so another request can be admitted
 while an earlier request is still running, even with `--max-concurrent-requests 1`.
+
+### HTTP queue priority
+
+Enable `--queue-priority-levels N` (1 to 255) only behind a trusted ingress
+that strips client-supplied `X-Router-Priority` values and sets one value from
+its own policy. The Router trusts that header. A direct caller can claim P0.
+The option defaults to zero, leaving header handling and admission unchanged.
+
+With `--queue-priority-levels 5`, the protected HTTP routes accept `P0` (highest)
+through `P4` (lowest). Missing headers use P4. Duplicate, malformed and
+out-of-range values return HTTP 400. The limiter consumes this header before
+WASM and worker forwarding. The JSON `priority` field remains independent.
+Health, management and transparent proxy fallback routes do not use this queue.
+
+When a token becomes available, the highest priority waiter goes first.
+Equal priorities follow arrival order. All classes share the pending request
+limit per Router instance. A full queue returns 429 with `Retry-After`, even
+for P0. Expired waiters receive 408. Sustained higher-priority traffic can
+cause lower classes to time out. The queue does not interrupt active requests,
+reserve capacity or change worker selection. As with the default limiter,
+admission ends when the handler returns a response, including a streaming
+response. A class is not an engine scheduling policy or a tenant quota.
 
 ## Workers and backend
 

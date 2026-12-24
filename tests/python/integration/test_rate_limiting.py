@@ -135,3 +135,25 @@ def test_rate_limit_429_carries_retry_after(router_manager, mock_worker_manager)
     throttled = [retry_after for code, retry_after in results if code == 429]
     assert throttled, f"no request was throttled: {results}"
     assert all(v is not None and int(v) >= 1 for v in throttled), results
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("levels, expected", [(0, 200), (5, 400), (6, 200)])
+def test_http_queue_priority_is_opt_in_and_scoped_to_protected_routes(
+    router_manager, mock_worker_manager, levels, expected
+):
+    _, urls, _ = mock_worker_manager.start_workers(n=1)
+    router = router_manager.start_router(
+        worker_urls=urls,
+        policy="round_robin",
+        extra={"queue_priority_levels": levels},
+    )
+    headers = {"X-Router-Priority": "P5"}
+    assert requests.get(f"{router.url}/liveness", headers=headers, timeout=5).ok
+    response = requests.post(
+        f"{router.url}/v1/completions",
+        headers=headers,
+        json={"model": "test-model", "prompt": "hello", "max_tokens": 1},
+        timeout=5,
+    )
+    assert response.status_code == expected

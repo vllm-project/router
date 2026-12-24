@@ -1062,10 +1062,25 @@ pub fn build_app_with_wasm_middleware(
         ));
     }
 
-    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
-        app_state.clone(),
-        middleware::concurrency_limit_middleware,
-    ));
+    let config = &app_state.context.router_config;
+    let protected_routes =
+        if let Some(levels) = std::num::NonZeroU8::new(config.queue_priority_levels) {
+            let queue = middleware::priority::PriorityQueue::new(
+                levels,
+                config.queue_size,
+                Duration::from_secs(config.queue_timeout_secs),
+                app_state.context.rate_limiter.clone(),
+            );
+            protected_routes.route_layer(axum::middleware::from_fn_with_state(
+                Arc::new(queue),
+                middleware::priority::limit,
+            ))
+        } else {
+            protected_routes.route_layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                middleware::concurrency_limit_middleware,
+            ))
+        };
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
@@ -1324,10 +1339,15 @@ pub async fn startup_with_prefill_bypass(
         None
     };
 
-    // Set up concurrency limiter with queue if configured
+    // Priority waiters own their tickets directly and need no legacy processor.
+    let queue_size = if config.router_config.queue_priority_levels == 0 {
+        config.router_config.queue_size
+    } else {
+        0
+    };
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
         app_context.rate_limiter.clone(),
-        config.router_config.queue_size,
+        queue_size,
         Duration::from_secs(config.router_config.queue_timeout_secs),
     );
 

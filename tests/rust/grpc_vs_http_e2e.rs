@@ -61,6 +61,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         request_id_headers: None,
         max_concurrent_requests: 64,
         queue_size: 0,
+        queue_priority_levels: 0,
         queue_timeout_secs: 60,
         rate_limit_tokens_per_second: None,
         cors_allowed_origins: vec![],

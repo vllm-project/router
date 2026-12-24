@@ -405,6 +405,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
 
+    /// Trust X-Router-Priority from a controlled ingress. 0 disables classes.
+    #[arg(long, default_value_t = 0)]
+    queue_priority_levels: u8,
+
     /// CORS allowed origins
     #[arg(long, num_args = 0..)]
     cors_allowed_origins: Vec<String>,
@@ -742,6 +746,7 @@ impl CliArgs {
                 Some(self.request_id_headers.clone())
             },
             max_concurrent_requests: self.max_concurrent_requests,
+            queue_priority_levels: self.queue_priority_levels,
             queue_size: 100,        // Default queue size
             queue_timeout_secs: 60, // Default timeout
             cors_allowed_origins: self.cors_allowed_origins.clone(),
@@ -985,6 +990,34 @@ mod tests {
         };
         assert!(!parse(&[]).allow_plaintext_grpc_worker_auth);
         assert!(parse(&["--allow-plaintext-grpc-worker-auth"]).allow_plaintext_grpc_worker_auth);
+    }
+
+    #[test]
+    fn queue_priority_levels_are_opt_in_and_bounded() {
+        let parse = |value: &str| {
+            CliArgs::try_parse_from([
+                "vllm-router",
+                "--worker-urls",
+                "http://worker:8000",
+                "--queue-priority-levels",
+                value,
+            ])
+        };
+        assert_eq!(
+            CliArgs::parse_from(["vllm-router"]).queue_priority_levels,
+            0
+        );
+        for levels in [0, 1, 5, 255] {
+            let args = parse(&levels.to_string()).unwrap();
+            assert_eq!(
+                args.to_router_config(Vec::new())
+                    .unwrap()
+                    .queue_priority_levels,
+                levels
+            );
+        }
+        assert!(parse("256").is_err());
+        assert!(parse("-1").is_err());
     }
 
     #[test]
