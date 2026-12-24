@@ -118,7 +118,8 @@ prost-types = "0.14"
 vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
 vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
-# Same revision the v0.36.0rc0 worker workspace pins; only `Modality` is used.
+# Same revision the v0.36.0rc0 worker workspace pins. `media_marker` maps the
+# router `MediaModality` onto this crate's `Modality`.
 llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 
 [features]

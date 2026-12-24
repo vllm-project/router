@@ -19,12 +19,30 @@ use super::l1_encode_cache::{load_boundary_matcher, L1Cache, L1Encoder};
 use super::tokenizer_determinism::deterministic_model;
 use vllm_tokenizer::{IncrementalDecoder, Tokenizer};
 
-pub use llm_multimodal::Modality as MediaModality;
 pub use vllm_chat::ChatContentPart as UpstreamContentPart;
 pub use vllm_chat::ChatMessage as UpstreamChatMessage;
 pub use vllm_chat::MediaPartSource;
 pub use vllm_tokenizer::DynTokenizer;
 pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
+
+/// Media the router can ask the chat template to mark. The smg `Modality`
+/// stays inside this adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaModality {
+    Image,
+    Audio,
+    Video,
+}
+
+impl MediaModality {
+    fn upstream(self) -> llm_multimodal::Modality {
+        match self {
+            Self::Image => llm_multimodal::Modality::Image,
+            Self::Audio => llm_multimodal::Modality::Audio,
+            Self::Video => llm_multimodal::Modality::Video,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct VllmFrontend {
@@ -121,7 +139,7 @@ impl VllmFrontend {
             .backends
             .chat_backend
             .multimodal_model_info()?
-            .placeholder_token(modality)?;
+            .placeholder_token(modality.upstream())?;
         let tokenizer = self.tokenizer();
         match tokenizer.token_to_id(token) {
             Some(id) => Some(vec![id]),
