@@ -9,7 +9,7 @@ Status: local recovery note only. Reproduce the probe from [agent-serving-first-
 | Repo | `vllm-project/router` |
 | Branch | `main` tracking `origin/main` |
 | Commit | `305549cf2f20e78eb21eb61ee8d7f7520e256e67` (`perf(kv-index): spend tokio coop budget instead of yielding per live frame`, 2026-12-11) |
-| Uncommitted work | `src/program_scheduling/diagnostics.rs` only (+305 lines) |
+| Uncommitted work | `src/admission/diagnostics.rs` only. The probe started in `src/program_scheduling/diagnostics.rs` before the admission split. |
 | Not written | `docs/investigations/agent-serving-first-pass.md` |
 | Not done | test run, `rustfmt`, commit, upstream PR |
 
@@ -21,7 +21,7 @@ Issue [#393](https://github.com/vllm-project/router/issues/393) is an open RFC a
 
 On this commit, program scheduling is already a large opt-in path, not a stub:
 
-- Native scheduler: `src/program_scheduling/` (`scheduler.rs`, `scheduler_admission.rs`, `scheduler_lifecycle.rs`, `scheduler_global.rs`, `observations.rs`, `diagnostics.rs`).
+- Native scheduler: `src/routers/program/`, `src/admission/` (`scheduler.rs`, `scheduler_admission.rs`, `scheduler_lifecycle.rs`, `scheduler_global.rs`, `diagnostics.rs`), and `src/program_scheduling/observations.rs`.
 - Docs: `docs/program_scheduling/`.
 - HTTP hook and `/scheduling/diagnostics`: `src/routers/http/router.rs`, `src/server.rs`.
 - Merged since the RFC baseline (`develop@57e8617`): PD program scheduling #388, exact input-token facts #460, workflow return-time TTL #546.
@@ -33,7 +33,7 @@ RFC issue 3 still matches the code. `/scheduling/diagnostics` is a live snapshot
 
 CPU-only, in-process `ProgramScheduler`. No GPU, no HTTP mock worker, no new metrics.
 
-Test: `multi_turn_tool_wait_drops_queue_cause_from_snapshot` in `src/program_scheduling/diagnostics.rs`.
+Test: `multi_turn_tool_wait_drops_queue_cause_from_snapshot` in `src/admission/diagnostics.rs`.
 
 One rank, `max_active_programs_per_target = 1`. Compare `binding_only: true` with full admission.
 
@@ -59,8 +59,8 @@ Assumptions the run has to confirm:
 
 ```bash
 cd /Users/alex/git/vllm-project/router
-RUSTUP_TOOLCHAIN=1.93.0 cargo fmt -- src/program_scheduling/diagnostics.rs
-RUSTUP_TOOLCHAIN=1.93.0 cargo test --features cpu,ready --lib multi_turn_tool_wait_drops_queue_cause_from_snapshot -- --nocapture --test-threads=1
+RUSTUP_TOOLCHAIN=1.95.0 cargo fmt -- src/admission/diagnostics.rs
+RUSTUP_TOOLCHAIN=1.95.0 cargo test --features cpu,ready --lib multi_turn_tool_wait_drops_queue_cause_from_snapshot -- --nocapture --test-threads=1
 ```
 
 3. If an assertion fails, record the actual scheduler behavior and tighten the probe to that behavior. Do not invent timings.

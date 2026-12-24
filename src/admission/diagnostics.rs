@@ -774,15 +774,15 @@ mod tests {
         prompt_tokens: usize,
         completion_tokens: usize,
         cached_prompt_tokens: usize,
-    ) -> crate::program_scheduling::ProgramUsageObservation {
-        crate::program_scheduling::ProgramUsageObservation {
+    ) -> crate::program_core::ProgramUsageObservation {
+        crate::program_core::ProgramUsageObservation {
             prompt_tokens: Some(prompt_tokens),
             completion_tokens: Some(completion_tokens),
             cached_prompt_tokens: Some(cached_prompt_tokens),
         }
     }
 
-    fn admission_queue_seconds(dispatch: &crate::program_scheduling::ProgramDispatch) -> f64 {
+    fn admission_queue_seconds(dispatch: &crate::program_core::ProgramDispatch) -> f64 {
         dispatch
             .dispatched_at()
             .saturating_duration_since(dispatch.request_arrived_at())
@@ -800,6 +800,7 @@ mod tests {
     async fn wait_for_waiting(scheduler: &ProgramScheduler, waiting: usize) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while scheduler
+                .test_ledger()
                 .state
                 .lock()
                 .runtime
