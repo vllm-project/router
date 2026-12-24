@@ -202,6 +202,8 @@ class RouterManager:
                 "kv_penalty_external": "--kv-penalty-external",
                 "kv_penalty_disk": "--kv-penalty-disk",
                 "pd_bypass_policy": "--pd-bypass-policy",
+                "pd_bypass_d_max_tokens": "--pd-bypass-d-max-tokens",
+                "pd_bypass_d_max_ratio": "--pd-bypass-d-max-ratio",
                 "pd_bypass_p_busy_ratio": "--pd-bypass-p-busy-ratio",
                 "pd_kv_events": "--pd-kv-events",
                 "kv_event_replay_source": "--kv-event-replay-source",
