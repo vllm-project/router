@@ -37,9 +37,9 @@ use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use probe::worker_serves_base_model;
 use probe::{
-    base_model_names, fetch_kv_event_sources, fetch_native_sources, grpc_model_id, layout_model,
-    query_model_list, query_worker_metadata_and_models, served_model, server_instance_id,
-    server_model_id,
+    base_model_names, fetch_kv_event_sources, fetch_native_sources, fetch_source_report,
+    grpc_model_id, layout_model, query_model_list, query_worker_metadata_and_models, served_model,
+    server_instance_id, server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
 pub(crate) use probe::{inferred_lora_name, served_model_labels};
@@ -168,7 +168,7 @@ pub struct WorkerKvInfo {
 pub(crate) struct WorkerDiscovery {
     pub(crate) server_info: Result<ServerInfo, String>,
     pub(crate) sources: Result<KvEventSourcesResponse, SourcesUnavailable>,
-    // A static declaration may subscribe to only part of the engine's report.
+    // Static declarations and live-only streams can leave reported ranks unsubscribed.
     extra_publishers: bool,
     /// gRPC has a separate GetModelInfo RPC; preserve its failure instead of
     /// silently turning the worker URL into a cache identity.
@@ -718,7 +718,7 @@ impl KvIndexSupervisor {
         let (base, _) = split_worker_rank(worker_url);
         let grpc = crate::backend::is_grpc_url(base);
         let (sources, (model, base_models)) =
-            tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
+            tokio::join!(fetch_source_report(&self.client, base, api_key), async {
                 if let Some(model) = discovery
                     .model_id
                     .as_ref()
@@ -751,10 +751,15 @@ impl KvIndexSupervisor {
                 }
             },);
         discovery.base_models = base_models;
-        let Ok(sources) = sources else {
-            discovery.sources = sources;
-            return discovery;
+        let report = match sources {
+            Ok(report) => report,
+            Err(error) => {
+                discovery.sources = Err(error);
+                return discovery;
+            }
         };
+        discovery.extra_publishers = report.has_extra_publishers();
+        let sources = report.entries;
         if sources.is_empty() {
             return failed_hybrid_discovery(
                 SourcesProbe::Failed,
@@ -983,6 +988,10 @@ async fn discover_worker(
             metadata,
             get_grpc_model_info_with_auth(worker_url, api_key, timeout),
         );
+        let extra_publishers = sources
+            .as_ref()
+            .is_ok_and(probe::SourceReport::has_extra_publishers);
+        let sources = sources.map(|report| report.entries);
         let report = server
             .as_ref()
             .ok()
@@ -1040,6 +1049,7 @@ async fn discover_worker(
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
+        discovery.extra_publishers = extra_publishers;
         discovery.native_startup = report;
         if verify_grpc_instance && discovery.hybrid.is_some() {
             // Bracket the layout RPC with instance IDs across a same-address restart.
@@ -1216,7 +1226,13 @@ async fn discover_full_attention_http_worker(
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
         .map_err(Clone::clone);
-    let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
+    let mut discovery = native_worker_discovery(
+        worker_url,
+        server_info,
+        sources.map(|report| report.entries),
+        model_id,
+        layout,
+    );
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;

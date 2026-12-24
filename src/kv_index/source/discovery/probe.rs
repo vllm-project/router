@@ -185,8 +185,9 @@ impl KvIndexSupervisor {
                 let (sources, layout) =
                     fetch_native_sources(&self.client, url, api_key.as_deref(), CONTROL_TIMEOUT)
                         .await;
-                sources.is_ok_and(|sources| {
-                    sources.len() == 1 && sources.get("0").is_some_and(events_enabled)
+                sources.is_ok_and(|report| {
+                    report.entries.len() == 1
+                        && report.entries.get("0").is_some_and(events_enabled)
                 }) && layout.ok().flatten().is_some_and(|layout| {
                     matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
                 }) && get_grpc_server_info_with_auth(url, api_key.as_deref(), CONTROL_TIMEOUT)
@@ -267,7 +268,34 @@ pub(super) fn needs_admission_hashes(base: &str, worker: &WorkerDiscovery) -> bo
             .is_ok_and(|sources| sources.values().any(events_enabled))
 }
 
-pub(super) fn grpc_kv_event_source_entries(
+/// Dispatch can reach ranks with no subscribable endpoint. Keep that evidence
+/// separate from the publishers used for KV registration and layout checks.
+pub(super) struct SourceReport {
+    pub(super) entries: KvEventSourcesResponse,
+    pub(super) rank_count: usize,
+}
+
+impl SourceReport {
+    fn from_grpc(worker_url: &str, sources: Vec<KvEventSource>) -> Self {
+        // One rank may advertise both ZMQ and a live-only gRPC stream.
+        // An unranked stream cannot establish single-rank dispatch either.
+        let rank_count = sources
+            .iter()
+            .map(|source| source.data_parallel_rank)
+            .collect::<HashSet<_>>()
+            .len();
+        Self {
+            entries: grpc_kv_event_source_entries(worker_url, sources),
+            rank_count,
+        }
+    }
+
+    pub(super) fn has_extra_publishers(&self) -> bool {
+        self.rank_count > self.entries.len()
+    }
+}
+
+fn grpc_kv_event_source_entries(
     worker_url: &str,
     sources: Vec<crate::backend::pb::KvEventSource>,
 ) -> KvEventSourcesResponse {
@@ -406,11 +434,21 @@ pub(super) async fn fetch_kv_event_sources(
     worker_url: &str,
     api_key: Option<&str>,
 ) -> Result<KvEventSourcesResponse, SourcesUnavailable> {
+    fetch_source_report(client, worker_url, api_key)
+        .await
+        .map(|report| report.entries)
+}
+
+pub(super) async fn fetch_source_report(
+    client: &reqwest::Client,
+    worker_url: &str,
+    api_key: Option<&str>,
+) -> Result<SourceReport, SourcesUnavailable> {
     if crate::backend::is_grpc_url(worker_url) {
         let response = get_grpc_kv_event_sources_with_auth(worker_url, api_key, CONTROL_TIMEOUT)
             .await
             .map_err(|status| grpc_sources_unavailable(worker_url, status))?;
-        return Ok(grpc_kv_event_source_entries(worker_url, response.sources));
+        return Ok(SourceReport::from_grpc(worker_url, response.sources));
     }
     let url = format!("{}/kv_event_sources", worker_url.trim_end_matches('/'));
     let response = send_request(worker_get(client, &url, api_key))
@@ -432,9 +470,14 @@ pub(super) async fn fetch_kv_event_sources(
             detail: format!("kv_event_sources {url}: status {status}"),
         });
     }
-    response.json().await.map_err(|error| SourcesUnavailable {
-        probe: SourcesProbe::Failed,
-        detail: format!("kv_event_sources {url} parse: {error}"),
+    let entries: KvEventSourcesResponse =
+        response.json().await.map_err(|error| SourcesUnavailable {
+            probe: SourcesProbe::Failed,
+            detail: format!("kv_event_sources {url} parse: {error}"),
+        })?;
+    Ok(SourceReport {
+        rank_count: entries.len(),
+        entries,
     })
 }
 
@@ -445,7 +488,7 @@ pub(super) async fn fetch_native_sources(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> (
-    Result<KvEventSourcesResponse, SourcesUnavailable>,
+    Result<SourceReport, SourcesUnavailable>,
     Result<Option<CacheCapabilities>, String>,
 ) {
     if crate::backend::is_grpc_url(worker_url) {
@@ -454,13 +497,13 @@ pub(super) async fn fetch_native_sources(
             Ok(response) => response,
             Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
         };
-        let rank_count = response
+        let endpoint_count = response
             .sources
             .iter()
             .filter(|source| has_kv_event_endpoint(source))
             .count();
-        let sources = grpc_kv_event_source_entries(worker_url, response.sources);
-        if sources.len() != rank_count {
+        let sources = SourceReport::from_grpc(worker_url, response.sources);
+        if sources.entries.len() != endpoint_count {
             return (Ok(sources), Err("invalid KV event source ranks".into()));
         }
         let layout = match response.kv_routing_capabilities.as_deref() {
@@ -474,7 +517,7 @@ pub(super) async fn fetch_native_sources(
     }
 
     let (sources, layout) = tokio::join!(
-        fetch_kv_event_sources(client, worker_url, api_key),
+        fetch_source_report(client, worker_url, api_key),
         tokio::time::timeout(
             timeout,
             fetch_http_layout(client, worker_url, api_key, timeout / 3)
@@ -1089,12 +1132,29 @@ mod tests {
             data_parallel_rank: Some(5),
             ..Default::default()
         };
-        let entries =
-            grpc_kv_event_source_entries("grpc://worker:50051", vec![publisher, live_stream]);
+        let report = SourceReport::from_grpc(
+            "grpc://worker:50051",
+            vec![publisher.clone(), live_stream.clone()],
+        );
+        assert_eq!(report.rank_count, 1);
+        assert!(!report.has_extra_publishers());
+        let entries = report.entries;
         assert_eq!(entries["5"].topic, "boot-42");
         assert_eq!(
             entries["5"].replay_endpoint.as_deref(),
             Some("tcp://*:5657")
         );
+
+        let other_rank = KvEventSource {
+            data_parallel_rank: Some(1),
+            ..live_stream.clone()
+        };
+        let report = SourceReport::from_grpc(
+            "grpc://worker:50051",
+            vec![publisher, live_stream, other_rank],
+        );
+        assert_eq!(report.entries, entries);
+        assert_eq!(report.rank_count, 2);
+        assert!(report.has_extra_publishers());
     }
 }

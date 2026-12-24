@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::lifecycle::{SourceAction, WorkerLifecycle, WorkerRegistration, CONTROL_TIMEOUT};
-use super::probe::{fetch_kv_event_sources, fetch_native_sources, worker_serves_base_model};
+use super::probe::{fetch_native_sources, fetch_source_report, worker_serves_base_model};
 use super::{
     events_enabled, resolve_endpoint, split_worker_rank, worker_host, KvEventSourceEntry,
     KvIndexSupervisor, SourcesProbe, WorkerDiscovery,
@@ -364,7 +364,7 @@ pub(super) async fn native_sources_match(
     let Ok(layout) = layout else {
         // A failed layout probe cannot renew trust, but a successful source
         // report can still disprove the unique publisher needed for history.
-        let outcome = if sources.len() > bound.len() {
+        let outcome = if sources.rank_count > bound.len() {
             StaticHybridMatch::ExtraPublishers {
                 layout_verified: false,
             }
@@ -381,10 +381,10 @@ pub(super) async fn native_sources_match(
         .map(CacheCapabilities::local_layout)
         .as_ref()
         == expected
-        && bound_sources_match(&host, bound, &sources)
+        && bound_sources_match(&host, bound, &sources.entries)
     {
         (
-            StaticHybridMatch::matched(bound.len(), sources.len()),
+            StaticHybridMatch::matched(bound.len(), sources.rank_count),
             layout,
         )
     } else {
@@ -427,7 +427,7 @@ pub(super) async fn static_hybrid_sources_match(
     // Revalidate with the same probe (gRPC or HTTP) discovery used.
     let observed = match tokio::time::timeout(
         Duration::from_secs(2),
-        fetch_kv_event_sources(client, http_url, api_key),
+        fetch_source_report(client, http_url, api_key),
     )
     .await
     {
@@ -439,8 +439,8 @@ pub(super) async fn static_hybrid_sources_match(
         return StaticHybridMatch::Differs;
     };
     if let Some(bound) = bound {
-        return if bound_sources_match(&host, bound, &observed) {
-            StaticHybridMatch::matched(bound.len(), observed.len())
+        return if bound_sources_match(&host, bound, &observed.entries) {
+            StaticHybridMatch::matched(bound.len(), observed.rank_count)
         } else {
             StaticHybridMatch::Differs
         };
@@ -452,7 +452,7 @@ pub(super) async fn static_hybrid_sources_match(
     // A rank-pinned declaration only compares the rank it supplies.
     let matches = !expected.is_empty()
         && expected.iter().all(|(rank, expected)| {
-            observed.get(rank).is_some_and(|actual| {
+            observed.entries.get(rank).is_some_and(|actual| {
                 source_matches(
                     &host,
                     actual,
@@ -463,7 +463,7 @@ pub(super) async fn static_hybrid_sources_match(
             })
         });
     if matches {
-        StaticHybridMatch::matched(expected.len(), observed.len())
+        StaticHybridMatch::matched(expected.len(), observed.rank_count)
     } else {
         StaticHybridMatch::Differs
     }

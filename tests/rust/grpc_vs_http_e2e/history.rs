@@ -31,7 +31,18 @@ fn history_reason_count(
 /// then makes its worker eligible for the same prompt on the routing probe.
 #[tokio::test]
 async fn grpc_history_observes_valid_output_for_completion() {
+    check_completion_history(1).await;
+}
+
+#[tokio::test]
+async fn grpc_history_rejects_a_second_rank_without_a_zmq_endpoint() {
+    check_completion_history(2).await;
+}
+
+async fn check_completion_history(rank_count: u32) {
     use std::sync::atomic::AtomicUsize;
+    use vllm_router_rs::backend::control::KvEventSourcesResponse;
+    use vllm_router_rs::backend::pb::{KvEventSource, ParallelismInfo};
     use vllm_router_rs::kv_index::RoutableTarget;
     use vllm_router_rs::policies::KvAwarePolicy;
 
@@ -49,13 +60,40 @@ async fn grpc_history_observes_valid_output_for_completion() {
     let mut publishers = Vec::new();
     let mut sources = serde_json::Map::new();
     state.server_info.kv_block_size = 16;
+    state.server_info.parallelism = Some(ParallelismInfo {
+        data_parallel_size: rank_count,
+        ..Default::default()
+    });
     for _ in 0..2 {
-        let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            captured: Default::default(),
-            ..state.clone()
-        })
-        .await;
         let publisher = KvPublisher::bind();
+        // Only rank 0 has a replayable publisher. Every rank also reports
+        // a live-only stream, including rank 0 itself.
+        let mut reported = vec![KvEventSource {
+            transport: "zmq".into(),
+            endpoint: publisher.endpoint.clone(),
+            replay_endpoint: publisher.replay_endpoint.clone(),
+            topic: TOPIC.into(),
+            data_parallel_rank: Some(0),
+            encoding: "msgpack".into(),
+            schema_version: 1,
+            ..Default::default()
+        }];
+        reported.extend((0..rank_count).map(|rank| KvEventSource {
+            transport: "grpc".into(),
+            data_parallel_rank: Some(rank),
+            ..Default::default()
+        }));
+        let worker = MockVllmRsServer::spawn_with_control(
+            MockVllmRs {
+                captured: Default::default(),
+                ..state.clone()
+            },
+            Some(KvEventSourcesResponse {
+                sources: reported,
+                kv_routing_capabilities: None,
+            }),
+        )
+        .await;
         sources.insert(
             worker.grpc_url.clone(),
             json!({
@@ -100,7 +138,9 @@ async fn grpc_history_observes_valid_output_for_completion() {
     let stream = post_completion(app.clone(), request.clone()).await;
     assert!(stream.status().is_success());
     assert!(body_text(stream).await.contains("data: [DONE]"));
-    assert_eq!(history_reason_count(&handle, &["no_overlap"]), cold + 1);
+    if rank_count == 1 {
+        assert_eq!(history_reason_count(&handle, &["no_overlap"]), cold + 1);
+    }
     assert_eq!(hits(), 0);
     let selected = workers
         .iter()
@@ -111,8 +151,12 @@ async fn grpc_history_observes_valid_output_for_completion() {
     request["stream"] = false.into();
     let probe = body_json(post_completion(app, request).await).await;
     assert_eq!(probe["choices"][0]["finish_reason"], "stop");
-    assert_eq!(hits(), 1);
-    assert_eq!(workers[selected].captured().len(), before[selected] + 2);
+    if rank_count == 1 {
+        assert_eq!(hits(), 1);
+        assert_eq!(workers[selected].captured().len(), before[selected] + 2);
+    } else {
+        assert_eq!(hits(), 0);
+    }
 
     let policy = ctx.policy_registry.get_default_policy();
     let slots = policy
