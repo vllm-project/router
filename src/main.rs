@@ -113,7 +113,8 @@ Examples:
 struct CliArgs {
     /// E+PD or E/P/D encoder orchestration as JSON (encoder_urls, consumer_zmq_addrs).
     /// Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later. Startup
-    /// refuses a gRPC encoder or consumer whose engine version is older.
+    /// and later worker adds refuse a gRPC encoder or consumer whose engine
+    /// version is older or unreadable.
     #[arg(long)]
     epd_config: Option<String>,
     /// Host address to bind the router server

@@ -129,8 +129,16 @@ pub fn chat_to_generate_request(
         ..Default::default()
     };
 
-    if request.top_k.is_some_and(|top_k| top_k < -1) {
-        return Err("top_k must be -1 (disabled) or non-negative".to_string());
+    if let Some(top_k) = request.top_k {
+        if top_k == -1 {
+            return Err(
+                "top_k=-1 is not supported by the vLLM gRPC protocol; omit top_k or use a positive value"
+                    .to_string(),
+            );
+        }
+        if top_k < 0 {
+            return Err("top_k must be positive for the vLLM gRPC protocol".to_string());
+        }
     }
 
     Ok(pb::GenerateRequest {
@@ -146,9 +154,7 @@ pub fn chat_to_generate_request(
         temperature: Some(request.temperature.unwrap_or(1.0)),
         sampling: Some(pb::RandomSampling {
             num_sequences: request.n.unwrap_or(0),
-            // Omitted fields take the model default on the worker; the
-            // OpenAI `-1` (disable) form is the proto's explicit `0`.
-            top_k: request.top_k.map(|top_k| top_k.max(0) as u32),
+            top_k: request.top_k.map(|k| k as u32),
             top_p: request.top_p,
             min_p: request.min_p,
             seed: request.seed,
@@ -839,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_sampling_defaults_and_disabled_top_k_for_grpc() {
+    fn rejects_top_k_minus_one_for_grpc() {
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}]
         }));
@@ -856,18 +862,15 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -1
         }));
-        let sampling = chat_to_generate_request(&req, vec![1], "r".into())
-            .unwrap()
-            .sampling
-            .unwrap();
-        assert_eq!(sampling.top_k, Some(0));
+        let err = chat_to_generate_request(&req, vec![1], "r".into()).unwrap_err();
+        assert!(err.contains("top_k=-1"));
 
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -2
         }));
         let err = chat_to_generate_request(&req, vec![1], "r".into()).unwrap_err();
-        assert!(err.contains("top_k must be -1"));
+        assert!(err.contains("top_k must be positive"));
     }
 
     #[test]

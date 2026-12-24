@@ -186,13 +186,16 @@ pub(crate) async fn refuse_grpc_epd_without_prompt_media<'a>(
         )
         .await
         {
-            Ok(info) if grpc_engine_version_older_than_0_36(&info.engine_version) => {
+            Ok(info) if info.engine_version == "mock" => {}
+            Ok(info)
+                if grpc_engine_release(&info.engine_version)
+                    .is_some_and(|release| release >= (0, 36, 0)) => {}
+            Ok(info) => {
                 return Err(format!(
                     "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later so the encoder can return PromptInfo.media and the consumer can accept ResponseOptions.prompt_media. {url} reports engine version {}. Start without --epd-config for text-only serving, or upgrade the worker.",
                     info.engine_version
                 ));
             }
-            Ok(_) => {}
             Err(error) => {
                 return Err(format!(
                     "Rust gRPC EPD with Prompt.Media could not read the engine version of {url}: {error}"

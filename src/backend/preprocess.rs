@@ -393,6 +393,28 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+/// Adapter and embedding fields still have no cache identity. Multimodal
+/// parts are already in the supplied token ids, so they stay scoreable.
+fn router_cache_identity(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), &'static str> {
+    for field in [
+        "features",
+        "prompt_embeds",
+        "input_embeds",
+        "input_embeddings",
+        "multi_modal_data",
+    ]
+    .into_iter()
+    .chain(ADAPTER_FIELDS)
+    {
+        if fields.get(field).is_some_and(|value| !value.is_null()) {
+            return Err("unsupported_cache_identity");
+        }
+    }
+    Ok(())
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -401,7 +423,7 @@ pub(crate) fn router_token_inputs(
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
     let checked = match body.as_object() {
-        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
+        Some(fields) => router_cache_identity(fields),
         None => Ok(()),
     };
     let input = checked.map(|()| HttpTokenInput {
@@ -1586,7 +1608,8 @@ mod tests {
         let mut image = base;
         image["messages"][0]["content"] = json!([{"type": "image_url"}]);
         for input in router_token_inputs(urls(), &image, &prompts).values() {
-            assert_eq!(input.as_ref().err(), Some(&"multimodal_input"));
+            let input = input.as_ref().unwrap();
+            assert_eq!((&*input.prompts, input.source), (&*prompts, "prepared"));
         }
     }
 
