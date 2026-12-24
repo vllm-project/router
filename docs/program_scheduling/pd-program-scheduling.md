@@ -115,9 +115,10 @@ Rules enforced by the Router:
 
 The original registration time sets a single deadline across admission,
 P queues, local preparation and pre-output retries. This also applies
-to FIFO deployments that previously received a separate P wait budget. A
-late handoff returns HTTP 429 before the next attempt starts. Work already
-running and stream delivery use their own transport timeouts.
+to FIFO deployments that previously received a separate P wait budget.
+An expired deadline returns HTTP 429 before dispatching a new attempt.
+An attempt already in flight can complete its P→D handoff and response
+delivery under the transport timeouts.
 
 The worker's internal processed-request counter advances once per attached
 stage for user traffic, including Program-bound Decode. A `/health_generate`

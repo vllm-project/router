@@ -1,23 +1,17 @@
 //! HTTP serial and concurrent dispatch, including transfer cancellation.
 use super::*;
-use crate::program_scheduling::ScheduleError;
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
     program: Option<&ProgramPrefill>,
     prepare: impl Future<Output = T>,
-) -> Result<T, ScheduleError> {
+) -> Result<T, PdRequestError> {
     let Some(program) = program else {
         return Ok(prepare.await);
     };
-    let deadline = program.deadline;
-    pd_program_adapter::check_queue_deadline(deadline)?;
-    let prepared = tokio::time::timeout_at(deadline, prepare)
+    pd_program_adapter::within_queue_deadline(program.deadline, prepare)
         .await
-        .map_err(|_| ScheduleError::QueueTimeout)?;
-    // Tokio can return ready work when the deadline is also ready.
-    pd_program_adapter::check_queue_deadline(deadline)?;
-    Ok(prepared)
+        .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
 
 impl PdRuntime {
@@ -64,6 +58,7 @@ impl PdRuntime {
             .await;
         if let Some(observer) = attempt.kv_observation() {
             match &result {
+                Err(PdDispatchError::Classified(PdRequestError::ProgramQueueTimeout)) => {}
                 Err(PdDispatchError::Http { response, .. }) => observe_unavailable(
                     observer,
                     response.status(),
@@ -170,7 +165,7 @@ impl PdRuntime {
                 match prepare_before_dispatch(program_prefill.as_ref(), preparing).await {
                     Ok(Ok(prepared)) => prepared,
                     Ok(Err(error)) => return Ok(error.into_response()),
-                    Err(error) => return Ok(pd_program_adapter::error_response(error)),
+                    Err(error) => return Err(error.into()),
                 }
             } else {
                 (original_request, None)
@@ -323,7 +318,7 @@ impl PdRuntime {
             Err(error) => {
                 self.profiler
                     .stop_detached(&prefill_base_url, profiling.prefill.take());
-                return Ok(pd_program_adapter::error_response(error));
+                return Err(error.into());
             }
         };
         let finished_prefill = self
@@ -546,8 +541,8 @@ impl PdRuntime {
         }
     }
 
-    /// Either leg of a cold Program push can fail while its peer is blocked.
-    /// Keep the P permit through a bounded error read, after cancelling D.
+    /// Prefill gates the result of a cold Program push. Cancel Decode on P
+    /// failure and keep the P permit through the bounded error body read.
     async fn program_push<F>(
         &self,
         prefill: F,
@@ -560,45 +555,27 @@ impl PdRuntime {
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     {
-        let mut p = Box::pin(async {
+        let mut permit = Some(permit);
+        let prefill = async {
             let response = match prefill.await {
                 Ok(response) if !response.status().is_success() => {
                     return Err(PdDispatchError::http(PdPhase::Prefill, response));
                 }
                 other => other,
             };
-            self.finish_prefill_response(response, base, attempt, &mut profiling.prefill)
-                .await
-        });
-        let mut d = Box::pin(decode);
-        let (result, early_decode) = tokio::select! {
-            biased;
-            result = &mut p => (result, None),
-            response = &mut d => {
-                let response = response.map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?;
-                if !response.status().is_success() {
-                    return Ok((None, response));
-                }
-                (p.await, Some(response))
-            }
+            let bytes = self
+                .finish_prefill_response(response, base, attempt, &mut profiling.prefill)
+                .await?;
+            drop(permit.take());
+            Ok(bytes)
         };
-        let bytes = match result {
-            Ok(bytes) => bytes,
+        match prefill_first(prefill, decode).await {
+            Ok((bytes, response)) => Ok((serde_json::from_slice(&bytes).ok(), response)),
             Err(error) => {
-                drop(early_decode);
-                drop(d);
                 attempt.finish_decode();
-                return Err(error.resolve().await.into());
+                Err(error.resolve().await.into())
             }
-        };
-        drop(permit);
-        let response = match early_decode {
-            Some(response) => response,
-            None => d
-                .await
-                .map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?,
-        };
-        Ok((serde_json::from_slice(&bytes).ok(), response))
+        }
     }
 
     /// Concurrent dispatch owns the P admission permit until the P body ends.
@@ -684,7 +661,7 @@ impl PdRuntime {
                     .stop_detached(&prefill_base_url, profiling.prefill.take());
                 self.profiler
                     .stop_detached(&decode_base_url, profiling.decode.take());
-                return Ok(pd_program_adapter::error_response(error));
+                return Err(error.into());
             }
         };
         attempt.begin_decode();

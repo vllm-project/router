@@ -2,7 +2,7 @@
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
 use super::{
     dp_utils,
-    pd_program_adapter::{PdObservations, PdProgramExecution},
+    pd_program_adapter::{check_queue_deadline, PdObservations, PdProgramExecution},
     program_adapter::ProgramCompletion,
 };
 use crate::config::types::PdProgramSchedulingConfig;
@@ -480,6 +480,8 @@ async fn identify_uncached(
 }
 /// Why an internal prefill call failed.
 enum PrefillError {
+    /// The attempt did not start before the Program's queue deadline.
+    QueueTimeout,
     /// The prefill target rejected the request; forward this response intact.
     Upstream(reqwest::Response),
     /// Transport or protocol failure detected before any output.
@@ -538,8 +540,8 @@ async fn prefill(
     request: &Value,
     headers: Option<&HeaderMap>,
     params: Option<&Value>,
-    max_metadata: usize,
-    max_response: usize,
+    config: &PdProgramSchedulingConfig,
+    deadline: tokio::time::Instant,
 ) -> Result<Value, PrefillError> {
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
@@ -555,14 +557,16 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
-    let response =
-        crate::otel_http::send_request(builder(client, p, "/v1/completions", headers).json(&r))
-            .await
-            .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
+    let request = builder(client, p, "/v1/completions", headers).json(&r);
+    // Retry admission and request preparation can consume the remaining budget.
+    check_queue_deadline(deadline).map_err(|_| PrefillError::QueueTimeout)?;
+    let response = crate::otel_http::send_request(request)
+        .await
+        .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
     if !response.status().is_success() {
         return Err(PrefillError::Upstream(response));
     }
-    let bytes = read_bounded(response, max_response, Some("prefill"))
+    let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
         .await
         .map_err(PrefillError::Failed)?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -570,7 +574,7 @@ async fn prefill(
     if value.get("error").is_some()
         || !value
             .get("kv_transfer_params")
-            .is_some_and(|p| bounded_metadata(p, max_metadata))
+            .is_some_and(|p| bounded_metadata(p, config.max_metadata_bytes))
     {
         return Err(PrefillError::Failed(
             "Missing verified P transfer metadata".into(),
@@ -643,12 +647,16 @@ impl RunningTurn<'_> {
     }
 }
 
+fn current_warm_worker(registry: &crate::core::WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+    registry.is_current(worker) && worker.is_available()
+}
+
 fn current_warm_pair(
     registry: &crate::core::WorkerRegistry,
     p: &Arc<dyn Worker>,
     d: &Arc<dyn Worker>,
 ) -> bool {
-    p.is_available() && d.is_available() && registry.is_current(p) && registry.is_current(d)
+    current_warm_worker(registry, p) && current_warm_worker(registry, d)
 }
 
 mod turn;

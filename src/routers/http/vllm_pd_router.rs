@@ -1618,42 +1618,42 @@ impl PdRuntime {
         )
     }
 
-    /// Recheck the bound endpoints after a capacity wait: an expired
-    /// registration or a removed worker must not receive the dispatch.
-    fn program_targets_are_live(&self, prefill_id: &str, decode_id: &str) -> bool {
-        let prefill_live = if self.use_discovery {
-            self.service_registry
-                .get_prefill_instances()
-                .iter()
-                .any(|(address, _)| pd_program_adapter::discovered_target(address).id == prefill_id)
-        } else {
-            self.pd_router
-                .worker_registry
-                .get_prefill_workers()
-                .iter()
-                .any(|worker| {
-                    worker.is_available()
-                        && pd_program_adapter::worker_target(worker).id == prefill_id
+    /// Resolve the bound endpoints after a capacity wait. Static pools only
+    /// accept the exact registrations scored; discovery rebuilds fresh worker
+    /// handles for the still-registered target IDs.
+    fn live_program_targets(
+        &self,
+        prefill_id: &str,
+        decode_id: &str,
+        prefill_worker: &Arc<dyn Worker>,
+        decode_worker: &Arc<dyn Worker>,
+    ) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
+        if self.use_discovery {
+            let selected_registrations = self
+                .service_registry
+                .get_instance_snapshots(ServiceType::Prefill)
+                .into_iter()
+                .filter(|(address, _, _)| {
+                    pd_program_adapter::discovered_target(address).id == prefill_id
                 })
-        };
-        let decode_live = if self.use_discovery {
-            pd_program_adapter::discovered_decode_instance_by_id(
-                &self.service_registry,
-                self.intra_node_data_parallel_size,
-                decode_id,
-            )
-            .is_some()
-        } else {
-            self.pd_router
-                .worker_registry
-                .get_decode_workers()
-                .iter()
-                .any(|worker| {
-                    worker.is_available()
-                        && pd_program_adapter::worker_target(worker).id == decode_id
-                })
-        };
-        prefill_live && decode_live
+                .collect();
+            let prefill = self
+                .discovery_candidates(selected_registrations, ServiceType::Prefill)
+                .ok()?
+                .into_iter()
+                .find(|worker| worker.url() == prefill_worker.url() && worker.is_available())?;
+            let decode = self.program_decode_worker(decode_id)?;
+            return Some((prefill, decode));
+        }
+        if !prefill_worker.is_available() || !decode_worker.is_available() {
+            return None;
+        }
+        let registry = &self.pd_router.worker_registry;
+        (registry.is_current(prefill_worker)
+            && registry.is_current(decode_worker)
+            && pd_program_adapter::worker_target(prefill_worker).id == prefill_id
+            && pd_program_adapter::worker_target(decode_worker).id == decode_id)
+            .then(|| (prefill_worker.clone(), decode_worker.clone()))
     }
 }
 
@@ -2539,9 +2539,10 @@ mod tests {
 
     use super::*;
 
-    /// The static cold path uses a live target ID, not object identity.
+    /// The static cold path must dispatch with the exact registrations scored,
+    /// not with a pre-wait handle whose URL was re-registered.
     #[tokio::test]
-    async fn cold_revalidation_tracks_registered_ids_after_the_permit_wait() {
+    async fn cold_revalidation_rejects_replaced_worker_handles() {
         let router = test_vllm_pd_router().await;
         let registry = router.worker_registry();
         let p = |url: &str| -> Arc<dyn Worker> {
@@ -2562,22 +2563,78 @@ mod tests {
         let decode = d();
         let pid = pd_program_adapter::worker_target(&prefill).id;
         let did = pd_program_adapter::worker_target(&decode).id;
-        let check = || router.runtime.program_targets_are_live(&pid, &did);
+        let check = |p: &Arc<dyn Worker>, d: &Arc<dyn Worker>| {
+            router
+                .runtime
+                .live_program_targets(&pid, &did, p, d)
+                .is_some()
+        };
         registry.register(prefill.clone());
         registry.register(decode.clone());
-        assert!(check());
+        assert!(check(&prefill, &decode));
         registry.remove_by_url(prefill.url()).unwrap();
-        assert!(!check());
-        registry.register(p(prefill.url()));
-        assert!(check());
+        assert!(!check(&prefill, &decode));
+        let replacement = p(prefill.url());
+        registry.register(replacement.clone());
+        assert!(
+            !check(&prefill, &decode),
+            "the pre-wait handle is no longer the registered worker"
+        );
+        assert!(check(&replacement, &decode));
         registry.remove_by_url(decode.url()).unwrap();
-        assert!(!check());
-        registry.register(d());
-        assert!(check());
+        assert!(!check(&replacement, &decode));
+        let decode_replacement = d();
+        registry.register(decode_replacement.clone());
+        assert!(check(&replacement, &decode_replacement));
         registry.remove_by_url(prefill.url()).unwrap();
         registry.register(p("http://other:3"));
-        assert!(!check());
+        assert!(!check(&replacement, &decode_replacement));
         assert_eq!((prefill.load(), decode.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_program_revalidation_ignores_unrelated_bad_prefill() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.use_discovery = true;
+        let runtime = &router.runtime;
+        let registry = &runtime.service_registry;
+        registry.register_test_instance(
+            "prefill:8000@1".into(),
+            "prefill-zmq".into(),
+            ServiceType::Prefill,
+            1,
+            Some(2),
+        );
+        registry.register_service(
+            "decode:8000".into(),
+            "decode-zmq".into(),
+            ServiceType::Decode,
+        );
+        let (prefill_id, prefill) = runtime.program_prefill_candidates().unwrap().pop().unwrap();
+        let decode_id = pd_program_adapter::discovered_target("decode:8000").id;
+        let decode = runtime.program_decode_worker(&decode_id).unwrap();
+
+        // The pool changes after selection while the turn waits for a permit.
+        registry.register_service(
+            "invalid:8000@1".into(),
+            "invalid-zmq".into(),
+            ServiceType::Prefill,
+        );
+        assert!(runtime.program_prefill_candidates().is_err());
+        let (live_prefill, live_decode) = runtime
+            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
+            .expect("an unrelated invalid rank must not reject the selected pair");
+        assert_eq!(live_prefill.url(), prefill.url());
+        assert_eq!(live_decode.url(), decode.url());
+
+        registry.register_service(
+            "prefill:8000@1".into(),
+            "prefill-zmq".into(),
+            ServiceType::Prefill,
+        );
+        assert!(runtime
+            .live_program_targets(&prefill_id, &decode_id, &prefill, &decode)
+            .is_none());
     }
 
     #[tokio::test]

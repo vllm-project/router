@@ -640,8 +640,8 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
         let mut config = router_config(&p, &d, true, 2, 100_000);
         config.enable_profiling = true;
         let program = config.program_scheduling.as_mut().unwrap();
-        program.queue_timeout_seconds = 0.5;
-        program.force_resume_timeout_seconds = 0.25;
+        program.queue_timeout_seconds = 0.75;
+        program.force_resume_timeout_seconds = 0.35;
         program.pd.max_prefill_requests_per_target = 1;
         let router = router_from_config(&p, &d, config).await;
 
@@ -662,30 +662,26 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
         *p.next_profile.lock().unwrap() = Some(blocked.clone());
         let next_request = request(true);
         let mut next = Box::pin(router.route_completion(None, &next_request, Some("test")));
+        // Start the assertion clock before dispatch so this deadline also
+        // precedes the profiler's independent one-second transport timeout.
+        let mut response_deadline = Box::pin(tokio::time::sleep(Duration::from_millis(900)));
         tokio::select! {
+            biased;
+            () = &mut response_deadline => panic!("the successor did not reach profiling in time, push={push}"),
             _ = &mut next => panic!("the successor must reach profiling after taking P capacity"),
-            arrived = tokio::time::timeout(Duration::from_secs(2), blocked.entered.wait()) => {
-                arrived.unwrap();
-            }
+            _ = blocked.entered.wait() => {}
         }
-        // Leave profiling blocked beyond the queue deadline and then let the
-        // mock return. Its own transport timeout is one second.
-        tokio::join!(
-            async {
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                blocked.release.notify_one();
-            },
-            async {
-                let response = tokio::time::timeout(Duration::from_secs(2), next)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    response.status(),
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "push={push}"
-                );
-            }
+        let rejected = tokio::select! {
+            biased;
+            () = &mut response_deadline => panic!("queue expiry must return while profiling is blocked, push={push}"),
+            response = &mut next => response,
+        };
+        assert_eq!(
+            rejected.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "push={push}"
         );
+        blocked.release.notify_one();
         assert_eq!(p.calls.lock().unwrap().len(), 1);
         assert_eq!(d.calls.lock().unwrap().len(), 1);
         assert!(router
@@ -699,16 +695,17 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
         assert_eq!(
             following.status(),
             StatusCode::OK,
-            "the only Prefill permit was released"
+            "the successor can take P capacity and the Program slot while the 429 body is untouched"
         );
+        drop(rejected);
     }
 }
 
 #[tokio::test]
-async fn program_push_cancels_the_blocked_peer_on_either_stage_failure() {
+async fn program_push_prefill_gates_decode_errors_and_cancels_decode_on_failure() {
     use axum::http::StatusCode;
     use std::time::Duration;
-    for fail_p in [true, false] {
+    for (fail_p, fail_d) in [(true, false), (false, true), (true, true)] {
         let p_gate = Arc::new(tokio::sync::Semaphore::new(1));
         let d_gate = Arc::new(tokio::sync::Semaphore::new(1));
         let p = mock_with_options(true, Some(p_gate.clone()), true).await;
@@ -729,18 +726,30 @@ async fn program_push_cancels_the_blocked_peer_on_either_stage_failure() {
         };
         // Prime push mode using the identity supplied by the first P.
         assert_eq!(start().await.unwrap().0, StatusCode::OK);
-        let (failed, release, status) = if fail_p {
-            (&p, &p_gate, StatusCode::BAD_REQUEST)
+        let status = if fail_p {
+            *p.next_error.lock().unwrap() = Some(StatusCode::UNPROCESSABLE_ENTITY);
+            StatusCode::UNPROCESSABLE_ENTITY
         } else {
-            (&d, &d_gate, StatusCode::BAD_GATEWAY)
+            StatusCode::BAD_GATEWAY
         };
-        *failed.next_error.lock().unwrap() = Some(status);
-        let failing = start();
+        if fail_d {
+            *d.next_error.lock().unwrap() = Some(StatusCode::BAD_GATEWAY);
+        }
+        let mut failing = start();
         wait_calls(&p, 2).await;
         wait_calls(&d, 2).await;
         let decode = &router.worker_registry().get_decode_workers()[0];
         assert_eq!(decode.load(), 1);
-        release.add_permits(1);
+        if fail_d {
+            d_gate.add_permits(1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut failing)
+                    .await
+                    .is_err(),
+                "Decode error must wait for Prefill's outcome"
+            );
+        }
+        p_gate.add_permits(1);
         if fail_p {
             tokio::time::timeout(Duration::from_secs(2), async {
                 while decode.load() != 0 {
@@ -755,7 +764,7 @@ async fn program_push_cancels_the_blocked_peer_on_either_stage_failure() {
         }
         let (result, body) = tokio::time::timeout(Duration::from_secs(1), failing)
             .await
-            .expect("the failed leg must not wait for its blocked peer")
+            .expect("the request must finish after Prefill resolves")
             .unwrap();
         assert_eq!(result, status);
         let error: Value = serde_json::from_slice(&body).unwrap();

@@ -118,13 +118,20 @@ impl PdRuntime {
         if !runtime
             .observations
             .dispatch_is_current(completion.dispatch())
-            || !self.program_targets_are_live(&prefill_id, &target_id)
         {
             return program_unavailable(
                 &completion,
                 "PD target changed while waiting for prefill capacity",
             );
         }
+        let Some((prefill_worker, decode_worker)) =
+            self.live_program_targets(&prefill_id, &target_id, &prefill_worker, &decode_worker)
+        else {
+            return program_unavailable(
+                &completion,
+                "PD target changed while waiting for prefill capacity",
+            );
+        };
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.

@@ -2,6 +2,7 @@
 //! the existing D registration on fallback, and hand all remote results to
 //! the same decode path.
 use super::*;
+use crate::routers::http::pd_program_adapter::within_queue_deadline;
 use crate::routers::http::pd_types::{PdAttempt, PdLoadManager};
 
 /// Borrowed request and already selected workers. Only the caller owns
@@ -26,6 +27,18 @@ struct VerifiedPair<'a> {
     pe: EngineIdentity,
     de: EngineIdentity,
     revision: u64,
+}
+
+#[derive(Debug)]
+enum TurnError {
+    Message(String),
+    QueueTimeout,
+}
+
+impl From<String> for TurnError {
+    fn from(error: String) -> Self {
+        Self::Message(error)
+    }
 }
 
 struct Plan {
@@ -64,12 +77,19 @@ impl Plan {
 }
 
 impl VerifiedPair<'_> {
-    async fn choose(&self, dispatch: &ProgramDispatch, prompt: &[u32], identity: [u8; 32]) -> Plan {
+    async fn choose(
+        &self,
+        dispatch: &ProgramDispatch,
+        prompt: &[u32],
+        identity: [u8; 32],
+    ) -> Result<Plan, ScheduleError> {
         let remote = self.remote;
         let cfg = &remote.config;
         let obs = &self.runtime.observations;
         let p = &self.p;
         let d = self.d;
+        let deadline = self.runtime.queue_deadline(dispatch);
+        self.runtime.check_queue_budget(dispatch)?;
         let mut candidate = if cfg.warm_remote || cfg.local_append {
             remote.claim(dispatch, prompt, identity)
         } else {
@@ -77,8 +97,11 @@ impl VerifiedPair<'_> {
         };
         if let Some(c) = candidate.as_ref() {
             // A restarted source can reuse the exact same address.
-            let source =
-                identify_uncached(self.input.client, &c.source, self.input.headers, cfg).await;
+            let source = within_queue_deadline(
+                deadline,
+                identify_uncached(self.input.client, &c.source, self.input.headers, cfg),
+            )
+            .await?;
             if c.topology_revision != self.revision
                 || source.as_ref().ok() != Some(&c.engine)
                 || c.engine.profile != self.de.profile
@@ -95,15 +118,18 @@ impl VerifiedPair<'_> {
                 .as_ref()
                 .is_some_and(|c| c.source == *d && c.engine == self.de)
         {
-            local_prefix(
-                self.input.client,
-                d,
-                self.input.request,
-                self.input.headers,
-                &self.de,
-                cfg.max_metadata_bytes,
+            within_queue_deadline(
+                deadline,
+                local_prefix(
+                    self.input.client,
+                    d,
+                    self.input.request,
+                    self.input.headers,
+                    &self.de,
+                    cfg.max_metadata_bytes,
+                ),
             )
-            .await
+            .await?
             .filter(|n| *n <= prompt.len())
         } else {
             None
@@ -137,7 +163,8 @@ impl VerifiedPair<'_> {
         if let Some(running) = obs.pd_rank_load(&d.id) {
             self.compare_costs(&mut plan, prompt.len(), running, local_coverage);
         }
-        plan
+        self.runtime.check_queue_budget(dispatch)?;
+        Ok(plan)
     }
 
     /// A lease is evidence of availability. Only comparable measurements
@@ -214,13 +241,20 @@ impl VerifiedPair<'_> {
             .map_or(0, |c| c.running_max);
     }
 
-    fn registrations_live(&self) -> bool {
-        self.runtime.worker_registry.revision() == self.revision
-            && current_warm_pair(
-                &self.runtime.worker_registry,
+    fn registrations_live(&self, local: bool) -> bool {
+        let registry = &self.runtime.worker_registry;
+        if registry.revision() != self.revision {
+            return false;
+        }
+        if local {
+            current_warm_worker(registry, self.input.decode_worker)
+        } else {
+            current_warm_pair(
+                registry,
                 self.input.prefill_worker,
                 self.input.decode_worker,
             )
+        }
     }
 
     /// Verify before the first charge and before either kind of retry.
@@ -231,7 +265,7 @@ impl VerifiedPair<'_> {
         local: bool,
     ) -> Result<(), ScheduleError> {
         self.runtime.check_queue_budget(dispatch)?;
-        if !self.registrations_live() {
+        if !self.registrations_live(local) {
             return Err(ScheduleError::NoTargets);
         }
         let (first, expected) = if local {
@@ -239,15 +273,13 @@ impl VerifiedPair<'_> {
         } else {
             (&self.p, &self.pe)
         };
-        if self
-            .remote
-            .identify(self.input.client, first, self.input.headers, self.revision)
-            .await
-            .as_ref()
-            .ok()
-            != Some(expected)
-            || !self.registrations_live()
-        {
+        let identity = within_queue_deadline(
+            self.runtime.queue_deadline(dispatch),
+            self.remote
+                .identify(self.input.client, first, self.input.headers, self.revision),
+        )
+        .await?;
+        if identity.as_ref().ok() != Some(expected) || !self.registrations_live(local) {
             self.remote
                 .invalidate_target(&first.base_url, first.dp_rank);
             return Err(ScheduleError::NoTargets);
@@ -273,16 +305,19 @@ impl VerifiedPair<'_> {
         Ok(permit)
     }
 
-    async fn read(&self, params: Option<&Value>) -> Result<Value, PrefillError> {
-        let cfg = &self.remote.config;
+    async fn read(
+        &self,
+        dispatch: &ProgramDispatch,
+        params: Option<&Value>,
+    ) -> Result<Value, PrefillError> {
         prefill(
             self.input.client,
             &self.p,
             self.input.request,
             self.input.headers,
             params,
-            cfg.max_metadata_bytes,
-            cfg.max_response_bytes,
+            &self.remote.config,
+            self.runtime.queue_deadline(dispatch),
         )
         .await
     }
@@ -294,17 +329,17 @@ impl VerifiedPair<'_> {
         dispatch: &ProgramDispatch,
         route: PdPath,
         response: Result<Value, PrefillError>,
-    ) -> Result<TurnResult, String> {
+    ) -> Result<TurnResult, TurnError> {
         let value = match response {
             Ok(value) => value,
-            Err(error) => {
+            Err(PrefillError::QueueTimeout) => return Err(TurnError::QueueTimeout),
+            Err(PrefillError::Upstream(response)) => {
                 RouterMetrics::record_pd_prefill_error(&self.p.base_url);
-                return match error {
-                    PrefillError::Upstream(response) => {
-                        Ok(TurnResult::Forward(forward_backend_response(response)))
-                    }
-                    PrefillError::Failed(error) => Err(error),
-                };
+                return Ok(TurnResult::Forward(forward_backend_response(response)));
+            }
+            Err(PrefillError::Failed(error)) => {
+                RouterMetrics::record_pd_prefill_error(&self.p.base_url);
+                return Err(error.into());
             }
         };
         if value
@@ -314,7 +349,7 @@ impl VerifiedPair<'_> {
         {
             self.remote
                 .invalidate_target(&self.p.base_url, self.p.dp_rank);
-            return Err("P response instance epoch mismatch".into());
+            return Err("P response instance epoch mismatch".to_string().into());
         }
         if route == PdPath::WarmRemote {
             if let Some(feedback) = value.pointer("/kv_transfer_params/pd_feedback") {
@@ -342,9 +377,10 @@ impl VerifiedPair<'_> {
         dispatch: &ProgramDispatch,
         route: PdPath,
         params: Value,
-    ) -> Result<TurnResult, String> {
+    ) -> Result<TurnResult, TurnError> {
         let input = self.input;
         let d = self.d;
+        let registry = &self.runtime.worker_registry;
         // Local work checked D immediately before activation. Remote work
         // must check it again after the asynchronous P phase.
         if (route != PdPath::LocalAppend
@@ -353,27 +389,31 @@ impl VerifiedPair<'_> {
                 .identify(input.client, d, input.headers, self.revision)
                 .await?
                 != self.de)
-            || self.runtime.worker_registry.revision() != self.revision
-            || !self.runtime.worker_registry.is_current(input.decode_worker)
-            || !input.decode_worker.is_available()
+            || registry.revision() != self.revision
+            || !current_warm_worker(registry, input.decode_worker)
         {
             self.remote.invalidate_target(&d.base_url, d.dp_rank);
-            return Err("D epoch changed before dispatch".into());
+            return Err("D epoch changed before dispatch".to_string().into());
         }
         if !self.runtime.observations.dispatch_is_current(dispatch) {
-            return Err("Program expired before decode".into());
+            return Err("Program expired before decode".to_string().into());
         }
         let mut dr = input.request.clone();
         dr["kv_transfer_params"] = params;
+        let request = builder(input.client, d, input.path, input.headers).json(&dr);
+        // Local Decode starts the attempt. Remote Decode continues the Prefill attempt.
+        if route == PdPath::LocalAppend {
+            self.runtime
+                .check_queue_budget(dispatch)
+                .map_err(|_| TurnError::QueueTimeout)?;
+        }
         let started = Instant::now();
         let metric = d.base_url.strip_prefix("http://").unwrap_or(&d.base_url);
         RouterMetrics::record_pd_decode_request(metric);
         attempt.begin_decode();
-        let response = crate::otel_http::send_request(
-            builder(input.client, d, input.path, input.headers).json(&dr),
-        )
-        .await
-        .map_err(|_| "PD decode transport failure")?;
+        let response = crate::otel_http::send_request(request)
+            .await
+            .map_err(|_| TurnError::Message("PD decode transport failure".into()))?;
         match gate_response(
             response,
             input.request.get("stream") == Some(&Value::Bool(true)),
@@ -403,12 +443,9 @@ impl WarmRequest<'_> {
             warm_remote.count("unverified_discovery_fallback");
             return WarmOutcome::Declined;
         }
-        let topology_revision = runtime.worker_registry.revision();
-        if !current_warm_pair(
-            &runtime.worker_registry,
-            self.prefill_worker,
-            self.decode_worker,
-        ) {
+        let registry = &runtime.worker_registry;
+        let topology_revision = registry.revision();
+        if !current_warm_pair(registry, self.prefill_worker, self.decode_worker) {
             return WarmOutcome::Handled(Err(
                 "PD registration changed before warm execution".into()
             ));
@@ -426,12 +463,18 @@ impl WarmRequest<'_> {
             return WarmOutcome::Declined;
         };
         let p = crate::routers::http::pd_program_adapter::worker_target(self.prefill_worker);
-        let (de, pe) = match tokio::join!(
-            warm_remote.identify(self.client, d, self.headers, topology_revision),
-            warm_remote.identify(self.client, &p, self.headers, topology_revision)
-        ) {
-            (Ok(d), Ok(p)) if d.profile == p.profile => (d, p),
-            _ => {
+        let deadline = runtime.queue_deadline(&dispatch);
+        let identities = within_queue_deadline(deadline, async {
+            tokio::join!(
+                warm_remote.identify(self.client, d, self.headers, topology_revision),
+                warm_remote.identify(self.client, &p, self.headers, topology_revision)
+            )
+        })
+        .await;
+        let (de, pe) = match identities {
+            Ok((Ok(d), Ok(p))) if d.profile == p.profile => (d, p),
+            Err(error) => return WarmOutcome::Rejected(error),
+            Ok(_) => {
                 warm_remote.count("capability_cold_fallback");
                 warm_remote.invalidate_target(&d.base_url, d.dp_rank);
                 return WarmOutcome::Declined;
@@ -448,7 +491,10 @@ impl WarmRequest<'_> {
             revision: topology_revision,
         };
         let identity = request_identity(self.request);
-        let mut plan = pair.choose(&dispatch, &prompt, identity).await;
+        let mut plan = match pair.choose(&dispatch, &prompt, identity).await {
+            Ok(plan) => plan,
+            Err(error) => return WarmOutcome::Rejected(error),
+        };
         let event_revision = warm_remote.revision_for(d);
         let started = Instant::now();
         let local = plan.route == PdPath::LocalAppend;
@@ -492,12 +538,15 @@ impl WarmRequest<'_> {
             });
             match pair.decode(&attempt, &dispatch, plan.route, params).await {
                 Ok(response) => Some(response),
-                Err(_) => {
+                Err(TurnError::QueueTimeout) => {
+                    return WarmOutcome::Rejected(ScheduleError::QueueTimeout);
+                }
+                Err(TurnError::Message(_)) => {
                     plan.cold();
                     if let Err(error) = runtime.check_queue_budget(&dispatch) {
                         return WarmOutcome::Rejected(error);
                     }
-                    if !pair.registrations_live() {
+                    if !pair.registrations_live(false) {
                         return WarmOutcome::Rejected(ScheduleError::NoTargets);
                     }
                     let Some(next) = turn.restart() else {
@@ -527,14 +576,14 @@ impl WarmRequest<'_> {
             let url = &pair.p.base_url;
             RouterMetrics::record_pd_prefill_request(url.strip_prefix("http://").unwrap_or(url));
             let mut response = pair
-                .read(params)
+                .read(&dispatch, params)
                 .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                 .await;
             let retry = reading_warm
                 && match &response {
                     Err(PrefillError::Upstream(response)) => response.status().is_server_error(),
                     Err(PrefillError::Failed(_)) => true,
-                    Ok(_) => false,
+                    Ok(_) | Err(PrefillError::QueueTimeout) => false,
                 };
             if retry {
                 if let Err(error) = pair.check_start(&dispatch, false).await {
@@ -549,7 +598,7 @@ impl WarmRequest<'_> {
                 warm_remote.read_outcome_in_profile(false, &pair.de.profile);
                 plan.cold();
                 response = pair
-                    .read(None)
+                    .read(&dispatch, None)
                     .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                     .await;
             }
@@ -596,7 +645,8 @@ impl WarmRequest<'_> {
                 // settles the Program turn as failed without publishing candidates.
                 WarmOutcome::Handled(Ok((response, None)))
             }
-            Err(e) => WarmOutcome::Handled(Err(e)),
+            Err(TurnError::QueueTimeout) => WarmOutcome::Rejected(ScheduleError::QueueTimeout),
+            Err(TurnError::Message(error)) => WarmOutcome::Handled(Err(error)),
         }
     }
 }

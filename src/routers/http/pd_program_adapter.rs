@@ -379,13 +379,23 @@ impl PdProgramExecution {
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        let slot = tokio::time::timeout_at(deadline, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
-            .map_err(|_| ScheduleError::NoTargets)?;
-        self.check_queue_budget(dispatch)?;
-        Ok(slot)
+        within_queue_deadline(deadline, gate.acquire_owned())
+            .await?
+            .map_err(|_| ScheduleError::NoTargets)
     }
+}
+
+pub(super) async fn within_queue_deadline<T>(
+    deadline: tokio::time::Instant,
+    prepare: impl std::future::Future<Output = T>,
+) -> Result<T, ScheduleError> {
+    check_queue_deadline(deadline)?;
+    let prepared = tokio::time::timeout_at(deadline, prepare)
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?;
+    // A future can be ready on the same poll as the deadline.
+    check_queue_deadline(deadline)?;
+    Ok(prepared)
 }
 
 pub(super) fn check_queue_deadline(deadline: tokio::time::Instant) -> Result<(), ScheduleError> {
@@ -580,17 +590,6 @@ pub(super) fn discovered_decode_instances(
             }
         })
         .collect()
-}
-
-pub(super) fn discovered_decode_instance_by_id(
-    services: &ServiceRegistry,
-    configured_dp: usize,
-    target_id: &str,
-) -> Option<(String, String)> {
-    decode_instance_entries(services, configured_dp)
-        .into_iter()
-        .find(|(url, _, _)| discovered_target(url).id == target_id)
-        .map(|(url, zmq, _)| (url, zmq))
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -948,14 +947,11 @@ mod tests {
         assert!(!before_admission
             .iter()
             .any(|(url, _)| discovered_target(url).id == selected_id));
-        assert_eq!(
-            discovered_decode_instance_by_id(&services, 1, &selected_id),
-            Some(("new-d:8000".into(), "new-zmq".into()))
-        );
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
         let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        assert_eq!(worker.url(), selected_id);
         worker.increment_load();
         assert!(handle
             .render()

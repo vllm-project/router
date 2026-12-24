@@ -246,6 +246,7 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    fail_capability: Arc<AtomicBool>,
     pause_next_call: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
 struct Engine {
@@ -281,6 +282,7 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        fail_capability: Arc::new(AtomicBool::new(false)),
         pause_next_call: Arc::new(Mutex::new(None)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
@@ -297,6 +299,9 @@ async fn engine_with_cold_metadata(
                 && headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some("Bearer op-key")
             {
                 return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+            if s.fail_capability.load(Ordering::SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, "capability unavailable").into_response();
             }
             Json(json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false})).into_response()
         }))
@@ -898,71 +903,200 @@ async fn calibrated_local_bypasses_p_and_actual_miss_rejection_retries_remote() 
     }
 }
 
-/// Issue #499: a turn that falls back to the cold path must consume exactly one
-/// prefill selection. Before the fix the warm-remote probe asked the policy
-/// first and the cold path asked again, so with `round_robin` and two prefills
-/// every actual prefill landed on the second one.
-// A D probe is preparation, and a failed warm P read can only start a
-// fresh attempt inside the original budget. Neither path queues for a
-// new P permit, so the ordinary permit timeout cannot protect it.
-async fn delay_past_queue_budget(local: bool) {
-    let p = engine(true, !local, false).await;
+#[tokio::test]
+async fn local_append_checks_prefill_availability_only_for_remote_fallback() {
+    use std::time::Duration;
+
+    for (reject_local, notify_availability_change) in [(false, false), (false, true), (true, false)]
+    {
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let r = router_with_local(&p, &d, true).await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        d.state.fail_local.store(reject_local, Ordering::SeqCst);
+
+        let blocked = Arc::new(tokio::sync::Barrier::new(2));
+        *d.state.pause_next_call.lock().unwrap() = Some(blocked.clone());
+        let mut turn = Box::pin(call(&r, next_prompt(), false));
+        tokio::select! {
+            _ = &mut turn => panic!("the successor must reach the local prefix probe"),
+            arrived = tokio::time::timeout(Duration::from_secs(3), blocked.wait()) => {
+                arrived.unwrap();
+            }
+        }
+        assert_eq!(
+            d.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]["pd_probe_only"],
+            true
+        );
+
+        let registry = r.worker_registry();
+        let prefill = registry.get_by_url(&p.url).unwrap();
+        prefill.circuit_breaker().force_open();
+        assert!(!prefill.is_available());
+        if notify_availability_change {
+            registry.notify_worker_state_change();
+        }
+        blocked.wait().await;
+
+        let (status, _) = tokio::time::timeout(Duration::from_secs(3), turn)
+            .await
+            .unwrap();
+        let expected = if reject_local || notify_availability_change {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected);
+        assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+        let calls = d.state.calls.lock().unwrap();
+        if notify_availability_change {
+            assert_eq!(
+                calls.len(),
+                2,
+                "the registry revision fences local dispatch"
+            );
+        } else {
+            assert_eq!(calls.len(), 3, "Decode must receive the local append");
+            assert!(calls[2]
+                .pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                .is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_append_falls_back_when_prefill_capability_is_unavailable() {
+    let p = engine(true, false, false).await;
     let d = engine(false, false, false).await;
+    let router =
+        router_with_warm_remote(&p, &d, true, json!({"capability_cache_seconds": 0})).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    p.state.fail_capability.store(true, Ordering::SeqCst);
+    assert_eq!(call(&router, next_prompt(), false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    let calls = d.state.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["kv_transfer_params"]["do_remote_prefill"], true);
+}
+
+async fn router_with_short_queue(p: &Engine, d: &Engine, local: bool) -> VllmPDRouter {
     let policy = PolicyConfig::RoundRobin;
-    let (mut cfg, urls) = warm_router_config(&[&p], &d, &policy, local, json!({}));
+    let (mut cfg, urls) = warm_router_config(&[p], d, &policy, local, json!({}));
     cfg.program_scheduling
         .as_mut()
         .unwrap()
-        .queue_timeout_seconds = 1.0;
+        .queue_timeout_seconds = 1.5;
     let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
     let select =
         PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
-    let router = router_with_selection(&ctx, select, urls, &d).await;
-    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let blocked = if local { &d } else { &p };
-    *blocked.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
-    let mut next = Box::pin(call(&router, next_prompt(), false));
-    tokio::select! {
-        _ = &mut next => panic!("second turn must reach the probe or warm read"),
-        arrived = tokio::time::timeout(std::time::Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
-    }
-    let signal = if local {
-        "pd_probe_only"
-    } else {
-        "remote_request_id"
-    };
-    assert!(
-        blocked.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]
-            .get(signal)
-            .is_some()
-    );
-    // Resume before the probe's independent two-second transport timeout.
-    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-    barrier.wait().await;
-    assert_eq!(next.await.0, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        p.state.calls.lock().unwrap().len(),
-        if local { 1 } else { 2 }
-    );
-    assert_eq!(
-        d.state.calls.lock().unwrap().len(),
-        if local { 2 } else { 1 }
-    );
-    // The original turn released the sole D registration and its Program.
-    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
+    router_with_selection(&ctx, select, urls, d).await
 }
 
 #[tokio::test]
 async fn delayed_local_probe_cannot_start_decode_after_queue_timeout() {
-    delay_past_queue_budget(true).await;
+    use std::time::Duration;
+
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let router = router_with_short_queue(&p, &d, true).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *d.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
+    // Measure from the start of the turn. The queue deadline must win over
+    // the still-blocked probe's independent two-second transport timeout.
+    let probe_response_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+    let mut next = Box::pin(call(&router, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the local probe"),
+        arrived = tokio::time::timeout(Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
+    }
+    assert_eq!(
+        d.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]["pd_probe_only"],
+        true
+    );
+    let (status, _) = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(probe_response_deadline) => {
+            panic!("queue expiry must cancel the still-blocked probe");
+        }
+        response = &mut next => response,
+    };
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(d.state.calls.lock().unwrap().len(), 2);
+    // The original turn released the sole D registration and its Program.
+    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
+}
+
+async fn late_warm_prefill(backend_status: StatusCode, expected_status: StatusCode) {
+    use std::time::Duration;
+
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let router = router_with_short_queue(&p, &d, false).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *p.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
+    let mut next = Box::pin(call(&router, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the warm Prefill read"),
+        arrived = tokio::time::timeout(Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
+    }
+    assert!(
+        p.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]
+            .get("remote_request_id")
+            .is_some()
+    );
+    if !backend_status.is_success() {
+        p.state
+            .reject_status
+            .store(u64::from(backend_status.as_u16()), Ordering::SeqCst);
+    }
+    // Prefill started within budget. Its result arrives after the queue deadline.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    barrier.wait().await;
+    let (status, body) = next.await;
+    assert_eq!(status, expected_status);
+    if expected_status == StatusCode::UNPROCESSABLE_ENTITY {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["message"], "upstream rejected");
+    }
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        1 + usize::from(expected_status.is_success())
+    );
+    p.state.reject_status.store(0, Ordering::SeqCst);
+    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn delayed_warm_failure_cannot_retry_cold_after_queue_timeout() {
-    delay_past_queue_budget(false).await;
+    late_warm_prefill(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
 }
 
+#[tokio::test]
+async fn delayed_warm_success_still_hands_off_to_decode_after_queue_timeout() {
+    late_warm_prefill(StatusCode::OK, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn delayed_warm_client_error_preserves_upstream_status_after_queue_timeout() {
+    late_warm_prefill(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+}
+
+/// Issue #499: a turn that falls back to the cold path must consume exactly one
+/// prefill selection. Before the fix the warm-remote probe asked the policy
+/// first and the cold path asked again, so with `round_robin` and two prefills
+/// every actual prefill landed on the second one.
 #[tokio::test]
 async fn cold_fallback_consumes_one_prefill_selection_per_turn() {
     let p0 = engine(true, false, false).await;
