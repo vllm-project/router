@@ -52,26 +52,40 @@ pub(super) fn base_url(address: &str) -> String {
     }
 }
 
-fn expand_with<T>(
+fn planned_specs<T: Clone>(
+    instances: Vec<Snapshot<T>>,
+    service_type: ServiceType,
+    min_dp: usize,
+) -> Result<Vec<(WorkerSpec, T)>, String> {
+    let prefill = matches!(service_type, ServiceType::Prefill);
+    let mut planned = Vec::new();
+    for (address, value, registered_dp_size) in instances {
+        let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
+        let url = base_url(&address);
+        for rank in dp_utils::expand_dp_ranks(&address, dp_size)? {
+            planned.push((
+                WorkerSpec {
+                    prefill,
+                    url: url.clone(),
+                    rank,
+                    dp_size,
+                },
+                value.clone(),
+            ));
+        }
+    }
+    Ok(planned)
+}
+
+fn expand_with<T: Clone>(
     instances: Vec<Snapshot<T>>,
     service_type: ServiceType,
     min_dp: usize,
     mut worker: impl FnMut(WorkerSpec, &T) -> Arc<dyn Worker>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
-    let prefill = matches!(service_type, ServiceType::Prefill);
     let mut workers = Vec::new();
-    for (address, value, registered_dp_size) in instances {
-        let dp_size = registered_dp_size.unwrap_or(1).max(min_dp).max(1);
-        let url = base_url(&address);
-        for rank in dp_utils::expand_dp_ranks(&address, dp_size)? {
-            let spec = WorkerSpec {
-                prefill,
-                url: url.clone(),
-                rank,
-                dp_size,
-            };
-            workers.push(worker(spec, &value));
-        }
+    for (spec, value) in planned_specs(instances, service_type, min_dp)? {
+        workers.push(worker(spec, &value));
     }
     // Instances live in a HashMap. Endpoint order keeps a round-robin
     // cursor stable when the map rehashes. Static pools do not come
@@ -84,7 +98,7 @@ fn expand_with<T>(
 
 /// Build fresh workers. `register` sees each worker URL with the value its
 /// registration carries.
-pub(super) fn expand<T>(
+pub(super) fn expand<T: Clone>(
     instances: Vec<Snapshot<T>>,
     service_type: ServiceType,
     min_dp: usize,
@@ -120,17 +134,25 @@ impl DiscoveredWorkerCache {
         min_dp: usize,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
-        let mut live = HashSet::new();
         let mut cache = self.workers.lock().unwrap();
-        let workers = expand_with(snapshot(), service_type, min_dp, |spec, generation| {
-            let key = (spec, *generation);
+        // Snapshot and expand under the lock, and only then mutate. A bad rank
+        // after a valid registration must not leave a partial update, and a
+        // turn with an older snapshot cannot drop a worker just pinned.
+        let planned = planned_specs(snapshot(), service_type, min_dp)?;
+        let mut live = HashSet::new();
+        let mut workers = Vec::with_capacity(planned.len());
+        for (spec, generation) in planned {
+            let key = (spec, generation);
             live.insert(key.clone());
-            Arc::clone(
+            workers.push(Arc::clone(
                 cache
                     .entry(key)
                     .or_insert_with_key(|(spec, _)| spec.build()),
-            )
-        })?;
+            ));
+        }
+        workers.sort_by(|left, right| {
+            PdEndpoint::for_worker(left.as_ref()).cmp(&PdEndpoint::for_worker(right.as_ref()))
+        });
         cache.retain(|key, _| key.0.prefill != prefill || live.contains(key));
         Ok(workers)
     }
@@ -222,5 +244,27 @@ mod tests {
         let line =
             r#"vllm_router_policy_decisions_total{policy="round_robin",worker="http://a:1"} 2"#;
         assert!(handle.render().lines().any(|sample| sample == line));
+    }
+
+    #[test]
+    fn a_bad_rank_leaves_the_discovery_cache_unchanged() {
+        let cache = DiscoveredWorkerCache::default();
+        let first = cache
+            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .unwrap();
+        let error = cache
+            .workers(
+                || vec![registration("c:1", 3), ("b:1@1".to_string(), 2, Some(1))],
+                ServiceType::Decode,
+                1,
+            )
+            .unwrap_err();
+        assert!(error.contains("outside DP size"), "{error}");
+        assert_eq!(cache.workers.lock().unwrap().len(), 1);
+        let again = cache
+            .workers(|| vec![registration("a:1", 1)], ServiceType::Decode, 1)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first[0], &again[0]));
+        assert_eq!(cache.workers.lock().unwrap().len(), 1);
     }
 }

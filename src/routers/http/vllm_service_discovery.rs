@@ -193,6 +193,7 @@ impl ServiceRegistry {
         http_address: String,
         instance: ServiceInstance,
         sender: Arc<[u8]>,
+        now: u64,
     ) -> bool {
         Self::store_instance(
             &mut instances.lock().unwrap(),
@@ -200,22 +201,24 @@ impl ServiceRegistry {
             http_address,
             instance,
             sender,
+            now,
         )
     }
 
     /// Store one registration and return whether its address is new. This is
-    /// the only place that assigns a generation: an address that is already
-    /// present keeps its own, an absent one gets the next.
+    /// the only place that assigns a generation: an unexpired address keeps
+    /// its own, and an absent or expired one gets the next.
     fn store_instance(
         instances: &mut HashMap<String, RegisteredInstance>,
         next_generation: &AtomicU64,
         http_address: String,
         instance: ServiceInstance,
         sender: Arc<[u8]>,
+        now: u64,
     ) -> bool {
         let generation = match instances.get(&http_address) {
-            Some(existing) => existing.generation,
-            None => next_generation.fetch_add(1, Ordering::Relaxed),
+            Some(existing) if existing.instance.expires_at > now => existing.generation,
+            _ => next_generation.fetch_add(1, Ordering::Relaxed),
         };
         instances
             .insert(
@@ -373,6 +376,7 @@ impl ServiceRegistry {
                 data.http_address.clone(),
                 instance.clone(),
                 Arc::from(remote_address),
+                current_time,
             )
         };
         match data.service_type.as_str() {
@@ -486,6 +490,7 @@ impl ServiceRegistry {
                     http_address.clone(),
                     instance.clone(),
                     Arc::<[u8]>::from([]),
+                    current_time,
                 );
                 info!(
                     "🔵Manual register Prefill [HTTP:{}, ZMQ:{}]",
@@ -499,6 +504,7 @@ impl ServiceRegistry {
                     http_address.clone(),
                     instance.clone(),
                     Arc::<[u8]>::from([]),
+                    current_time,
                 );
                 info!(
                     "🔵Manual register Decode [HTTP:{}, ZMQ:{}]",
@@ -627,6 +633,7 @@ impl ServiceRegistry {
             http_address,
             instance,
             Arc::<[u8]>::from([]),
+            0,
         );
     }
 
@@ -640,6 +647,24 @@ impl ServiceRegistry {
             ServiceType::Decode => &self.decode_instances,
         };
         instances.lock().unwrap().remove(http_address);
+    }
+
+    /// Leave the entry in the map with a deadline in the past, the way a
+    /// registration can arrive after expiry and before cleanup.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn expire_registration_for_test(
+        &self,
+        http_address: &str,
+        service_type: ServiceType,
+    ) {
+        let instances = match service_type {
+            ServiceType::Prefill => &self.prefill_instances,
+            ServiceType::Decode => &self.decode_instances,
+        };
+        if let Some(registered) = instances.lock().unwrap().get_mut(http_address) {
+            registered.instance.expires_at = 0;
+        }
     }
 
     /// Get ZMQ address for a given HTTP address
@@ -777,6 +802,25 @@ mod tests {
         assert_eq!(heartbeat, first);
 
         registry.drop_registration_for_test("10.0.0.1:8001", ServiceType::Prefill);
+        registry.register_service(
+            "10.0.0.1:8001".to_string(),
+            String::new(),
+            ServiceType::Prefill,
+        );
+        let replaced = registry.generations(ServiceType::Prefill)[0].1;
+        assert_ne!(replaced, first);
+    }
+
+    #[test]
+    fn reregister_after_expiry_before_cleanup_changes_generation() {
+        let registry = ServiceRegistry::new();
+        registry.register_service(
+            "10.0.0.1:8001".to_string(),
+            String::new(),
+            ServiceType::Prefill,
+        );
+        let first = registry.generations(ServiceType::Prefill)[0].1;
+        registry.expire_registration_for_test("10.0.0.1:8001", ServiceType::Prefill);
         registry.register_service(
             "10.0.0.1:8001".to_string(),
             String::new(),

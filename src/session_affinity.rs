@@ -239,6 +239,27 @@ impl SessionAffinity {
         )
     }
 
+    /// Keep a binder for `key` until the deferred decode commits. Admission
+    /// has not bound the decode pin yet, so `finish_session` would otherwise
+    /// miss this request and the commit would install a pin for a session
+    /// that already ended.
+    pub(crate) fn hold(self: &Arc<Self>, key: Option<&str>) -> Option<SessionHold> {
+        if !self.enabled {
+            return None;
+        }
+        let key = key.filter(|key| !key.is_empty())?;
+        let binder = {
+            let mut store = self.store.lock().unwrap();
+            evict_expired(&mut store, self.ttl, Instant::now());
+            store.binder(key)
+        };
+        Some(SessionHold {
+            affinity: Arc::clone(self),
+            key: key.to_string(),
+            binder,
+        })
+    }
+
     /// Route one request through the pin, with `policy` behind it.
     ///
     /// A policy that ranks by load places a new session by live pin counts.
@@ -442,6 +463,27 @@ impl SessionAffinity {
     fn drop_unused_binder(&self, key: &str, binder: Arc<Binder>) {
         drop(binder);
         self.store.lock().unwrap().release_idle_binder(key);
+    }
+}
+
+/// Binder held from deferred admission until the decode commit finishes.
+#[derive(Debug)]
+pub(crate) struct SessionHold {
+    affinity: Arc<SessionAffinity>,
+    key: String,
+    binder: Arc<Binder>,
+}
+
+impl SessionHold {
+    pub(crate) fn aborted(&self) -> bool {
+        self.binder.aborted.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for SessionHold {
+    fn drop(&mut self) {
+        self.affinity
+            .drop_unused_binder(&self.key, Arc::clone(&self.binder));
     }
 }
 

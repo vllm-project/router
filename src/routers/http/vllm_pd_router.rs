@@ -34,6 +34,7 @@ use crate::policies::{
 };
 use crate::program_core::ProgramIdentity;
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
+use crate::session_affinity::SessionHold;
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -163,6 +164,9 @@ pub(super) struct DecodeCommitInput {
     /// Stage-pin key resolved at admission, so the commitment does not re-read
     /// the headers and body.
     pub session_key: Option<String>,
+    /// Decode binder held from admission. `finish_session` during Prefill
+    /// aborts it, and the commit then places the turn without binding.
+    pub session_hold: Option<SessionHold>,
     pub cache_salt: Option<String>,
     pub model_id: Option<String>,
     pub route: String,
@@ -179,6 +183,7 @@ impl DecodeCommitInput {
         decode_tokens: Option<WorkerTokenInputs>,
         affinity_key: Option<AffinityKey>,
         session_key: Option<String>,
+        session_hold: Option<SessionHold>,
         request: &Value,
         route: &str,
         router_prompts: Option<Arc<[Vec<u32>]>>,
@@ -190,6 +195,7 @@ impl DecodeCommitInput {
             router_prompts,
             affinity_key,
             session_key,
+            session_hold,
             cache_salt: request
                 .get("cache_salt")
                 .and_then(Value::as_str)
@@ -232,6 +238,8 @@ struct Admission {
     affinity_key: Option<AffinityKey>,
     /// Stage-pin key resolved once at admission, beside `affinity_key`.
     session_key: Option<String>,
+    /// Held only while the decode commitment is deferred.
+    session_hold: Option<SessionHold>,
 }
 
 /// Transfer ID prefix used by MoRI-IO to correlate prefill and decode legs.
@@ -1355,6 +1363,20 @@ impl VllmPDRouter {
         key.map(|key| StageSession { key, pins })
     }
 
+    /// The commit binds only while the admission hold is still live.
+    /// `finish_session` during Prefill aborts that hold.
+    fn decode_commit_session_key(input: &DecodeCommitInput) -> Option<&str> {
+        if input
+            .session_hold
+            .as_ref()
+            .is_some_and(SessionHold::aborted)
+        {
+            None
+        } else {
+            input.session_key.as_deref()
+        }
+    }
+
     /// Pin key for the stage pins. Resolved only while a pin sits in front of
     /// either stage policy.
     fn stage_session_key(
@@ -1546,12 +1568,22 @@ impl VllmPDRouter {
             &context,
             defer_decode,
         )?;
+        let session_hold = attempt
+            .decode_pending_commit()
+            .then(|| {
+                self.policy_registry
+                    .stage_pins()
+                    .decode
+                    .hold(session_key.as_deref())
+            })
+            .flatten();
         Some(Admission {
             selection,
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
             affinity_key,
             session_key,
+            session_hold,
         })
     }
 
@@ -1738,7 +1770,7 @@ impl VllmPDRouter {
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
-            session: self.stage_session(input.session_key.as_deref()),
+            session: self.stage_session(Self::decode_commit_session_key(input)),
             prefill_cache: None,
             decode_cache: decode_cache.as_ref(),
             headers: None,
@@ -2222,6 +2254,7 @@ impl VllmPDRouter {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
                 ..
             },
         ) = match self.admit_discovered_pair(&request, path, headers).await {
@@ -2244,6 +2277,7 @@ impl VllmPDRouter {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
                 &request,
                 path,
                 None,
@@ -2552,6 +2586,7 @@ impl VllmPDRouter {
             decode_tokens,
             affinity_key,
             session_key,
+            session_hold,
         }) = self
             .admit_pair_with_tokens(
                 &prefill_workers,
@@ -2586,6 +2621,7 @@ impl VllmPDRouter {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
                 &request_json,
                 path,
                 Some(router_prompts.clone()),
@@ -4279,6 +4315,7 @@ impl RouterTrait for VllmPDRouter {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
             } = match self
                 .admit_pair(
                     &prefill_workers,
@@ -4313,6 +4350,7 @@ impl RouterTrait for VllmPDRouter {
                     decode_tokens,
                     affinity_key,
                     session_key,
+                    session_hold,
                     &request_json,
                     path,
                     None,
@@ -4586,6 +4624,7 @@ mod tests {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
             } = router
                 .admit_pair_with_tokens(
                     &prefill,
@@ -4609,6 +4648,7 @@ mod tests {
                 decode_tokens,
                 affinity_key,
                 session_key,
+                session_hold,
                 &request,
                 "/v1/completions",
                 Some(prompts),
@@ -4634,6 +4674,86 @@ mod tests {
                 .unwrap();
             assert_eq!(decode[picked].url(), committed[0], "turn {turn}");
         }
+    }
+
+    /// `/finish_session` during Prefill must not let the deferred decode
+    /// commit install a pin for the session that just ended.
+    #[tokio::test]
+    async fn finish_during_deferred_decode_does_not_rebind() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+
+        let mut config = pinned_pd_router_config(crate::config::PolicyConfig::RoundRobin);
+        config.prefill_session_affinity = Some(crate::config::SessionAffinityMode::Off);
+        let router = router_for(config).await;
+        let cache = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        }));
+        let registry = &router.pd_router.worker_registry;
+        for index in 0..4 {
+            registry.register(Arc::new(BasicWorker::new(
+                format!("http://d{index}"),
+                WorkerType::Decode,
+            )));
+        }
+        let prefill: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
+            "http://p0".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ))];
+        let decode = registry.get_decode_workers();
+        router.policy_registry.set_decode_policy(cache);
+        let request = json!({"model": "m", "prompt": "hello"});
+        let mut session = HeaderMap::new();
+        session.insert("x-session-id", "s1".parse().unwrap());
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3]]);
+        let Admission {
+            selection,
+            attempt,
+            decode_tokens,
+            affinity_key,
+            session_key,
+            session_hold,
+        } = router
+            .admit_pair_with_tokens(
+                &prefill,
+                &decode,
+                &request,
+                "/v1/completions",
+                Some(&session),
+                false,
+                Some(&prompts),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(attempt.decode_pending_commit());
+        assert!(session_hold.is_some());
+        router.policy_registry.finish_session("s1");
+        assert!(session_hold.as_ref().is_some_and(SessionHold::aborted));
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            selection.decode.endpoint,
+            decode_tokens,
+            affinity_key,
+            session_key,
+            session_hold,
+            &request,
+            "/v1/completions",
+            Some(prompts),
+        );
+        let worker = router
+            .select_and_commit_decode(&attempt, &input, &request, None, false)
+            .await
+            .unwrap();
+        let pin = &router.policy_registry.stage_pins().decode;
+        assert_eq!(pin.active_sessions(worker.as_ref()), 0);
+        let sessions: usize = decode
+            .iter()
+            .map(|worker| pin.active_sessions(worker.as_ref()))
+            .sum();
+        assert_eq!(sessions, 0);
     }
 
     /// Program turns look up each prefill registration on its own. That lookup
