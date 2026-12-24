@@ -22,9 +22,11 @@
 //! connector, so it does not preprocess the media. The kwargs bytes are
 //! forwarded as the encoder sent them. vLLM refuses raw media mixed with
 //! features, so one item the encoder did not publish sends every item raw
-//! and PD preprocesses them all. The published items still carry
-//! `ec_transfer_params`. In E→P→D that fallback runs P first: D gets the
-//! expanded prompt and features P returns, never the raw media.
+//! and PD preprocesses them all. A Mooncake consumer that still sees
+//! `ec_transfer_params` waits for a push instead of encoding locally, so
+//! that fallback omits the handles and cancels the pushes. In E→P→D that
+//! fallback runs P first: D gets the expanded prompt and features P
+//! returns, never the raw media.
 //!
 //! Item identity is the engine's: only a caller's uuid is forwarded, and the
 //! encoder-cache key comes from the encoder's feature. An encoder that
@@ -37,10 +39,13 @@ use crate::backend::pb;
 use crate::protocols::spec::ChatCompletionRequest;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// Response extension marking an encoder-stage failure. As in HTTP EPD, it is
-/// returned as-is: not retried and not charged to the PD worker.
+/// Response extension marking an encoder-stage failure. The regular router's
+/// retry loop returns it as-is: not retried and not charged to the PD worker.
+/// The P/D path returns the encoder response before that loop, so the
+/// extension is unused there.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::routers::http) struct EncoderStageFailure;
 
@@ -193,7 +198,11 @@ impl EncoderStage {
                 encoder_groups(&items, self.config.encoder_urls.len(), start)
             }
             None => {
-                tracing::warn!(%request_id, "model has no placeholder marker for a media item; PD computes every item");
+                warn_once(
+                    &MISSING_MARKER,
+                    request_id,
+                    "model has no placeholder marker for a media item; PD computes every item",
+                );
                 Vec::new()
             }
         };
@@ -273,7 +282,11 @@ impl EncoderStage {
         let positions = markers.as_ref().and_then(|markers| {
             marker_positions(&prompt, markers)
                 .inspect_err(|error| {
-                    tracing::warn!(%request_id, %error, "EPD markers not found in PD's prompt; PD preprocesses every item");
+                    warn_once(
+                        &MARKERS_NOT_FOUND,
+                        request_id,
+                        &format!("EPD markers not found in PD's prompt; PD preprocesses every item: {error}"),
+                    );
                 })
                 .ok()
         });
@@ -757,9 +770,15 @@ fn assemble(
             assembled.reported += 1;
         }
     }
-    if !ec_items.is_empty() {
+    // Handles are useful only when every item is featured. A mixed raw
+    // request that still carries them makes a Mooncake consumer wait for a
+    // push and fail, instead of encoding the raw items locally.
+    if all_featured && !ec_items.is_empty() {
         used_handles.insert("ec_items".into(), Value::Array(ec_items));
         assembled.ec_transfer_params = Some(Value::Object(used_handles));
+    } else {
+        assembled.used_transfer_ids.clear();
+        assembled.reported = 0;
     }
 
     let routing_known = outcomes.iter().all(|outcome| {
@@ -837,15 +856,26 @@ fn rejects_request(status: &tonic::Status) -> bool {
     )
 }
 
-/// The encoder's own verdict, as HTTP EPD forwards an encoder's HTTP status.
+static MISSING_MARKER: AtomicBool = AtomicBool::new(false);
+static MARKERS_NOT_FOUND: AtomicBool = AtomicBool::new(false);
+
+/// Model and template conditions do not change between requests, so warn once
+/// and keep later requests at debug.
+fn warn_once(flag: &AtomicBool, request_id: &str, message: &str) {
+    if flag.swap(true, Ordering::Relaxed) {
+        tracing::debug!(%request_id, "{message}");
+    } else {
+        tracing::warn!(%request_id, "{message}");
+    }
+}
+
+/// The encoder's own verdict. Only `rejects_request` codes reach this, and
+/// those map to 400 on the rest of the gRPC backend.
 fn encoder_status(status: &tonic::Status) -> StatusCode {
     match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => StatusCode::BAD_REQUEST,
-        tonic::Code::FailedPrecondition => StatusCode::UNPROCESSABLE_ENTITY,
-        tonic::Code::NotFound => StatusCode::NOT_FOUND,
-        tonic::Code::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
-        tonic::Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
-        tonic::Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+        tonic::Code::InvalidArgument
+        | tonic::Code::OutOfRange
+        | tonic::Code::FailedPrecondition => StatusCode::BAD_REQUEST,
         _ => StatusCode::BAD_GATEWAY,
     }
 }

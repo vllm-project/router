@@ -331,6 +331,8 @@ fn featured_items_splice_the_expanded_prompt() {
         .media
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
+    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.used_transfer_ids.is_empty());
 }
 
 #[test]
@@ -356,11 +358,9 @@ fn failed_items_stay_raw_without_transfer_and_hide_the_exact_prompt() {
         .media
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
-    assert_eq!(
-        assembled.ec_transfer_params.unwrap()["ec_items"],
-        json!([{"mm_hash": "a", "transfer_id": "t-a"}])
-    );
-    assert_eq!(assembled.used_transfer_ids, ["t-a"]);
+    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.used_transfer_ids.is_empty());
+    assert_eq!(assembled.reported, 0);
 
     let nothing = assemble(
         &prompt,
@@ -400,15 +400,19 @@ fn unplaceable_raw_items_send_every_item_raw() {
         .media
         .iter()
         .all(|media| matches!(media.source, Some(pb::media_item::Source::Url(_)))));
-    assert_eq!(assembled.reported, 1);
+    assert_eq!(assembled.reported, 0);
+    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.used_transfer_ids.is_empty());
 
-    // Markers missing from PD's prompt: raw, but the reports still go.
+    // Markers missing from PD's prompt: raw, and the handles stay off so a
+    // Mooncake consumer encodes locally instead of waiting for a push.
     let markers = [vec![IMAGE], vec![VIDEO]];
     let assembled = assemble(&[50], &items, &markers, None, &outcomes, Map::new());
     assert_eq!(assembled.featured, 0);
     assert!(assembled.routing_token_ids.is_none());
     assert_eq!(assembled.media[0], items[0].raw);
-    assert!(assembled.ec_transfer_params.is_some());
+    assert!(assembled.ec_transfer_params.is_none());
+    assert!(assembled.used_transfer_ids.is_empty());
 }
 
 /// Encoder that expands each marker into `expansion` pads and reports
@@ -677,9 +681,7 @@ async fn unavailable_encoders_leave_their_items_to_pd() {
     )));
     assert!(media.prompt_token_ids.is_none());
     assert!(media.routing_token_ids.is_none());
-    let ec_items = &media.ec_transfer_params.as_ref().unwrap()["ec_items"];
-    assert_eq!(ec_items.as_array().unwrap().len(), 1);
-    assert_eq!(ec_items[0]["mm_hash"], "vid");
+    assert!(media.ec_transfer_params.is_none());
 }
 
 #[tokio::test]

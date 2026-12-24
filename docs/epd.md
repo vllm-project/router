@@ -6,8 +6,10 @@ connector. The router forwards the expanded prompt token ids and `PromptInfo.med
 (placeholder range, CPU-side kwargs, and hash) plus the connector handles.
 No PyTorch dependency or tensor deserialization is needed in the router.
 
-Rust gRPC EPD support with `Prompt.Media` starts at vLLM v0.36.0. That release
-is not published yet; v0.36.0rc0 is the build that returns the handoff from
+The `Prompt.Media` handoff below is the gRPC path. HTTP workers still use the
+metadata rewrite described in [HTTP workers](#http-workers). Rust gRPC EPD
+support with `Prompt.Media` starts at vLLM v0.36.0. That release is not
+published yet; v0.36.0rc0 is the build that returns the handoff from
 `ResponseOptions.prompt_media`. A v0.30 frontend does not compile this path:
 `PromptInfo` has no `media` field and `ResponseOptions` has no `prompt_media`.
 Dropping those fields would send the raw pixels to PD, PD would preprocess
@@ -76,13 +78,14 @@ inputs do not call the encoders. Mooncake consumers
 with rank-qualified URLs reject caller-provided nonempty `ec_transfer_params`
 with HTTP 400: those handles may belong to a different consumer. Send raw media
 through the router instead. Unranked DP=1 and address-map-free NIXL/Example inputs
-retain their existing behavior. PD responses,
-including SSE streams, use the existing transparent forwarding path.
+retain their existing behavior. gRPC EPD then goes through the typed handler.
 
 When the encoder cannot feature every item, gRPC EPD sends the raw media to
-PD, or to P in E→P→D, so the consumer can preprocess. HTTP EPD still returns
-the encoder failure without submitting a partially prepared PD request. There
-is no automatic replay of EPD requests in this prototype.
+PD, or to P in E→P→D, so the consumer can preprocess. It omits
+`ec_transfer_params` on that fallback and cancels the published pushes, so a
+Mooncake consumer encodes locally instead of waiting for a transfer. HTTP EPD
+still returns the encoder failure without submitting a partially prepared PD
+request. There is no automatic replay of EPD requests in this prototype.
 Abandoned Mooncake pushes receive best-effort cancellation over their existing
 ZMQ control channel; backend expiration remains the fallback if cancellation
 cannot reach the consumer. The consumer owns request completion/abort cleanup
@@ -96,8 +99,9 @@ output over gRPC.
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
   refuses startup, and later worker adds, when a gRPC encoder or consumer is
   older than that, or when the engine version is empty or unreadable.
-- `grpc://` encoder, prefill, decode, and combined PD workers. The client still
-  speaks HTTP to the router.
+- `grpc://` encoder, prefill, decode, and combined PD workers, or the HTTP
+  workers in [HTTP workers](#http-workers). The client still speaks HTTP to
+  the router.
 - Encoder TP/PP constraints remain backend-specific and unchanged.
 - Static E URLs; E health-aware routing and dynamic consumer discovery are not added.
   The service registry has no encoder role, and vLLM does not publish EC control
@@ -110,6 +114,32 @@ output over gRPC.
 - No early metadata publication, encoder batching changes, or engine/scheduler changes.
 - Image E2E validation is performed separately; do not infer audio/video coverage
   or production readiness from the metadata rewrite code alone.
+
+## HTTP workers
+
+All-HTTP encoder and worker URLs are still accepted. That path rewrites each
+media part to `image_embeds` / `video_embeds` / `audio_embeds` metadata and
+forwards `ec_transfer_params`. It does not send `PromptInfo.media`, so the
+v0.36.0 `Prompt.Media` gate does not apply to it.
+
+```bash
+target/release/vllm-router \
+  --host 0.0.0.0 --port 8000 \
+  --worker-urls http://pd0:8000 http://pd1:8000 \
+  --policy random \
+  --epd-config '{
+    "encoder_urls": ["http://e0:8000", "http://e1:8000"],
+    "consumer_zmq_addrs": {
+      "http://pd0:8000": "tcp://pd0:14579",
+      "http://pd1:8000": "tcp://pd1:14579"
+    }
+  }'
+```
+
+`consumer_zmq_addrs` maps each configured PD HTTP URL to that worker's EC
+control address. The PD worker is selected before encoding so the producer and
+the HTTP request use the same destination. PD responses, including SSE streams,
+use the existing transparent forwarding path.
 
 ## Separate prefill and decode
 
@@ -146,7 +176,7 @@ can use different numbers of encoder and worker URLs with DP left at 1/unset.
 For combined PD, set `--intra-node-data-parallel-size` to the server's DP size.
 For separate P/D, each endpoint's DP size is discovered from `/metrics`; the flag
 is only a fallback when metrics are unavailable. The router
-selects a replica before encoding and pins the HTTP request to that replica
+selects a replica before encoding and pins the worker request to that replica
 using `X-data-parallel-rank`. Encoders remain separate instances; this flag does
 not expand encoder URLs or override the EC backend's producer constraints.
 
