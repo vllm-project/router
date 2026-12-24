@@ -1218,7 +1218,7 @@ impl PdRuntime {
 
     /// Modify request for prefill stage (limit output to 1 token)
     /// - For inference/v1/generate: patch sampling_params.max_tokens and sampling_params.min_tokens
-    /// - For /v1/responses: patch max_output_tokens (the only token-limit field for Responses API)
+    /// - For /v1/responses: patch max_output_tokens and min_tokens
     /// - For other OpenAI endpoints (chat/completions): patch max_tokens, max_completion_tokens, min_tokens
     ///
     /// stream=false and stream_options removal are always applied at top level.
@@ -1236,6 +1236,9 @@ impl PdRuntime {
         } else if path.contains("/v1/responses") {
             // Responses API: only uses max_output_tokens (not max_tokens/max_completion_tokens)
             request["max_output_tokens"] = json!(1);
+            // Keep min_tokens within the forced one-token prefill budget,
+            // matching chat/completions prefill behavior.
+            request["min_tokens"] = json!(1);
         } else {
             // OpenAI chat/completions endpoints
             request["max_tokens"] = json!(1);
@@ -7129,10 +7132,12 @@ mod tests {
             "model": "test",
             "input": "What is the capital of France?",
             "max_output_tokens": 1024,
+            "min_tokens": 100,
             "stream": true
         });
         let result = PdRuntime::prepare_prefill_request(request, "/v1/responses");
         assert_eq!(result["max_output_tokens"], 1);
+        assert_eq!(result["min_tokens"], 1);
         // Responses API doesn't use max_tokens, so it should not be injected
         assert!(result.get("max_tokens").is_none());
         assert_eq!(result["stream"], false);
@@ -7148,6 +7153,7 @@ mod tests {
         let result = PdRuntime::prepare_prefill_request(request, "/v1/responses");
         // For /v1/responses, max_output_tokens should always be forced to 1
         assert_eq!(result["max_output_tokens"], 1);
+        assert_eq!(result["min_tokens"], 1);
         // Responses API doesn't use max_tokens, so it should not be injected
         assert!(result.get("max_tokens").is_none());
         assert_eq!(result["stream"], false);
