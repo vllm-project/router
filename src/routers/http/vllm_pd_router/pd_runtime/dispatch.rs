@@ -50,7 +50,7 @@ impl PdRuntime {
                 path,
                 headers,
                 attempt.clone(),
-                program_prefill,
+                program_prefill.clone(),
                 commit,
                 &mut metrics,
                 &mut profiling,
@@ -329,8 +329,13 @@ impl PdRuntime {
                 &mut profiling.prefill,
             )
             .await;
-        // Program permits cover successful Prefill body consumption, not Decode.
-        drop(program_prefill);
+        // Program permits cover Prefill body consumption, not Decode. A failed
+        // prefill keeps the permit until the caller captures its error body.
+        if finished_prefill.is_ok() {
+            if let Some(program) = program_prefill.as_ref() {
+                program.release();
+            }
+        }
         let prefill_bytes = finished_prefill?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
@@ -472,7 +477,7 @@ impl PdRuntime {
     /// leg and its profile to the drain so the error path releases only its own load.
     async fn overlap_mooncake<F>(
         &self,
-        (prefill, prefill_base, prefill_permit): (F, &str, Option<OwnedSemaphorePermit>),
+        (prefill, prefill_base, prefill_program): (F, &str, Option<ProgramPrefill>),
         (decode, decode_base): (F, &str),
         merge_logprobs: bool,
         attempt: &PdAttempt,
@@ -484,8 +489,13 @@ impl PdRuntime {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
         let mut p = Box::pin(async move {
-            let _permit = prefill_permit;
-            Self::consume_prefill_response(prefill.await, &base, &pending).await
+            let result = Self::consume_prefill_response(prefill.await, &base, &pending).await;
+            if result.is_ok() {
+                if let Some(program) = prefill_program.as_ref() {
+                    program.release();
+                }
+            }
+            result
         });
         let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {
@@ -548,14 +558,14 @@ impl PdRuntime {
         prefill: F,
         decode: F,
         base: &str,
-        permit: OwnedSemaphorePermit,
+        program: ProgramPrefill,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
     ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>>,
     {
-        let mut permit = Some(permit);
+        let prefill_program = program.clone();
         let prefill = async {
             let response = match prefill.await {
                 Ok(response) if !response.status().is_success() => {
@@ -566,14 +576,16 @@ impl PdRuntime {
             let bytes = self
                 .finish_prefill_response(response, base, attempt, &mut profiling.prefill)
                 .await?;
-            drop(permit.take());
+            prefill_program.release();
             Ok(bytes)
         };
         match prefill_first(prefill, decode).await {
             Ok((bytes, response)) => Ok((serde_json::from_slice(&bytes).ok(), response)),
             Err(error) => {
                 attempt.finish_decode();
-                Err(error.resolve().await.into())
+                let error = error.resolve().await;
+                program.release();
+                Err(error.into())
             }
         }
     }
@@ -665,10 +677,9 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
-        let mut prefill_permit = program_prefill.map(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
-                (prefill, &prefill_base_url, prefill_permit),
+                (prefill, &prefill_base_url, program_prefill.clone()),
                 (decode, &decode_base_url),
                 decode_request.get("stream").and_then(Value::as_bool) != Some(true)
                     && needs_logprobs_merge(&decode_request),
@@ -676,26 +687,36 @@ impl PdRuntime {
                 profiling,
             )
             .await
-        } else if let Some(permit) = prefill_permit.take_if(|_| ec_transfers.is_none()) {
+        } else if ec_transfers.is_none() && program_prefill.is_some() {
             self.program_push(
                 prefill,
                 decode,
                 &prefill_base_url,
-                permit,
+                program_prefill
+                    .as_ref()
+                    .expect("program prefill checked above")
+                    .clone(),
                 &attempt,
                 profiling,
             )
             .await
         } else {
+            let prefill_program = program_prefill.clone();
             let prefill_fut = async {
-                let _permit = prefill_permit;
-                self.finish_prefill_response(
-                    prefill.await,
-                    &prefill_base_url,
-                    &attempt,
-                    &mut profiling.prefill,
-                )
-                .await
+                let result = self
+                    .finish_prefill_response(
+                        prefill.await,
+                        &prefill_base_url,
+                        &attempt,
+                        &mut profiling.prefill,
+                    )
+                    .await;
+                if result.is_ok() {
+                    if let Some(program) = prefill_program.as_ref() {
+                        program.release();
+                    }
+                }
+                result
             };
             // Only expand the optional JSON once both legs have completed.
             prefill_first(prefill_fut, decode)

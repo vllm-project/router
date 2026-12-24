@@ -985,7 +985,7 @@ async fn router_with_short_queue(p: &Engine, d: &Engine, local: bool) -> VllmPDR
     cfg.program_scheduling
         .as_mut()
         .unwrap()
-        .queue_timeout_seconds = 1.5;
+        .queue_timeout_seconds = 1.2;
     let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
     let select =
         PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
