@@ -236,6 +236,7 @@ impl VllmPDRouter {
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+        super::super::cancellation::phase(super::super::cancellation::Phase::Decode);
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
         otel_http::prepare_client_request(
@@ -391,6 +392,9 @@ impl VllmPDRouter {
             let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
+            if !success {
+                super::super::cancellation::complete();
+            }
             let local = local_http_response(response, request["stream"] == true, attempt, base);
             let result = if success {
                 self.profiler.stop_detached(base, profiling);

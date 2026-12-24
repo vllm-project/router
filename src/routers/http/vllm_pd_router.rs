@@ -1,5 +1,6 @@
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
+use super::cancellation::{self, Phase};
 use super::completion_route::reject_full_report;
 use super::dp_utils;
 use super::logprobs_merge;
@@ -2317,6 +2318,7 @@ impl VllmPDRouter {
         }
         .await;
         attempt.finish_prefill();
+        cancellation::phase(Phase::Decode);
         result
     }
 
@@ -2622,6 +2624,7 @@ impl VllmPDRouter {
                 return Ok(response);
             }
         }
+        cancellation::phase(Phase::Routing);
         let mut metrics = RequestMetrics::new(path);
         let mut profiling = RequestProfiling::default();
         let result = self
@@ -2661,6 +2664,7 @@ impl VllmPDRouter {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
+                cancellation::complete();
                 // Sequential routing may commit to a different Decode after P.
                 let decode_base = attempt
                     .decode_endpoint()
@@ -2867,6 +2871,7 @@ impl VllmPDRouter {
             serde_json::to_string_pretty(&prefill_request).unwrap_or_default()
         );
 
+        cancellation::phase(Phase::Prefill);
         // Start profiling on prefill server
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
 
@@ -2935,6 +2940,7 @@ impl VllmPDRouter {
             return Err(PdRequestError::protocol(PdPhase::Prefill).into());
         }
 
+        cancellation::phase(Phase::Routing);
         // The Prefill response is the first point where a deferred decode
         // target can be chosen against live state without delaying dispatch:
         // the decode request body is built from this same response.
@@ -3551,6 +3557,8 @@ impl VllmPDRouter {
                 prepared.send().instrument(dispatch)
             };
 
+        // Parallel dispatch is gated by Prefill until that leg completes.
+        cancellation::phase(Phase::Prefill);
         profiling.prefill = self.profiler.start(&prefill_base_url).await;
         profiling.decode = self.profiler.start(&decode_base_url).await;
 

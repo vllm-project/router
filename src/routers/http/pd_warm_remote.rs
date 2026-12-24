@@ -538,6 +538,7 @@ async fn prefill(
     max_metadata: usize,
     max_response: usize,
 ) -> Result<Value, PrefillError> {
+    super::cancellation::phase(super::cancellation::Phase::Prefill);
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
     r["stream"] = json!(false);
@@ -916,6 +917,7 @@ pub(super) async fn execute(
             }
             drop(permit);
             attempt.finish_prefill();
+            super::cancellation::phase(super::cancellation::Phase::Routing);
             let value = match value {
                 Ok(value) => value,
                 Err(PrefillError::Upstream(response)) => {
@@ -966,6 +968,7 @@ pub(super) async fn execute(
         let mut dr = request.clone();
         dr["kv_transfer_params"] = d_params;
         let d_started = Instant::now();
+        super::cancellation::phase(super::cancellation::Phase::Decode);
         RouterMetrics::record_pd_decode_request(d_metric);
         attempt.begin_decode();
         let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
@@ -1063,6 +1066,7 @@ pub(super) async fn execute(
             .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
             .await;
             drop(permit);
+            super::cancellation::phase(super::cancellation::Phase::Routing);
             let fallback = async {
                 let value = match value {
                     Ok(value) => value,
@@ -1097,6 +1101,7 @@ pub(super) async fn execute(
                 dr["kv_transfer_params"]["do_remote_decode"] = json!(false);
                 dr["kv_transfer_params"]["do_remote_prefill"] = json!(true);
                 let d_started = Instant::now();
+                super::cancellation::phase(super::cancellation::Phase::Decode);
                 RouterMetrics::record_pd_decode_request(d_metric);
                 // The first local attempt may have failed before decode began.
                 attempt.begin_decode();

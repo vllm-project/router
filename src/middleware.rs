@@ -567,7 +567,7 @@ pub async fn concurrency_limit_middleware(
                     }
 
                     // Wait for token from queue processor
-                    match permit_rx.await {
+                    match crate::routers::http::cancellation::queue(permit_rx).await {
                         Ok(Ok(())) => {
                             debug!("Acquired token from queue");
                             // Dequeue for embeddings

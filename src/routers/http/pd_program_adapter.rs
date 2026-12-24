@@ -285,15 +285,13 @@ impl PdProgramRuntime {
         };
         let default_output = self.scheduler.decode_buffer_tokens();
         reserve_output_budget(&mut identity, request, path, default_output);
-        let dispatch = self
-            .scheduler
-            .acquire(
-                identity,
-                crate::program_core::ContextTokens::estimated(tokens),
-                targets,
-                None,
-            )
-            .await?;
+        let dispatch = super::cancellation::queue(self.scheduler.acquire(
+            identity,
+            crate::program_core::ContextTokens::estimated(tokens),
+            targets,
+            None,
+        ))
+        .await?;
         Ok(Some(ProgramCompletion::new(
             self.scheduler.clone(),
             dispatch,
@@ -312,10 +310,13 @@ impl PdProgramRuntime {
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        tokio::time::timeout(self.queue_timeout, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
-            .map_err(|_| ScheduleError::NoTargets)
+        super::cancellation::queue(tokio::time::timeout(
+            self.queue_timeout,
+            gate.acquire_owned(),
+        ))
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?
+        .map_err(|_| ScheduleError::NoTargets)
     }
 }
 
