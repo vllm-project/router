@@ -1,6 +1,6 @@
 //! Conservative model-output detection for proxied Completion SSE streams.
 
-use super::sse::{sse_lines, FrameScanner};
+use super::sse::{event_fields, FrameScanner};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
@@ -9,6 +9,7 @@ pub(super) struct CompletionOutputObserver {
     scanner: FrameScanner,
     first_event: bool,
     stopped: bool,
+    ttft_route: Option<&'static str>,
 }
 
 impl CompletionOutputObserver {
@@ -18,6 +19,14 @@ impl CompletionOutputObserver {
             scanner: FrameScanner::default(),
             first_event: true,
             stopped: disabled,
+            ttft_route: None,
+        }
+    }
+
+    pub(super) fn for_ttft(route: &'static str) -> Self {
+        Self {
+            ttft_route: Some(route),
+            ..Self::new(false)
         }
     }
 
@@ -30,6 +39,13 @@ impl CompletionOutputObserver {
             return false;
         }
         while !chunk.is_empty() {
+            // A split CRLF still belongs to the previous event's byte budget.
+            if self.event.is_empty() && std::mem::take(&mut self.scanner.skip_lf) {
+                if let Some(rest) = chunk.strip_prefix(b"\n") {
+                    chunk = rest;
+                    continue;
+                }
+            }
             let scan_len = chunk.len().min(MAX_EVENT_BYTES - self.event.len() + 1);
             let end = self.scanner.frame_end(&chunk[..scan_len]);
             let consumed = end.unwrap_or(scan_len);
@@ -48,11 +64,11 @@ impl CompletionOutputObserver {
                 } else {
                     &self.event
                 };
-                let output = event_has_output(event);
+                let evidence = classify(event, self.ttft_route);
                 self.event.clear();
-                if output {
+                if let Some(output) = evidence {
                     self.stopped = true;
-                    return true;
+                    return output;
                 }
             }
         }
@@ -60,37 +76,73 @@ impl CompletionOutputObserver {
     }
 }
 
-fn event_has_output(event: &[u8]) -> bool {
-    let mut data = Vec::new();
-    let mut event_type = None;
-    for (line, _) in sse_lines(event) {
-        if let Some(value) = line.strip_prefix(b"data:") {
-            if !data.is_empty() {
-                data.push(b'\n');
-            }
-            data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-        } else if let Some(value) = line.strip_prefix(b"event:") {
-            event_type = Some(value.strip_prefix(b" ").unwrap_or(value));
-        }
+// Some ends observation. TTFT stops on failure or terminal metadata, while
+// the existing completion route only needs proof of output.
+fn classify(event: &[u8], route: Option<&str>) -> Option<bool> {
+    let (event_type, data) = event_fields(event);
+    let terminal = |s: &str| {
+        matches!(
+            s,
+            "error"
+                | "response.failed"
+                | "response.cancelled"
+                | "response.incomplete"
+                | "response.completed"
+        )
+    };
+    if event_type == Some(b"error".as_slice())
+        || data == b"[DONE]"
+        || (route.is_some()
+            && event_type
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .is_some_and(terminal))
+    {
+        return route.map(|_| false);
     }
-    if event_type == Some(b"error".as_slice()) {
-        return false;
+    if data.is_empty() {
+        return None;
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return false;
+        return route.map(|_| false);
     };
-    value.get("error").is_none()
-        && value
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
+    if route.is_none() && value.get("error").is_some() {
+        return None;
+    }
+    let kind = value["type"].as_str().unwrap_or_default();
+    if route.is_some() && (terminal(kind) || super::response_usage::is_failed_response(&value)) {
+        return Some(false);
+    }
+    let text = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.is_empty());
+    if route == Some("/v1/responses") {
+        return (matches!(
+            kind,
+            "response.output_text.delta"
+                | "response.refusal.delta"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.function_call_arguments.delta"
+        ) && text(&value["delta"]))
+        .then_some(true);
+    }
+    value["choices"]
+        .as_array()?
+        .iter()
+        .any(|choice| {
+            if route != Some("/v1/chat/completions") {
+                return text(&choice["text"]);
+            }
+            let delta = &choice["delta"];
+            ["content", "reasoning_content", "reasoning", "refusal"]
+                .iter()
+                .any(|key| text(&delta[*key]))
+                || text(&delta["function_call"]["arguments"])
+                || delta["tool_calls"].as_array().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| text(&call["function"]["arguments"]))
                 })
-            })
+        })
+        .then_some(true)
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

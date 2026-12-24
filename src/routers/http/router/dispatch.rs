@@ -497,6 +497,11 @@ impl Router {
             load,
             decision_trace,
         } = attempt;
+        if is_stream && worker.connection_mode() == crate::core::ConnectionMode::Http {
+            crate::routers::http::first_output::http_stream(
+                body["echo"].as_bool().unwrap_or(false),
+            );
+        }
         let url = worker.endpoint_url(path);
         let kv_attempt = load.kv_attempt();
 

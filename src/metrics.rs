@@ -65,6 +65,10 @@ pub fn init_metrics() {
         "Total number of requests by route and method"
     );
     describe_histogram!(
+        "vllm_router_ttft_seconds",
+        "Time from HTTP admission queue entry to the first generated SSE output"
+    );
+    describe_histogram!(
         "vllm_router_request_duration_seconds",
         "Request duration in seconds by route"
     );
@@ -625,6 +629,11 @@ pub fn start_prometheus(config: PrometheusConfig) {
     let builder =
         route_outcome::set_token_buckets(set_program_scheduling_buckets(builder), TOKEN_BUCKETS);
     builder
+        .set_buckets_for_metric(
+            Matcher::Full("vllm_router_ttft_seconds".into()),
+            &duration_bucket,
+        )
+        .expect("failed to set TTFT buckets")
         .set_buckets_for_metric(duration_matcher, &duration_bucket)
         .expect("failed to set duration bucket")
         .install()

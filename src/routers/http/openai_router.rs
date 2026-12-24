@@ -345,6 +345,7 @@ impl super::super::RouterTrait for OpenAIRouter {
                 }
             }
         } else {
+            super::first_output::http_stream(body.echo.unwrap_or(false));
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.

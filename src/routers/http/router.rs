@@ -1844,6 +1844,14 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
+        if is_http && is_stream {
+            let echo = match typed_req.grpc_request() {
+                Some(GrpcRequestRef::Chat(chat)) => chat.echo.unwrap_or(false),
+                Some(GrpcRequestRef::Completion(req)) => req.echo,
+                None => false,
+            };
+            super::first_output::http_stream(echo);
+        }
         let prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
