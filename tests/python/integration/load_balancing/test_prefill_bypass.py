@@ -7,6 +7,7 @@ import pytest
 import requests
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu, pytest.mark.integration]
+HOLD_TOKEN = 102
 SHORT = "short_suffix"
 BUSY = "busy_prefill"
 EITHER = "short_suffix_or_busy_prefill"
@@ -29,10 +30,14 @@ def wait_for(check):
         (SHORT, 0, False, False),
         (BUSY, 48, False, False),
         (BUSY, 16, True, True),
+        (BUSY, 0, True, False),
+        (BUSY, 32, True, False),
         (EITHER, 48, False, True),
         (EITHER, 16, True, True),
         (EITHER, 48, True, True),
         (EITHER, 16, False, False),
+        (EITHER, 0, True, False),
+        (EITHER, 32, True, False),
     ],
 )
 def test_prefill_bypass(
@@ -57,6 +62,9 @@ def test_prefill_bypass(
     }
     if policy in (BUSY, EITHER):
         extra["pd_bypass_p_busy_ratio"] = 0.8
+    if cached == 32:
+        # A short, verified suffix must still respect the absolute token limit.
+        extra["pd_bypass_d_max_tokens"] = 24
 
     if protocol == "grpc":
         p = kv_workers(events_enabled=False, max_batched_tokens=32)
@@ -69,8 +77,12 @@ def test_prefill_bypass(
         release = tmp_path / "release"
         args = ["--max-batched-tokens", "32"]
         if busy:
-            release.touch()
-            args += ["--hold-after", "1", "--release-file", str(release)]
+            args += [
+                "--hold-prompt-token",
+                str(HOLD_TOKEN),
+                "--release-file",
+                str(release),
+            ]
         _, [prefill], _ = mock_workers(n=1, args=args)
         _, [decode], _ = mock_workers(n=1, args=["--kv-block-size", "16"])
 
@@ -134,9 +146,13 @@ def test_prefill_bypass(
         wait_for(lambda: metric('kv_events_total{event_type="stored",status="ok"}') > 0)
 
     def check_route():
+        limit = 'pd_prefill_bypass_skipped_total{reason="token_limit"}'
+        before_limit = metric(limit)
         before_p, before_d = counts()
         send(prompt)
         assert counts() == (before_p + int(not bypass), before_d + 1)
+        if busy and not bypass:
+            assert metric(limit) == before_limit + 1
         assert metric('pd_prefill_bypass_total{result="accepted"}') == int(bypass)
 
     if not busy:
@@ -145,10 +161,8 @@ def test_prefill_bypass(
     # Hold an unrelated cold request on P above its 32-token budget.
     if protocol == "grpc":
         gate = p.hold_next()
-    else:
-        release.unlink()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        held = pool.submit(send, [102] * 64)
+        held = pool.submit(send, [HOLD_TOKEN] * 64)
         try:
             if protocol == "grpc":
                 assert gate.entered.wait(10)

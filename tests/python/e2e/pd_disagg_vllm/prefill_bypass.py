@@ -2,10 +2,19 @@
 
 import argparse
 import time
+from typing import NamedTuple
 
 import requests
 
 from tests.python.helpers.router_manager import RouterManager
+
+
+class Snapshot(NamedTuple):
+    prefill: float
+    decode: float
+    accepted: float
+    stored: float
+    replayed: float
 
 
 def snapshot(router):
@@ -22,16 +31,30 @@ def snapshot(router):
             if line.startswith("vllm_router_" + name)
         )
 
-    return (
+    return Snapshot(
         counter("pd_prefill_requests_total{"),
         counter("pd_decode_requests_total{"),
         counter('pd_prefill_bypass_total{result="accepted"}'),
         counter('kv_events_total{event_type="stored",status="ok"}'),
+        counter('kv_replay_outcomes_total{outcome="applied"}'),
     )
 
 
+def wait_for_kv(router, previous, field):
+    deadline = time.monotonic() + 20
+    while True:
+        current = snapshot(router)
+        if getattr(current, field) > getattr(previous, field):
+            return current
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"No Decode {field} progress: {previous} -> {current}")
+        time.sleep(0.1)
+
+
 def check_pair(router, model, path, cold, warm):
-    before = snapshot(router)
+    # Only D publishes. Wait for a completed replay after the previous traffic
+    # (sanity or the preceding pair) before taking the cold request baseline.
+    before = wait_for_kv(router, snapshot(router), "replayed")
     for payload, expected in [(cold, (1, 1, 0)), (warm, (0, 1, 1))]:
         response = requests.post(
             router.url + path,
@@ -44,17 +67,8 @@ def check_pair(router, model, path, cold, warm):
         delta = tuple(a - b for a, b in zip(after[:3], before[:3]))
         print(path, "P, D, accepted", delta, flush=True)
         assert delta == expected, (path, expected, delta)
-        if payload is cold:
-            # D is the only publisher. Wait for KV application before the follow-up.
-            deadline = time.monotonic() + 20
-            while after[3] <= before[3]:
-                assert time.monotonic() < deadline, (
-                    "Missing Decode KV events",
-                    before,
-                    after,
-                )
-                time.sleep(0.1)
-                after = snapshot(router)
+        if payload is cold and after.stored <= before.stored:
+            after = wait_for_kv(router, before, "stored")
         before = after
 
 

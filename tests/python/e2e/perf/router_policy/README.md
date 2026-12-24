@@ -124,9 +124,10 @@ cells have separate output files.
 Compare `pd_disagg_kv_aware_bypass` with `pd_disagg_kv_aware` on the same
 AgentX replay. Both use `--policy kv_aware` with affinity off. The bypass case
 adds `--pd-bypass-policy short_suffix --pd-bypass-d-max-tokens 4096`.
-Two follow-ups extend their priming prompts by 2,880 and 2,624 tokens,
-above the default limit of 2,048. The selected Decode must still be idle
-and have a verified prefix. Inspect `router_policy_checks.bypass` in
+The default 2,048-token limit would reject both follow-ups, which extend
+their priming prompts by 2,880 and 2,624 tokens. This case raises the limit
+to 4,096 so both can qualify. The selected Decode must still be idle and
+have a verified prefix. Inspect `router_policy_checks.bypass` in
 `calibration.json` for accepted and skipped counts. A replay with only
 skips cannot demonstrate a bypass speedup. No speedup threshold is set.
 
