@@ -1,5 +1,6 @@
 {
   "backend": "rust_http",
+  "model": "Qwen/Qwen3-4B-Instruct-2507",
   "baseline_metrics": {
     "wave.summary.ttft_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0},
     "wave.summary.e2e_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": 0}
