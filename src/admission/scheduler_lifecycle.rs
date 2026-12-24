@@ -4,8 +4,9 @@
 //! Periodic ticks evaluate existing deadlines and never create request facts.
 
 use super::return_time;
+use super::runtime::RuntimeProgramViewRef;
 use super::scheduler::Admission;
-use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
+use super::scheduler_state::{ProgramDecisionState, ProgramPauseReason, ProgramSchedulerState};
 use super::{
     CapacityRepairPolicy, ProgramDispatch, ProgramRef, ProgramState, ProgramStatus,
     ProgramUsageObservation, RequestSample,
@@ -792,6 +793,22 @@ impl Admission {
         }
     }
 
+    /// Whether an active Reasoning Program marked `pause_when_idle` will
+    /// actually pause when its current request finishes.
+    ///
+    /// Settlement cancels `pause_when_idle` if a retained successor is already
+    /// queued (`waiting_requests > 0`), so deferred pause relief and victim
+    /// eligibility must require `waiting_requests == 0`.
+    pub(super) fn has_deferred_pause_relief(
+        runtime: &RuntimeProgramViewRef<'_>,
+        decision: &ProgramDecisionState,
+    ) -> bool {
+        runtime.state == ProgramState::Active
+            && runtime.status == ProgramStatus::Reasoning
+            && runtime.waiting_requests == 0
+            && decision.pause_when_idle
+    }
+
     fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
         let Some(capacity) = self.config.progress_ttl.token_capacity else {
             return false;
@@ -825,14 +842,16 @@ impl Admission {
                     let private_tokens =
                         decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                     router_usage += private_tokens;
-                    if program.status == ProgramStatus::Reasoning && decision.pause_when_idle {
+                    if Self::has_deferred_pause_relief(&program, decision) {
                         marked_reasoning_count += 1;
                         future_private_relief += private_tokens;
                     }
                     let is_victim = match program.status {
                         ProgramStatus::Acting => program.in_flight_requests == 0,
                         ProgramStatus::Reasoning => {
-                            !decision.pause_when_idle && program.in_flight_requests > 0
+                            !decision.pause_when_idle
+                                && program.in_flight_requests > 0
+                                && program.waiting_requests == 0
                         }
                     };
                     if is_victim {
@@ -1979,5 +1998,98 @@ mod tests {
         assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
         assert!(state.decisions[first.program()].pause_when_idle);
         assert!(!state.decisions[second.program()].pause_when_idle);
+    }
+
+    #[tokio::test]
+    async fn repair_capacity_excludes_reasoning_programs_with_retained_successor() {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(500);
+        config.progress_ttl.capacity_repair_policy = CapacityRepairPolicy::Legacy;
+        let scheduler = ProgramScheduler::new(config);
+        let target = ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: Some(0),
+        };
+        let first = scheduler
+            .acquire(identity("first"), 100, std::slice::from_ref(&target), None)
+            .await
+            .unwrap();
+        let second = scheduler
+            .acquire(identity("second"), 100, std::slice::from_ref(&target), None)
+            .await
+            .unwrap();
+        let _successor = scheduler
+            .test_ledger()
+            .arrive(
+                identity("first"),
+                crate::program_core::ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(target.id.clone()))
+            .unwrap();
+
+        let now = Instant::now();
+        {
+            let mut state = scheduler.test_ledger().state.lock();
+            assert_eq!(
+                state
+                    .runtime
+                    .view(first.program())
+                    .unwrap()
+                    .waiting_requests,
+                1
+            );
+            assert_eq!(
+                state
+                    .runtime
+                    .view(second.program())
+                    .unwrap()
+                    .waiting_requests,
+                0
+            );
+            state
+                .decisions
+                .get_mut(first.program())
+                .unwrap()
+                .set_context_tokens(300);
+            state
+                .decisions
+                .get_mut(first.program())
+                .unwrap()
+                .segment_started_at = Some(now - Duration::from_secs(10));
+            state
+                .decisions
+                .get_mut(second.program())
+                .unwrap()
+                .set_context_tokens(300);
+
+            // Even if `first` was previously marked `pause_when_idle`, a
+            // retained successor cancels that pause at settlement, so it must
+            // not count toward `future_private_relief` and block repairing `second`.
+            state
+                .decisions
+                .get_mut(first.program())
+                .unwrap()
+                .pause_when_idle = true;
+            assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
+            assert!(state.decisions[second.program()].pause_when_idle);
+
+            // Likewise, `first` must not be selected as a fresh victim while a
+            // successor is retained behind it; `second` must be chosen instead.
+            state
+                .decisions
+                .get_mut(first.program())
+                .unwrap()
+                .pause_when_idle = false;
+            state
+                .decisions
+                .get_mut(second.program())
+                .unwrap()
+                .pause_when_idle = false;
+            assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
+            assert!(!state.decisions[first.program()].pause_when_idle);
+            assert!(state.decisions[second.program()].pause_when_idle);
+        }
     }
 }

@@ -140,7 +140,7 @@ impl<'a> Arrival<'a> {
             let continuity = state
                 .runtime
                 .view(&reference)
-                .filter(|runtime| runtime.in_flight_requests == 0)
+                .filter(|runtime| runtime.in_flight_requests == 0 && runtime.waiting_requests == 1)
                 .and_then(|_| {
                     state.decisions.get(&reference).and_then(|decision| {
                         decision.last_request_finished_at.map(|finished_at| {
@@ -337,13 +337,19 @@ impl<'a> Arrival<'a> {
                 } else {
                     state.rank_queues.entry(target_id.clone()).or_default()
                 };
-                if !queue.iter().any(|queued| queued == &reference) {
+                let entered_queue = if !queue.iter().any(|queued| queued == &reference) {
                     queue.push_back(reference.clone());
-                }
-                if let Some(decision) = state.decisions.get_mut(&reference) {
+                    true
+                } else {
+                    false
+                };
+                let needs_deadline = state.decisions.get_mut(&reference).is_some_and(|decision| {
                     decision.queued_at.get_or_insert(arrived_at);
+                    entered_queue || decision.force_resume_deadline.is_none()
+                });
+                if needs_deadline {
+                    ledger.set_force_resume_deadline(state, &target_id, &reference, arrived_at);
                 }
-                ledger.set_force_resume_deadline(state, &target_id, &reference, arrived_at);
             }
             if ledger.config.binding_only {
                 ledger.activate_binding_only(state, &reference);
@@ -564,6 +570,7 @@ impl Admission {
             }
         }
         let program = handle.program();
+        let now = Instant::now();
         let keep_queued = state
             .runtime
             .view(program)
@@ -575,6 +582,22 @@ impl Admission {
             for queue in state.global_queues.values_mut() {
                 queue.retain(|queued| queued != program);
             }
+            if let Some(decision) = state.decisions.get_mut(program) {
+                decision.clear_wait_state();
+            }
+        } else if was_front
+            && state
+                .runtime
+                .view(program)
+                .is_some_and(|view| view.placement.is_none())
+        {
+            if let Some(target_id) = state
+                .decisions
+                .get(program)
+                .and_then(|decision| decision.last_target.clone())
+            {
+                self.set_force_resume_deadline(&mut state, &target_id, program, now);
+            }
         }
         let remove_unstarted = state
             .runtime
@@ -585,9 +608,9 @@ impl Admission {
                 .get(program)
                 .is_some_and(|decision| decision.completed_requests == 0);
         if remove_unstarted {
-            self.release_program(&mut state, program, Instant::now());
+            self.release_program(&mut state, program, now);
         }
-        self.schedule_waiting(&mut state, Instant::now());
+        self.schedule_waiting(&mut state, now);
     }
 
     pub(super) fn schedule_rank_local(
@@ -1080,12 +1103,7 @@ impl Admission {
             decision.paused_at = None;
             decision.last_pause_reason = None;
             decision.pause_when_idle = false;
-            decision.queued_at = None;
-            decision.force_resume_deadline = None;
-            decision.force_resume_timeout = None;
-            decision.force_resume_active_remaining_rounds = 0.0;
-            decision.force_resume_pool_remaining_rounds = 0.0;
-            decision.force_resume_request_throughput_per_second = 0.0;
+            decision.clear_wait_state();
         }
         Self::adjust_usage(state, target_id, tokens);
         for queue in state.rank_queues.values_mut() {
@@ -2982,5 +3000,270 @@ mod tests {
                 .state,
             ProgramState::Paused
         );
+    }
+
+    fn identity_with_deadline(program: &str, deadline_seconds: f64) -> ProgramIdentity {
+        ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":program,
+                "task_id":null,
+                "expected_resume":true,
+                "deadline_seconds":deadline_seconds
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fifo_head_deadline_preserved_on_tail_arrival_and_refreshed_on_head_cancel() {
+        for global_queue in [false, true] {
+            let config = ProgramSchedulerConfig {
+                global_queue,
+                max_active_programs_per_target: 1,
+                queue_timeout: Duration::from_secs(600),
+                force_resume_timeout: Duration::from_secs(300),
+                ..Default::default()
+            };
+            let scheduler = ProgramScheduler::new(config);
+            let t = target();
+            let blocker = scheduler
+                .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+                .await
+                .unwrap();
+
+            let head_turn = scheduler
+                .test_ledger()
+                .arrive(
+                    identity_with_deadline("queued", 40.0),
+                    ContextTokens::estimated(100),
+                    None,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            let program = head_turn.handle().program().clone();
+            let (head_queued_at, head_deadline) = {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
+                (decision.queued_at, decision.force_resume_deadline)
+            };
+            assert!(head_queued_at.is_some());
+            assert!(head_deadline.is_some());
+
+            let tail_turn = scheduler
+                .test_ledger()
+                .arrive(
+                    identity_with_deadline("queued", 15.0),
+                    ContextTokens::estimated(100),
+                    None,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, head_queued_at);
+                assert_eq!(decision.force_resume_deadline, head_deadline);
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
+            }
+
+            drop(head_turn);
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, head_queued_at);
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(15)));
+                assert_ne!(decision.force_resume_deadline, head_deadline);
+            }
+
+            drop(tail_turn);
+            scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_fifo_clears_wait_state_so_reentry_does_not_jump_fcfs_queue() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            resume_order: ProgramResumeOrder::Fcfs,
+            queue_timeout: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let first = scheduler
+            .acquire(identity("returning"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let returning_ref = first.program().clone();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+
+        let cancelled_turn = scheduler
+            .test_ledger()
+            .arrive(
+                identity_with_deadline("returning", 30.0),
+                ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(t.id.clone()))
+            .unwrap();
+        {
+            let state = scheduler.test_ledger().state.lock();
+            let decision = &state.decisions[&returning_ref];
+            assert!(decision.queued_at.is_some());
+            assert!(decision.force_resume_deadline.is_some());
+        }
+        drop(cancelled_turn);
+        {
+            let state = scheduler.test_ledger().state.lock();
+            let decision = &state.decisions[&returning_ref];
+            assert_eq!(decision.queued_at, None);
+            assert_eq!(decision.force_resume_deadline, None);
+            assert_eq!(decision.force_resume_timeout, None);
+            assert_eq!(decision.force_resume_active_remaining_rounds, 0.0);
+            assert_eq!(decision.force_resume_pool_remaining_rounds, 0.0);
+            assert_eq!(decision.force_resume_request_throughput_per_second, 0.0);
+            assert!(state
+                .rank_queues
+                .get(&t.id)
+                .is_none_or(|q| !q.contains(&returning_ref)));
+        }
+
+        let earlier_turn = scheduler
+            .test_ledger()
+            .arrive(
+                identity("earlier-waiter"),
+                ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(t.id.clone()))
+            .unwrap();
+        let earlier_ref = earlier_turn.handle().program().clone();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let reentry_turn = scheduler
+            .test_ledger()
+            .arrive(identity("returning"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert!(
+                state.decisions[&returning_ref].queued_at > state.decisions[&earlier_ref].queued_at
+            );
+        }
+
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(
+                state.runtime.view(&earlier_ref).unwrap().state,
+                ProgramState::Active
+            );
+            assert_eq!(
+                state.runtime.view(&returning_ref).unwrap().state,
+                ProgramState::Paused
+            );
+        }
+        drop(reentry_turn);
+        drop(earlier_turn);
+    }
+
+    #[tokio::test]
+    async fn continuity_return_sampling_records_once_per_completion_with_retained_tail() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let first = scheduler
+            .acquire(identity("p"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+
+        let head_turn = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            1
+        );
+
+        let tail_turn = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            1
+        );
+
+        drop(tail_turn);
+        drop(head_turn);
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn cancel_retained_request_is_idempotent_on_repeated_and_drop_cancel() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let baseline_usage = scheduler.test_ledger().target_usage(
+            &scheduler.test_ledger().state.lock(),
+            &t.id,
+            Instant::now(),
+        );
+
+        let turn = scheduler
+            .test_ledger()
+            .arrive(identity("unstarted"), ContextTokens::estimated(200), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        let handle = turn.handle().clone();
+        let program = handle.program().clone();
+
+        scheduler.test_ledger().cancel_retained_request(&handle);
+        scheduler.test_ledger().cancel_retained_request(&handle);
+        drop(turn);
+
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert!(state.runtime.view(&program).is_none());
+            assert!(!state.decisions.contains_key(&program));
+            assert_eq!(
+                scheduler
+                    .test_ledger()
+                    .target_usage(&state, &t.id, Instant::now()),
+                baseline_usage
+            );
+        }
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
     }
 }

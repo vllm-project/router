@@ -199,6 +199,16 @@ impl ProgramDecisionState {
         self.context_shrink_observations = 0;
     }
 
+    /// Clear queue wait and force-resume metadata when leaving the wait queue.
+    pub(crate) fn clear_wait_state(&mut self) {
+        self.queued_at = None;
+        self.force_resume_deadline = None;
+        self.force_resume_timeout = None;
+        self.force_resume_active_remaining_rounds = 0.0;
+        self.force_resume_pool_remaining_rounds = 0.0;
+        self.force_resume_request_throughput_per_second = 0.0;
+    }
+
     /// Reconcile an Engine-observed context with the current ledger demand.
     ///
     /// Trusted prepared counts may replace an older estimate immediately when

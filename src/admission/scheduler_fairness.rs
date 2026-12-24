@@ -275,16 +275,12 @@ impl Admission {
         let future_relief = state
             .runtime
             .iter_views()
-            .filter(|runtime| {
-                runtime.state == ProgramState::Active
-                    && runtime.status == ProgramStatus::Reasoning
-                    && runtime.placement == Some(target_id.as_str())
-            })
+            .filter(|runtime| runtime.placement == Some(target_id.as_str()))
             .filter_map(|runtime| {
                 state
                     .decisions
                     .get(runtime.reference)
-                    .filter(|decision| decision.pause_when_idle)
+                    .filter(|decision| Self::has_deferred_pause_relief(&runtime, decision))
             })
             .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
             .sum::<f64>();
@@ -350,5 +346,97 @@ mod tests {
             state.decisions[handle.program()].force_resume_deadline,
             Some(now + scheduler.test_ledger().config.force_resume_timeout)
         );
+    }
+
+    #[tokio::test]
+    async fn yield_completed_segment_ignores_deferred_pause_relief_with_retained_successor() {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.max_segment_rounds = 1;
+        config.max_active_programs_per_target = 2;
+        let scheduler = ProgramScheduler::new(config);
+        let target = ProgramTarget {
+            id: "rank-0".into(),
+            base_url: "http://rank-0".into(),
+            dp_rank: Some(0),
+        };
+        let identity_for = |name: &str, ttl: Option<f64>| {
+            let mut ctx = json!({
+                "program_id": name,
+                "task_id": null,
+                "expected_resume": true
+            });
+            if let Some(ttl) = ttl {
+                ctx["kv_retention_ttl_seconds"] = json!(ttl);
+            }
+            ProgramIdentity::from_request(
+                None,
+                Some(&json!({"vllm_xargs":{"agentic_context": ctx}})),
+                Some("model"),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let yielding = scheduler
+            .acquire(
+                identity_for("yielding", Some(30.0)),
+                100,
+                std::slice::from_ref(&target),
+                None,
+            )
+            .await
+            .unwrap();
+        let marked = scheduler
+            .acquire(
+                identity_for("marked", None),
+                200,
+                std::slice::from_ref(&target),
+                None,
+            )
+            .await
+            .unwrap();
+        let _successor = scheduler
+            .test_ledger()
+            .arrive(
+                identity_for("marked", None),
+                crate::program_core::ContextTokens::estimated(200),
+                None,
+            )
+            .register(Some(target.id.clone()))
+            .unwrap();
+        let _waiter = scheduler
+            .test_ledger()
+            .arrive(
+                identity_for("waiter", None),
+                crate::program_core::ContextTokens::estimated(150),
+                None,
+            )
+            .register(Some(target.id.clone()))
+            .unwrap();
+
+        // Mark `marked` as `pause_when_idle` while it has a retained successor.
+        // Its relief must be ignored by `yield_completed_segment`, so `yielding`
+        // yields when completing its segment.
+        scheduler
+            .test_ledger()
+            .state
+            .lock()
+            .decisions
+            .get_mut(marked.program())
+            .unwrap()
+            .pause_when_idle = true;
+
+        scheduler.complete(&yielding, true, false, Some(100), Some(0.1));
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(
+                state.decisions[yielding.program()].last_pause_reason,
+                Some(ProgramPauseReason::MaxSegmentYield)
+            );
+            assert_eq!(
+                state.runtime.view(yielding.program()).unwrap().state,
+                ProgramState::Paused
+            );
+        }
     }
 }
