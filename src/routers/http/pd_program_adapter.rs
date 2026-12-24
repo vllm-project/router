@@ -572,23 +572,9 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    services
-        .get_decode_instances()
+    decode_instance_entries(services, configured_dp)
         .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone()))
-                    .collect()
-            }
-        })
+        .map(|(url, zmq, _)| (url, zmq))
         .collect()
 }
 
@@ -637,6 +623,13 @@ fn decode_instance_entries(
                 services.get_reported_dp_size(&address, ServiceType::Decode),
                 configured_dp,
             );
+            // Use the admission candidate list's rank validation. A pinned
+            // rank outside the advertised DP size must never become a
+            // Program target or a dispatchable worker.
+            if let Err(error) = dp_utils::expand_dp_ranks(&address, size) {
+                warn!(%error, "Ignoring Decode registration with an invalid DP rank");
+                return Vec::new();
+            }
             if rank.is_some() || size == 1 {
                 vec![(address, zmq, size)]
             } else {
@@ -924,6 +917,36 @@ mod tests {
     use crate::program_core::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn invalid_pinned_decode_rank_is_not_a_program_target() {
+        let services = ServiceRegistry::new();
+        services.register_test_instance(
+            "bad-d:8000@2".into(),
+            "bad-zmq".into(),
+            ServiceType::Decode,
+            1,
+            Some(2),
+        );
+        services.register_test_instance(
+            "good-d:8000@1".into(),
+            "good-zmq".into(),
+            ServiceType::Decode,
+            1,
+            Some(2),
+        );
+
+        let instances = discovered_decode_instances(&services, 2);
+        assert!(instances.iter().any(|(url, _)| url == "good-d:8000@1"));
+        assert!(instances.iter().all(|(url, _)| url != "bad-d:8000@2"));
+        assert!(
+            discovered_decode_worker(&services, 2, &discovered_target("bad-d:8000@2").id).is_none()
+        );
+        assert!(
+            discovered_decode_worker(&services, 2, &discovered_target("good-d:8000@1").id)
+                .is_some()
+        );
+    }
 
     #[test]
     fn decode_target_is_resolved_from_live_discovery_after_admission() {
