@@ -141,6 +141,7 @@ class WorkerGateway:
         self.replay_enabled = True
         self.render_status = 404
         self.render_requests = 0
+        self.transform_response = None
         self.gates: dict[str, ResponseGate] = {}
         self.received: dict[str, int] = {}
         self.metrics_gate: ResponseGate | None = None
@@ -300,6 +301,8 @@ class WorkerGateway:
                         ],
                         "usage": usage,
                     }
+                    if gateway.transform_response is not None:
+                        gateway.transform_response(response)
                     if request.get("stream"):
                         self.send_body(
                             f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n".encode(),

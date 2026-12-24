@@ -101,18 +101,20 @@ L1 encoding performance job, which still runs when a PR has both `ready` and
 
 The general Python setup downloads this build's release Router. After those
 tests, `prepare_kv_reliability` installs the mock dependencies and sets
-`ROUTER_BIN` to that release executable. Reliability acceptance then runs:
+`ROUTER_BIN` to that release executable. The observability cases use a local
+OTLP receiver and scrape the Router's Prometheus endpoint. The three pytest
+selections run as follows.
 
-- 92 ordinary cases on release with four pytest workers (`-n 4`).
-- Two `timing_sensitive` release cases serially, retaining their wall-clock bounds.
-- All 12 `requires_gdb` cases serially on a debug Router built from the same checkout.
+- Ordinary cases on release with four pytest workers (`-n 4`).
+- `timing_sensitive` release cases serially, retaining their wall-clock bounds.
+- `requires_gdb` cases serially on a debug Router built from the same checkout.
 
 The last group calls `prepare_kv_reliability_debug` to build and select the
 native debug executable. Its split DWARF files remain in `target/debug/` for
 GDB. Test-only pause functions live in `src/debug_pause.rs`, included by the
 binary only with `debug_assertions`. They are absent from release builds and
-are never called by normal request handling. All 106 cases remain covered;
-the three selectors are disjoint. Pytest stays directly in the YAML command.
+are never called by normal request handling. The three selectors are disjoint.
+Pytest stays directly in the YAML command.
 
 The Docker plugin adds `SYS_PTRACE` for debugger attachment. The agent's
 `pre-command` hook creates `/tmp/kv-reliability-<build-id>/` before Docker runs
@@ -141,7 +143,7 @@ The debugger helper resolves generic function definitions from GDB's own
 symbol metadata when an unqualified generic name is unavailable. A single
 source-location breakpoint covers its instances; missing or ambiguous
 definitions remain errors. The general CPU tests also validate phase failures, binary selection, host
-directory creation, and debugger commands independently of the 106 acceptance cases.
+directory creation, and debugger commands independently of the acceptance cases.
 
 After an algorithm breakpoint, GDB enters the native debug CLI's pause
 helper. It uses Tokio's `block_in_place` to hand off the scheduler core,

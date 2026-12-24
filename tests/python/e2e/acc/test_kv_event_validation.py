@@ -49,6 +49,10 @@ def test_invalid_live_message_revokes_only_affected_source(acc_case, fault):
         frames[2] = msgpack.packb({"not": "a KV batch"})
     case.a.emit_raw(frames)
     case.wait_recovery("validation_failed", before)
+    reason = (
+        "decode_failed" if fault in ("garbage", "wrong_shape") else "invalid_envelope"
+    )
+    assert case.metric("vllm_router_kv_batch_rejections_total", reason=reason) == 1
     case.assert_a_credit(False, actual_cached=32)
     case.check_b()
     rebuild_after_rejection(case)
@@ -134,6 +138,14 @@ def test_integer_hash_rejection_is_logged_once(acc_case, operation):
     sequence = case.a.publish_worker_events([event])
     case.a.emit(sequence)
     case.wait_recovery("validation_failed", before)
+    assert (
+        case.metric(
+            "vllm_router_kv_events_total",
+            event_type="stored" if operation == "store" else "removed",
+            status="invalid_block",
+        )
+        == 1
+    )
     first = case.a.request(0, after=requests_before)
     # Replay repeats the same unsupported event on the same stream lease.
     after = case.a.request_count()

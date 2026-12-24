@@ -199,6 +199,10 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
     assert case.a.subscribed.wait(15), (
         "Router did not establish the replacement KV subscription"
     )
+    wait_for(
+        lambda: case.metric("vllm_router_kv_source_state", state="fallback") == 1,
+        "only the exhausted source in fallback",
+    )
     case.assert_a_credit(False, actual_cached=32)
     case.check_b(updates=True)
     # A genuinely new Store, created after the fresh SUB connection, supplies
@@ -231,6 +235,10 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
     renewed = case.new_prompt()
     case.prime(0, renewed)
     case.assert_a_credit(True, tokens=renewed, actual_cached=32)
+    wait_for(
+        lambda: case.metric("vllm_router_kv_source_state", state="exact") == 2,
+        "both sources exact after clear",
+    )
     assert trigger > missing[0]
 
 

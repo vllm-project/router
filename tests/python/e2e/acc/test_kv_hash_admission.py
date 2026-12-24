@@ -105,6 +105,14 @@ def test_missing_hash_uses_event_validation(admission_case, valid_event_hash):
             ),
             "rejection of the incompatible root event",
         )
+        assert (
+            case.metric(
+                "vllm_router_kv_events_total",
+                event_type="stored",
+                status="root_hash_mismatch",
+            )
+            >= 1
+        )
     case.assert_a_credit(valid_event_hash, tokens=target, actual_cached=32)
     case.check_b()
 
