@@ -3,6 +3,7 @@
 use super::{
     dp_utils,
     pd_program_adapter::{check_queue_deadline, PdObservations, PdProgramExecution},
+    pd_types::PendingPrefill,
     program_adapter::ProgramCompletion,
 };
 use crate::config::types::PdProgramSchedulingConfig;
@@ -505,10 +506,22 @@ enum TurnResult {
 }
 
 /// Rebuild a forwarded backend response with its original status and headers.
-fn forward_backend_response(response: reqwest::Response) -> Response {
+fn forward_backend_response(
+    response: reqwest::Response,
+    mut prefill: Option<PendingPrefill>,
+) -> Response {
     let status = response.status();
     let headers = header_utils::preserve_response_headers(response.headers());
-    let body = Body::from_stream(response.bytes_stream());
+    // A forwarded error is streamed intact. Its P slot follows the upstream
+    // body through EOF or failure, including a client drop before the first poll.
+    let mut stream = response.bytes_stream();
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        let item = stream.poll_next_unpin(cx);
+        if matches!(item, std::task::Poll::Ready(None | Some(Err(_)))) {
+            prefill.take();
+        }
+        item
+    }));
     let mut result = Response::new(body);
     *result.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     *result.headers_mut() = headers;
@@ -675,7 +688,9 @@ async fn gate_response(
     if !status.is_success() {
         // Keep the upstream status, body and headers (validation errors,
         // overload with Retry-After) instead of collapsing them into a 503.
-        return Ok(GateOutcome::Forward(forward_backend_response(response)));
+        return Ok(GateOutcome::Forward(forward_backend_response(
+            response, None,
+        )));
     }
     let headers = header_utils::preserve_response_headers(response.headers());
     let mut stream: ByteStream = Box::pin(response.bytes_stream());

@@ -705,6 +705,62 @@ async fn warm_prefill_client_error_is_forwarded_without_cold_retry() {
 }
 
 #[tokio::test]
+async fn forwarded_prefill_error_owns_capacity_until_eof_or_body_drop() {
+    use std::time::Duration;
+
+    for cancel in [false, true] {
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let r =
+            router_with_warm_remote(&p, &d, false, json!({"max_prefill_requests_per_target": 1}))
+                .await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        p.state.reject_status.store(429, Ordering::SeqCst);
+        let req =
+            serde_json::from_value(completion_body("task", &next_prompt(), true, false)).unwrap();
+        let error = r.route_completion(None, &req, Some("test")).await;
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.headers()[header::RETRY_AFTER], "7");
+        let prefill = &r.worker_registry().get_prefill_workers()[0];
+        assert_eq!(prefill.load(), 1, "the forwarded P body is still unread");
+        assert_eq!(r.worker_registry().get_decode_workers()[0].load(), 0);
+
+        p.state.reject_status.store(0, Ordering::SeqCst);
+        let mut next = Box::pin(send_completion(
+            &r,
+            None,
+            completion_body("other", &[7, 8], true, false),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(75), &mut next)
+            .await
+            .is_err());
+        assert_eq!(
+            p.state.calls.lock().unwrap().len(),
+            2,
+            "the P slot is occupied"
+        );
+        if cancel {
+            drop(error);
+        } else {
+            let body = axum::body::to_bytes(error.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"error":{"message":"upstream rejected","code":429}})
+            );
+        }
+        assert_eq!(prefill.load(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap()
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(p.state.calls.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn replayed_successor_without_generated_tokens_still_reads_warm() {
     // Trace replay rebuilds the next prompt from history: it starts with the
     // previous prompt but does not contain this turn's live output tokens.

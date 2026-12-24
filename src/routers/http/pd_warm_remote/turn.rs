@@ -329,19 +329,25 @@ impl VerifiedPair<'_> {
         dispatch: &ProgramDispatch,
         route: PdPath,
         response: Result<Value, PrefillError>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<TurnResult, TurnError> {
         let value = match response {
             Ok(value) => value,
             Err(PrefillError::QueueTimeout) => return Err(TurnError::QueueTimeout),
             Err(PrefillError::Upstream(response)) => {
                 RouterMetrics::record_pd_prefill_error(&self.p.base_url);
-                return Ok(TurnResult::Forward(forward_backend_response(response)));
+                let pending = permit.map(|slot| attempt.hold_prefill_body(slot));
+                return Ok(TurnResult::Forward(forward_backend_response(
+                    response, pending,
+                )));
             }
             Err(PrefillError::Failed(error)) => {
                 RouterMetrics::record_pd_prefill_error(&self.p.base_url);
                 return Err(error.into());
             }
         };
+        attempt.finish_prefill();
+        drop(permit);
         if value
             .pointer("/kv_transfer_params/pd_instance_epoch")
             .and_then(Value::as_str)
@@ -586,6 +592,7 @@ impl WarmRequest<'_> {
                     Ok(_) | Err(PrefillError::QueueTimeout) => false,
                 };
             if retry {
+                drop(response);
                 if let Err(error) = pair.check_start(&dispatch, false).await {
                     return WarmOutcome::Rejected(error);
                 }
@@ -602,9 +609,7 @@ impl WarmRequest<'_> {
                     .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                     .await;
             }
-            attempt.finish_prefill();
-            drop(permit);
-            pair.handoff(&attempt, &dispatch, plan.route, response)
+            pair.handoff(&attempt, &dispatch, plan.route, response, permit)
                 .await
         };
         // Local prefill is over at the first generated output. D load and
