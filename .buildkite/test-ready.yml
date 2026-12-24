@@ -227,6 +227,7 @@ steps:
       set -euo pipefail
       VLLM_ROUTER_BUILD_NO_RUST=1 python -m pip install --force-reinstall --no-deps --no-build-isolation .
       export ROUTER_BIN=/usr/local/bin/vllm-router
+      mkdir -p /tmp/mooncake-store
       python -m pytest -q -s -p no:cacheprovider \
         --confcutdir=tests/python/e2e/function/mooncake_store \
         -m 'ready and L4 and cuda and cards_2' \
