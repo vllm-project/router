@@ -246,6 +246,14 @@ pub(super) struct SseUsageStripper {
     prefix_ends_cr: bool,
 }
 
+fn data_field(line: &[u8]) -> Option<&[u8]> {
+    // While buffering, the first field can still include its line ending.
+    match line.strip_prefix(b"data")? {
+        [] | [b'\r' | b'\n', ..] => Some(b""),
+        value => value.strip_prefix(b":"),
+    }
+}
+
 impl SseUsageStripper {
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let mut out = Vec::new();
@@ -259,7 +267,7 @@ impl SseUsageStripper {
             if end {
                 self.emit(&mut out);
             } else if matches!(part.last(), Some(b'\r' | b'\n'))
-                && !self.pending.starts_with(b"data:")
+                && data_field(&self.pending).is_none()
             {
                 // Forward comments and metadata before the first data field
                 // immediately. Retain their event type for error handling.
@@ -279,7 +287,7 @@ impl SseUsageStripper {
             if let Some(name) = sse_event_name(line) {
                 self.error_event = name == b"error";
             }
-            if let Some(value) = line.strip_prefix(b"data:") {
+            if let Some(value) = data_field(line) {
                 data.extend_from_slice(value);
                 data.push(b'\n');
             }
@@ -287,7 +295,7 @@ impl SseUsageStripper {
         if !self.error_event && is_usage_payload(&data) {
             // Keep id, retry, comments and the original event delimiter.
             for (line, ending) in sse_lines(&self.pending) {
-                if !line.starts_with(b"data:") {
+                if data_field(line).is_none() {
                     // Removing a data line must not join a preceding CR and
                     // the blank LF into one line ending.
                     if self.prefix_ends_cr && line.is_empty() && ending == b"\n" {
@@ -696,9 +704,9 @@ mod tests {
     #[test]
     fn usage_filter_joins_data_fields_and_preserves_other_events() {
         for eol in ["\n", "\r\n", "\r"] {
-            let text = "data: {\"choices\":[{\"text\":\"hi\"}],\ndata: \"usage\":null}\n\n";
+            let text = "data\ndata: {\"choices\":[{\"text\":\"hi\"}],\ndata: \"usage\":null}\n\n";
             let error = "event: error\ndata: {\"usage\":{\"prompt_tokens\":3}}\n\n";
-            let usage = "id: 3\ndata: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":3}}\n\n";
+            let usage = "id: 3\ndata\ndata: {\"choices\":[],\ndata\ndata: \"usage\":{\"prompt_tokens\":3}}\n\n";
             let done = "data: [DONE]\n\n";
             let wire = format!("{text}{error}{usage}{done}").replace('\n', eol);
             let expected = format!("{text}{error}id: 3\n\n{done}").replace('\n', eol);
