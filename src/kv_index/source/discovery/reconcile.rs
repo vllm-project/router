@@ -169,6 +169,9 @@ impl KvIndexSupervisor {
                 .filter_map(|base| {
                     let missing = !self.lifecycles.lock().contains_key(base);
                     let lifecycle = self.lifecycle_for_worker(base);
+                    if lifecycle.state.lock().pending_replacement {
+                        return None;
+                    }
                     (missing || lifecycle.refresh_due()).then(|| {
                         (
                             base.clone(),
@@ -194,6 +197,10 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
+                    let pending_replacement = lifecycle.state.lock().pending_replacement;
+                    if pending_replacement {
+                        return false;
+                    }
                     let needs_probe = {
                         let state = lifecycle.state.lock();
                         state.retry_sources || state.hash_fence.is_active()

@@ -120,6 +120,9 @@ pub(super) struct LifecycleState {
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
+    // A replacement carries only the layout constraint until an explicit add
+    // installs the new owner. Background refresh must not adopt it.
+    pub(super) pending_replacement: bool,
     // A later report can disprove unique dispatch without moving a subscribed
     // source. Only a new registration may restore the old owner's eligibility.
     publisher_set_expanded: bool,
@@ -233,6 +236,7 @@ impl WorkerLifecycle {
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
+                pending_replacement: false,
                 publisher_set_expanded: false,
             }),
         }
@@ -882,6 +886,7 @@ impl KvIndexSupervisor {
                 let mut pending =
                     WorkerLifecycle::new(Arc::new(AtomicBool::new(false)), false, Some(descriptor));
                 pending.state.get_mut().retry_sources = true;
+                pending.state.get_mut().pending_replacement = true;
                 lifecycles.insert(worker_url.to_owned(), Arc::new(pending));
             }
         }

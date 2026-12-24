@@ -1502,6 +1502,40 @@ async fn replacement_preserves_tail_drop_until_the_engine_changes() {
 }
 
 #[tokio::test]
+async fn pending_replacement_layout_is_not_refreshed_before_an_owner_installs() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let supervisor = &worker.supervisor;
+    let url = worker.url.as_str();
+    let mut initial = supervisor.discover(url).await;
+    let mut layout = plain_full_layout("mock-model", "kv/admission/0", 16);
+    layout.ranks[0].speculative_tokens = 1;
+    layout.ranks[0].tail_drop_groups = Some(vec![0]);
+    initial.hybrid = Some(layout);
+    initial.assumed_plain_full = false;
+    supervisor.install_worker(url, initial).unwrap();
+
+    supervisor.retire_for_replacement(url);
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    // The pending descriptor must not be adopted by either background path
+    // without an explicit add. A missing owner cannot make it installable.
+    lifecycle.state.lock().checked = None;
+    let changed = supervisor.refresh_discovered_workers().await;
+    assert!(
+        changed.is_empty(),
+        "background refresh adopted a pending replacement"
+    );
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(supervisor.installed.workers.lock().get(url).is_none());
+    let bases = HashSet::from([url.to_string()]);
+    let _ = supervisor
+        .refresh_workers(&bases, &HashSet::new(), &HashSet::new())
+        .await;
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(supervisor.installed.workers.lock().get(url).is_none());
+    supervisor.on_worker_removed(url);
+}
+
+#[tokio::test]
 async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
     let (endpoint, replay_endpoint, publisher, replay) = layout_endpoints();
     let (second_endpoint, second_replay_endpoint, _second_publisher, _second_replay) =

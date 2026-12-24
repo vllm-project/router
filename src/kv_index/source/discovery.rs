@@ -551,6 +551,9 @@ impl KvIndexSupervisor {
                 self.fence_failed_registration(worker_url, &lifecycle, &hashes, report.as_ref());
             }
         }
+        // This explicit add has taken responsibility for the pending
+        // replacement; a later background retry may now adopt it.
+        lifecycle.state.lock().pending_replacement = false;
         Ok((installation?, models))
     }
 
