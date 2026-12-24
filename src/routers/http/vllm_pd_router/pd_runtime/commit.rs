@@ -37,17 +37,14 @@ impl PdRuntime {
         // live candidate immediately before selecting against the current
         // loads. An unavailable or model-mismatched worker must not consume the
         // preparation budget while a healthy Decode is ready.
-        let mut merged_tokens = None;
-        if let Some(existing) = input.decode_tokens.as_ref() {
+        let mut tokens = input.decode_tokens.clone();
+        if let Some(tokens) = tokens.as_mut() {
             let missing: Vec<_> = candidates
                 .iter()
-                .filter(|worker| !existing.contains_key(worker.base_url()))
+                .filter(|worker| !tokens.contains_key(worker.base_url()))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                // Only pay for a token map copy when new candidates were
-                // added after admission.
-                let mut tokens = existing.clone();
                 if let Some(new_tokens) = self
                     .pd_router
                     .prepare_decode_inputs(
@@ -65,11 +62,9 @@ impl PdRuntime {
                 // reapply the same health/model/pin filters used above.
                 candidates = self.live_decode_candidates(input.pool);
                 pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
-                merged_tokens = Some(tokens);
             }
         }
-        let tokens = merged_tokens.as_ref().or(input.decode_tokens.as_ref());
-        let decode_cache = tokens.and_then(|tokens| {
+        let decode_cache = tokens.as_ref().and_then(|tokens| {
             decode_policy.prepare_cache_selection(
                 &candidates,
                 tokens,
@@ -83,7 +78,6 @@ impl PdRuntime {
         // figure taken then is stale by the time a candidate is actually picked.
         // Prepare the estimate before locking the ledger. The commit only
         // pins and revalidates the captured source evidence before selection.
-        let prices_can_wait = self.pd_router.kv_state.is_some();
         let decode_prices = match self.pd_router.kv_state.as_ref() {
             Some(state) => {
                 state
@@ -100,12 +94,9 @@ impl PdRuntime {
             None => None,
         };
         // Pricing can wait on a slow backend. Re-read the pool so a removed
-        // worker cannot be committed and a new one has no stale price. The
-        // token merge above already refreshed after its own await.
-        if prices_can_wait {
-            candidates = self.live_decode_candidates(input.pool);
-            pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
-        }
+        // worker cannot be committed and a new one has no stale price.
+        candidates = self.live_decode_candidates(input.pool);
+        pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
         let pricing = (&decode_policy, decode_cache, decode_prices);
         self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
             .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))

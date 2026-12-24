@@ -149,10 +149,10 @@ impl PdRuntime {
                 path,
                 headers,
                 attempt.clone(),
-                Some(ProgramPrefill::new(
+                Some(ProgramPrefill {
                     permit,
-                    runtime.queue_deadline(completion.dispatch()),
-                )),
+                    deadline: runtime.queue_deadline(completion.dispatch()),
+                }),
                 None,
             )
             .await;

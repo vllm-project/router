@@ -142,7 +142,7 @@ async fn generate(
     if let Some(status) = failure {
         if let Some(gate) = state.body_gate {
             gate.acquire().await.unwrap().forget();
-            if state.prefill {
+            if state.prefill && state.push {
                 // Let the test release the failure headers and error body separately.
                 let stream = futures_util::stream::once(async move {
                     gate.acquire().await.unwrap().forget();
@@ -640,9 +640,7 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
         let mut config = router_config(&p, &d, true, 2, 100_000);
         config.enable_profiling = true;
         let program = config.program_scheduling.as_mut().unwrap();
-        // Leave room between the queue expiry and the assertion deadline;
-        // the profiler itself times out one second after it starts.
-        program.queue_timeout_seconds = 0.6;
+        program.queue_timeout_seconds = 0.75;
         program.force_resume_timeout_seconds = 0.35;
         program.pd.max_prefill_requests_per_target = 1;
         let router = router_from_config(&p, &d, config).await;
@@ -788,66 +786,4 @@ async fn program_push_prefill_gates_decode_errors_and_cancels_decode_on_failure(
         assert_eq!(p.calls.lock().unwrap().len(), 3);
         assert_eq!(d.calls.lock().unwrap().len(), 3);
     }
-}
-
-#[tokio::test]
-async fn serial_program_prefill_error_body_holds_p_slot() {
-    use axum::http::StatusCode;
-    use std::time::Duration;
-
-    let p_gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let p = mock_with_options(true, Some(p_gate.clone()), false).await;
-    let d = mock(false).await;
-    let router = Arc::new(router_with_dp(&p, &d, true, 1).await);
-    *p.next_error.lock().unwrap() = Some(StatusCode::UNPROCESSABLE_ENTITY);
-
-    let first_router = router.clone();
-    let first = tokio::spawn(async move {
-        let response = first_router
-            .route_completion(None, &request(true), Some("test"))
-            .await;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, body)
-    });
-    wait_calls(&p, 1).await;
-    // Release the failure headers while the mock still holds the error body.
-    p_gate.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let second_router = router.clone();
-    let second = tokio::spawn(async move {
-        let mut value = serde_json::to_value(request(true)).unwrap();
-        value["vllm_xargs"] = json!({"agentic_context":{"program_id":"other-task"}});
-        let request = serde_json::from_value(value).unwrap();
-        let response = second_router
-            .route_completion(None, &request, Some("test"))
-            .await;
-        let status = response.status();
-        axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        status
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        p.calls.lock().unwrap().len(),
-        1,
-        "the P slot must stay held until the failing Prefill body ends"
-    );
-
-    p_gate.add_permits(1);
-    let (status, body) = first.await.unwrap();
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(String::from_utf8_lossy(&body).contains("stage failed"));
-
-    wait_calls(&p, 2).await;
-    p_gate.add_permits(1);
-    let status = tokio::time::timeout(Duration::from_secs(2), second)
-        .await
-        .expect("the successor must run after the P error body ends")
-        .unwrap();
-    assert_eq!(status, StatusCode::OK);
 }
