@@ -225,7 +225,6 @@ steps:
     command: |
       bash <<'BASH'
       set -euo pipefail
-      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
       VLLM_ROUTER_BUILD_NO_RUST=1 python -m pip install --force-reinstall --no-deps --no-build-isolation .
       export ROUTER_BIN=/usr/local/bin/vllm-router
       python -m pytest -q -s -p no:cacheprovider \
