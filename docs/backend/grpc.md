@@ -27,8 +27,9 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Chat-level gaps (tool calling, `reasoning_effort`, multimodal content) are
-listed under [Capability Boundaries](#capability-boundaries).
+Chat-level gaps (tool calling, `reasoning_effort`, and multimodal content
+without `--epd-config`) are listed under
+[Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
 
@@ -69,8 +70,9 @@ a configured gRPC worker or authentication proxy, set both `--api-key` and
 shared credential. Use the opt-in on a trusted link or behind transport protection.
 
 With the opt-in, health, inference and control RPCs use the configured key for
-startup-configured gRPC transports and their DP ranks. P/D also uses the
-selected credential for its separate `Control.Abort` cancellation RPC.
+startup-configured gRPC transports and their DP ranks, including encoder URLs
+from `--epd-config`. P/D also uses the selected credential for its separate
+`Control.Abort` cancellation RPC.
 Regular request cancellation drops the inference stream.
 Other registered addresses, including IGW registrations, receive no shared
 credential. An opted-in gRPC pool rejects empty keys, trailing spaces and
@@ -250,8 +252,10 @@ HTTP worker pool the router does not tokenize, so `VLLM_ROUTER_L0_CACHE` and
 Rust callers can use `EngineFrontend::with_encoding_caches(timeout, l0, l1)`.
 See the [L1 benchmark guide](../benchmarks/grpc_frontend_l1.md).
 
-Future work: multimodal placeholders (this path is text-only), tiktoken and
-tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
+Future work: tiktoken and tekken tokenizers, boundaries inside long messages,
+and HTTP worker pools. Multimodal gRPC chat without `--epd-config` stays
+text-only; Rust gRPC EPD with `Prompt.Media` is the multimodal path and needs
+vLLM 0.36.0 or later.
 
 ## Capability Boundaries
 
@@ -266,10 +270,20 @@ text as `content` would silently violate OpenAI tool/reasoning semantics.
 Full support needs vLLM gRPC/proto support for structured tool-call output, or
 an equivalent parser/response adapter in this router.
 
-Multimodal content also currently returns 400 on the gRPC path. The proto has
-`GenerateRequest.media`, but the router does not yet populate it from OpenAI
-chat content. Supporting it requires mapping OpenAI image/media parts into the
-proto media fields and adding parity tests against vLLM HTTP behavior.
+Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
+`--epd-config` and `grpc://` workers, Rust gRPC EPD with `Prompt.Media` sends
+encoder features to PD or P. That handoff needs vLLM 0.36.0 or later: a v0.30
+frontend does not compile `PromptInfo.media` / `ResponseOptions.prompt_media`,
+and a v0.36 frontend against a v0.30 worker falls through to raw PD while a
+Mooncake consumer waits for a push that never arrives (default 60s, then
+timeout). `--epd-config` refuses startup and later worker adds when a gRPC
+encoder or consumer is older, or when the engine version is empty or
+unreadable. HTTP EPD workers are a separate path and do not use this handoff.
+See [EPD routing](../epd.md).
+Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
+is that same Inference server: Python starts `vllm-rs` for you.
+`vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different
+API.
 
 ## P/D Disaggregation
 
@@ -288,6 +302,10 @@ fields such as ports to the engine as floats, so every decode finishes
 `abort` with no tokens. Those workers still pass the gRPC health probe.
 At startup the router reads each gRPC P/D worker's `engine_version` and
 warns when it is older than 0.30.0. Colocated gRPC serving works on v0.29.
+Rust gRPC EPD with `Prompt.Media` is a separate requirement: `--epd-config`
+refuses startup, and later worker adds, when a gRPC encoder, P, D, or
+combined PD worker is older than 0.36.0, or when the engine version is empty
+or unreadable.
 
 A P or D leg that finishes `abort` fails the request. A streaming decode that
 fails after its stream opened still counts as a decode error. When a leg is
@@ -323,6 +341,7 @@ See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout 
 | `src/backend/vllm_frontend.rs` | Adapter around `vllm-chat`, `vllm-tokenizer`, and `vllm-text` |
 | `src/backend/convert.rs` | OpenAI request fields to `GenerateRequest`; `prepare_grpc_completion` lowers `/v1/completions` onto the chat shape (token ids only, shared with the gRPC P/D route); `prepare_grpc_completion_prompts` is the regular-pool text lower, used only by `EngineFrontend::prepare_completions` |
 | `src/backend/grpc.rs` | Cached tonic `InferenceClient` and `GenerateStream` |
+| `src/backend/encoder.rs` | gRPC EPD encoder call and reply, and splicing encoder features into the PD request |
 | `src/backend/openai.rs` | Proto chunks to OpenAI JSON/SSE for clients |
 
 `engine_ms` is a first-output residual diagnostic, not direct EngineCore
@@ -340,6 +359,8 @@ Two entrypoints are easy to mix up:
 |---|---|---|
 | `VLLM_USE_RUST_FRONTEND=1 vllm serve ...` | `vllm-rs frontend` for OpenAI HTTP | Not available |
 | `vllm-rs serve MODEL --grpc-port ...` | Rust serve mode with HTTP and Inference gRPC | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc-port ...` | On v0.36, the same Rust Inference server; Python starts `vllm-rs` | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc` | Python SMG `VllmEngine` server | Not this worker. `--grpc` and `--grpc-port` are mutually exclusive |
 
 Locate the wheel binary:
 

@@ -484,9 +484,18 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
-            worker_urls.iter().map(String::as_str),
+            worker_urls
+                .iter()
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         let default_policy = ctx.policy_registry.get_default_policy();
@@ -678,6 +687,20 @@ impl Router {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_by_type(&WorkerType::Regular)
+                .iter()
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Setup load monitoring for PowerOfTwo policy
@@ -1313,7 +1336,8 @@ impl Router {
 
     /// Build the pre-dispatch input-token fact for one attempt.
     ///
-    /// A prepared chat carries the exact IDs the Engine will receive. A
+    /// A prepared chat carries the exact IDs the Engine will receive, except
+    /// gRPC EPD media not yet expanded by the encoder stage. A
     /// token-ID prompt already *is* the Engine input, so the client array
     /// length is the exact fact even on the transparent HTTP path. Every other
     /// shape returns `None` and keeps the byte estimator.
@@ -1333,8 +1357,8 @@ impl Router {
         if !scheduler.prepared_token_pool_enabled(model_pool) {
             return None;
         }
-        if let Some(prepared) = prepared {
-            let tokens = prepared.tokenized.token_ids.len();
+        let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
+        if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
                 let fingerprint = prepared_chat_fingerprint(
                     prepared.request.as_ref(),
@@ -1844,11 +1868,18 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
-        let prepared = match (pool, typed_req.grpc_request()) {
+        let mut prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
             {
-                match self.frontend.prepare(chat.clone()).await {
+                // Experimental gRPC EPD: media render as markers, expanded by
+                // the encoder stage below.
+                let prepared = if self.epd.is_some() {
+                    self.frontend.prepare_with_media(chat.clone()).await
+                } else {
+                    self.frontend.prepare(chat.clone()).await
+                };
+                match prepared {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
@@ -1915,6 +1946,20 @@ impl Router {
             }
             _ => None,
         };
+        // Experimental gRPC EPD: encode before admission and selection so both
+        // see PD's exact prompt. Mooncake needs the consumer first; dispatch
+        // encodes then.
+        if let (Some(epd), Some(prepared)) = (&self.epd, prepared.as_mut()) {
+            if !epd.encodes_after_selection() {
+                if let Err(error) = epd
+                    .prepare_grpc(&self.frontend, prepared, "", headers)
+                    .await
+                {
+                    RouterMetrics::record_request_error(route, "encoder_error");
+                    return error.into_response();
+                }
+            }
+        }
 
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
@@ -1967,7 +2012,7 @@ impl Router {
             prepared
                 .as_ref()
                 .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+                .map(|prepared| prepared.routing_token_ids()),
             completion,
         );
         let placement = &placement;
@@ -2047,6 +2092,13 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
+                if response
+                    .extensions()
+                    .get::<super::epd::EncoderStageFailure>()
+                    .is_some()
+                {
+                    return response;
+                }
                 self.record_worker_outcome(worker.as_ref(), status);
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
@@ -2057,7 +2109,13 @@ impl Router {
                 response
             },
             // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| {
+                is_retryable_status(res.status())
+                    && res
+                        .extensions()
+                        .get::<super::epd::EncoderStageFailure>()
+                        .is_none()
+            },
             // on_backoff hook
             |delay, attempt| {
                 RouterMetrics::record_retry(route);
@@ -2072,7 +2130,12 @@ impl Router {
             let duration = start.elapsed();
             RouterMetrics::record_request(route);
             RouterMetrics::record_generate_duration(duration);
-        } else if !is_retryable_status(response.status()) {
+        } else if !is_retryable_status(response.status())
+            && response
+                .extensions()
+                .get::<super::epd::EncoderStageFailure>()
+                .is_none()
+        {
             RouterMetrics::record_request_error(route, "non_retryable_error");
         }
 
@@ -2206,6 +2269,13 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if let Some(error) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_scheme_error(worker_url))
+        {
+            return Err(error);
+        }
         let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
@@ -2255,6 +2325,13 @@ impl Router {
 
             match health_result {
                 Ok(()) => {
+                    if self.epd.as_ref().is_some_and(|epd| epd.uses_grpc_handoff()) {
+                        crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                            [worker_url],
+                            self.frontend.worker_auth(),
+                        )
+                        .await?;
+                    }
                     if self.intra_node_data_parallel_size > 1 {
                         // Expand worker URL into multiple DP-aware URLs based on configured intra_node_data_parallel_size
                         // (e.g., "http://host:8000" → "http://host:8000@0", "@1", etc.)

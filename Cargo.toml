@@ -108,17 +108,19 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
+# PrefillProgress landed after v0.36.0rc0. This revision still carries
+# PromptInfo.media, which the gRPC EPD handoff reads from the encoder.
 # TODO: Replace this pin with the first vllm-proto release that includes PrefillProgress.
 vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf1272932d6f2f8f00c2404b68b3a709" }
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
-# Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
-# finds the package by name under rust/src/. Override with a path patch
-# to a local checkout if you already have the rust workspace.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
+# Same revision the v0.36.0rc0 worker workspace pins. `media_marker` maps the
+# router `MediaModality` onto this crate's `Modality`.
+llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 
 [features]
 # Every Rust test file is gated on these. `cargo test` compiles a group
@@ -214,6 +216,10 @@ path = "tests/rust/grpc_frontend_l0.rs"
 [[test]]
 name = "grpc_frontend_l1"
 path = "tests/rust/grpc_frontend_l1.rs"
+
+[[test]]
+name = "grpc_epd_routing"
+path = "tests/rust/grpc_epd_routing.rs"
 
 [[test]]
 name = "grpc_pd_routing"
@@ -385,3 +391,9 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
+
+# Partial matching for vllm-parser's hf parser. The crates.io 0.2.11 release
+# does not have it yet (BurntSushi/rust-pcre2#12). Same revision the v0.36.0rc0
+# worker workspace patches.
+[patch.crates-io]
+pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }

@@ -21,15 +21,17 @@ use super::l1_encode_cache::{L1Cache, L1CacheConfig, L1CacheStats};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
 
 use super::vllm_frontend::{
-    chat_request_from_openai, system_text, tool_text, user_text, OpenAiChatRequest, VllmFrontend,
+    chat_request_from_openai, system_text, tool_text, user_parts, user_text, MediaPartSource,
+    OpenAiChatRequest, UpstreamContentPart, VllmFrontend,
 };
+use crate::protocols::media::{media_part_kind, MediaModality, MediaPartKind};
 use crate::protocols::spec::{
     ChatCompletionRequest, ChatMessage as SpecChatMessage, CompletionRequest, LoRAPath,
     PromptInput, ToolChoice as SpecToolChoice, ToolChoiceValue, UserMessageContent,
 };
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
-    ReasoningEffort as VllmReasoningEffort,
+    EffortValue as VllmReasoningEffort,
 };
 
 /// HTTP routing uses the worker's own render contract, not the gRPC model
@@ -392,6 +394,28 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+/// Adapter and embedding fields still have no cache identity. Multimodal
+/// parts are already in the supplied token ids, so they stay scoreable.
+fn router_cache_identity(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), &'static str> {
+    for field in [
+        "features",
+        "prompt_embeds",
+        "input_embeds",
+        "input_embeddings",
+        "multi_modal_data",
+    ]
+    .into_iter()
+    .chain(ADAPTER_FIELDS)
+    {
+        if fields.get(field).is_some_and(|value| !value.is_null()) {
+            return Err("unsupported_cache_identity");
+        }
+    }
+    Ok(())
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -400,7 +424,7 @@ pub(crate) fn router_token_inputs(
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
     let checked = match body.as_object() {
-        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
+        Some(fields) => router_cache_identity(fields),
         None => Ok(()),
     };
     let input = checked.map(|()| HttpTokenInput {
@@ -1088,6 +1112,19 @@ impl FrontendHandle {
             Frontend::TestIds(_) => Ok(None),
         }
     }
+
+    /// See [`VllmFrontend::media_marker`].
+    pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
+        match &self.0 {
+            Frontend::Vllm(frontend) => frontend.media_marker(modality),
+            // Pinned test prompts use 1 for an image pad and 2 for a video pad.
+            Frontend::TestIds(_) => match modality {
+                MediaModality::Image => Some(vec![1]),
+                MediaModality::Video => Some(vec![2]),
+                MediaModality::Audio => None,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1164,7 +1201,23 @@ pub fn tokenize_chat_request_timed(
     check_output_adapter_support(request)?;
     match &frontend.0 {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
-        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm),
+        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
+    }
+}
+
+/// gRPC EPD only: user media parts render as the template's markers, one per
+/// item. Also returns the renderer's media order (`None` = request order).
+pub fn tokenize_chat_request_with_media(
+    request: &ChatCompletionRequest,
+    frontend: &FrontendHandle,
+) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
+    if let Some(pinned) = pinned_test_tokenize(frontend) {
+        return pinned.map(|out| (out, None));
+    }
+    check_output_adapter_support(request)?;
+    match &frontend.0 {
+        Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
+        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, true),
     }
 }
 
@@ -1183,7 +1236,7 @@ pub fn tokenize_chat_request_for_count_timed(
     }
     match &frontend.0 {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
-        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm),
+        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
     }
 }
 
@@ -1230,7 +1283,11 @@ pub fn tokenize_completion_text(
     }
 }
 
-fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Result<TokenizeOut> {
+fn tokenize_vllm(
+    request: &ChatCompletionRequest,
+    frontend: &VllmFrontend,
+    allow_media: bool,
+) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
     let t0 = Instant::now();
     let kwargs = request.chat_template_kwargs.clone().unwrap_or_default();
     if request.other.contains_key("chat_template") {
@@ -1268,7 +1325,7 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
         .map(str::to_string);
     let upstream = chat_request_from_openai(OpenAiChatRequest {
         request_id: format!("router-{}", request.model.as_deref().unwrap_or("model")),
-        messages: spec_messages_to_upstream(&request.messages)?,
+        messages: spec_messages_to_upstream(&request.messages, allow_media)?,
         add_generation_prompt: request.add_generation_prompt,
         continue_final_message: request.continue_final_message,
         template_kwargs: kwargs,
@@ -1297,30 +1354,38 @@ fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Re
         session_id,
     })?;
     let adapt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (token_ids, cached_tokens, template_ms, encode_ms) = frontend
-        .chat_tokenize_timed(&upstream)
+    let (token_ids, cached_tokens, template_ms, encode_ms, media_order) = frontend
+        .chat_tokenize_with_media_order(&upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
     if token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
     }
-    Ok(TokenizeOut {
-        token_ids,
-        adapt_ms,
-        template_ms,
-        encode_ms,
-        encode_backend: "vllm-tokenizer",
-        cached_tokens,
-    })
+    Ok((
+        TokenizeOut {
+            token_ids,
+            adapt_ms,
+            template_ms,
+            encode_ms,
+            encode_backend: "vllm-tokenizer",
+            cached_tokens,
+        },
+        media_order,
+    ))
 }
 
 fn spec_messages_to_upstream(
     messages: &[SpecChatMessage],
+    allow_media: bool,
 ) -> Result<Vec<super::vllm_frontend::UpstreamChatMessage>> {
     messages
         .iter()
         .map(|message| {
             Ok(match message {
                 SpecChatMessage::System { content, .. } => system_text(user_content_text(content)?),
+                SpecChatMessage::User {
+                    content: UserMessageContent::Parts(parts),
+                    ..
+                } if allow_media => user_parts(user_content_parts(parts)?),
                 SpecChatMessage::User { content, .. } => user_text(user_content_text(content)?),
                 SpecChatMessage::Assistant {
                     content,
@@ -1410,6 +1475,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
                 strict: None,
+                defer_loading: None,
             })
         })
         .collect()
@@ -1447,6 +1513,59 @@ fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmR
             serde_json::from_value(value).map_err(Into::into)
         })
         .transpose()
+}
+
+/// Template view of user media for gRPC EPD; the payload itself travels as
+/// `MediaItem`s (see `backend::encoder`).
+fn user_content_parts(parts: &[serde_json::Value]) -> Result<Vec<UpstreamContentPart>> {
+    let url = |part: &serde_json::Value, kind: &str| -> Result<String> {
+        part.get(kind)
+            .and_then(|value| value.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("{kind} content part is missing `{kind}.url`"))
+    };
+    parts
+        .iter()
+        .map(|part| {
+            if let Some(kind) = media_part_kind(part) {
+                let name = kind.type_name();
+                return Ok(match kind {
+                    MediaPartKind::ImageUrl => UpstreamContentPart::image_url(url(part, name)?),
+                    MediaPartKind::VideoUrl => UpstreamContentPart::video_url(url(part, name)?),
+                    MediaPartKind::AudioUrl => UpstreamContentPart::audio_url(url(part, name)?),
+                    MediaPartKind::InputAudio => UpstreamContentPart::input_audio(
+                        part.pointer("/input_audio/data")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| anyhow!("input_audio content part is missing data"))?,
+                        None,
+                    ),
+                    MediaPartKind::ImageEmbeds
+                    | MediaPartKind::VideoEmbeds
+                    | MediaPartKind::AudioEmbeds => {
+                        return Err(anyhow!(
+                            "content part `{name}` is not supported by experimental gRPC EPD"
+                        ))
+                    }
+                });
+            }
+            Ok(match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => UpstreamContentPart::text(
+                    part.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow!("text content part is missing a string `text` field")
+                        })?,
+                ),
+                Some(other) => {
+                    return Err(anyhow!(
+                        "content part `{other}` is not supported by experimental gRPC EPD"
+                    ))
+                }
+                None => return Err(anyhow!("content part is missing type")),
+            })
+        })
+        .collect()
 }
 
 fn user_content_text(content: &UserMessageContent) -> Result<String> {
@@ -1502,7 +1621,8 @@ mod tests {
         let mut image = base;
         image["messages"][0]["content"] = json!([{"type": "image_url"}]);
         for input in router_token_inputs(urls(), &image, &prompts).values() {
-            assert_eq!(input.as_ref().err(), Some(&"multimodal_input"));
+            let input = input.as_ref().unwrap();
+            assert_eq!((&*input.prompts, input.source), (&*prompts, "prepared"));
         }
     }
 
@@ -2389,8 +2509,9 @@ mod tests {
             "add_generation_prompt": true
         }))
         .unwrap();
-        tokenize_vllm(&req, &frontend)
+        tokenize_vllm(&req, &frontend, false)
             .expect("vllm-chat tokenize")
+            .0
             .token_ids
             .to_vec()
     }
@@ -2414,7 +2535,7 @@ mod tests {
         }))
         .unwrap();
 
-        let messages = spec_messages_to_upstream(&request.messages).unwrap();
+        let messages = spec_messages_to_upstream(&request.messages, false).unwrap();
         let vllm_chat::ChatMessage::Assistant { content } = &messages[0] else {
             panic!("expected assistant message");
         };
@@ -2446,7 +2567,7 @@ mod tests {
             }))
             .unwrap();
 
-            let error = spec_messages_to_upstream(&request.messages).unwrap_err();
+            let error = spec_messages_to_upstream(&request.messages, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("chat message role `{role}` is not supported by the router gRPC frontend")
@@ -2473,7 +2594,7 @@ mod tests {
         }))
         .unwrap();
 
-        let messages = spec_messages_to_upstream(&request.messages).unwrap();
+        let messages = spec_messages_to_upstream(&request.messages, false).unwrap();
         let tools = spec_tools_to_upstream(&request).unwrap();
         let choice = spec_tool_choice_to_upstream(request.tool_choice.as_ref()).unwrap();
         let chat = chat_request_from_openai(OpenAiChatRequest {
@@ -2495,8 +2616,8 @@ mod tests {
             session_id: None,
         })
         .unwrap();
-        assert_eq!(chat.tools().len(), 1);
-        assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.initial_tools().len(), 1);
+        assert_eq!(chat.initial_tools()[0].name, "weather");
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"

@@ -1,5 +1,22 @@
 use super::*;
+use crate::backend::WorkerPoolKind;
 use crate::program_core::ProgramBindingStrategy;
+
+impl EpdConfig {
+    /// The transport the encoders, and so the whole EPD pool, speak. `None`
+    /// when there are no encoders or they mix schemes; validation refuses
+    /// both.
+    pub fn transport(&self) -> Option<WorkerPoolKind> {
+        crate::backend::classify_worker_urls(&self.encoder_urls)
+            .ok()
+            .flatten()
+    }
+
+    /// gRPC EPD: the encoder stage runs on the typed chat handler.
+    pub fn is_grpc(&self) -> bool {
+        self.transport() == Some(WorkerPoolKind::Grpc)
+    }
+}
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -311,13 +328,30 @@ impl ConfigValidator {
             });
         }
         Self::validate_urls(&epd.encoder_urls)?;
-        for url in epd.encoder_urls.iter().chain(worker_urls.iter().copied()) {
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(ConfigError::InvalidValue {
-                    field: "epd.worker_url".into(),
-                    value: url.clone(),
-                    reason: "EPD requires HTTP(S) encoder and consumer URLs".into(),
+        let workers: Vec<String> = worker_urls.iter().map(|url| (*url).clone()).collect();
+        let all_grpc = epd.transport() == Some(WorkerPoolKind::Grpc)
+            && matches!(
+                crate::backend::classify_worker_urls(&workers),
+                Ok(None | Some(WorkerPoolKind::Grpc))
+            );
+        if all_grpc {
+            // PodInfo::worker_url registers http:// consumers. The router
+            // already picked the typed handler from `EpdConfig::transport`,
+            // so those requests would skip the encoder stage.
+            if config.discovery.as_ref().is_some_and(|d| d.enabled) {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "Experimental gRPC EPD cannot be combined with service discovery, which registers http:// workers".into(),
                 });
+            }
+        } else {
+            for url in epd.encoder_urls.iter().chain(worker_urls.iter().copied()) {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err(ConfigError::InvalidValue {
+                        field: "epd.worker_url".into(),
+                        value: url.clone(),
+                        reason: "EPD requires HTTP(S) encoder and consumer URLs, or gRPC for all of them".into(),
+                    });
+                }
             }
         }
         if !epd.consumer_zmq_addrs.is_empty() {
@@ -1378,6 +1412,84 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_validate_experimental_grpc_epd_accepts_mooncake() {
+        let epd = || EpdConfig {
+            encoder_urls: vec!["grpc://encoder:9000".into()],
+            consumer_zmq_addrs: Default::default(),
+        };
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["grpc://consumer:9000".into()],
+            },
+            PolicyConfig::Random,
+        );
+        config.epd = Some(epd());
+        ConfigValidator::validate(&config).unwrap();
+
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("grpc://prefill:9000".into(), None)],
+                decode_urls: vec!["grpc://decode:9000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        config.epd = Some(epd());
+        ConfigValidator::validate(&config).unwrap();
+
+        let mut mooncake = epd();
+        mooncake
+            .consumer_zmq_addrs
+            .insert("grpc://prefill:9000".into(), "tcp://prefill:5555".into());
+        config.epd = Some(mooncake);
+        ConfigValidator::validate(&config).unwrap();
+    }
+
+    #[test]
+    fn test_validate_experimental_grpc_epd_rejects_service_discovery() {
+        let grpc_epd = EpdConfig {
+            encoder_urls: vec!["grpc://encoder:9000".into()],
+            consumer_zmq_addrs: Default::default(),
+        };
+        let discovery = DiscoveryConfig {
+            enabled: true,
+            selector: vec![("app".into(), "worker".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            PolicyConfig::Random,
+        );
+        config.epd = Some(grpc_epd.clone());
+        config.discovery = Some(discovery);
+        let err = ConfigValidator::validate(&config).unwrap_err();
+        assert!(err.to_string().contains("service discovery"), "{err}");
+
+        config.mode = RoutingMode::Regular {
+            worker_urls: vec!["grpc://consumer:9000".into()],
+        };
+        let err = ConfigValidator::validate(&config).unwrap_err();
+        assert!(err.to_string().contains("service discovery"), "{err}");
+
+        config.mode = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        config.epd = Some(EpdConfig {
+            encoder_urls: vec!["http://encoder:8000".into()],
+            consumer_zmq_addrs: Default::default(),
+        });
+        ConfigValidator::validate(&config).unwrap();
+
+        config.epd = Some(grpc_epd);
+        config.discovery = None;
+        ConfigValidator::validate(&config).unwrap();
     }
 
     #[test]

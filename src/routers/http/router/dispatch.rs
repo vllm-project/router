@@ -76,10 +76,43 @@ impl Router {
                 )
                     .into_response();
             };
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
             // Dropping a callback must not release the request's load guard.
             let slot = load.kv_slot();
-            let on_first_output = slot.filter(|_| !is_stream).cloned().map(|slot| {
-                Arc::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
+            let begin_decode = slot.filter(|_| !is_stream).cloned();
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output = (begin_decode.is_some() || transfers.is_some()).then(|| {
+                let transfers = std::sync::Mutex::new(transfers);
+                Arc::new(move || {
+                    if let Some(slot) = &begin_decode {
+                        slot.begin_decode();
+                    }
+                    if let Some(transfers) = transfers.lock().unwrap().as_mut() {
+                        transfers.disarm();
+                    }
+                }) as crate::backend::grpc::FirstOutputCallback
             });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))

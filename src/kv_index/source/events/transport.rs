@@ -21,8 +21,15 @@ impl ReadableSocket {
     pub(in crate::kv_index) fn new(socket: zmq::Socket) -> Self {
         #[cfg(unix)]
         {
-            match tokio::io::unix::AsyncFd::try_with_interest(socket, tokio::io::Interest::READABLE)
-            {
+            // SAFETY: the ZMQ socket's fd stays open and unchanged while
+            // `AsyncFd` owns the socket. Registration failure returns the
+            // socket so this can fall back to polling.
+            match unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(
+                    socket,
+                    tokio::io::Interest::READABLE,
+                )
+            } {
                 Ok(socket) => Self::Ready(socket),
                 Err(error) => {
                     let (socket, error) = error.into_parts();

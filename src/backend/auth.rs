@@ -143,6 +143,11 @@ mod tests {
             .unwrap()
             .is_sensitive());
         assert!(auth.key_for("grpc://worker:50052").is_none());
+        let encoder = "grpc://encoder:50051";
+        let with_encoder =
+            WorkerAuth::new(Some("test-key"), [url, encoder].into_iter(), true).unwrap();
+        assert_eq!(with_encoder.key_for(encoder).as_deref(), Some("test-key"));
+        assert!(auth.key_for(encoder).is_none());
         for key in ["", "key ", "invalid\nkey", "non-ascii-ü", "bad\tkey"] {
             assert!(
                 WorkerAuth::new(Some(key), [url].into_iter(), true).is_err(),

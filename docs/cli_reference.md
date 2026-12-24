@@ -137,7 +137,7 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration configuration for Rust E+PD or E/P/D routing. |
+| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration for Rust E+PD or E/P/D routing. Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. Startup and later worker adds refuse a gRPC encoder or consumer older than that, or whose engine version is empty or unreadable. See [EPD routing](epd.md). |
 | `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable vLLM prefill/decode (PD) routing. |
 | `--prefill` | `URL [PORT or none] (repeatable)` | `[]` | `string [1..] (repeatable)` | `unset` | Add one prefill URL and optional bootstrap port: `--prefill URL [PORT]`. Omit the port or pass `none` for no bootstrap port. |
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |
@@ -291,8 +291,9 @@ When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
 requests to workers, including health checks, cache flushes, and load queries.
 For P/D, flush and load probes send it only to workers configured at startup.
 Health checks for workers registered through `--enable-igw` remain anonymous.
-With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
-the token for health, inference and control RPCs.
+With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports,
+including encoder URLs from `--epd-config`, use the token for health,
+inference and control RPCs.
 Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of

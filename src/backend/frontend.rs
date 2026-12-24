@@ -10,13 +10,21 @@ use std::time::{Duration, Instant};
 use axum::response::Response;
 
 use super::convert::{prepare_grpc_completion_prompts, CompletionPrompt};
-use super::grpc::{FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback};
-use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
-use super::preprocess::{
-    tokenize_chat_request_timed, tokenize_completion_text, FrontendHandle, TokenizeOut,
-    TokenizerCache,
+use super::encoder::{EncoderCall, EncoderError, EncoderOptions, EncoderReply};
+use super::grpc::{
+    FirstOutputCallback, GrpcEngineBackend, KvHandoff, PrefillProgressCallback, PrefillReply,
 };
-use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest};
+use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
+use super::pb;
+use super::preprocess::{
+    tokenize_chat_request_timed, tokenize_chat_request_with_media, tokenize_completion_text,
+    FrontendHandle, TokenizeOut, TokenizerCache,
+};
+pub use super::vllm_frontend::MediaPartSource;
+use crate::protocols::media::media_part_kind;
+use crate::protocols::spec::{
+    ChatCompletionRequest, ChatMessage, CompletionRequest, UserMessageContent,
+};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
 
 /// Client-facing response shape. The internal pipeline is always chat-shaped;
@@ -58,6 +66,193 @@ pub struct PreparedRequest {
     pub shape: ResponseShape,
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
+    /// Experimental gRPC EPD only.
+    pub(super) media: Option<MediaState>,
+}
+
+impl PreparedRequest {
+    fn new(
+        request: Arc<ChatCompletionRequest>,
+        tokenized: TokenizeOut,
+        (handle, t_req, resolve_ms): (FrontendHandle, Instant, f64),
+        shape: ResponseShape,
+    ) -> Self {
+        Self {
+            request,
+            tokenized,
+            handle,
+            resolve_ms,
+            t_req,
+            shape,
+            emit_token_ids: false,
+            media: None,
+        }
+    }
+
+    /// The prompt as the worker will see it, for routing and admission: the
+    /// EPD-expanded prompt when known, else the tokenized prompt.
+    pub fn routing_token_ids(&self) -> &[u32] {
+        self.encoded_media()
+            .and_then(|media| media.routing_token_ids.as_deref())
+            .unwrap_or(&self.tokenized.token_ids)
+    }
+
+    pub fn media(&self) -> Option<&MediaState> {
+        self.media.as_ref()
+    }
+
+    /// Replace the EPD media: the encoder stage's result, or what P
+    /// returned for D after preprocessing raw media itself.
+    pub fn set_media(&mut self, media: GrpcMedia) {
+        self.media = Some(MediaState::Encoded(Box::new(media)));
+    }
+
+    fn encoded_media(&self) -> Option<&GrpcMedia> {
+        match &self.media {
+            Some(MediaState::Encoded(media)) => Some(media),
+            _ => None,
+        }
+    }
+
+    /// The request as an E→P→D decode worker gets it: the prompt layout and
+    /// KV, not P's encoder-cache reservations.
+    pub fn for_decode(mut self) -> Self {
+        if let Some(MediaState::Encoded(media)) = self.media.as_mut() {
+            media.ec_transfer_params = None;
+        }
+        self
+    }
+
+    /// Whether P has to preprocess the media itself, so D's features and
+    /// expanded prompt exist only once P has answered.
+    pub fn needs_prefill_media(&self) -> bool {
+        self.encoded_media().is_some_and(GrpcMedia::has_raw_items)
+    }
+
+    /// Exact prompt length the worker receives. `None` while EPD media still
+    /// sit at unexpanded markers: the marker prompt is shorter than the
+    /// worker's, so it must not be reported as exact.
+    pub fn exact_prompt_tokens(&self) -> Option<usize> {
+        let markers_remain = match &self.media {
+            None => false,
+            Some(MediaState::Pending { order }) => {
+                media_markers_present(&self.request, order.as_deref())
+            }
+            Some(MediaState::Encoded(media)) => match &media.routing_token_ids {
+                Some(ids) => return Some(ids.len()),
+                None => !media.items.is_empty(),
+            },
+        };
+        (!markers_remain).then(|| self.tokenized.token_ids.len())
+    }
+}
+
+/// Where a gRPC EPD request's media stand. The encoder stage
+/// (`routers::http::epd::grpc`) moves `Pending` to `Encoded`, before
+/// selection unless Mooncake needs the consumer first.
+#[derive(Clone, Debug)]
+pub enum MediaState {
+    /// `token_ids` hold one unexpanded template marker per media part, in
+    /// the renderer's order; `None` is request order.
+    Pending {
+        order: Option<Vec<MediaPartSource>>,
+    },
+    Encoded(Box<GrpcMedia>),
+}
+
+impl MediaState {
+    pub(crate) fn apply(&self, proto: &mut pb::GenerateRequest) -> Result<(), String> {
+        match self {
+            Self::Pending { .. } => Err("gRPC EPD media was not encoded before dispatch".into()),
+            Self::Encoded(media) => media.apply(proto),
+        }
+    }
+}
+
+/// Media a gRPC EPD request owes the worker.
+#[derive(Clone, Debug, Default)]
+pub struct GrpcMedia {
+    /// Placeholder order: metadata-only features at their expanded range, and
+    /// raw media the worker still preprocesses at its marker.
+    pub(super) items: Vec<pb::MediaItem>,
+    pub(super) ec_transfer_params: Option<serde_json::Value>,
+    /// The worker's expanded prompt, spliced from the encoders' placeholder
+    /// ranges; `None` when an item's expansion is unknown.
+    pub(super) routing_token_ids: Option<Arc<[u32]>>,
+    /// The prompt sent to the worker when it differs from the tokenized one:
+    /// feature ranges spliced in, raw items still at their marker.
+    pub(super) prompt_token_ids: Option<Arc<[u32]>>,
+}
+
+impl GrpcMedia {
+    /// The consumer loads these items from the EC connector.
+    pub fn with_ec_transfer_params(mut self, params: serde_json::Value) -> Self {
+        self.ec_transfer_params = Some(params);
+        self
+    }
+
+    pub fn items(&self) -> &[pb::MediaItem] {
+        &self.items
+    }
+
+    pub fn ec_transfer_params(&self) -> Option<&serde_json::Value> {
+        self.ec_transfer_params.as_ref()
+    }
+
+    pub fn routing_token_ids(&self) -> Option<&[u32]> {
+        self.routing_token_ids.as_deref()
+    }
+
+    pub fn prompt_token_ids(&self) -> Option<&[u32]> {
+        self.prompt_token_ids.as_deref()
+    }
+
+    fn has_raw_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| !matches!(item.source, Some(pb::media_item::Source::Features(_))))
+    }
+
+    /// What D gets after P preprocessed raw media: P's expanded prompt and
+    /// metadata-only features. A language-model-only D cannot take raw media.
+    pub(crate) fn from_prefill(prompt: pb::PromptInfo, items: usize) -> Result<Self, String> {
+        let usable = prompt.media.iter().all(|item| {
+            matches!(&item.source, Some(pb::media_item::Source::Features(feature))
+                if feature.kwargs.is_some())
+        });
+        if prompt.media.len() != items || !usable || prompt.token_ids.is_empty() {
+            return Err(format!(
+                "prefill returned {} media features and {} prompt tokens for {items} raw items",
+                prompt.media.len(),
+                prompt.token_ids.len()
+            ));
+        }
+        let ids: Arc<[u32]> = prompt.token_ids.into();
+        Ok(Self {
+            items: prompt.media,
+            routing_token_ids: Some(ids.clone()),
+            prompt_token_ids: Some(ids),
+            ..Default::default()
+        })
+    }
+
+    fn apply(&self, proto: &mut pb::GenerateRequest) -> Result<(), String> {
+        if let Some(ids) = &self.prompt_token_ids {
+            proto.prompt = Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+                ids: ids.to_vec(),
+            }));
+        }
+        proto.media = self.items.clone();
+        // The encoder already applied these options, and vLLM rejects them
+        // next to features. Raw media still needs them.
+        if !self.items.is_empty() && !self.has_raw_items() {
+            proto.media_io_kwargs = None;
+        }
+        if let Some(params) = &self.ec_transfer_params {
+            super::convert::set_ec_transfer_params(proto, params)?;
+        }
+        Ok(())
+    }
 }
 
 /// Load-once tokenizer + tonic client. One replica per router process.
@@ -95,6 +290,10 @@ impl EngineFrontend {
 
     pub(crate) fn worker_key(&self, url: &str) -> Option<Arc<str>> {
         self.grpc.auth.key_for(url)
+    }
+
+    pub(crate) fn worker_auth(&self) -> &super::WorkerAuth {
+        &self.grpc.auth
     }
 
     /// Enable L0 with a shared budget across models.
@@ -173,15 +372,12 @@ impl EngineFrontend {
         let mut tokenized = tokenize_chat_request_timed(&request, &handle)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
         truncate_grpc_prompt(&request, &mut tokenized)?;
-        Ok(PreparedRequest {
-            request: Arc::new(request),
+        Ok(PreparedRequest::new(
+            Arc::new(request),
             tokenized,
-            handle,
-            resolve_ms,
-            t_req,
-            shape: ResponseShape::Chat,
-            emit_token_ids: false,
-        })
+            (handle, t_req, resolve_ms),
+            ResponseShape::Chat,
+        ))
     }
 
     pub async fn prepare_for_token_count(
@@ -195,15 +391,38 @@ impl EngineFrontend {
         // The Engine applies the same left truncation, so counting the
         // untruncated rendering would overstate the Engine input.
         truncate_grpc_prompt(&request, &mut tokenized)?;
-        Ok(PreparedRequest {
-            request: Arc::new(request),
+        Ok(PreparedRequest::new(
+            Arc::new(request),
             tokenized,
-            handle,
-            resolve_ms,
-            t_req,
-            shape: ResponseShape::Chat,
-            emit_token_ids: false,
-        })
+            (handle, t_req, resolve_ms),
+            ResponseShape::Chat,
+        ))
+    }
+
+    /// `prepare` for experimental gRPC EPD: media parts render as markers and
+    /// `media` must be filled by the encoder stage before dispatch.
+    pub async fn prepare_with_media(
+        &self,
+        mut request: ChatCompletionRequest,
+    ) -> Result<PreparedRequest, PrepareError> {
+        let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
+        let (mut tokenized, order) = tokenize_chat_request_with_media(&request, &handle)
+            .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
+        // Text-only chat on an EPD pool still truncates. A positive limit can
+        // cut a marker away from its media item, so only that case is rejected.
+        if media_markers_present(&request, order.as_deref()) {
+            reject_positive_media_truncation(&request)?;
+        } else {
+            truncate_grpc_prompt(&request, &mut tokenized)?;
+        }
+        let mut prepared = PreparedRequest::new(
+            Arc::new(request),
+            tokenized,
+            (handle, t_req, resolve_ms),
+            ResponseShape::Chat,
+        );
+        prepared.media = Some(MediaState::Pending { order });
+        Ok(prepared)
     }
 
     /// Wire adapter path for `/v1/completions` on the regular gRPC pool.
@@ -234,7 +453,6 @@ impl EngineFrontend {
             })?,
         };
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut chat).await?;
-        // Same cache salt chat uses, so L0 entries are salted identically.
         let cache_salt = chat
             .other
             .get("cache_salt")
@@ -258,8 +476,6 @@ impl EngineFrontend {
                     add_special_tokens,
                     cache_salt.as_deref(),
                 )
-                // The tokenizer is already resolved at this point, so an
-                // encode failure is the client's input, not an outage: 400.
                 .map_err(|error| PrepareError::Invalid(error.to_string()))?,
             };
             if tokenized.token_ids.is_empty() {
@@ -269,16 +485,26 @@ impl EngineFrontend {
             }
             truncate_grpc_prompt(chat.as_ref(), &mut tokenized)?;
             prepared.push(PreparedRequest {
-                request: chat.clone(),
-                tokenized,
-                handle: handle.clone(),
-                resolve_ms,
-                t_req,
-                shape: ResponseShape::Completion,
                 emit_token_ids,
+                ..PreparedRequest::new(
+                    chat.clone(),
+                    tokenized,
+                    (handle.clone(), t_req, resolve_ms),
+                    ResponseShape::Completion,
+                )
             });
         }
         Ok(prepared)
+    }
+
+    /// One gRPC EPD encoder call on `encoder_url`.
+    pub(crate) async fn encode_media(
+        &self,
+        encoder_url: &str,
+        options: &EncoderOptions,
+        call: EncoderCall<'_>,
+    ) -> Result<EncoderReply, EncoderError> {
+        super::encoder::encode(&self.grpc, encoder_url, options, call).await
     }
 
     /// Wire adapter path for `/v1/completions` on the gRPC pool: the client
@@ -301,13 +527,13 @@ impl EngineFrontend {
         };
         truncate_grpc_prompt(&request, &mut tokenized)?;
         Ok(PreparedRequest {
-            request: Arc::new(request),
-            tokenized,
-            handle,
-            resolve_ms,
-            t_req,
-            shape: ResponseShape::Completion,
             emit_token_ids,
+            ..PreparedRequest::new(
+                Arc::new(request),
+                tokenized,
+                (handle, t_req, resolve_ms),
+                ResponseShape::Completion,
+            )
         })
     }
 
@@ -342,7 +568,8 @@ impl EngineFrontend {
     }
 
     /// P/D prefill leg: one sampled token on `worker_url`. Returns the
-    /// engine's `kv_transfer_params` for the decode leg, if it sent any.
+    /// engine's `kv_transfer_params` for the decode leg, if it sent any, and
+    /// the media D needs when P preprocessed it.
     /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
     pub async fn prefill(
         &self,
@@ -350,7 +577,7 @@ impl EngineFrontend {
         prepared: &PreparedRequest,
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
-    ) -> Result<Option<serde_json::Value>, Response> {
+    ) -> Result<PrefillReply, Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
@@ -370,7 +597,7 @@ impl EngineFrontend {
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
         on_progress: impl FnMut(u64),
-    ) -> Result<Option<serde_json::Value>, Response> {
+    ) -> Result<PrefillReply, Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
@@ -431,6 +658,77 @@ fn truncate_grpc_prompt(
     Ok(())
 }
 
+/// `Some` is the renderer's placeholder list (`Some([])` dropped every item).
+/// `None` means request order, so the request itself says whether markers exist.
+fn media_markers_present(
+    request: &ChatCompletionRequest,
+    order: Option<&[MediaPartSource]>,
+) -> bool {
+    match order {
+        Some(order) => !order.is_empty(),
+        None => request_has_media_part(request),
+    }
+}
+
+fn request_has_media_part(request: &ChatCompletionRequest) -> bool {
+    request.messages.iter().any(|message| match message {
+        ChatMessage::System { content, .. } | ChatMessage::User { content, .. } => {
+            content_has_media(content)
+        }
+        ChatMessage::Assistant { content, .. } => content.as_ref().is_some_and(content_has_media),
+        ChatMessage::Tool { content, .. } => value_has_media(content),
+        ChatMessage::Function { .. } => false,
+        ChatMessage::Other(value) => value_has_media(value),
+    })
+}
+
+fn content_has_media(content: &UserMessageContent) -> bool {
+    match content {
+        UserMessageContent::Text(_) => false,
+        UserMessageContent::Parts(parts) => parts.iter().any(part_is_media),
+    }
+}
+
+fn part_is_media(part: &serde_json::Value) -> bool {
+    media_part_kind(part).is_some_and(|kind| !kind.is_embeds())
+}
+
+fn value_has_media(value: &serde_json::Value) -> bool {
+    if part_is_media(value) {
+        return true;
+    }
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(value_has_media),
+        serde_json::Value::Object(object) => object.get("content").is_some_and(value_has_media),
+        _ => false,
+    }
+}
+
+/// Zero is the gRPC no-op. A positive limit is rejected once markers exist.
+fn reject_positive_media_truncation(request: &ChatCompletionRequest) -> Result<(), PrepareError> {
+    let Some(value) = request
+        .other
+        .get("truncate_prompt_tokens")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    let limit = value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| {
+            PrepareError::Invalid(
+                "truncate_prompt_tokens must be a non-negative 32-bit integer on gRPC".into(),
+            )
+        })?;
+    if limit > 0 {
+        return Err(PrepareError::Invalid(
+            "truncate_prompt_tokens is not supported with gRPC EPD media".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// HTTP pools proxy the request body, so the router never tokenizes and the
 /// L0/L1 switches have no effect. Say so instead of ignoring them silently.
 pub(crate) fn warn_ignored_encoding_caches() {
@@ -470,6 +768,156 @@ mod tests {
             assert_eq!(tokenized.token_ids.as_ref(), &[4, 5, 6]);
             assert_eq!(tokenized.cached_tokens, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn epd_text_only_truncation_still_applies() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3, 4, 5, 6]);
+        let text: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "truncate_prompt_tokens": 3
+        }))
+        .unwrap();
+        let prepared = frontend.prepare_with_media(text).await.unwrap();
+        assert_eq!(prepared.tokenized.token_ids.as_ref(), &[4, 5, 6]);
+
+        let zero: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "see"},
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}],
+            "truncate_prompt_tokens": 0
+        }))
+        .unwrap();
+        let prepared = frontend.prepare_with_media(zero).await.unwrap();
+        assert_eq!(prepared.tokenized.token_ids.as_ref(), &[1, 2, 3, 4, 5, 6]);
+
+        let media: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}],
+            "truncate_prompt_tokens": 2
+        }))
+        .unwrap();
+        match frontend.prepare_with_media(media).await {
+            Err(err) => {
+                assert!(err
+                    .to_string()
+                    .contains("not supported with gRPC EPD media"))
+            }
+            Ok(_) => panic!("media truncation was accepted"),
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_prompt_tokens_withholds_only_unexpanded_epd_media() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3, 4, 5, 6, 7]);
+        let plain: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let prepared = frontend.prepare(plain).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), Some(7));
+
+        // Text-only chat on an EPD pool: the truncated prompt is what PD gets,
+        // whether or not the encoder stage has run yet.
+        let text: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "truncate_prompt_tokens": 4
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(text).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), Some(4));
+        prepared.set_media(GrpcMedia::default());
+        assert_eq!(prepared.exact_prompt_tokens(), Some(4));
+
+        // Markers are shorter than PD's prompt until the encoder expands them,
+        // and stay so when an encoder call failed and PD expands the item.
+        let image: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(image).await.unwrap();
+        assert_eq!(prepared.exact_prompt_tokens(), None);
+        let raw = GrpcMedia {
+            items: vec![pb::MediaItem::default()],
+            ..Default::default()
+        };
+        prepared.set_media(raw.clone());
+        assert_eq!(prepared.exact_prompt_tokens(), None);
+        prepared.set_media(GrpcMedia {
+            routing_token_ids: Some(Arc::from([9; 11])),
+            ..raw
+        });
+        assert_eq!(prepared.exact_prompt_tokens(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn pending_media_cannot_be_dispatched() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3]);
+        let image: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        let prepared = frontend.prepare_with_media(image).await.unwrap();
+        let mut proto = pb::GenerateRequest::default();
+        let error = prepared.media().unwrap().apply(&mut proto).unwrap_err();
+        assert!(error.contains("not encoded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn decode_keeps_epd_media_but_not_ec_params() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3]);
+        let image: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(image).await.unwrap();
+        prepared.set_media(
+            GrpcMedia {
+                items: vec![pb::MediaItem::default()],
+                ..Default::default()
+            }
+            .with_ec_transfer_params(serde_json::json!({"ec_items": []})),
+        );
+
+        let Some(MediaState::Encoded(media)) = prepared.for_decode().media else {
+            panic!("decode keeps the encoded media");
+        };
+        assert_eq!(media.items.len(), 1);
+        assert!(media.ec_transfer_params.is_none());
+    }
+
+    #[test]
+    fn reported_media_order_decides_truncation() {
+        let text: ChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({"messages": []})).unwrap();
+        assert!(!media_markers_present(&text, Some(&[])));
+        assert!(media_markers_present(
+            &text,
+            Some(&[MediaPartSource {
+                message_index: 0,
+                content_part_index: 1,
+            }])
+        ));
+        let image: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://x/a.png"}}
+            ]}]
+        }))
+        .unwrap();
+        assert!(media_markers_present(&image, None));
+        assert!(!media_markers_present(&image, Some(&[])));
     }
 
     #[test]

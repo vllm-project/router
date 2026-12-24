@@ -1029,7 +1029,15 @@ pub fn build_app_with_wasm_middleware(
         .route("/inference/v1/generate", post(inference_generate))
         .route(
             "/v1/chat/completions",
-            if app_state.context.router_config.epd.is_some() {
+            // HTTP EPD rewrites the raw JSON body; experimental gRPC EPD stays
+            // on the typed handler, whose gRPC path calls the encoders.
+            if app_state
+                .context
+                .router_config
+                .epd
+                .as_ref()
+                .is_some_and(|epd| !epd.is_grpc())
+            {
                 post(epd_chat_completions)
             } else {
                 post(v1_chat_completions)
