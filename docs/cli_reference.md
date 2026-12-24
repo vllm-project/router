@@ -147,8 +147,8 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
 | `--pd-bypass-policy` | `PdPrefillBypassPolicy` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | [Prefill bypass](load_balancing/kv_aware.md#prefill-bypass) is off by default. Both CLIs accept all three policies. |
-| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and fewer uncached tokens than this limit (minimum `2`). |
-| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | D must compute less than this fraction of the prompt for `short_suffix`. Range `(0, 1]`. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and an estimated uncached token count below this limit (minimum `2`). |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | The estimated uncached fraction on D must be below this value for `short_suffix`. Range `(0, 1]`. |
 | `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes

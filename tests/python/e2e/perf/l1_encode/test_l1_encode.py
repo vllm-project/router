@@ -1,11 +1,11 @@
-"""L1 prefix encoding cache perf: Qwen3-0.6B, 16k, shape turns.
+"""L1 prefix encoding cache perf: Qwen3-4B-Instruct-2507, 16k, shape turns.
 
 Each ``test_name`` in the case JSON is one pytest class. That class starts one
 worker and one router and keeps them for every hit rate and wave.
 
-    export VLLM_RS=/path/to/vllm-rs
-    # optional local snapshot; default is Qwen/Qwen3-0.6B
-    # export MODEL=/path/to/Qwen3-0.6B
+    cargo build --release --example mock_vllm_rs_serve
+    # optional local snapshot; default is Qwen/Qwen3-4B-Instruct-2507
+    # export MODEL=/path/to/Qwen3-4B-Instruct-2507
     pytest -sv tests/python/e2e/perf/l1_encode/test_l1_encode.py::test_qwen3_16k_l1on \\
         -k "hit0.30 and c4"
 """
@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 import sys
+
+import pytest
 
 from tests.python.e2e.perf.baseline import (
     BaselineAttempt,
@@ -37,6 +39,8 @@ from tests.python.e2e.perf.l1_encode.check import (
 )
 from tests.python.e2e.perf.waves import WaveSpec
 
+pytestmark = pytest.mark.cpu
+
 
 def _bind_case(case):
     class _L1Test:
@@ -59,7 +63,7 @@ def _bind_case(case):
             os.environ["ROUTER_URL"] = l1_stack.router_url
             os.environ["MODEL"] = l1_case.model
             settings = bench_mod.read_perf_settings(
-                backend_label=case.test_name,
+                backend_label=f"{case.test_name}_cpu_mock",
                 bench_tokens=bench_tokens(l1_case),
                 bench_max_tokens=bench_max_tokens(l1_case),
                 bench_timeout=bench_timeout(l1_case),
@@ -69,11 +73,21 @@ def _bind_case(case):
                 "1",
                 "true",
             )
-            comparable = not verifying_l1 and matches_baseline_workload(
-                settings,
-                model=l1_case.baseline_model,
-                tokens=l1_case.bench_tokens,
-                max_tokens=l1_case.bench_max_tokens,
+            comparable = (
+                not verifying_l1
+                and (
+                    getattr(l1_stack, "tokenizer_source", l1_case.baseline_model)
+                    == l1_case.baseline_model
+                )
+                and matches_baseline_workload(
+                    settings,
+                    model=l1_case.baseline_model,
+                    model_dir=getattr(
+                        l1_stack, "tokenizer_dir", l1_case.baseline_model
+                    ),
+                    tokens=l1_case.bench_tokens,
+                    max_tokens=l1_case.bench_max_tokens,
+                )
             )
 
             def run(attempt: BaselineAttempt) -> None:
@@ -90,12 +104,17 @@ def _bind_case(case):
                         turns=l1_case.turns,
                     )
                 except SystemExit as exc:
-                    raise AssertionError(
-                        f"{exc}. If the worker rejected the prompt as longer than "
-                        "max-model-len or max-num-batched-tokens, raise both above "
-                        "prompt_tokens + max_tokens. Do not set them equal to --tokens."
-                    ) from None
+                    raise AssertionError(f"CPU L1 benchmark failed: {exc}") from None
 
+                payload.update(
+                    backend="cpu_mock",
+                    worker_backend="mock_grpc",
+                    l1_enabled=l1_on,
+                    tokenizer_source=getattr(
+                        l1_stack, "tokenizer_source", l1_case.model
+                    ),
+                    tokenizer_dir=settings["model_dir"],
+                )
                 with attempt.archive_wave(
                     payload,
                     suite="l1_encode",

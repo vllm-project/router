@@ -231,12 +231,20 @@ def jobs(tmp_path):
                     mode = os.environ["MODE"]
                     if os.environ["NATIVE_GRPC"] == "1":
                         import inspect
+                        from dataclasses import replace
                         from contextlib import contextmanager
                         from benches.backend import bench_prefix_kvhit as bench
                         from tests.python.e2e.perf import path
                         from tests.python.e2e.perf.grpc import case_loader, test_prefix_kvhit_perf
                         case = case_loader.load_case_file(case_loader.CASES_DIR / "rust_grpc.json")
                         wave = next(w for w in case.waves if w.hit_rate == 0.99 and w.concurrency == 4)
+                        wave = replace(wave, baseline=BaselineConfig.from_case({
+                            "retry": 2, "baseline_metrics": {
+                                "wave.summary.ttft_ms.avg": {
+                                    "baseline": 1000, "direction": "lower", "improvement_pct": 0
+                                }
+                            }
+                        }, where="synthetic native gRPC retry baseline"))
                         path._E2E_DIR = Path.cwd() / "tests/python/e2e"
                         os.environ["MODEL"] = case.model
                         for key in ("MODEL_DIR", "PERF_TOKENS", "PERF_MAX_TOKENS", "PERF_EXTERNAL", "PERF_EXTERNAL_BASELINE"):
@@ -844,7 +852,8 @@ def test_nightly_opt_in_keeps_infra_retry_and_only_retries_thresholds():
     opted = [
         step
         for step in _steps(pipeline["steps"])
-        if "--perf-job-retry-suite" in str(step.get("command", ""))
+        if "--perf-job-retry-suite"
+        in str(step.get("command") or step.get("plugins", []))
     ]
     assert {step["key"] for step in opted} == {
         "grpc-perf-e2e",

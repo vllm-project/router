@@ -558,8 +558,10 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    let message = format!("grpc GenerateStream: {}", status.message());
-                    return (grpc_status_code(&status), axum::Extension(status), message)
+                    return (
+                        grpc_status_code(&status),
+                        format!("grpc GenerateStream: {}", status.message()),
+                    )
                         .into_response();
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -965,13 +967,10 @@ async fn collect_openai(
     let mut prompt_tokens = prompt_ids.len() as u32;
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
-    let mut received_message = false;
     loop {
         match read_generation(&mut stream, request_timeout, deadline).await {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                // Even a progress-only frame rules out retrying a refusal.
-                received_message = true;
                 if progress_only(&msg, on_progress.as_ref()) {
                     continue;
                 }
@@ -1025,12 +1024,9 @@ async fn collect_openai(
                     return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
                         .into_response();
                 }
-                let message = format!("grpc stream: {}", status.message());
-                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    (!received_message).then_some(axum::Extension(status)),
-                    message,
+                    format!("grpc stream: {}", status.message()),
                 )
                     .into_response();
             }
@@ -1097,15 +1093,16 @@ fn notify_first_output(
     generated_output: bool,
     callback: &mut Option<FirstOutputCallback>,
 ) {
-    if !generated_output {
-        return;
-    }
     let aborted = msg
         .outputs
         .as_ref()
         .and_then(|output| output.finish_info.as_ref())
         .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
-    if let Some(callback) = callback.take_if(|_| !aborted) {
+    if aborted {
+        // Non-streaming collection drains the RPC. Late messages cannot
+        // establish first output after an abort, even a tokenless one.
+        *callback = None;
+    } else if let Some(callback) = callback.take_if(|_| generated_output) {
         callback();
     }
 }
@@ -1403,28 +1400,24 @@ mod tests {
 
     #[test]
     fn aborted_response_does_not_notify_first_output() {
-        let aborted = GenerateResponse {
-            outputs: Some(SequenceOutput {
-                num_tokens: 1,
-                token_ids: vec![42],
-                finish_info: Some(super::super::pb::FinishInfo {
-                    finish_reason: FinishReason::Aborted as i32,
+        for token_ids in [vec![], vec![42]] {
+            let aborted = GenerateResponse {
+                outputs: Some(SequenceOutput {
+                    num_tokens: token_ids.len() as u32,
+                    token_ids,
+                    finish_info: Some(super::super::pb::FinishInfo {
+                        finish_reason: FinishReason::Aborted as i32,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            prompt_info: None,
-            prefill_progress: None,
-        };
-        let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Box::new(move || {
-            decode_started_callback.fetch_add(1, Ordering::Relaxed);
-        });
-        let mut pending = Some(callback);
-        notify_first_output(&aborted, has_generated_output(&aborted, ""), &mut pending);
-        assert!(pending.is_some());
-        assert_eq!(decode_started.load(Ordering::Relaxed), 0);
+            };
+            let callback: FirstOutputCallback = Box::new(|| panic!("output after abort"));
+            let mut pending = Some(callback);
+            notify_first_output(&aborted, has_generated_output(&aborted, ""), &mut pending);
+            assert!(pending.is_none());
+        }
     }
 
     #[test]
