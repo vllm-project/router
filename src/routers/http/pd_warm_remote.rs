@@ -206,11 +206,15 @@ impl PdWarmRemoteRuntime {
             .entry((base.to_string(), rank))
             .or_default();
         *revision = revision.wrapping_add(1);
-        let before = s.candidates.len();
+        let now = Instant::now();
+        let mut removed_live_source = false;
         s.candidates.retain(|_, c| {
-            c.source.base_url != base || rank.is_some_and(|r| c.source.dp_rank.unwrap_or(0) != r)
+            let matches = c.source.base_url == base
+                && rank.is_none_or(|r| c.source.dp_rank.unwrap_or(0) == r);
+            removed_live_source |= matches && c.expires > now;
+            !matches
         });
-        if s.candidates.len() < before {
+        if removed_live_source {
             self.record_counter(&mut s, "candidate_invalidated");
         }
         self.record_counter(&mut s, "source_invalidated");
@@ -218,7 +222,8 @@ impl PdWarmRemoteRuntime {
     pub fn invalidate_all(&self) {
         let mut s = self.state.lock();
         s.invalidation_revision = s.invalidation_revision.wrapping_add(1);
-        if !s.candidates.is_empty() {
+        let now = Instant::now();
+        if s.candidates.values().any(|c| c.expires > now) {
             self.record_counter(&mut s, "candidate_invalidated");
         }
         s.candidates.clear();
@@ -1776,23 +1781,40 @@ mod tests {
     }
 
     #[test]
-    fn expiry_sweep_is_not_a_source_invalidation() {
-        let (mut runtime, dispatch) = runtime_with_candidate();
-        runtime.config.warm_remote = true;
-        runtime
-            .state
-            .lock()
-            .candidates
-            .get_mut(dispatch.program())
-            .unwrap()
-            .expires = Instant::now();
-        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        metrics::with_local_recorder(&recorder, || runtime.retain_sources(&[]));
-        assert!(runtime.state.lock().candidates.is_empty());
-        assert!(!recorder
-            .handle()
-            .render()
-            .contains("vllm_router_warm_remote_total"));
+    fn expired_candidates_never_count_as_invalidations() {
+        for event_first in [true, false] {
+            for all in [true, false] {
+                let (mut runtime, dispatch) = runtime_with_candidate();
+                runtime.config.warm_remote = true;
+                runtime
+                    .state
+                    .lock()
+                    .candidates
+                    .get_mut(dispatch.program())
+                    .unwrap()
+                    .expires = Instant::now();
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                if !event_first {
+                    runtime.retain_sources(&[]);
+                }
+                if all {
+                    runtime.invalidate_all();
+                } else {
+                    runtime.invalidate_target("http://d", Some(0));
+                }
+                assert!(runtime.state.lock().candidates.is_empty());
+                runtime.retain_sources(&[]);
+                assert!(
+                    !recorder
+                        .handle()
+                        .render()
+                        .contains("vllm_router_warm_remote_total"),
+                    "all={all}, event_first={event_first}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -207,7 +207,7 @@ With `pd.warm_remote` enabled, the Router exposes `vllm_router_warm_remote_total
 | --- | --- |
 | `hit` | The prefill worker reports reading tokens from remote KV. |
 | `miss` | A candidate is missing, rejected or skipped, a warm read falls back to a cold retry, or the worker reports no remote tokens. |
-| `invalidated` | A source change or loss of KV events removes one or more retained candidates. Ordinary expiry during cleanup does not count. |
+| `invalidated` | A source change or loss of KV events removes one or more unexpired candidates. Expired entries do not count, even before the next cleanup. |
 
 A candidate skipped because of prefill pressure or missing prefill capabilities counts as one miss, even when both apply. Check `warm_skipped_pressure` and `warm_skipped_capability` in `/get_loads` for the reason.
 
