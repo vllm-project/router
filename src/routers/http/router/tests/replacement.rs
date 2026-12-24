@@ -5,6 +5,7 @@ use crate::config::{PolicyConfig, RouterConfig};
 use crate::protocols::worker_spec::WorkerConfigRequest;
 use crate::routers::router_manager::{RouterId, RouterManager};
 use serde_json::json;
+use std::sync::atomic::AtomicUsize;
 use tokio::sync::{mpsc, oneshot};
 
 async fn replacement_router(policy: PolicyConfig, managed: bool) -> (Arc<Router>, RouterManager) {
@@ -48,6 +49,7 @@ struct Probes {
     gates: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     layout_status: Arc<Mutex<StatusCode>>,
     source_reply: Arc<Mutex<SourceReply>>,
+    source_calls: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
     publisher: NativePublisher,
 }
@@ -65,12 +67,17 @@ impl Probes {
         let (paused, gates) = mpsc::unbounded_channel();
         let pause = Arc::new(Mutex::new(None::<&'static str>));
         let source_reply = Arc::new(Mutex::new(SourceReply::Available));
+        let source_calls = Arc::new(AtomicUsize::new(0));
         let layout_status = Arc::new(Mutex::new(StatusCode::OK));
         let app = axum::Router::new().fallback({
             let pause = pause.clone();
             let layout_status = layout_status.clone();
             let source_reply = source_reply.clone();
+            let source_calls = source_calls.clone();
             move |uri: axum::http::Uri| async move {
+                if uri.path() == "/kv_event_sources" {
+                    source_calls.fetch_add(1, Ordering::Relaxed);
+                }
                 let hold = pause.lock().take_if(|path| *path == uri.path()).is_some();
                 if hold {
                     let (resume, wait) = oneshot::channel();
@@ -105,6 +112,7 @@ impl Probes {
             gates,
             layout_status,
             source_reply,
+            source_calls,
             server,
             publisher,
         };
@@ -190,6 +198,42 @@ async fn managed_cancel_recovers_even_without_a_previous_descriptor() {
         assert!(supervisor.match_provider_for_worker(&url).is_some());
         manager.remove_worker_from_registry(&url).unwrap();
     }
+    supervisor.shutdown();
+    probes.server.abort();
+}
+
+#[tokio::test]
+async fn failed_managed_probe_stops_retrying_after_empty_report() {
+    check_empty_retry(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_managed_probe_stops_retrying_after_empty_report() {
+    check_empty_retry(true).await;
+}
+
+async fn check_empty_retry(cancel: bool) {
+    let (url, mut probes) = Probes::start(false).await;
+    *probes.layout_status.lock() = StatusCode::NOT_FOUND;
+    let (router, manager) = replacement_router(test_kv_policy_config(), true).await;
+    let supervisor = router.kv_index_supervisor.as_ref().unwrap();
+    let add = manager.add_worker(request(&url));
+    if cancel {
+        drop(probes.hold("/kv_event_sources", add).await);
+    } else {
+        *probes.source_reply.lock() = SourceReply::Failed;
+        add.await.unwrap();
+    }
+    assert_eq!(probes.source_calls.load(Ordering::Relaxed), 1);
+    *probes.source_reply.lock() = SourceReply::Empty;
+    // The first refresh must retry. Expiring the interval again must do no I/O.
+    for _ in 0..2 {
+        supervisor.force_refresh_for_test(&url);
+        assert!(supervisor.refresh_discovered_workers().await.is_empty());
+        assert_eq!(probes.source_calls.load(Ordering::Relaxed), 2);
+    }
+    assert!(router.worker_registry.get_by_url(&url).is_some());
+    assert!(supervisor.match_provider_for_worker(&url).is_none());
     supervisor.shutdown();
     probes.server.abort();
 }

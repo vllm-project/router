@@ -90,7 +90,13 @@ impl KvIndexSupervisor {
         let mut worker = self.discover_for_role(base, connector).await;
         let fenced = {
             let mut state = lifecycle.state.lock();
-            if worker.sources.as_ref().is_err_and(|e| !e.probe.retryable()) {
+            // An empty report completes discovery. Nonempty sources may still
+            // need a retry if their layout is temporarily unavailable.
+            let stop_retry = match &worker.sources {
+                Ok(sources) => sources.is_empty(),
+                Err(error) => !error.probe.retryable(),
+            };
+            if stop_retry {
                 state.retry_sources = false;
             }
             state.hash_fence.is_active()
