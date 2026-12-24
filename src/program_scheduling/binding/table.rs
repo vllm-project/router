@@ -1,6 +1,6 @@
 //! Long-lived home bindings. Never stores a runtime placement or policy state.
 
-use super::{ProgramBindingCandidate, ProgramBindingPolicy, ProgramIdentity, ProgramRef};
+use crate::program_core::{ProgramIdentity, ProgramRef};
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
@@ -9,28 +9,9 @@ pub(crate) struct BindingTable {
 }
 
 impl BindingTable {
-    /// Return an existing binding, or establish one for a new generation.
-    pub fn bind(
-        &mut self,
-        policy: &mut dyn ProgramBindingPolicy,
-        identity: &ProgramIdentity,
-        candidates: &[ProgramBindingCandidate],
-        routing_text: Option<&str>,
-    ) -> Option<String> {
-        let key = ProgramBindingKey::from(identity);
-        if let Some(target_id) = self.bindings.get(&key) {
-            if candidates
-                .iter()
-                .any(|candidate| candidate.target_id == *target_id)
-            {
-                return Some(target_id.clone());
-            }
-        }
-        let mut ordered = candidates.to_vec();
-        ordered.sort_by(|left, right| left.target_id.cmp(&right.target_id));
-        let target_id = policy.select(identity, &ordered, routing_text)?;
-        self.bindings.insert(key, target_id.clone());
-        Some(target_id)
+    pub(crate) fn commit(&mut self, identity: &ProgramIdentity, target: &str) {
+        self.bindings
+            .insert(ProgramBindingKey::from(identity), target.to_owned());
     }
 
     /// Look up the home backend without making a new policy decision.
@@ -51,6 +32,11 @@ impl BindingTable {
             model_pool: program.model_pool().to_string(),
             program_id: program.program_id().to_string(),
         })
+    }
+
+    pub(crate) fn remove_from_pool(&mut self, pool: &str, target_id: &str) {
+        self.bindings
+            .retain(|key, bound| key.model_pool != pool || bound != target_id);
     }
 
     /// Invalidate bindings whose backend disappeared from discovery.

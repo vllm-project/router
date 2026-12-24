@@ -5,7 +5,7 @@
 //! Resolution is intentionally cheap: one lock, no tokenizer work, and no
 //! additional encoding. Prepared counts arrive with the request.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{ArrivalTokenFacts, ContextTokens, ProgramRef, TokenCountMode, TokenizerFingerprint};
 use crate::metrics::RouterMetrics;
@@ -26,7 +26,7 @@ const MAX_VERIFIED_FINGERPRINTS: usize = 1024;
 pub(super) const MAX_TOKEN_USAGE_MISSES: u8 = 3;
 const MAX_TOKEN_USAGE_POOLS: usize = 64;
 
-impl ProgramScheduler {
+impl Admission {
     /// Record the active token-count mode once at startup.
     pub fn publish_token_count_mode(&self) {
         RouterMetrics::set_agent_aware_context_token_mode(self.config.token_count_mode.as_str());
@@ -72,7 +72,7 @@ impl ProgramScheduler {
             .is_some_and(|fingerprint| state.revoked_token_fingerprints.contains_key(&fingerprint))
     }
 
-    pub(crate) fn revalidate_context(
+    pub(super) fn revalidate_context(
         &self,
         state: &ProgramSchedulerState,
         model_pool: &str,
@@ -208,7 +208,7 @@ impl ProgramScheduler {
     /// ledger on the Program's chosen rank, would the prepared count have been
     /// admitted by the same capacity and Program-count checks that the applied
     /// count uses? It never changes the decision.
-    pub(crate) fn record_shadow_admission(
+    pub(super) fn record_shadow_admission(
         &self,
         state: &ProgramSchedulerState,
         program: &ProgramRef,
@@ -235,7 +235,7 @@ impl ProgramScheduler {
     /// plan the dispatcher uses (count, low watermark, growth reserve, and
     /// batch-gain admission), so the counterfactual cannot disagree with the
     /// real gate by construction.
-    pub(crate) fn shadow_admission_outcome(
+    pub(super) fn shadow_admission_outcome(
         &self,
         state: &ProgramSchedulerState,
         program: &ProgramRef,
@@ -309,7 +309,7 @@ impl ProgramScheduler {
     /// A disagreement revokes the fingerprint so later requests for the same
     /// model/template/options return to estimation instead of repeating an
     /// equivalence error. The comparison is bounded and never panics.
-    pub(crate) fn reconcile_observed_prompt_tokens(
+    pub(super) fn reconcile_observed_prompt_tokens(
         &self,
         state: &mut ProgramSchedulerState,
         model_pool: &str,
@@ -455,7 +455,7 @@ impl ProgramScheduler {
 }
 
 /// Token-count mode of this scheduler, for diagnostics and startup logging.
-impl ProgramScheduler {
+impl Admission {
     pub fn token_count_mode(&self) -> TokenCountMode {
         self.config.token_count_mode
     }
@@ -465,9 +465,10 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::{
+    use crate::program_core::{
         ProgramSchedulerConfig, ProgramTarget, RequestSample, TokenFactSource, TokenFacts,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -560,14 +561,14 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(121),
                 completion_tokens: Some(3),
                 cached_prompt_tokens: None,
             },
             None,
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert!(state.revoked_token_fingerprints.contains_key(&fingerprint));
     }
 
@@ -581,7 +582,7 @@ mod tests {
             ..ProgramSchedulerConfig::default()
         };
         let scheduler = ProgramScheduler::new(config);
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         for index in 0..MAX_REVOKED_FINGERPRINTS {
             let label = format!("bad-{index}");
             state
@@ -589,7 +590,7 @@ mod tests {
                 .insert(TokenizerFingerprint::from_parts(&[&label]), Instant::now());
         }
         let fresh = TokenizerFingerprint::from_parts(&["fresh"]);
-        scheduler.reconcile_observed_prompt_tokens(
+        scheduler.test_ledger().reconcile_observed_prompt_tokens(
             &mut state,
             "model",
             TokenFactSource::PreparedTokenIds,
@@ -610,7 +611,7 @@ mod tests {
         assert_eq!(context.tokens(), 5);
         assert_eq!(
             context.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintRevoked)
+            Some(crate::program_core::TokenFactFallback::FingerprintRevoked)
         );
         // Another pool keeps its exact facts: saturation is per model pool.
         let other = scheduler.resolve_arrival_tokens(
@@ -645,9 +646,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dispatch.context_tokens(), 60_000);
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(
-            scheduler.shadow_admission_outcome(
+            scheduler.test_ledger().shadow_admission_outcome(
                 &state,
                 dispatch.program(),
                 "rank-0",
@@ -678,7 +679,7 @@ mod tests {
         assert_eq!(context.tokens(), 45_000);
         assert_eq!(context.shadow_tokens(), Some(30_000));
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let handle = state
             .runtime
             .retain_request(&identity("p"), context, None, now);
@@ -691,7 +692,13 @@ mod tests {
             None,
         );
         assert_eq!(
-            scheduler.shadow_admission_outcome(&state, handle.program(), "rank-0", now, 30_000),
+            scheduler.test_ledger().shadow_admission_outcome(
+                &state,
+                handle.program(),
+                "rank-0",
+                now,
+                30_000
+            ),
             Some("estimate_denies_exact_admits")
         );
     }
@@ -714,7 +721,7 @@ mod tests {
             "model",
             ArrivalTokenFacts::new(100, Some(TokenFacts::prepared_token_ids(800, fingerprint))),
         );
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         {
             let factors = state.rank_factors.entry("rank-0".to_string()).or_default();
             for index in 0..2 {
@@ -746,17 +753,25 @@ mod tests {
             None,
         );
         let applied = scheduler
+            .test_ledger()
             .rank_admission_plan(&state, handle.program(), "rank-0", now)
             .expect("the estimate fits the reserve");
         assert_eq!(applied.reserve_tokens, 600.0);
         assert!(
             scheduler
+                .test_ledger()
                 .rank_admission_plan_for_context(&state, handle.program(), "rank-0", now, Some(800))
                 .is_none(),
             "the prepared count exceeds the reserve"
         );
         assert_eq!(
-            scheduler.shadow_admission_outcome(&state, handle.program(), "rank-0", now, 800),
+            scheduler.test_ledger().shadow_admission_outcome(
+                &state,
+                handle.program(),
+                "rank-0",
+                now,
+                800
+            ),
             Some("estimate_admits_exact_denies")
         );
     }
@@ -775,7 +790,7 @@ mod tests {
         assert_eq!(pending.shadow_tokens(), Some(500));
         assert_eq!(
             pending.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintUnverified)
+            Some(crate::program_core::TokenFactFallback::FingerprintUnverified)
         );
 
         let dispatch = scheduler
@@ -791,7 +806,7 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(500),
                 completion_tokens: Some(1),
                 cached_prompt_tokens: None,
@@ -803,7 +818,7 @@ mod tests {
         assert_eq!(verified.tokens(), 500);
         assert_eq!(
             verified.source(),
-            crate::program_scheduling::TokenFactSource::PreparedTokenIds
+            crate::program_core::TokenFactSource::PreparedTokenIds
         );
         assert_eq!(verified.fallback(), None);
     }
@@ -829,7 +844,7 @@ mod tests {
             &dispatch,
             true,
             false,
-            crate::program_scheduling::ProgramUsageObservation {
+            crate::program_core::ProgramUsageObservation {
                 prompt_tokens: Some(400),
                 completion_tokens: Some(1),
                 cached_prompt_tokens: None,
@@ -841,7 +856,7 @@ mod tests {
         assert_eq!(revoked.tokens(), 100);
         assert_eq!(
             revoked.fallback(),
-            Some(crate::program_scheduling::TokenFactFallback::FingerprintRevoked)
+            Some(crate::program_core::TokenFactFallback::FingerprintRevoked)
         );
     }
 
@@ -853,17 +868,29 @@ mod tests {
         };
         config.token_count_model_pools = vec!["program:model:a".to_string(), "model-c".to_string()];
         let scheduler = ProgramScheduler::new(config);
-        assert!(scheduler.prepared_token_pool_allowed("program:model:a"));
-        assert!(!scheduler.prepared_token_pool_allowed("program:model:b"));
-        assert!(!scheduler.prepared_token_pool_allowed("program:all"));
+        assert!(scheduler
+            .test_ledger()
+            .prepared_token_pool_allowed("program:model:a"));
+        assert!(!scheduler
+            .test_ledger()
+            .prepared_token_pool_allowed("program:model:b"));
+        assert!(!scheduler
+            .test_ledger()
+            .prepared_token_pool_allowed("program:all"));
         // Documented plain model names match their scheduler key too.
-        assert!(scheduler.prepared_token_pool_allowed("program:model:model-c"));
+        assert!(scheduler
+            .test_ledger()
+            .prepared_token_pool_allowed("program:model:model-c"));
 
         // An empty allowlist keeps the legacy behaviour: every pool may apply
         // a prepared count after verification.
         let open = ProgramScheduler::new(ProgramSchedulerConfig::default());
-        assert!(open.prepared_token_pool_allowed("program:model:b"));
-        assert!(open.prepared_token_pool_allowed("program:all"));
+        assert!(open
+            .test_ledger()
+            .prepared_token_pool_allowed("program:model:b"));
+        assert!(open
+            .test_ledger()
+            .prepared_token_pool_allowed("program:all"));
     }
 
     #[test]
@@ -980,8 +1007,8 @@ mod tests {
         let scheduler = ProgramScheduler::new(config);
         let fingerprint = TokenizerFingerprint::from_parts(&["model", "client"]);
         {
-            let mut state = scheduler.state.lock();
-            scheduler.reconcile_observed_prompt_tokens(
+            let mut state = scheduler.test_ledger().state.lock();
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::ClientTokenIds,
@@ -1008,7 +1035,8 @@ mod tests {
 mod revocation_tests {
     use super::tests::identity;
     use super::*;
-    use crate::program_scheduling::*;
+    use crate::program_core::*;
+    use crate::routers::program::ProgramScheduler;
     use std::time::Duration;
 
     #[test]
@@ -1016,8 +1044,8 @@ mod revocation_tests {
         for saturated in [false, true] {
             let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
             let fingerprint = TokenizerFingerprint::from_parts(&["late-match"]);
-            let mut state = scheduler.state.lock();
-            scheduler.reconcile_observed_prompt_tokens(
+            let mut state = scheduler.test_ledger().state.lock();
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::PreparedTokenIds,
@@ -1034,7 +1062,7 @@ mod revocation_tests {
                     .insert("model".into());
             }
             for index in 0..MAX_VERIFIED_FINGERPRINTS {
-                scheduler.reconcile_observed_prompt_tokens(
+                scheduler.test_ledger().reconcile_observed_prompt_tokens(
                     &mut state,
                     "other-model",
                     TokenFactSource::PreparedTokenIds,
@@ -1048,7 +1076,7 @@ mod revocation_tests {
             let verified_before = state.verified_token_fingerprints.clone();
             let sequence_before = state.token_fingerprint_verification_sequence;
             // A previously dispatched attempt reports a match after revocation.
-            scheduler.reconcile_observed_prompt_tokens(
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::PreparedTokenIds,
@@ -1086,10 +1114,10 @@ mod revocation_tests {
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
             let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             for index in 0..=MAX_REVOKED_FINGERPRINTS {
                 let fingerprint = TokenizerFingerprint::from_parts(&[&index.to_string()]);
-                scheduler.reconcile_observed_prompt_tokens(
+                scheduler.test_ledger().reconcile_observed_prompt_tokens(
                     &mut state,
                     "model",
                     TokenFactSource::PreparedTokenIds,
@@ -1141,7 +1169,10 @@ mod revocation_tests {
         }
         scheduler.complete(&second, false, false, None, None);
         scheduler.complete(&third, false, false, Some(0), None);
-        assert_eq!(scheduler.state.lock().token_usage_misses["model"], 1);
+        assert_eq!(
+            scheduler.test_ledger().state.lock().token_usage_misses["model"],
+            1
+        );
         assert!(scheduler.prepared_token_pool_enabled("model"));
     }
 
@@ -1156,13 +1187,13 @@ mod revocation_tests {
         let arrival =
             ArrivalTokenFacts::new(1000, Some(TokenFacts::prepared_token_ids(10, fingerprint)));
         let context = scheduler.resolve_arrival_tokens("model", arrival);
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let handle =
             state
                 .runtime
                 .retain_request(&identity("waiting"), context, None, Instant::now());
         for observed in [None, None, Some(10)] {
-            scheduler.reconcile_observed_prompt_tokens(
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::PreparedTokenIds,
@@ -1171,9 +1202,9 @@ mod revocation_tests {
                 observed,
             );
         }
-        assert!(!ProgramScheduler::usage_unavailable(&state, "model"));
+        assert!(!Admission::usage_unavailable(&state, "model"));
         for _ in 0..MAX_TOKEN_USAGE_MISSES {
-            scheduler.reconcile_observed_prompt_tokens(
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::PreparedTokenIds,
@@ -1187,7 +1218,7 @@ mod revocation_tests {
             Some(1000)
         );
         // A late matching response must not re-enable preparation.
-        scheduler.reconcile_observed_prompt_tokens(
+        scheduler.test_ledger().reconcile_observed_prompt_tokens(
             &mut state,
             "model",
             TokenFactSource::PreparedTokenIds,
@@ -1216,9 +1247,9 @@ mod revocation_tests {
             token_count_mode: TokenCountMode::Exact,
             ..Default::default()
         });
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         for index in 0..=MAX_TOKEN_USAGE_POOLS {
-            scheduler.reconcile_observed_prompt_tokens(
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 &format!("pool-{index}"),
                 TokenFactSource::PreparedTokenIds,
@@ -1255,12 +1286,12 @@ mod revocation_tests {
             .acquire(identity("claimed"), context, &targets, None)
             .await
             .unwrap();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let successor =
             state
                 .runtime
                 .retain_request(&identity("claimed"), context, None, Instant::now());
-        scheduler.reconcile_observed_prompt_tokens(
+        scheduler.test_ledger().reconcile_observed_prompt_tokens(
             &mut state,
             "model",
             TokenFactSource::PreparedTokenIds,
@@ -1297,8 +1328,8 @@ mod revocation_tests {
             ArrivalTokenFacts::new(1000, Some(TokenFacts::prepared_token_ids(10, fingerprint))),
         );
         {
-            let mut state = scheduler.state.lock();
-            scheduler.reconcile_observed_prompt_tokens(
+            let mut state = scheduler.test_ledger().state.lock();
+            scheduler.test_ledger().reconcile_observed_prompt_tokens(
                 &mut state,
                 "model",
                 TokenFactSource::PreparedTokenIds,
@@ -1359,7 +1390,7 @@ mod revocation_tests {
                     ),
                 );
                 let now = Instant::now();
-                let mut state = scheduler.state.lock();
+                let mut state = scheduler.test_ledger().state.lock();
                 let handle = state
                     .runtime
                     .retain_request(&identity("queued"), front, None, now);
@@ -1373,9 +1404,12 @@ mod revocation_tests {
                     None,
                 );
                 let plan = scheduler
+                    .test_ledger()
                     .rank_admission_plan(&state, &reference, "rank-0", now)
                     .unwrap();
-                assert!(scheduler.commit_admission(&mut state, &reference, "rank-0", plan, now));
+                assert!(scheduler
+                    .test_ledger()
+                    .commit_admission(&mut state, &reference, "rank-0", plan, now));
                 state
                     .runtime
                     .retain_request(&identity("queued"), tail, None, now);
@@ -1404,7 +1438,7 @@ mod revocation_tests {
                 } else {
                     fingerprint
                 };
-                scheduler.reconcile_observed_prompt_tokens(
+                scheduler.test_ledger().reconcile_observed_prompt_tokens(
                     &mut state,
                     "model",
                     TokenFactSource::PreparedTokenIds,
@@ -1418,6 +1452,7 @@ mod revocation_tests {
                     ProgramState::Paused
                 );
                 assert!(scheduler
+                    .test_ledger()
                     .rank_admission_plan(&state, &reference, "rank-0", now)
                     .is_none());
                 assert_eq!(state.observations["rank-0"].active_program_token_delta, 0.0);
@@ -1429,8 +1464,8 @@ mod revocation_tests {
                     );
                 }
                 drop(state);
-                scheduler.cancel_retained_request(&handle);
-                let state = scheduler.state.lock();
+                scheduler.test_ledger().cancel_retained_request(&handle);
+                let state = scheduler.test_ledger().state.lock();
                 assert_eq!(state.runtime.front_request_context(&reference), Some(1200));
             }
         }

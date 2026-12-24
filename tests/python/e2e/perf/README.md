@@ -1,6 +1,6 @@
 # E2E performance tests
 
-GPU-backed performance scenarios live in subdirectories (each with its own
+GPU and CPU performance scenarios live in subdirectories (each with its own
 `conftest.py`, cases, and docs). They are not part of the default CI (`ready`) suite.
 
 ## Scenarios
@@ -9,7 +9,7 @@ GPU-backed performance scenarios live in subdirectories (each with its own
 |-----------|-------------|
 | [`grpc/`](grpc/README.md) | Prefix-KV hit/miss via router + vllm-rs / vllm (rust gRPC, rust HTTP, python HTTP) |
 | [`router_policy/`](router_policy/README.md) | TraceLab cold replay: workers → router → bench; cells = 3 policies × 3 concurrency levels |
-| [`l1_encode/`](l1_encode/README.md) | L1 prefix encoding cache (`encode_ms`, `encode_reuse`); one worker, router L1 on then L1 off |
+| [`l1_encode/`](l1_encode/README.md) | CPU L1 encoding (`encode_ms`, `encode_reuse`); Rust mock, real tokenizer, Router L1 on/off |
 
 ## Baseline comparison
 
@@ -17,8 +17,9 @@ Fill in `baseline_metrics` in each case JSON with the dotted paths you want to
 compare. Set each `baseline` to a positive measured value in the metric's units,
 `direction` to `lower` or `higher`, and `improvement_pct` to the target percentage
 change. Set `baseline` to `null` to keep a metric inactive while collecting
-initial measurements on the same hardware, model, and workload settings. A
-positive value enables comparison for that metric.
+initial measurements on the same hardware, model, and workload settings.
+`improvement_pct` may also be `null` while `baseline` is `null`. Fill in a positive
+baseline and a numeric improvement target to enable comparison for that metric.
 
 | Suite | Configured mean metrics | Units |
 |---|---|---|
@@ -113,10 +114,19 @@ pytest tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -v
 
 ## l1_encode
 
-L1 prefix encoding cache (16k, `--shape turns`). `test_qwen3_16k_l1on` and `test_qwen3_16k_l1off` are separate tests. Each starts one worker and one router and keeps them for that test's hit rates and concurrencies. `-s` streams `[vllm-rs]` and `[vllm-router]` logs. Each scenario prints its wave `ttft_ms`, `e2e_ms`, `encode_ms`, `frontend_ms`, and JSON path.
+CPU-only: a real Router and tokenizer run against the in-repo Rust gRPC mock.
+Only tokenizer/config assets are downloaded; no vLLM engine or GPU is needed.
+Results use a distinct `cpu_mock` backend label. See the suite README for the
+existing pytest command, mock build command and tokenizer alignment.
+
+L1 prefix encoding cache (16k, `--shape turns`). `test_qwen3_16k_l1on` and
+`test_qwen3_16k_l1off` start a mock worker and Router for each arm. `-s` streams
+`[mock-grpc]` and `[vllm-router]` logs. Each wave prints `encode_ms`,
+`frontend_ms`, `encode_reuse`, request timing diagnostics, and its JSON path.
 
 ```bash
-# MODEL defaults to Qwen/Qwen3-0.6B; set it to a local directory to override
+# Only tokenizer/config assets are needed; no model weights.
+cargo build --release --bin vllm-router --example mock_vllm_rs_serve
 python -m pytest -sv tests/python/e2e/perf/l1_encode/test_l1_encode.py::test_qwen3_16k_l1on -k "hit0.30 and c4"
 ```
 
