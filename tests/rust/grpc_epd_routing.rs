@@ -700,3 +700,52 @@ async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
     );
     assert_features(&last_request(&expanded_decode));
 }
+
+/// The proto has no `video.num_frames` field. Dropping it would sample with
+/// the encoder default, so gRPC EPD returns 400 and does not call the encoder.
+#[tokio::test]
+async fn video_num_frames_is_client_error_without_encoder_call() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    let router = combined_router(&encoder, &pd, None).await;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "http://x/a.mp4", "num_frames": 8}},
+            {"type": "text", "text": "describe"},
+        ]}],
+        "max_tokens": 8,
+    }))
+    .unwrap();
+    let (status, body) = read(router.route_chat(None, &request, None).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("video.num_frames"), "{body}");
+    assert!(encoder.captured().is_empty());
+    assert!(pd.captured().is_empty());
+}
+
+/// `media_io_kwargs.video.num_frames` is the other spelling of the same knob.
+#[tokio::test]
+async fn media_io_kwargs_num_frames_is_client_error_without_encoder_call() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let pd = MockVllmRsServer::spawn().await;
+    let router = combined_router(&encoder, &pd, None).await;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": "http://x/a.mp4"}},
+            {"type": "text", "text": "describe"},
+        ]}],
+        "media_io_kwargs": {"video": {"num_frames": 8}},
+        "max_tokens": 8,
+    }))
+    .unwrap();
+    let (status, body) = read(router.route_chat(None, &request, None).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.contains("media_io_kwargs") || body.contains("video.fps"),
+        "{body}"
+    );
+    assert!(encoder.captured().is_empty());
+    assert!(pd.captured().is_empty());
+}

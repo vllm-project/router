@@ -273,8 +273,8 @@ an equivalent parser/response adapter in this router.
 Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
 `--epd-config`, Rust gRPC EPD with `Prompt.Media` sends encoder features to
 PD or P. That handoff needs vLLM 0.36.0 or later; `--epd-config` refuses
-startup and later worker adds when a gRPC encoder or consumer is older. See
-[EPD routing](../epd.md).
+startup and later worker adds when a gRPC encoder or consumer is older, or
+when the engine version is empty or unreadable. See [EPD routing](../epd.md).
 Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
 is that same Inference server: Python starts `vllm-rs` for you.
 `vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different
@@ -299,7 +299,8 @@ At startup the router reads each gRPC P/D worker's `engine_version` and
 warns when it is older than 0.30.0. Colocated gRPC serving works on v0.29.
 Rust gRPC EPD with `Prompt.Media` is a separate requirement: `--epd-config`
 refuses startup, and later worker adds, when a gRPC encoder, P, D, or
-combined PD worker is older than 0.36.0.
+combined PD worker is older than 0.36.0, or when the engine version is empty
+or unreadable.
 
 A P or D leg that finishes `abort` fails the request. A streaming decode that
 fails after its stream opened still counts as a decode error. When a leg is

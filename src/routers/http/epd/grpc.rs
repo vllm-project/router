@@ -2,11 +2,11 @@
 //! (`ResponseOptions.prompt_media`, `PromptInfo.media`). Rust gRPC EPD with
 //! Prompt.Media needs vLLM 0.36.0 or later. `--epd-config` refuses startup
 //! and later worker adds when a gRPC encoder or consumer reports an older
-//! engine version: that
-//! worker cannot return `PromptInfo.media`, the router would fall through to
-//! raw PD, and a Mooncake consumer would wait 60s for a push that never
-//! arrives. In E→P→D, "PD" below is P; D gets the same media and prompt
-//! without `ec_transfer_params`.
+//! engine version, or an empty or unreadable version: that worker cannot
+//! return `PromptInfo.media`, the router would fall through to raw PD, and a
+//! Mooncake consumer would wait 60s for a push that never arrives. In E→P→D,
+//! "PD" below is P; D gets the same media and prompt without
+//! `ec_transfer_params`.
 //!
 //! Each encoder gets a prompt of bare placeholder markers, one per item, and
 //! returns one feature per item (`PromptInfo.media`: range in the expanded
@@ -429,6 +429,15 @@ fn collect_items(body: &Value) -> Result<Vec<Item>, EpdError> {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "image_url.detail is not supported by gRPC EPD".into(),
+                ));
+            }
+            if part
+                .pointer("/video_url/num_frames")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "video.num_frames is not supported by gRPC EPD".into(),
                 ));
             }
             items.push(Item {
