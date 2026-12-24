@@ -39,7 +39,7 @@ GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.6}
 PREFILL_BLOCK_SIZE=${PREFILL_BLOCK_SIZE:-128}
 DECODE_BLOCK_SIZE=${DECODE_BLOCK_SIZE:-128}
 
-# Intra-node data parallel size (exercises DP-aware routing)
+# Ready sets DP1 with one GPU per role. Nightly defaults to DP2 for DP-aware routing.
 INTRA_NODE_DP_SIZE=${INTRA_NODE_DP_SIZE:-2}
 
 # L1 smoke (test-ready.yml): SKIP_LM_EVAL=true and NUM_SANITY_REQUESTS=1.

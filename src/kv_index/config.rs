@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 mod layout_file;
 pub use layout_file::apply_kv_layout_file;
 
-/// Statically configured KV event sources for one prefill worker.
+/// Statically configured KV event sources for one prefill or decode worker.
 ///
 /// This is authoritative for engines that cannot report their own sources:
 /// the HTTP `/kv_event_sources` route exists only since vLLM 0.31.0, and
@@ -31,6 +31,19 @@ pub struct PdKvEventSources {
     /// Router-managed cache layout for this prefill or decode worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid: Option<crate::kv_index::CacheCapabilities>,
+}
+
+impl PdKvEventSources {
+    /// HTTP vLLM 0.30 has no event discovery. A declared full-attention
+    /// layout binds each publisher to a per-boot topic and replay endpoint.
+    pub(crate) fn supports_prefill_bypass(&self, worker: &str) -> bool {
+        !crate::backend::is_grpc_url(worker)
+            && !self.endpoints.is_empty()
+            && self
+                .hybrid
+                .as_ref()
+                .is_some_and(|layout| layout.is_plain_full_attention())
+    }
 }
 
 fn default_pd_kv_block_size() -> u32 {
@@ -155,6 +168,7 @@ impl KvSourceOptions<'_> {
                 .map(|(index, topic)| (pinned_rank.unwrap_or(index as u32), topic));
             let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
                 schema_version: 1,
+                mooncake_pools: Vec::new(),
                 adapters: Vec::new(),
                 ranks: ranked
                     .clone()

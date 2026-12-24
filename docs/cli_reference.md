@@ -54,6 +54,8 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--version` | `flag` | `n/a` | — | — | Print the Rust binary version and exit; `-V` is also accepted. |
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
+| `--listen-backlog` | `u32` | `128` | `integer` | `128` | `listen(2)` backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at `net.core.somaxconn`. Raise it for clients that open many connections at once. Accepted range: 1 to 2147483647 in both CLIs. |
+| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
@@ -88,6 +90,7 @@ while an earlier request is still running, even with `--max-concurrent-requests 
 | `--kv-event-model` | `string` | `unset` | `string` | `unset` | Model id advertised to static KV-event sources; `unset` keeps the served model id. |
 | `--kv-event-strict-recovery` | `flag` | `false` | `flag` | `false` | Require complete worker recovery or a worker KV clear before granting cache credit. Requests remain routable by load while the source is recovering. |
 | `--kv-hybrid-layout` | `std::path::PathBuf` | `unset` | `string` | `unset` | Cache group, hash and reuse rules keyed by worker URL. [Manual setup](load_balancing/kv_aware.md#manual-configuration). |
+| `--mooncake-store-events` | `string` | `unset` | `string` | `unset` | Mooncake Store ZMQ event endpoint for KV-aware routing. [Setup](load_balancing/kv_aware.md#mooncake-store-events). |
 | `--kv-event-topic` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static event topics as `WORKER_URL=TOPIC[,TOPIC...]`, in DP-rank order. |
 
 The Rust CLI requires worker URLs in regular mode unless service discovery is
@@ -101,8 +104,8 @@ and the Rust OpenAI backend use different configuration paths. See
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
-| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | PD prefill policy; unset inherits `--policy`. |
-| `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | PD decode policy; unset inherits `--policy`. |
+| `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | Prefill policy for the PD router, including IGW mode. Defaults to `--policy`. |
+| `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | Decode policy for the PD router, including IGW mode. Defaults to `--policy`. |
 | `--router-temperature` | `f64` | `0.0` | `float` | `0.0` | KV-aware selection temperature for regular routing and PD prefill; zero selects the lowest-cost worker. |
 | `--kv-penalty-host` | `f64` | `0.8` | `float` | `0.8` | Host-tier KV transfer credit for kv_aware. |
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
@@ -142,6 +145,10 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--kv-connector` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | `nixl, mooncake, mooncake-v2, moriio` | `nixl` | PD KV transfer connector: NIXL, Mooncake or MoRI-IO. MoRI-IO requires vLLM ZMQ discovery. Use `mooncake-v2` with vLLM-Ascend `MooncakeConnectorV2` in pull mode. |
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
+| `--pd-bypass-policy` | `PdPrefillBypassPolicy` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | [Prefill bypass](load_balancing/kv_aware.md#prefill-bypass) is off by default. Both CLIs accept all three policies. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and an estimated uncached token count below this limit (minimum `2`). |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | The estimated uncached fraction on D must be below this value for `short_suffix`. Range `(0, 1]`. |
+| `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes
@@ -239,6 +246,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-timeout-secs` | `u64` | `5` | `integer` | `5` | Health check request timeout in seconds. |
 | `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
+| `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
 ## Logging and metrics
 
@@ -248,6 +256,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--log-level` | `debug, info, warn, error` | `info` | `debug, info, warning, error, critical` | `info` | Log severity; Rust accepts `warn`, while Python accepts `warning` and `critical`. |
 | `--prometheus-port` | `u16` | `29000` | `integer` | `29000` | Prometheus listener port. Both CLI parsers enable metrics on `29000` by default. |
 | `--prometheus-host` | `string` | `127.0.0.1` | `string` | `127.0.0.1` | Prometheus listener bind address. |
+| `--worker-metric-label` | `slot, url` | `slot` | `slot, url` | `slot` | [Worker labels and migration](load_balancing/README.md#worker-metric-labels). |
 | `--request-id-headers` | `string [0..] (repeatable)` | `[]` | `string [0..]` | `unset` | Custom request ID header names; omitted values use common headers, described below. |
 
 The common request ID headers are `x-request-id`, `x-correlation-id`,
@@ -274,13 +283,17 @@ has tracing support.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--api-key` | `string` | `unset` | `string` | `unset` | Authorization key for the router's own requests to workers, including HTTP health checks. |
+| `--api-key` | `string` | `unset` | `string` | `unset` | Bearer token for supported HTTP worker calls and [opted-in gRPC workers](backend/grpc.md#worker-authentication). |
+| `--allow-plaintext-grpc-worker-auth` | `flag` | `false` | `flag` | `false` | Allow sending the worker API key to startup-configured plaintext `grpc://` transports. |
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
-The key is the bearer token the router sends on its own requests to HTTP
-workers, including health checks; clients authenticate to the router
-separately with `--api-key-validation-urls`. It is not sent yet on
-`/flush_cache`, `/get_load`, gRPC requests, or `--enable-igw` health checks.
+When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
+requests to workers, including health checks, cache flushes, and load queries.
+For P/D, flush and load probes send it only to workers configured at startup.
+Health checks for workers registered through `--enable-igw` remain anonymous.
+With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
+the token for health, inference and control RPCs.
+Clients authenticate to the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
