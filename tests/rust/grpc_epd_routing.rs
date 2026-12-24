@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::Response;
 use common::create_test_context;
-use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{HoldGate, MockVllmRs, MockVllmRsServer};
 use serde_json::{json, Value};
 use vllm_router_rs::backend::convert::{json_to_proto_struct, proto_struct_to_json};
 use vllm_router_rs::backend::pb::{
@@ -34,6 +34,15 @@ const PROMPT: [u32; 3] = [50, 2, 51];
 const EXPANDED: [u32; 5] = [50, 2, 2, 2, 51];
 
 /// A video request with an explicit sampling rate.
+fn text_chat() -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "describe"}],
+        "max_tokens": 8,
+    }))
+    .unwrap()
+}
+
 fn video_chat(stream: bool) -> ChatCompletionRequest {
     serde_json::from_value(json!({
         "model": "test-model",
@@ -543,4 +552,137 @@ async fn epd_encoder_receives_the_configured_api_key() {
     assert_eq!(send(&router, false).await.0, StatusCode::OK);
     encoder.assert_control_authorization(&["GetServerInfo"]);
     pd.assert_control_authorization(&["GetServerInfo"]);
+}
+
+/// A PD worker added after an empty-pool start still has to speak
+/// `PromptInfo.media`. Deleting the `add_worker` version check lets 0.30 in.
+#[tokio::test]
+async fn epd_add_worker_refuses_a_consumer_older_than_0_36() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let old = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
+    let current = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let router = Router::new(vec![], &create_test_context(epd_config(&encoder, None)))
+        .await
+        .unwrap();
+    let error = router.add_worker(&old.grpc_url).await.unwrap_err();
+    assert!(error.contains("0.36.0"), "{error}");
+    assert!(error.contains("0.30.0"), "{error}");
+    router.add_worker(&current.grpc_url).await.unwrap();
+    router.pin_test_token_ids(PROMPT.to_vec());
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert_features(&last_request(&current));
+}
+
+/// Separate P/D add paths use the same 0.36 gate as startup.
+#[tokio::test]
+async fn epd_add_pd_server_refuses_a_consumer_older_than_0_36() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let prefill = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let decode = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let old = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
+    let router = split_router(&encoder, &prefill, &decode).await;
+    let error = router
+        .add_decode_server(old.grpc_url.clone())
+        .await
+        .unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("0.36.0"), "{error}");
+    let error = router
+        .add_prefill_server(old.grpc_url.clone(), None)
+        .await
+        .unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("0.36.0"), "{error}");
+}
+
+fn cache_aware_decode() -> PolicyConfig {
+    PolicyConfig::CacheAware {
+        cache_threshold: 0.5,
+        balance_abs_threshold: 32,
+        balance_rel_threshold: 1.1,
+        eviction_interval_secs: 3600,
+        max_tree_size: 1 << 16,
+    }
+}
+
+/// Encoder unavailable: P returns the expanded prompt. The deferred Decode
+/// commit must score that prompt, so the worker that already holds the
+/// expansion is chosen. Scoring the marker prompt would keep the other worker.
+#[tokio::test]
+async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
+    let encoder = MockVllmRsServer::spawn().await;
+    let prefill = MockVllmRsServer::spawn().await;
+    let hold = HoldGate::new(1);
+    let marker_decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(hold.clone()),
+        ..Default::default()
+    })
+    .await;
+    let expanded_decode = MockVllmRsServer::spawn().await;
+    let prefill_urls = vec![(prefill.grpc_url.clone(), None)];
+    let decode_urls = vec![marker_decode.grpc_url.clone()];
+    let config = RouterConfig {
+        policy: cache_aware_decode(),
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: prefill_urls.clone(),
+            decode_urls: decode_urls.clone(),
+            prefill_policy: None,
+            decode_policy: Some(cache_aware_decode()),
+            discovery_address: None,
+        },
+        ..epd_config(&encoder, None)
+    };
+    vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let router = Arc::new(
+        VllmPDRouter::new(
+            prefill_urls,
+            decode_urls,
+            None,
+            &create_test_context(config),
+        )
+        .await
+        .unwrap(),
+    );
+    router.pin_test_token_ids(PROMPT.to_vec());
+
+    assert_eq!(
+        read(router.route_chat(None, &text_chat(), None).await)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    router
+        .add_decode_server(expanded_decode.grpc_url.clone())
+        .await
+        .unwrap();
+
+    let held = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.route_chat(None, &text_chat(), None).await })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while marker_decode.captured().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(marker_decode.captured().len(), 2);
+
+    encode_next(&encoder, FinishReason::Length);
+    assert_eq!(send(router.as_ref(), false).await.0, StatusCode::OK);
+    assert_eq!(expanded_decode.captured().len(), 1);
+    hold.release();
+    assert_eq!(read(held.await.unwrap()).await.0, StatusCode::OK);
+
+    fail_next(&encoder);
+    answer_next(
+        &prefill,
+        described(EXPANDED.to_vec(), 1, FinishReason::Length, None),
+    );
+    assert_eq!(send(router.as_ref(), false).await.0, StatusCode::OK);
+    assert_eq!(
+        expanded_decode.captured().len(),
+        2,
+        "Decode commit must follow P's expanded prompt"
+    );
+    assert_features(&last_request(&expanded_decode));
 }

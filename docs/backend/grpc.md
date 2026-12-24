@@ -27,8 +27,9 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Chat-level gaps (tool calling, `reasoning_effort`, multimodal content) are
-listed under [Capability Boundaries](#capability-boundaries).
+Chat-level gaps (tool calling, `reasoning_effort`, and multimodal content
+without `--epd-config`) are listed under
+[Capability Boundaries](#capability-boundaries).
 
 ### `/v1/completions` on a gRPC pool
 
@@ -250,8 +251,10 @@ HTTP worker pool the router does not tokenize, so `VLLM_ROUTER_L0_CACHE` and
 Rust callers can use `EngineFrontend::with_encoding_caches(timeout, l0, l1)`.
 See the [L1 benchmark guide](../benchmarks/grpc_frontend_l1.md).
 
-Future work: multimodal placeholders (this path is text-only), tiktoken and
-tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
+Future work: tiktoken and tekken tokenizers, boundaries inside long messages,
+and HTTP worker pools. Multimodal gRPC chat without `--epd-config` stays
+text-only; Rust gRPC EPD with `Prompt.Media` is the multimodal path and needs
+vLLM 0.36.0 or later.
 
 ## Capability Boundaries
 
@@ -266,10 +269,14 @@ text as `content` would silently violate OpenAI tool/reasoning semantics.
 Full support needs vLLM gRPC/proto support for structured tool-call output, or
 an equivalent parser/response adapter in this router.
 
-Multimodal content also currently returns 400 on the gRPC path. The proto has
-`GenerateRequest.media`, but the router does not yet populate it from OpenAI
-chat content. Supporting it requires mapping OpenAI image/media parts into the
-proto media fields and adding parity tests against vLLM HTTP behavior.
+Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
+`--epd-config`, Rust gRPC EPD with `Prompt.Media` sends encoder features to
+PD or P. That handoff needs vLLM 0.36.0 or later; `--epd-config` refuses
+startup when a gRPC encoder or consumer is older. See [EPD routing](../epd.md).
+Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
+is that same Inference server: Python starts `vllm-rs` for you.
+`vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different
+API.
 
 ## P/D Disaggregation
 
@@ -288,6 +295,8 @@ fields such as ports to the engine as floats, so every decode finishes
 `abort` with no tokens. Those workers still pass the gRPC health probe.
 At startup the router reads each gRPC P/D worker's `engine_version` and
 warns when it is older than 0.30.0. Colocated gRPC serving works on v0.29.
+Rust gRPC EPD with `Prompt.Media` is a separate requirement: `--epd-config`
+refuses a gRPC encoder, P, D, or combined PD worker older than 0.36.0.
 
 A P or D leg that finishes `abort` fails the request. A streaming decode that
 fails after its stream opened still counts as a decode error. When a leg is

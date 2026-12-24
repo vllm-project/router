@@ -3567,6 +3567,13 @@ impl Router {
 
             match health_result {
                 Ok(()) => {
+                    if self.epd.as_ref().is_some_and(|epd| epd.uses_grpc_handoff()) {
+                        crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                            [worker_url],
+                            self.frontend.worker_auth(),
+                        )
+                        .await?;
+                    }
                     if self.intra_node_data_parallel_size > 1 {
                         // Expand worker URL into multiple DP-aware URLs based on configured intra_node_data_parallel_size
                         // (e.g., "http://host:8000" → "http://host:8000@0", "@1", etc.)
