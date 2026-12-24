@@ -236,6 +236,29 @@ pub(super) fn prepare_stream_usage_body<T: serde::Serialize>(
     Some(value)
 }
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+// Until the first field starts, the buffer holds only a possible BOM
+// prefix. Consume it before scanning lines or charging the event limit.
+fn take_initial_bom(buffer: &mut Vec<u8>, started: &mut bool, chunk: &mut &[u8]) -> bool {
+    if *started {
+        return false;
+    }
+    let remaining = &UTF8_BOM[buffer.len()..];
+    if chunk.len() < remaining.len() && remaining.starts_with(chunk) {
+        buffer.extend_from_slice(chunk);
+        *chunk = &[];
+        return false;
+    }
+    *started = true;
+    let Some(tail) = chunk.strip_prefix(remaining) else {
+        return false;
+    };
+    buffer.clear();
+    *chunk = tail;
+    true
+}
+
 /// Hide usage requested by the router. A single JSON payload can span
 /// several data fields, so decide only at an event boundary or EOF.
 #[derive(Default)]
@@ -244,6 +267,7 @@ pub(super) struct SseUsageStripper {
     pending: Vec<u8>,
     error_event: bool,
     prefix_ends_cr: bool,
+    started: bool,
 }
 
 fn data_field(line: &[u8]) -> Option<&[u8]> {
@@ -255,8 +279,11 @@ fn data_field(line: &[u8]) -> Option<&[u8]> {
 }
 
 impl SseUsageStripper {
-    pub(super) fn push(&mut self, chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
+    pub(super) fn push(&mut self, mut chunk: &[u8]) -> Result<Option<Bytes>, &'static str> {
         let mut out = Vec::new();
+        if take_initial_bom(&mut self.pending, &mut self.started, &mut chunk) {
+            out.extend_from_slice(UTF8_BOM);
+        }
         for part in chunk.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
             let end = self.scanner.frame_end(part).is_some();
             if part.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.pending.len()) {
@@ -448,6 +475,7 @@ impl Drop for ProgramCompletionInner {
 struct ProgramUsageAccumulator {
     observation: ProgramUsageObservation,
     sse_buffer: Vec<u8>,
+    sse_started: bool,
     /// A wire-level error payload ended the stream; the body-level EOF must not
     /// be treated as success.
     wire_error: bool,
@@ -486,6 +514,7 @@ impl ProgramUsageAccumulator {
         if std::mem::take(&mut self.after_cr) {
             chunk = chunk.strip_prefix(b"\n").unwrap_or(chunk);
         }
+        take_initial_bom(&mut self.sse_buffer, &mut self.sse_started, &mut chunk);
         self.sse_buffer.extend_from_slice(chunk);
         while let Some(end) = self
             .sse_buffer
@@ -730,6 +759,12 @@ mod tests {
     fn usage_filter_preserves_event_names_and_mixed_line_boundaries() {
         let data = "data: {\"choices\":[],\"usage\":{}}\n\n";
         for (prefix, expected) in [
+            ("\u{feff}", "\u{feff}\n".to_owned()),
+            (
+                "\u{feff}event: error\n",
+                format!("\u{feff}event: error\n{data}"),
+            ),
+            (": ping\n\n\u{feff}", format!(": ping\n\n\u{feff}{data}")),
             ("event: usage\r", "event: usage\r\n\n".to_owned()),
             ("event: error \n", "event: error \n\n".to_owned()),
             (
@@ -763,6 +798,23 @@ mod tests {
         let line = format!("data: {}\n", "x".repeat(MAX_SSE_LINE_BYTES / 2));
         assert!(stripper.push(line.as_bytes()).unwrap().is_none());
         assert!(stripper.push(line.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn usage_filter_excludes_the_initial_bom_from_the_event_limit() {
+        let mut wire = b"\xef\xbb\xbfdata: ".to_vec();
+        wire.resize(3 + MAX_SSE_LINE_BYTES - 2, b'x');
+        wire.extend_from_slice(b"\n\n");
+        for split in 0..=3 {
+            let mut filter = SseUsageStripper::default();
+            let mut out = Vec::new();
+            for chunk in [&wire[..split], &wire[split..]] {
+                if let Some(bytes) = filter.push(chunk).unwrap() {
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            assert_eq!(out, wire);
+        }
     }
 
     #[test]
@@ -816,6 +868,16 @@ mod tests {
         assert_eq!(accumulator.observation.prompt_tokens, Some(60));
         assert_eq!(accumulator.observation.cached_prompt_tokens, Some(30));
         assert_eq!(accumulator.observation.completion_tokens, Some(5));
+    }
+
+    #[test]
+    fn sse_prefilter_reads_usage_after_a_split_bom() {
+        let mut accumulator = ProgramUsageAccumulator::default();
+        for byte in b"\xef\xbb\xbfdata: {\"usage\":{\"prompt_tokens\":3}}\n\ndata: [DONE]\n\n" {
+            accumulator.observe_sse_chunk(std::slice::from_ref(byte));
+        }
+        assert_eq!(accumulator.observation.prompt_tokens, Some(3));
+        assert!(accumulator.saw_done);
     }
 
     #[test]
