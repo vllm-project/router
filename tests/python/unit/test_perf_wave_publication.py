@@ -55,6 +55,48 @@ def _wave_result(requests, *, encode_ms=1, reuse=0.3):
     }
 
 
+def _calibrated_grpc_case():
+    """Exercise baseline behavior independently of model calibration data."""
+    case = grpc_cases.load_case_file(grpc_cases.CASES_DIR / "rust_grpc.json")
+    baseline = BaselineConfig.from_case(
+        {
+            "retry": 2,
+            "baseline_metrics": {
+                "wave.summary.ttft_ms.avg": {
+                    "baseline": 1200,
+                    "direction": "lower",
+                    "improvement_pct": 0,
+                }
+            },
+        },
+        where="synthetic test baseline",
+    )
+    return replace(
+        case,
+        waves=tuple(
+            replace(wave, baseline=baseline)
+            if wave.hit_rate == 0.99 and wave.concurrency == 16
+            else wave
+            for wave in case.waves
+        ),
+    )
+
+
+@pytest.mark.parametrize("backend", ["rust_grpc", "rust_http", "python_http"])
+def test_transport_cases_share_replay_model_without_stale_baselines(backend):
+    reference = (
+        grpc_cases.CASES_DIR.parents[1]
+        / "router_policy/cases/pd_merge_cache_aware.json"
+    )
+    model = json.loads(reference.read_text(encoding="utf-8"))["runtime"]["model"]
+    case = grpc_cases.load_case_file(grpc_cases.CASES_DIR / f"{backend}.json")
+    assert case.model == model
+    assert not case.baseline.metrics
+    assert all(
+        wave.baseline is None or not wave.baseline.metrics for wave in case.waves
+    )
+
+
 @pytest.mark.parametrize(
     "case_file,load,hit_rates,artifact_id",
     [
@@ -129,7 +171,7 @@ def test_case_loader_rejects_duplicate_wave_artifacts(
 def test_grpc_fixed_baseline_and_publication_require_matching_workload(
     monkeypatch, overrides, comparable
 ):
-    case = grpc_cases.load_case_file(grpc_cases.CASES_DIR / "rust_grpc.json")
+    case = _calibrated_grpc_case()
     assert case.model
     wave = next(w for w in case.waves if w.hit_rate == 0.99 and w.concurrency == 16)
     for name, value in {"MODEL": case.model, **overrides}.items():
@@ -166,7 +208,7 @@ def test_grpc_fixed_baseline_and_publication_require_matching_workload(
 def test_grpc_only_retries_when_it_can_start_a_fresh_stack(
     monkeypatch, external, passes_on_third
 ):
-    case = grpc_cases.load_case_file(grpc_cases.CASES_DIR / "rust_grpc.json")
+    case = _calibrated_grpc_case()
     wave = next(w for w in case.waves if w.hit_rate == 0.99 and w.concurrency == 16)
     assert case.model and wave.baseline is not None and wave.baseline.retry == 2
     monkeypatch.setenv("MODEL", case.model)
