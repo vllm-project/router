@@ -3,7 +3,7 @@
 //! Snapshot construction is intentionally on demand and never runs on the
 //! request-admission or periodic scheduling hot paths.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::ProgramSchedulerState;
 use super::{ProgramState, ProgramStatus};
 use crate::config::types::PredictionMode;
@@ -182,9 +182,9 @@ pub struct ProgramSchedulerDiagnostic {
     pub ranks: Vec<RankDiagnostic>,
 }
 
-impl ProgramScheduler {
+impl Admission {
     /// Refresh bounded-cardinality gauges only from the periodic tick path.
-    pub(crate) fn publish_metrics(&self, state: &ProgramSchedulerState) {
+    pub(super) fn publish_metrics(&self, state: &ProgramSchedulerState) {
         let now = Instant::now();
         RouterMetrics::set_workflow_prediction_profile_keys(
             state.prediction_profiles.return_key_count(),
@@ -618,9 +618,10 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::{
+    use crate::program_core::{
         ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ProgressTtlConfig,
     };
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
 
     #[tokio::test]
@@ -643,7 +644,7 @@ mod tests {
         let _dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(123),
+                crate::program_core::ContextTokens::estimated(123),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -729,7 +730,7 @@ mod tests {
         };
         scheduler.sync_targets("model", std::slice::from_ref(&target));
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             let observation = state.observations.get_mut(&target.id).unwrap();
             observation.observed_at = Some(Instant::now() - std::time::Duration::from_secs(4));
             observation.estimated_active_program_tokens = Some(250.0);

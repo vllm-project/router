@@ -1,6 +1,13 @@
-//! Values shared between initial placement and binding storage.
+//! Program-specific placement policy and its read-only candidate contract.
 
-use crate::program_scheduling::ProgramIdentity;
+mod policy;
+mod selector;
+mod table;
+pub(crate) use policy::initial_policy;
+pub(crate) use selector::BindingSelector;
+pub(crate) use table::BindingTable;
+
+use crate::program_core::ProgramIdentity;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 

@@ -370,3 +370,52 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
             },
         }
     ]
+
+
+def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
+    rendered = yaml.safe_load(
+        upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
+    )
+    cpu = next(s for s in rendered["steps"] if s.get("group") == "CPU Test")
+    # A ready+nightly PR must still run L1; only the three duplicate CPU jobs skip.
+    assert "if" not in cpu
+    assert len(cpu["steps"]) == 4
+    assert sum(s.get("key") == "l1-encode-perf-e2e" for s in cpu["steps"]) == 1
+    duplicate_jobs = [s for s in cpu["steps"] if s.get("key") != "l1-encode-perf-e2e"]
+    assert {s["label"] for s in duplicate_jobs} == {
+        ":rust: Rust Unit Tests",
+        ":rust: Rust Integration Tests",
+        ":python: Python Tests",
+    }
+    for job in duplicate_jobs:
+        assert " ".join(job["if"].split()) == (
+            "build.branch == pipeline.default_branch || "
+            '!(build.pull_request.labels includes "ready")'
+        )
+    step = next(s for s in cpu["steps"] if s.get("key") == "l1-encode-perf-e2e")
+    assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
+    assert "image-build" not in step["depends_on"]
+    assert "if" not in step
+    plugin = step["plugins"][0]["docker#v5.11.0"]
+    assert "CUDA_VISIBLE_DEVICES=" in plugin["environment"]
+    assert {
+        "BUILDKITE",
+        "BUILDKITE_BUILD_ID",
+        "BUILDKITE_COMMIT",
+        "BUILDKITE_STEP_KEY",
+        "BUILDKITE_JOB_ID",
+        "BUILDKITE_RETRY_COUNT",
+    } <= set(plugin["environment"])
+    assert step["retry"]["automatic"][0] == {"exit_status": 42, "limit": 1}
+    command = "\n".join(plugin["command"])
+    assert 'artifact download "target/release/examples/mock_vllm_rs_serve"' in command
+    assert "tests/python/e2e/perf/l1_encode/test_l1_encode.py" in command
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    build = next(
+        s
+        for s in _leaf_steps(bootstrap["steps"])
+        if s.get("label") == ":rust: Build Rust (Release, full optimization)"
+    )
+    assert "target/release/examples/mock_vllm_rs_serve" in build["artifact_paths"]

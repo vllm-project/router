@@ -5,9 +5,10 @@ use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
 use crate::kv_decision::KvDecisionTrace;
 use crate::metrics::RouterMetrics;
-use crate::program_scheduling::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
-use crate::program_scheduling::{ProgramDispatch, ProgramRef, ProgramScheduler, ProgramTarget};
+use crate::program_core::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
+use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget};
 use crate::routers::header_utils;
+use crate::routers::program::ProgramScheduler;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
@@ -1584,7 +1585,7 @@ impl PdResponseContext {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramRequestHints;
+    use crate::program_core::ProgramRequestHints;
     fn dispatch(attempt: u64, epoch: u64, generation: u64) -> ProgramDispatch {
         ProgramDispatch::new(
             attempt,
@@ -1593,7 +1594,7 @@ mod tests {
             epoch,
             Instant::now(),
             Instant::now(),
-            crate::program_scheduling::ContextTokens::estimated(3),
+            crate::program_core::ContextTokens::estimated(3),
             false,
             None,
             ProgramRequestHints::default(),

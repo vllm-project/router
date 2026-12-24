@@ -2,13 +2,13 @@
 //! Binding storage, capacity and lifecycle stay with the caller.
 
 use crate::policies::{CacheAwareCandidate, CacheAwarePolicy};
-use crate::program_scheduling::{
+use crate::program_core::{
     ProgramBindingCandidate, ProgramBindingPolicy, ProgramBindingStrategy, ProgramIdentity,
 };
 use crate::routing_key::fbi_hash;
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) fn initial_policy(
+pub(crate) fn initial_policy(
     strategy: ProgramBindingStrategy,
     hash_virtual_nodes: u32,
 ) -> Box<dyn ProgramBindingPolicy> {

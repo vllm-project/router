@@ -3,7 +3,7 @@
 //! These mechanisms bound starvation while ordinary local resume remains
 //! configurable as FCFS or MRU.
 
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{ProgramRef, ProgramState, ProgramStatus};
 use std::time::{Duration, Instant};
@@ -26,9 +26,9 @@ impl ForceResumeEstimate {
     }
 }
 
-impl ProgramScheduler {
+impl Admission {
     /// Freeze the current work-ahead estimate when a Program enters a rank queue.
-    pub(crate) fn set_force_resume_deadline(
+    pub(super) fn set_force_resume_deadline(
         &self,
         state: &mut ProgramSchedulerState,
         target_id: &str,
@@ -205,7 +205,7 @@ impl ProgramScheduler {
     }
 
     /// Yield an idle Program at the soft segment limit only for a local waiter.
-    pub(crate) fn yield_completed_segment(
+    pub(super) fn yield_completed_segment(
         &self,
         state: &mut ProgramSchedulerState,
         program: &ProgramRef,
@@ -297,7 +297,8 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
 
     #[test]
@@ -319,10 +320,10 @@ mod tests {
         .unwrap();
         scheduler.sync_targets("model", &[target]);
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         let handle = state.runtime.retain_request(
             &identity,
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             None,
             now,
         );
@@ -330,7 +331,7 @@ mod tests {
             &mut state,
             &identity,
             handle.program().clone(),
-            crate::program_scheduling::ContextTokens::estimated(100),
+            crate::program_core::ContextTokens::estimated(100),
             now,
             None,
         );
@@ -339,10 +340,15 @@ mod tests {
             .entry("rank-0".into())
             .or_default()
             .push_back(handle.program().clone());
-        scheduler.set_force_resume_deadline(&mut state, "rank-0", handle.program(), now);
+        scheduler.test_ledger().set_force_resume_deadline(
+            &mut state,
+            "rank-0",
+            handle.program(),
+            now,
+        );
         assert_eq!(
             state.decisions[handle.program()].force_resume_deadline,
-            Some(now + scheduler.config.force_resume_timeout)
+            Some(now + scheduler.test_ledger().config.force_resume_timeout)
         );
     }
 }

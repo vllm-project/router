@@ -4,7 +4,7 @@ pub use crate::kv_index::config::{PdKvEventSources, StaticKvEventSources};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use crate::program_scheduling::{
+use crate::program_core::{
     CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
     ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
@@ -348,7 +348,7 @@ pub struct PdProgramSchedulingConfig {
     /// Use measured residency probability in TTL keep/drop.
     pub feedback: bool,
     /// Offline-calibrated PD cost table (optional).
-    pub calibration: Option<crate::program_scheduling::pd_cost::PdCalibration>,
+    pub calibration: Option<crate::program_core::pd_cost::PdCalibration>,
 }
 
 impl Default for PdProgramSchedulingConfig {
@@ -1952,7 +1952,7 @@ mod tests {
                 .batch_step_seconds_per_request,
             0.6
         );
-        let scheduler = crate::program_scheduling::ProgramSchedulerConfig::from(&config);
+        let scheduler = crate::program_core::ProgramSchedulerConfig::from(&config);
         assert_eq!(scheduler.progress_ttl.prefill, config.prefill_cost_model);
         assert_eq!(
             scheduler.progress_ttl.decode,

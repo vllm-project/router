@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 name = "vllm-router"
 path = "src/main.rs"
 
+[[example]]
+name = "mock_vllm_rs_serve"
+path = "tests/helpers/mock_vllm_rs_serve.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
@@ -335,6 +339,10 @@ path = "tests/rust/test_pd_program_scheduling.rs"
 [[test]]
 name = "test_pd_routing"
 path = "tests/rust/test_pd_routing.rs"
+
+[[test]]
+name = "test_program_boundaries"
+path = "tests/rust/test_program_boundaries.rs"
 
 [[test]]
 name = "test_prompt_input"
