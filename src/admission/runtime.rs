@@ -409,6 +409,15 @@ impl ProgramRuntime {
         self.request_pool.front_context_tokens(program_ref)
     }
 
+    /// Iterate `(context_tokens, expected_output_tokens)` for all retained
+    /// requests of one exact Program generation.
+    pub(crate) fn program_requests(
+        &self,
+        program_ref: &ProgramRef,
+    ) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+        self.request_pool.program_requests(program_ref)
+    }
+
     pub(crate) fn update_retained_contexts(
         &mut self,
         update: impl FnMut(&ProgramRef, ContextTokens) -> ContextTokens,

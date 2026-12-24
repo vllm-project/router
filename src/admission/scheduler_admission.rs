@@ -321,7 +321,13 @@ impl<'a> Arrival<'a> {
                     && (current_tokens > previous_tokens
                         || (ledger.config.pd_mode && current_tokens < previous_tokens))
                 {
-                    Admission::adjust_usage(state, &placement, current_tokens - previous_tokens);
+                    Admission::adjust_usage_for(
+                        state,
+                        &placement,
+                        Some(&reference),
+                        current_tokens - previous_tokens,
+                        arrived_at,
+                    );
                 }
             } else {
                 let target_id = state
@@ -547,9 +553,16 @@ impl Admission {
                 .and_then(|decision| decision.last_target.clone()),
         ) {
             if before.state == ProgramState::Active && after.state == ProgramState::Paused {
-                Self::adjust_usage(&mut state, &target_id, -tokens);
+                let now = Instant::now();
+                Self::adjust_usage_for(
+                    &mut state,
+                    &target_id,
+                    Some(handle.program()),
+                    -tokens,
+                    now,
+                );
                 if let Some(decision) = state.decisions.get_mut(handle.program()) {
-                    let now = Instant::now();
+                    decision.dispatched_private_tokens = 0.0;
                     decision.paused_at = Some(now);
                     decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
                     decision.rounds_since_activation = 0;
@@ -560,7 +573,13 @@ impl Admission {
                 && before.state == ProgramState::Active
                 && after.state == ProgramState::Active
             {
-                Self::adjust_usage(&mut state, &target_id, next_tokens - tokens);
+                Self::adjust_usage_for(
+                    &mut state,
+                    &target_id,
+                    Some(handle.program()),
+                    next_tokens - tokens,
+                    Instant::now(),
+                );
             }
         }
         let program = handle.program();
@@ -1072,6 +1091,7 @@ impl Admission {
             if self.config.pd_mode {
                 decision.output_token_reservation = front_output;
             }
+            decision.dispatched_private_tokens = 0.0;
             decision.last_target = Some(target_id.to_string());
             decision.rounds_since_activation = 0;
             decision.acting_since = None;
@@ -1087,7 +1107,7 @@ impl Admission {
             decision.force_resume_pool_remaining_rounds = 0.0;
             decision.force_resume_request_throughput_per_second = 0.0;
         }
-        Self::adjust_usage(state, target_id, tokens);
+        Self::adjust_usage_for(state, target_id, Some(program), tokens, now);
         for queue in state.rank_queues.values_mut() {
             queue.retain(|queued| queued != program);
         }
@@ -1163,6 +1183,7 @@ impl Admission {
             return false;
         }
         if let Some(decision) = state.decisions.get_mut(program) {
+            decision.dispatched_private_tokens = 0.0;
             decision.paused_at = Some(now);
             decision.last_pause_reason = Some(reason);
             decision.rounds_since_activation = 0;
@@ -1171,7 +1192,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::adjust_usage(state, &target_id, -tokens);
+        Self::adjust_usage_for(state, &target_id, Some(program), -tokens, now);
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -1270,6 +1291,19 @@ impl AdmissionTransaction<'_> {
             if dispatch.context_tokens() > decision.context.tokens() {
                 decision.set_context_tokens(dispatch.context_tokens());
             }
+            let dispatch_private = decision.private_tokens_from_context(
+                dispatch.context_tokens(),
+                self.ledger.config.progress_ttl.decode_buffer_tokens,
+                if self.ledger.config.pd_mode {
+                    dispatch.request_hints().expected_output_tokens
+                } else {
+                    None
+                },
+            );
+            decision.dispatched_private_tokens =
+                decision.dispatched_private_tokens.max(dispatch_private);
+            decision.dispatch_seq = decision.dispatch_seq.saturating_add(1);
+            decision.last_dispatched_at = Some(dispatch.dispatched_at());
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,

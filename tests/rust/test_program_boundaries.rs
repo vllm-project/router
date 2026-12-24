@@ -962,3 +962,504 @@ async fn settling_overlapping_turns_after_sample_preserves_other_program_usage()
     scheduler.complete(&competitor, true, true, Some(9_500), None);
     assert_eq!(usage(&scheduler), 0);
 }
+
+#[tokio::test]
+async fn mixed_traffic_terminal_release_before_native_sample() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let program = scheduler
+        .acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(1_000),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let epoch = scheduler.begin_observation(&ranks);
+
+    // Program terminates after the checkpoint and before vLLM is scraped, so
+    // the native sample already reflects only the 3,000 ordinary traffic tokens.
+    scheduler.complete(&program, true, true, Some(1_000), None);
+    let sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.30),
+        running_requests: Some(1),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    scheduler.apply_observations(epoch, [sample]);
+    assert_eq!(usage(&scheduler), 3_000);
+
+    // Ordinary traffic (3,000) must not be undercounted to 1,900: a competitor
+    // requiring 7,100 tokens (7,000 prompt + 100 output) must stay queued.
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(7_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    drop(competitor);
+}
+
+#[tokio::test]
+async fn mixed_traffic_overlap_reserved_at_checkpoint() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    // Use a blocker to queue both `first` and `overlap` in FIFO order so
+    // `first` claims dispatch while `overlap` remains retained and undispatched
+    // at `begin_observation`.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(scheduler.acquire(
+        legacy_identity("p", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut overlap = Box::pin(scheduler.acquire(
+        legacy_identity("p", false),
+        ContextTokens::estimated(2_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut overlap).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+
+    // Claim `first` (200) while leaving `overlap` (+1,900) undispatched in
+    // RequestPool.
+    let first = first.await.unwrap();
+    let epoch = scheduler.begin_observation(&ranks);
+    let sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.32), // First turn (200) + ordinary traffic (3,000).
+        running_requests: Some(2),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    scheduler.apply_observations(epoch, [sample]);
+    assert_eq!(usage(&scheduler), 5_100);
+
+    // A competitor needing 5,000 (4,900 prompt + 100 output) must stay queued.
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor", false),
+        ContextTokens::estimated(4_900),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    drop(competitor);
+
+    // Once `overlap` dispatches and a fresh observation (5,100 native) arrives,
+    // usage must remain 5,100 (no double-counting to 7,000).
+    let overlap = overlap.await.unwrap();
+    let fresh_epoch = scheduler.begin_observation(&ranks);
+    let fresh_sample = BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(0.51), // First (200) + overlap (1,900) + ordinary (3,000).
+        running_requests: Some(3),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+    scheduler.apply_observations(fresh_epoch, [fresh_sample]);
+    assert_eq!(usage(&scheduler), 5_100);
+
+    scheduler.complete(&first, true, false, Some(100), None);
+    scheduler.complete(&overlap, true, true, Some(2_000), None);
+}
+
+#[tokio::test]
+async fn mixed_traffic_undispatched_promoted_head() {
+    for (ordinary_ratio, expected_usage) in [(0.02, 900), (0.30, 3_700)] {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut head = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut successor = Box::pin(scheduler.acquire(
+            legacy_identity("p", false),
+            ContextTokens::estimated(600),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut head).is_pending());
+        assert!(futures::poll!(&mut successor).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+
+        // Cancel the undispatched head so `successor` (700) is the promoted
+        // undispatched head (`in_flight == 0, waiting == 1`).
+        drop(head);
+
+        let epoch = scheduler.begin_observation(&ranks);
+        scheduler.apply_observations(
+            epoch,
+            [BackendObservation {
+                target_id: ranks[0].id.clone(),
+                base_url: ranks[0].base_url.clone(),
+                dp_rank: ranks[0].dp_rank,
+                kv_cache_usage: Some(ordinary_ratio),
+                running_requests: Some(1),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        assert_eq!(usage(&scheduler), expected_usage);
+
+        // Dispatch the promoted head and verify a fresh sample including it
+        // does not double-count.
+        let successor = successor.await.unwrap();
+        let fresh_epoch = scheduler.begin_observation(&ranks);
+        scheduler.apply_observations(
+            fresh_epoch,
+            [BackendObservation {
+                target_id: ranks[0].id.clone(),
+                base_url: ranks[0].base_url.clone(),
+                dp_rank: ranks[0].dp_rank,
+                kv_cache_usage: Some(expected_usage as f64 / 10_000.0),
+                running_requests: Some(2),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        assert_eq!(usage(&scheduler), expected_usage);
+
+        scheduler.complete(&successor, true, true, Some(600), None);
+    }
+}
+
+#[tokio::test]
+async fn mixed_traffic_single_release_disconnect_cancel_and_error_cleanup() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // 1. Drop an undispatched promoted head after observation -> zero leak.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-1", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut head = Box::pin(scheduler.acquire(
+        legacy_identity("p-head", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut promoted = Box::pin(scheduler.acquire(
+        legacy_identity("p-head", false),
+        ContextTokens::estimated(600),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut head).is_pending());
+    assert!(futures::poll!(&mut promoted).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    drop(head);
+
+    let epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(epoch, [sample(0.0, 0)]);
+    assert_eq!(usage(&scheduler), 700);
+    drop(promoted);
+    assert_eq!(usage(&scheduler), 0);
+
+    // 2. Drop a queued overlap successor while first turn is in flight, then
+    //    complete first turn with an error -> zero leak.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-2", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(scheduler.acquire(
+        legacy_identity("p-overlap", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut overlap = Box::pin(scheduler.acquire(
+        legacy_identity("p-overlap", false),
+        ContextTokens::estimated(2_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut overlap).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    let first = first.await.unwrap();
+
+    let epoch = scheduler.begin_observation(&ranks);
+    scheduler.apply_observations(epoch, [sample(0.02, 1)]);
+    assert_eq!(usage(&scheduler), 2_100);
+
+    drop(overlap);
+    scheduler.complete(&first, false, false, None, None);
+    assert_eq!(usage(&scheduler), 0);
+
+    // 3. Full-capacity competitor is admitted immediately and releases cleanly
+    //    on terminal completion.
+    let competitor = scheduler
+        .acquire(
+            legacy_identity("full-cap", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage(&scheduler), 10_000);
+    scheduler.complete(&competitor, true, true, Some(9_900), None);
+    assert_eq!(usage(&scheduler), 0);
+}
+
+#[tokio::test]
+async fn mixed_traffic_mid_observation_dispatch_and_cancel() {
+    let make_scheduler = || {
+        let mut config = ProgramSchedulerConfig::default();
+        config.progress_ttl.token_capacity = Some(10_000);
+        ProgramScheduler::new(config)
+    };
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // 1. Promoted undispatched head (`in_flight == 0, waiting == 1`) claims
+    //    dispatch after the backend sample is taken (`begin_observation` ->
+    //    scrape -> `claim_dispatch` -> `apply_observations`). Pre-dispatch
+    //    native sample must retain the 700-token reservation, and the next
+    //    fresh observation must not double-count.
+    {
+        let scheduler = make_scheduler();
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker-head", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut head = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-head", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut promoted = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-head", false),
+            ContextTokens::estimated(600),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut head).is_pending());
+        assert!(futures::poll!(&mut promoted).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        drop(head);
+
+        let epoch = scheduler.begin_observation(&ranks);
+        // Pre-dispatch scrape only saw 200 tokens of ordinary traffic.
+        let pre_dispatch_sample = sample(0.02, 1);
+        let promoted = promoted.await.unwrap();
+        scheduler.apply_observations(epoch, [pre_dispatch_sample]);
+        assert_eq!(usage(&scheduler), 900);
+
+        // Subsequent fresh observation includes both ordinary traffic (200) and
+        // `promoted` (700) -> must stay 900 with zero double-counting.
+        let fresh_epoch = scheduler.begin_observation(&ranks);
+        scheduler.apply_observations(fresh_epoch, [sample(0.09, 2)]);
+        assert_eq!(usage(&scheduler), 900);
+        scheduler.complete(&promoted, true, true, Some(600), None);
+    }
+
+    // 2. Overlapping waiter (`in_flight == 1, waiting == 1`) claims dispatch
+    //    after the backend sample is taken. Pre-dispatch native sample must
+    //    retain the +1,900 undispatched reservation, and the next fresh
+    //    observation must not double-count.
+    {
+        let scheduler = make_scheduler();
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker-overlap", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut first = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-overlap", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut overlap = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-overlap", false),
+            ContextTokens::estimated(2_000),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut overlap).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        let first = first.await.unwrap();
+
+        let epoch = scheduler.begin_observation(&ranks);
+        // Pre-dispatch scrape saw `first` (200) + ordinary traffic (3,000) = 3,200.
+        let pre_dispatch_sample = sample(0.32, 2);
+        let overlap = overlap.await.unwrap();
+        scheduler.apply_observations(epoch, [pre_dispatch_sample]);
+        assert_eq!(usage(&scheduler), 5_100);
+
+        // Subsequent fresh observation sees `first` (200) + `overlap` (1,900) +
+        // ordinary traffic (3,000) = 5,100 -> must stay 5,100 with no double-count.
+        let fresh_epoch = scheduler.begin_observation(&ranks);
+        scheduler.apply_observations(fresh_epoch, [sample(0.51, 3)]);
+        assert_eq!(usage(&scheduler), 5_100);
+        scheduler.complete(&first, true, false, Some(100), None);
+        scheduler.complete(&overlap, true, true, Some(2_000), None);
+    }
+
+    // 3. Cancellation during the async observation window (without dispatch)
+    //    must still drop the undispatched reservation immediately to 0.
+    {
+        let scheduler = make_scheduler();
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker-cancel", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut first = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-cancel", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut overlap = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-cancel", false),
+            ContextTokens::estimated(2_000),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut overlap).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        let first = first.await.unwrap();
+
+        let epoch = scheduler.begin_observation(&ranks);
+        let pre_cancel_sample = sample(0.32, 2);
+        drop(overlap);
+        scheduler.apply_observations(epoch, [pre_cancel_sample]);
+        assert_eq!(usage(&scheduler), 3_200);
+        scheduler.complete(&first, true, true, Some(100), None);
+    }
+
+    // 4. Undispatched promoted head (`in_flight == 0, waiting == 1`, 700 tokens)
+    //    is cancelled *after* `raw.observed_at` (ordinary traffic = 3,000) and
+    //    *before* `apply_observations`. Must not double-subtract into ordinary
+    //    non-Program traffic (`3_000`, not `2_300`).
+    {
+        let scheduler = make_scheduler();
+        let blocker = scheduler
+            .acquire(
+                legacy_identity("blocker-head-cancel", false),
+                ContextTokens::estimated(9_900),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut head = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-head-cancel", false),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        let mut promoted = Box::pin(scheduler.acquire(
+            legacy_identity("p-mid-head-cancel", false),
+            ContextTokens::estimated(600),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut head).is_pending());
+        assert!(futures::poll!(&mut promoted).is_pending());
+        scheduler.complete(&blocker, true, true, None, None);
+        drop(head);
+
+        let epoch = scheduler.begin_observation(&ranks);
+        // Pre-cancel scrape saw 3,000 tokens of ordinary traffic.
+        let pre_cancel_sample = sample(0.30, 1);
+        drop(promoted);
+        scheduler.apply_observations(epoch, [pre_cancel_sample]);
+        assert_eq!(usage(&scheduler), 3_000);
+    }
+}

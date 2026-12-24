@@ -58,6 +58,13 @@ pub(crate) struct ProgramDecisionState {
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
+    /// Largest private-token reservation among currently in-flight dispatched
+    /// requests for this Program (native-visible on the backend).
+    pub(crate) dispatched_private_tokens: f64,
+    /// Monotonic counter incremented on every `claim_dispatch` for this Program.
+    pub(crate) dispatch_seq: u64,
+    /// Timestamp of the most recent `claim_dispatch` for this Program.
+    pub(crate) last_dispatched_at: Option<Instant>,
     pub(crate) context_shrink_observations: u8,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
@@ -119,6 +126,9 @@ impl ProgramDecisionState {
             home_target,
             context,
             output_token_reservation: None,
+            dispatched_private_tokens: 0.0,
+            dispatch_seq: 0,
+            last_dispatched_at: None,
             context_shrink_observations: 0,
             completed_requests: 0,
             segment_served_rounds: 0,
@@ -225,6 +235,19 @@ impl ProgramDecisionState {
     }
 }
 
+/// Bounded capacity for per-target ledger delta events kept for observation
+/// epoch reconciliation.
+pub(crate) const MAX_PENDING_USAGE_DELTAS: usize = 4096;
+
+/// One committed ledger reservation delta recorded for a target.
+#[derive(Debug, Clone)]
+pub(crate) struct UsageDeltaEvent {
+    pub(crate) seq: u64,
+    pub(crate) program: Option<ProgramRef>,
+    pub(crate) delta_tokens: f64,
+    pub(crate) at: Instant,
+}
+
 /// Most recent raw backend observation plus Router epoch accounting.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankObservationState {
@@ -237,7 +260,36 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
+    pub(crate) usage_delta_seq: u64,
+    pub(crate) dropped_usage_delta_seq: u64,
+    pub(crate) pending_usage_deltas: VecDeque<UsageDeltaEvent>,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
+}
+
+impl RankObservationState {
+    pub(crate) fn record_usage_delta(
+        &mut self,
+        program: Option<&ProgramRef>,
+        delta_tokens: f64,
+        at: Instant,
+    ) {
+        self.active_program_token_delta += delta_tokens;
+        if delta_tokens == 0.0 {
+            return;
+        }
+        self.usage_delta_seq = self.usage_delta_seq.saturating_add(1);
+        if self.pending_usage_deltas.len() >= MAX_PENDING_USAGE_DELTAS {
+            if let Some(dropped) = self.pending_usage_deltas.pop_front() {
+                self.dropped_usage_delta_seq = self.dropped_usage_delta_seq.max(dropped.seq);
+            }
+        }
+        self.pending_usage_deltas.push_back(UsageDeltaEvent {
+            seq: self.usage_delta_seq,
+            program: program.cloned(),
+            delta_tokens,
+            at,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
