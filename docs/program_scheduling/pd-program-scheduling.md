@@ -119,6 +119,12 @@ to FIFO deployments that previously received a separate P wait budget. A
 late handoff returns HTTP 429 before the next attempt starts. Work already
 running and stream delivery use their own transport timeouts.
 
+The worker's internal processed-request counter advances once per attached
+stage for user traffic, including Program-bound Decode. A `/health_generate`
+probe holds Prefill capacity, skips that counter, and skips the KV-aware Prefill
+admission metrics `vllm_router_pd_prefill_decisions_total`,
+`vllm_router_pd_new_prefill_tokens` and `vllm_router_pd_credited_prefix_tokens_total`.
+
 For cold HTTP P/D requests, the Router preserves the upstream HTTP status
 and returns a [normalized JSON error](../pd_error_handling.md). A 429 can
 include `Retry-After`. Warm reads from a reused source follow a separate path.

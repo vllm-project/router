@@ -1,7 +1,7 @@
-use super::{
-    with_sampled_load, ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage,
-    StageDecision,
+use super::types::{
+    ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
 };
+use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy};

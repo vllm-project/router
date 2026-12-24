@@ -18,6 +18,12 @@ pub(super) struct AuthorizedTurn<'a> {
     pub(super) streaming: bool,
 }
 
+/// Cold HTTP prep shares the Program queue deadline until Prefill can start.
+pub(super) struct ProgramPrefill {
+    permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
+}
+
 pub(super) enum PdStart<'a> {
     Http,
     Grpc {

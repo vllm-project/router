@@ -1,5 +1,24 @@
 //! HTTP serial and concurrent dispatch, including transfer cancellation.
 use super::*;
+use crate::program_scheduling::ScheduleError;
+use std::future::Future;
+
+async fn prepare_before_dispatch<T>(
+    program: Option<&ProgramPrefill>,
+    prepare: impl Future<Output = T>,
+) -> Result<T, ScheduleError> {
+    let Some(program) = program else {
+        return Ok(prepare.await);
+    };
+    let deadline = program.deadline;
+    pd_program_adapter::check_queue_deadline(deadline)?;
+    let prepared = tokio::time::timeout_at(deadline, prepare)
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?;
+    // Tokio can return ready work when the deadline is also ready.
+    pd_program_adapter::check_queue_deadline(deadline)?;
+    Ok(prepared)
+}
 
 impl PdRuntime {
     /// Two-stage request processing for vLLM disaggregated mode
@@ -16,10 +35,10 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
         attempt: PdAttempt,
-        prefill_permit: Option<OwnedSemaphorePermit>,
+        program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PdRequestError> {
-        if prefill_permit.is_none() {
+        if program_prefill.is_none() {
             let bypass_request = (&request, path, headers);
             let workers = (&prefill_worker, &decode_worker);
             let bypass = self.try_prefill_bypass(bypass_request, workers, &attempt, commit, None);
@@ -37,7 +56,7 @@ impl PdRuntime {
                 path,
                 headers,
                 attempt.clone(),
-                prefill_permit,
+                program_prefill,
                 commit,
                 &mut metrics,
                 &mut profiling,
@@ -103,7 +122,7 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
         attempt: PdAttempt,
-        prefill_permit: Option<OwnedSemaphorePermit>,
+        program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
@@ -140,18 +159,18 @@ impl PdRuntime {
         // published embeddings break encoder-disaggregated workers.
         let (original_request, mut ec_transfers) = if path == "/v1/chat/completions" {
             if let Some(epd) = &self.epd {
-                match epd
-                    .prepare(
-                        &self.http_client,
-                        original_request,
-                        prefill_worker.url(),
-                        headers,
-                        std::env::var("OPENAI_API_KEY").ok().as_deref(),
-                    )
-                    .await
-                {
-                    Ok(prepared) => prepared,
-                    Err(error) => return Ok(error.into_response()),
+                let api_key = std::env::var("OPENAI_API_KEY").ok();
+                let preparing = epd.prepare(
+                    &self.http_client,
+                    original_request,
+                    prefill_worker.url(),
+                    headers,
+                    api_key.as_deref(),
+                );
+                match prepare_before_dispatch(program_prefill.as_ref(), preparing).await {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(error)) => return Ok(error.into_response()),
+                    Err(error) => return Ok(pd_program_adapter::error_response(error)),
                 }
             } else {
                 (original_request, None)
@@ -186,7 +205,7 @@ impl PdRuntime {
                         headers,
                         ec_transfers,
                         attempt,
-                        prefill_permit,
+                        program_prefill,
                         request_metrics,
                         profiling,
                     )
@@ -267,44 +286,46 @@ impl PdRuntime {
             serde_json::to_string_pretty(&prefill_request).unwrap_or_default()
         );
 
-        // Start profiling on prefill server
-        profiling.prefill = self.profiler.start(&prefill_base_url).await;
-
-        let mut prefill_request_builder = self
-            .pd_router
-            .client
-            .post(&prefill_url)
-            .header("Content-Type", "application/json")
-            .header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                ),
-            )
-            .header("X-Request-Id", &request_id);
-
-        // Add X-data-parallel-rank header using shared utilities
-        prefill_request_builder =
-            dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
-
-        let prefill_response = async {
-            otel_http::prepare_client_request(
-                prefill_request_builder.json(&prefill_request),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &prefill_url,
-                    route: Some(path),
-                    request_phase: Some("prefill"),
-                },
-            )
-            .with_error_description(pd_error_description)
-            .send()
-            .await
-        }
-        .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
+        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+            profiling.prefill = self.profiler.start(&prefill_base_url).await;
+            let builder = self
+                .pd_router
+                .client
+                .post(&prefill_url)
+                .header("Content-Type", "application/json")
+                .header(
+                    "Authorization",
+                    format!(
+                        "Bearer {}",
+                        std::env::var("OPENAI_API_KEY").unwrap_or_default()
+                    ),
+                )
+                .header("X-Request-Id", &request_id);
+            let builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+            dispatch.in_scope(|| {
+                otel_http::prepare_client_request(
+                    builder.json(&prefill_request),
+                    headers,
+                    ClientRequestOptions {
+                        method: "POST",
+                        url: &prefill_url,
+                        route: Some(path),
+                        request_phase: Some("prefill"),
+                    },
+                )
+                .with_error_description(pd_error_description)
+            })
+        })
         .await;
+        let prefill_response = match prepared {
+            Ok(prepared) => prepared.send().instrument(dispatch).await,
+            Err(error) => {
+                self.profiler
+                    .stop_detached(&prefill_base_url, profiling.prefill.take());
+                return Ok(pd_program_adapter::error_response(error));
+            }
+        };
         let finished_prefill = self
             .finish_prefill_response(
                 prefill_response,
@@ -314,7 +335,7 @@ impl PdRuntime {
             )
             .await;
         // Program permits cover successful Prefill body consumption, not Decode.
-        drop(prefill_permit);
+        drop(program_prefill);
         let prefill_bytes = finished_prefill?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
@@ -589,7 +610,7 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
         mut ec_transfers: Option<crate::routers::http::epd::EcTransferGuard>,
         attempt: PdAttempt,
-        mut prefill_permit: Option<OwnedSemaphorePermit>,
+        program_prefill: Option<ProgramPrefill>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
@@ -638,22 +659,36 @@ impl PdRuntime {
                 prepared.send().instrument(dispatch)
             };
 
-        profiling.prefill = self.profiler.start(&prefill_base_url).await;
-        profiling.decode = self.profiler.start(&decode_base_url).await;
-
-        let prefill = prepare_stage(
-            KvDecisionStage::Prefill,
-            &prefill_url,
-            prefill_dp_rank,
-            &prefill_request,
-        );
+        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+            profiling.prefill = self.profiler.start(&prefill_base_url).await;
+            profiling.decode = self.profiler.start(&decode_base_url).await;
+            let prefill = prepare_stage(
+                KvDecisionStage::Prefill,
+                &prefill_url,
+                prefill_dp_rank,
+                &prefill_request,
+            );
+            let decode = prepare_stage(
+                KvDecisionStage::Decode,
+                &decode_url,
+                decode_dp_rank,
+                &decode_request,
+            );
+            (prefill, decode)
+        })
+        .await;
+        let (prefill, decode) = match prepared {
+            Ok(legs) => legs,
+            Err(error) => {
+                self.profiler
+                    .stop_detached(&prefill_base_url, profiling.prefill.take());
+                self.profiler
+                    .stop_detached(&decode_base_url, profiling.decode.take());
+                return Ok(pd_program_adapter::error_response(error));
+            }
+        };
         attempt.begin_decode();
-        let decode = prepare_stage(
-            KvDecisionStage::Decode,
-            &decode_url,
-            decode_dp_rank,
-            &decode_request,
-        );
+        let mut prefill_permit = program_prefill.map(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),

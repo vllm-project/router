@@ -363,10 +363,7 @@ impl PdProgramExecution {
     /// Some paths reuse a permit or run only D. Check the same deadline
     /// after asynchronous preparation, before starting work or a fresh attempt.
     pub fn check_queue_budget(&self, dispatch: &ProgramDispatch) -> Result<(), ScheduleError> {
-        if tokio::time::Instant::now() >= self.queue_deadline(dispatch) {
-            return Err(ScheduleError::QueueTimeout);
-        }
-        Ok(())
+        check_queue_deadline(self.queue_deadline(dispatch))
     }
 
     pub async fn reserve_prefill(
@@ -389,6 +386,13 @@ impl PdProgramExecution {
         self.check_queue_budget(dispatch)?;
         Ok(slot)
     }
+}
+
+pub(super) fn check_queue_deadline(deadline: tokio::time::Instant) -> Result<(), ScheduleError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ScheduleError::QueueTimeout);
+    }
+    Ok(())
 }
 
 async fn refresh_kv_workers(

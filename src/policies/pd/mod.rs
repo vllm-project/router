@@ -1,8 +1,9 @@
 //! P/D placement over borrowed candidate and load snapshots.
 //!
 //! Callers prepare protocol-specific inputs and own validation, reservation,
-//! dispatch and rollback. Scoring may update normal policy state (e.g. the
-//! round-robin cursor), so each actual decision must run exactly once.
+//! dispatch and rollback. Scoring may advance policy state and emit policy
+//! metrics even for a stage pick that admission later discards. Run each
+//! actual decision once.
 mod stage;
 mod types;
 mod worker;

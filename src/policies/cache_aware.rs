@@ -514,8 +514,8 @@ impl CacheAwarePolicy {
         pick_tied(&tied)
     }
 
-    /// Choose using an approximate affinity observation, but current eligibility
-    /// and load. Called within the pool's admission critical section, when used.
+    /// Recheck the observed affinity target's availability, including its
+    /// circuit breaker. Use the eligible load sample for fallback.
     /// Returns whether the observed cache target has become unavailable.
     fn choose_from_affinity(
         &self,
@@ -1400,13 +1400,14 @@ mod tests {
         tree.insert("warm conversation", workers[0].url());
         let warm = tree.prefix_match_with_counts("warm conversation");
         let cold = tree.prefix_match_with_counts("unrelated text");
-        // Both observations precede the changed load and health state.
+        // Both observations precede the changed load and availability.
         let pending = WorkerLoadGuard::new(workers[0].as_ref());
         assert_eq!(
             policy.choose_from_affinity(&workers, &[0, 1], Some(&cold), "unrelated text"),
             Some((1, false))
         );
-        workers[0].set_healthy(false);
+        workers[0].circuit_breaker().force_open();
+        assert!(workers[0].is_healthy());
         let healthy = get_healthy_worker_indices(&workers);
         assert_eq!(
             policy.choose_from_affinity(&workers, &healthy, Some(&warm), "warm conversation"),

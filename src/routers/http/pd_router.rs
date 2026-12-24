@@ -349,6 +349,7 @@ impl PdRouterBase {
                 } else if let Some(decode_worker) =
                     decode_workers.get(selection.decode.worker_index)
                 {
+                    debug_assert!(!context.probe, "probe admission leaves Decode unbound");
                     attempt.attach_workers(prefill_worker.clone(), decode_worker.clone());
                 }
             }
@@ -2066,7 +2067,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_select_healthy_prefill_worker() {
-        let router = create_test_pd_router();
+        let router = create_test_pd_router_with_kv_aware_roles();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
 
         // Add mix of healthy and unhealthy workers
         let healthy_worker = create_test_worker(
@@ -2124,6 +2128,14 @@ mod tests {
             (prefill.processed_requests(), decode.processed_requests()),
             (0, 0)
         );
+        let probe_metrics = handle.render();
+        for metric in [
+            "vllm_router_pd_prefill_decisions_total",
+            "vllm_router_pd_new_prefill_tokens",
+            "vllm_router_pd_credited_prefix_tokens_total",
+        ] {
+            assert!(!probe_metrics.contains(metric), "probe emitted {metric}");
+        }
         drop(attempt);
         assert_eq!((prefill.load(), decode.load()), (0, 0));
         assert!(router.pd_load.snapshot().is_empty());
@@ -2143,6 +2155,9 @@ mod tests {
             (prefill.processed_requests(), decode.processed_requests()),
             (1, 1)
         );
+        assert!(handle.render().lines().any(|line| {
+            line.starts_with("vllm_router_pd_prefill_decisions_total{") && line.ends_with(" 1")
+        }));
     }
 
     #[tokio::test]
@@ -3990,8 +4005,6 @@ mod admission_tests {
         assert!(!handle
             .render()
             .contains("vllm_router_processed_requests_total"));
-        assert_eq!(p[0].processed_requests(), 0);
-        assert_eq!(d[0].processed_requests(), 0);
         let prefill = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="0"} 1"#;
         let decode = r#"vllm_router_policy_decisions_total{policy="kv_aware",worker="1"} 1"#;
         select_pair(&loads, &p, &d, &policy, &policy, &context(), false).unwrap();

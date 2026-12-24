@@ -19,14 +19,20 @@ struct MockState {
     prefill: bool,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
+    next_profile: Arc<Mutex<Option<Arc<ProfileGate>>>>,
     release_failure: Arc<tokio::sync::Notify>,
     body_gate: Option<Arc<tokio::sync::Semaphore>>,
     push: bool,
+}
+struct ProfileGate {
+    entered: tokio::sync::Barrier,
+    release: tokio::sync::Notify,
 }
 struct Mock {
     url: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
+    next_profile: Arc<Mutex<Option<Arc<ProfileGate>>>>,
     release_failure: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -49,9 +55,11 @@ async fn mock_with_options(
     let dp_size = if body_gate.is_some() { 1 } else { 2 };
     let calls = Arc::new(Mutex::new(Vec::new()));
     let next_error = Arc::default();
+    let next_profile = Arc::default();
     let release_failure = Arc::new(tokio::sync::Notify::new());
     let state = MockState {
         next_error: Arc::clone(&next_error),
+        next_profile: Arc::clone(&next_profile),
         release_failure: release_failure.clone(),
         prefill,
         calls: calls.clone(),
@@ -65,6 +73,8 @@ async fn mock_with_options(
             (0..dp_size).map(|rank| format!("vllm:kv_cache_usage_perc{{engine=\"{rank}\"}} 0\nvllm:num_requests_running{{engine=\"{rank}\"}} 0\nvllm:num_requests_waiting{{engine=\"{rank}\"}} 0\n")).collect::<String>()
         }))
         .route("/v1/completions", post(generate))
+        .route("/start_profile", post(start_profile))
+        .route("/stop_profile", post(|| async { "ok" }))
         .route("/v1/chat/completions", post(generate)).with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -76,8 +86,18 @@ async fn mock_with_options(
         calls,
         task,
         next_error,
+        next_profile,
         release_failure,
     }
+}
+async fn start_profile(State(state): State<MockState>) -> axum::http::StatusCode {
+    let gate = state.next_profile.lock().unwrap().take();
+    let Some(gate) = gate else {
+        return axum::http::StatusCode::NOT_FOUND;
+    };
+    gate.entered.wait().await;
+    gate.release.notified().await;
+    axum::http::StatusCode::OK
 }
 async fn generate(
     State(state): State<MockState>,
@@ -318,6 +338,16 @@ async fn router_with_capacity(
     dp_size: usize,
     capacity: usize,
 ) -> VllmPDRouter {
+    router_from_config(p, d, router_config(p, d, enabled, dp_size, capacity)).await
+}
+
+fn router_config(
+    p: &Mock,
+    d: &Mock,
+    enabled: bool,
+    dp_size: usize,
+    capacity: usize,
+) -> RouterConfig {
     let mut config = RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
             prefill_urls: vec![(p.url.clone(), None)],
@@ -342,6 +372,10 @@ async fn router_with_capacity(
             .unwrap(),
         );
     }
+    config
+}
+
+async fn router_from_config(p: &Mock, d: &Mock, config: RouterConfig) -> VllmPDRouter {
     ConfigValidator::validate(&config).unwrap();
     let ctx = Arc::new(AppContext::new(config, reqwest::Client::new(), 64, None, vec![]).unwrap());
     let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
@@ -593,6 +627,81 @@ async fn chat_program_turns_use_the_same_decode_rank() {
     let calls = d.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, calls[1].0);
+}
+
+#[tokio::test]
+async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profiling() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    for push in [false, true] {
+        let p = mock_with_options(true, None, push).await;
+        let d = mock(false).await;
+        let mut config = router_config(&p, &d, true, 2, 100_000);
+        config.enable_profiling = true;
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.queue_timeout_seconds = 0.5;
+        program.force_resume_timeout_seconds = 0.25;
+        program.pd.max_prefill_requests_per_target = 1;
+        let router = router_from_config(&p, &d, config).await;
+
+        // The first turn gives push mode its transport identity. Use the same
+        // setup for the serial path so both exercise an admitted successor.
+        let first = router
+            .route_completion(None, &request(true), Some("test"))
+            .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        axum::body::to_bytes(first.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        let blocked = Arc::new(ProfileGate {
+            entered: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Notify::new(),
+        });
+        *p.next_profile.lock().unwrap() = Some(blocked.clone());
+        let next_request = request(true);
+        let mut next = Box::pin(router.route_completion(None, &next_request, Some("test")));
+        tokio::select! {
+            _ = &mut next => panic!("the successor must reach profiling after taking P capacity"),
+            arrived = tokio::time::timeout(Duration::from_secs(2), blocked.entered.wait()) => {
+                arrived.unwrap();
+            }
+        }
+        // Leave profiling blocked beyond the queue deadline and then let the
+        // mock return. Its own transport timeout is one second.
+        tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                blocked.release.notify_one();
+            },
+            async {
+                let response = tokio::time::timeout(Duration::from_secs(2), next)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "push={push}"
+                );
+            }
+        );
+        assert_eq!(p.calls.lock().unwrap().len(), 1);
+        assert_eq!(d.calls.lock().unwrap().len(), 1);
+        assert!(router
+            .worker_registry()
+            .get_all()
+            .iter()
+            .all(|worker| worker.load() == 0));
+        let following = router
+            .route_completion(None, &request(true), Some("test"))
+            .await;
+        assert_eq!(
+            following.status(),
+            StatusCode::OK,
+            "the only Prefill permit was released"
+        );
+    }
 }
 
 #[tokio::test]
