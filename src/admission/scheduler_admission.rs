@@ -64,7 +64,16 @@ impl Admission {
         context: ContextTokens,
         routing_text: Option<String>,
     ) -> Arrival<'_> {
-        let arrived_at = Instant::now();
+        self.arrive_at(identity, context, routing_text, Instant::now())
+    }
+
+    pub(crate) fn arrive_at(
+        &self,
+        identity: ProgramIdentity,
+        context: ContextTokens,
+        routing_text: Option<String>,
+        arrived_at: Instant,
+    ) -> Arrival<'_> {
         let tx = self.transaction();
         // Settlement can revoke a fingerprint between resolution and registration.
         let context = self.revalidate_context(&tx.state, identity.model_pool(), context);
@@ -504,6 +513,10 @@ impl Admission {
     }
 
     pub(crate) fn cancel_retained_request(&self, handle: &ProgramRequestHandle) {
+        self.cancel_retained_request_at(handle, Instant::now());
+    }
+
+    pub(crate) fn cancel_retained_request_at(&self, handle: &ProgramRequestHandle, now: Instant) {
         let mut state = self.state.lock();
         let before = state.runtime.view(handle.program());
         let before_tokens = state
@@ -555,7 +568,6 @@ impl Admission {
             if before.state == ProgramState::Active && after.state == ProgramState::Paused {
                 Self::adjust_usage(&mut state, &target_id, -tokens);
                 if let Some(decision) = state.decisions.get_mut(handle.program()) {
-                    let now = Instant::now();
                     decision.paused_at = Some(now);
                     decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
                     decision.rounds_since_activation = 0;
@@ -570,7 +582,6 @@ impl Admission {
             }
         }
         let program = handle.program();
-        let now = Instant::now();
         let keep_queued = state
             .runtime
             .view(program)
@@ -596,7 +607,14 @@ impl Admission {
                 .get(program)
                 .and_then(|decision| decision.last_target.clone())
             {
-                self.set_force_resume_deadline(&mut state, &target_id, program, now);
+                let promoted_arrived_at = state.runtime.front_arrived_at(program).unwrap_or(now);
+                self.set_force_resume_deadline_at(
+                    &mut state,
+                    &target_id,
+                    program,
+                    promoted_arrived_at,
+                    now,
+                );
             }
         }
         let remove_unstarted = state
@@ -3034,49 +3052,70 @@ mod tests {
                 .await
                 .unwrap();
 
+            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_secs(5);
+            let t2 = t1 + Duration::from_secs(5);
+
             let head_turn = scheduler
                 .test_ledger()
-                .arrive(
+                .arrive_at(
                     identity_with_deadline("queued", 40.0),
                     ContextTokens::estimated(100),
                     None,
+                    t0,
                 )
                 .register(Some(t.id.clone()))
                 .unwrap();
             let program = head_turn.handle().program().clone();
-            let (head_queued_at, head_deadline) = {
+            {
                 let state = scheduler.test_ledger().state.lock();
                 let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, Some(t0));
                 assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
-                (decision.queued_at, decision.force_resume_deadline)
-            };
-            assert!(head_queued_at.is_some());
-            assert!(head_deadline.is_some());
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t0 + Duration::from_secs(40))
+                );
+            }
 
             let tail_turn = scheduler
                 .test_ledger()
-                .arrive(
+                .arrive_at(
                     identity_with_deadline("queued", 15.0),
                     ContextTokens::estimated(100),
                     None,
+                    t1,
                 )
                 .register(Some(t.id.clone()))
                 .unwrap();
             {
                 let state = scheduler.test_ledger().state.lock();
                 let decision = &state.decisions[&program];
-                assert_eq!(decision.queued_at, head_queued_at);
-                assert_eq!(decision.force_resume_deadline, head_deadline);
+                assert_eq!(decision.queued_at, Some(t0));
                 assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t0 + Duration::from_secs(40))
+                );
             }
 
+            scheduler
+                .test_ledger()
+                .cancel_retained_request_at(head_turn.handle(), t2);
             drop(head_turn);
             {
                 let state = scheduler.test_ledger().state.lock();
                 let decision = &state.decisions[&program];
-                assert_eq!(decision.queued_at, head_queued_at);
+                assert_eq!(decision.queued_at, Some(t0));
                 assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(15)));
-                assert_ne!(decision.force_resume_deadline, head_deadline);
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t1 + Duration::from_secs(15))
+                );
+                assert_ne!(
+                    decision.force_resume_deadline,
+                    Some(t2 + Duration::from_secs(15))
+                );
             }
 
             drop(tail_turn);

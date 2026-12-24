@@ -35,6 +35,19 @@ impl Admission {
         candidate: &ProgramRef,
         now: Instant,
     ) {
+        self.set_force_resume_deadline_at(state, target_id, candidate, now, now);
+    }
+
+    /// Recompute a Program's force-resume deadline using `now` for queue-order
+    /// estimation while anchoring the resulting deadline to `anchor`.
+    pub(super) fn set_force_resume_deadline_at(
+        &self,
+        state: &mut ProgramSchedulerState,
+        target_id: &str,
+        candidate: &ProgramRef,
+        anchor: Instant,
+        now: Instant,
+    ) {
         let estimate = if self.config.global_queue {
             self.global_force_resume_timeout(state, candidate, now)
         } else {
@@ -47,7 +60,7 @@ impl Admission {
             .unwrap_or(estimate.timeout)
             .min(self.config.queue_timeout);
         if let Some(decision) = state.decisions.get_mut(candidate) {
-            decision.force_resume_deadline = Some(now + timeout);
+            decision.force_resume_deadline = Some(anchor + timeout);
             decision.force_resume_timeout = Some(timeout);
             decision.force_resume_active_remaining_rounds = estimate.active_remaining_rounds;
             decision.force_resume_pool_remaining_rounds = estimate.pool_remaining_rounds;
