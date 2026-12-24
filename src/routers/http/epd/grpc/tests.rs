@@ -69,6 +69,16 @@ fn items_forward_only_caller_uuids_and_reject_embeds() {
         collect_items(&detailed).unwrap_err().0,
         StatusCode::BAD_REQUEST
     );
+    let frames = json!({"messages": [{"role": "user", "content": [
+        {"type": "video_url", "video_url": {"url": "http://x/a.mp4", "num_frames": 8}}
+    ]}]});
+    let frames_err = collect_items(&frames).unwrap_err();
+    assert_eq!(frames_err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        frames_err.1.contains("video.num_frames"),
+        "{}",
+        frames_err.1
+    );
     assert_eq!(items[1].modality(), pb::Modality::Audio);
     assert!(matches!(
         &items[1].raw.source,

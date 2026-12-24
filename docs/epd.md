@@ -95,7 +95,7 @@ output over gRPC.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
   refuses startup, and later worker adds, when a gRPC encoder or consumer is
-  older than that.
+  older than that, or when the engine version is empty or unreadable.
 - `grpc://` encoder, prefill, decode, and combined PD workers. The client still
   speaks HTTP to the router.
 - Encoder TP/PP constraints remain backend-specific and unchanged.
