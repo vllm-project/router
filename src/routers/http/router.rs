@@ -1198,24 +1198,8 @@ impl Router {
     }
 
     pub(crate) async fn complete_kv_registration(&self, worker: &Arc<dyn Worker>) {
-        // Cancellation at either probe must release only this Arc's publication fence.
-        struct PendingGuard<'a> {
-            router: &'a Router,
-            worker: &'a Arc<dyn Worker>,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                if self.router.pending_kv.contains(self.worker) {
-                    self.router.worker_registry.with_topology_lock(|| {
-                        self.router.pending_kv.remove(self.worker);
-                    });
-                }
-            }
-        }
-        let _guard = PendingGuard {
-            router: self,
-            worker,
-        };
+        // Cancelling either probe leaves the replacement registered. Keep it
+        // load-only until its own discovery finishes or it is removed or replaced.
         let pending = self.discover_kv_worker(worker.base_url()).await;
         self.finish_kv_registration(worker, pending).await;
     }
@@ -5768,6 +5752,8 @@ mod tests {
                 if matches!(interleaving, CancelReplacement) {
                     assert!(router.pending_kv.contains(&current));
                     drop(delayed);
+                    assert!(router.pending_kv.contains(&current));
+                    manager.remove_worker_from_registry(&url).await.unwrap();
                     assert!(!router.pending_kv.contains(&current));
                     resume.notify_one();
                     server.abort();
@@ -6146,7 +6132,7 @@ mod tests {
         }
         let policy = ctx.policy_registry.get_default_policy();
         let kv = kv_aware_policy(policy.as_ref()).unwrap();
-        let check = |url: &str, token| {
+        let prefill_tokens = |url: &str, token| {
             let worker = ctx.worker_registry.get_by_url(url).unwrap();
             let receipt = kv
                 .select_worker_with_receipt(
@@ -6158,10 +6144,11 @@ mod tests {
                     &[],
                 )
                 .unwrap();
-            assert_eq!(receipt.new_prefill_tokens, 1);
             receipt.slot.unwrap().release();
             worker.decrement_load();
+            receipt.new_prefill_tokens
         };
+        let check = |url: &str, token| assert_eq!(prefill_tokens(url, token), 1);
         if matches!(order, AddOrder::RollingReplacement) {
             // Manager rejects pinned HTTP URLs. Exercise the same pre-publication
             // callback with real DP workers, whose supervisor key is the base.
@@ -6209,6 +6196,19 @@ mod tests {
                     .as_ref(),
                 base
             );
+
+            // Cancel rank 0's probe while rank 1 still owns the warm source.
+            let mut discovery = Box::pin(router.complete_kv_registration(&first));
+            assert!(futures::poll!(&mut discovery).is_pending());
+            drop(discovery);
+            publish();
+            assert_eq!(
+                prefill_tokens(&zero, 1),
+                9,
+                "unprobed rank must stay load-only"
+            );
+            check(&one, 2);
+
             let stale = router.discover_kv_worker(&base).await;
             let second = replace_rank(1);
             publish();
