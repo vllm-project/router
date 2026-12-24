@@ -141,6 +141,10 @@ impl EncoderStage {
         }
     }
 
+    pub(super) fn uses_grpc_handoff(&self) -> bool {
+        Self::grpc_handoff(&self.config)
+    }
+
     /// gRPC EPD needs `PromptInfo.media`. HTTP EPD does not use that handoff.
     pub(super) fn grpc_handoff(config: &EpdConfig) -> bool {
         !config.encoder_urls.is_empty()

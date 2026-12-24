@@ -220,6 +220,10 @@ impl EngineFrontend {
         self.grpc.auth.key_for(url)
     }
 
+    pub(crate) fn worker_auth(&self) -> &super::WorkerAuth {
+        &self.grpc.auth
+    }
+
     /// Enable L0 with a shared budget across models.
     pub fn with_tokenizer_cache(
         request_timeout: Duration,

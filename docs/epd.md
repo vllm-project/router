@@ -52,12 +52,13 @@ target/release/vllm-router \
   }'
 ```
 
-`consumer_zmq_addrs` is for Mooncake PUSH and must map each configured PD HTTP URL
-to that worker's configured EC control address. For NIXL PULL or the shared-file
-example connector, omit this map. The PD worker is selected before encoding so
-the producer and the HTTP request use the same destination. Media items are
-assigned to encoders round-robin; images landing on the same encoder are
-batched into a single request, like the Python EPD proxy.
+`consumer_zmq_addrs` is for Mooncake PUSH and must map each configured PD
+consumer URL (`grpc://` for this path) to that worker's configured EC control
+address. For NIXL PULL or the shared-file example connector, omit this map.
+The PD worker is selected before encoding so the producer and the request use
+the same destination. Media items are assigned to encoders round-robin; images
+landing on the same encoder are batched into a single request, like the Python
+EPD proxy.
 
 Send ordinary OpenAI chat requests to `/v1/chat/completions`. Each raw media item
 is sent to an encoder. When every item comes back with an expansion and kwargs,
@@ -75,8 +76,10 @@ through the router instead. Unranked DP=1 and address-map-free NIXL/Example inpu
 retain their existing behavior. PD responses,
 including SSE streams, use the existing transparent forwarding path.
 
-Encoder failures are returned without submitting a partially prepared PD
-request. There is no automatic replay of EPD requests in this prototype.
+When the encoder cannot feature every item, gRPC EPD sends the raw media to
+PD, or to P in E→P→D, so the consumer can preprocess. HTTP EPD still returns
+the encoder failure without submitting a partially prepared PD request. There
+is no automatic replay of EPD requests in this prototype.
 Abandoned Mooncake pushes receive best-effort cancellation over their existing
 ZMQ control channel; backend expiration remains the fallback if cancellation
 cannot reach the consumer. The consumer owns request completion/abort cleanup

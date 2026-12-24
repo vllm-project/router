@@ -7,6 +7,7 @@
 
 use crate::backend::pb;
 use crate::backend::pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
+use crate::backend::pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
@@ -333,19 +334,11 @@ pub fn set_kv_transfer_params(
     proto: &mut pb::GenerateRequest,
     params: &serde_json::Value,
 ) -> Result<(), String> {
-    // JSON keeps integers past 2^53. A protobuf `Struct` stores numbers as
-    // doubles and would drop bits from block hashes.
-    let object = params
-        .as_object()
-        .ok_or("kv_transfer_params must be a JSON object")?;
-    proto
-        .kv
-        .get_or_insert_with(Default::default)
-        .kv_transfer_params_encoding = Some(
-        pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(
-            serde_json::Value::Object(object.clone()).to_string(),
-        ),
-    );
+    // Send KV params as a protobuf Struct, the form vLLM 0.30 P/D reads.
+    // v0.36 accepts that Struct as well. EC params stay JSON because Rust
+    // gRPC EPD already requires 0.36.
+    let kv = proto.kv.get_or_insert_with(Default::default);
+    kv.kv_transfer_params_encoding = Some(KvTransferParams(json_to_proto_struct(params)?));
     Ok(())
 }
 
@@ -967,14 +960,9 @@ mod tests {
         assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
         let kv = proto.kv.unwrap();
         assert_eq!(kv.cache_salt, "salt");
-        let pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParamsJson(json) =
-            kv.kv_transfer_params_encoding.unwrap()
-        else {
-            panic!("kv transfer params are JSON");
-        };
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
-            serde_json::json!({"do_remote_decode": true})
+            kv.kv_transfer_params_encoding,
+            Some(KvTransferParams(json_to_proto_struct(&params).unwrap()))
         );
     }
 

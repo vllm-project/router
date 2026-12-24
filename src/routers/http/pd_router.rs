@@ -703,6 +703,8 @@ impl PdAdminAuth {
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
+    /// gRPC `--epd-config` consumers added later still need `PromptInfo.media`.
+    epd_grpc_handoff: bool,
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
@@ -1187,6 +1189,14 @@ impl PdRouterBase {
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
+        if self.epd_grpc_handoff {
+            crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                [url.as_str()],
+                &self.worker_auth,
+            )
+            .await
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        }
 
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
         let workers = build_dp_workers(
@@ -1634,6 +1644,11 @@ impl PdRouterBase {
         };
         Ok(PdRouterBase {
             worker_auth,
+            epd_grpc_handoff: ctx
+                .router_config
+                .epd
+                .as_ref()
+                .is_some_and(super::epd::EncoderStage::grpc_handoff),
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
@@ -2186,6 +2201,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd_grpc_handoff: false,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -2210,6 +2226,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd_grpc_handoff: false,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
