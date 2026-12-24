@@ -4532,15 +4532,15 @@ mod tests {
     /// the commit, and the next turn of the session commits to the same worker.
     #[tokio::test]
     async fn deferred_decode_commit_binds_the_decode_pin() {
-        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
 
         let mut config = pinned_pd_router_config(crate::config::PolicyConfig::RoundRobin);
         config.prefill_session_affinity = Some(crate::config::SessionAffinityMode::Off);
         let router = router_for(config).await;
-        let cache = CacheAwarePolicy::with_config(CacheAwareConfig {
+        let cache = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
             eviction_interval_secs: 0,
             ..CacheAwareConfig::default()
-        });
+        }));
         let registry = &router.pd_router.worker_registry;
         for index in 0..4 {
             registry.register(Arc::new(BasicWorker::new(
@@ -4555,20 +4555,12 @@ mod tests {
             },
         ))];
         let decode = registry.get_decode_workers();
-        let prepared = cache
-            .prepare_selection(
-                &decode,
-                KvRequestTokens::Shared(Some(&[1, 2, 3])),
-                Some("m"),
-                None,
-                None,
-            )
-            .unwrap();
-        let cache = Arc::new(cache);
         router.policy_registry.set_decode_policy(cache.clone());
         // Each turn sends its own prompt, already tokenized for every worker.
+        let prompts =
+            |turn: u32| -> Arc<[Vec<u32>]> { Arc::from([vec![100 * turn + 1, 100 * turn + 2]]) };
         let tokens = |turn: u32| -> WorkerTokenInputs {
-            let prompts: Arc<[Vec<u32>]> = Arc::from([vec![100 * turn + 1, 100 * turn + 2]]);
+            let prompts = prompts(turn);
             decode
                 .iter()
                 .map(|worker| (worker.base_url().to_owned(), Arc::clone(&prompts)))
@@ -4576,23 +4568,8 @@ mod tests {
         };
 
         let request = json!({"model": "m", "prompt": "hello"});
-        let context = PdRequestContext {
-            worker_pairs: None,
-            prefill_inputs: None,
-            model_id: Some("m"),
-            legacy_policy_input: Some("hello"),
-            session: router.stage_session(Some("framework_header|s1:lead|m")),
-            prefill_cache: None,
-            decode_cache: Some(&prepared),
-            headers: None,
-            affinity_key: None,
-            lora_name: None,
-            cache_salt: None,
-            prefill_pricing: None,
-            decode_pricing: None,
-            route: "/v1/completions",
-            probe: false,
-        };
+        let mut session = HeaderMap::new();
+        session.insert("x-session-id", "s1".parse().unwrap());
         let pin = &router.policy_registry.stage_pins().decode;
         let sessions = || -> usize {
             decode
@@ -4602,22 +4579,39 @@ mod tests {
         };
         let mut committed = Vec::new();
         for turn in 0..6u32 {
-            let (selection, attempt) = router
-                .pd_router
-                .select_and_admit_with(&prefill, &decode, &context, true)
+            let prompts = prompts(turn);
+            let Admission {
+                selection,
+                attempt,
+                decode_tokens,
+                affinity_key,
+                session_key,
+            } = router
+                .admit_pair_with_tokens(
+                    &prefill,
+                    &decode,
+                    &request,
+                    "/v1/completions",
+                    Some(&session),
+                    false,
+                    Some(&prompts),
+                    true,
+                )
+                .await
                 .unwrap();
+            assert_eq!(session_key.as_deref(), Some("framework_header|s1:lead|m"));
             assert!(attempt.decode_pending_commit());
             assert_eq!(selection.decode.affinity_outcome, None);
             assert_eq!(sessions(), usize::from(turn > 0));
             let input = DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
                 selection.decode.endpoint,
-                Some(tokens(turn)),
-                None,
-                Some("framework_header|s1:lead|m".to_string()),
+                decode_tokens,
+                affinity_key,
+                session_key,
                 &request,
                 "/v1/completions",
-                None,
+                Some(prompts),
             );
             // Headers stay off: the commitment must use the key admission stored.
             let worker = router
