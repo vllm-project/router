@@ -281,8 +281,8 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Ask the worker for availability. P/D projections freeze this value at
-/// selection time and deliberately hide the registered circuit breaker.
+/// Ask the worker for live availability. P/D projections delegate this
+/// check while isolating the mutable breaker handle.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()

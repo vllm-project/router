@@ -2133,6 +2133,7 @@ mod tests {
             "vllm_router_pd_prefill_decisions_total",
             "vllm_router_pd_new_prefill_tokens",
             "vllm_router_pd_credited_prefix_tokens_total",
+            "vllm_router_prefix_routing_decisions_total",
         ] {
             assert!(!probe_metrics.contains(metric), "probe emitted {metric}");
         }
@@ -2158,6 +2159,57 @@ mod tests {
         assert!(handle.render().lines().any(|line| {
             line.starts_with("vllm_router_pd_prefill_decisions_total{") && line.ends_with(" 1")
         }));
+    }
+
+    #[tokio::test]
+    async fn cache_aware_health_probe_skips_routing_decision_metric() {
+        let router = create_test_pd_router_with_cache_aware_roles();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://healthy".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        let context = PdRequestContext {
+            worker_pairs: None,
+            prefill_inputs: None,
+            model_id: None,
+            legacy_policy_input: None,
+            prefill_cache: None,
+            decode_cache: None,
+            headers: None,
+            affinity_key: None,
+            lora_name: None,
+            cache_salt: None,
+            prefill_pricing: None,
+            decode_pricing: None,
+            route: "/health_generate",
+            probe: true,
+        };
+        let (_, attempt) = router
+            .select_and_admit(
+                &router.worker_registry.get_prefill_workers(),
+                &router.worker_registry.get_decode_workers(),
+                &context,
+            )
+            .unwrap();
+        assert!(!handle
+            .render()
+            .contains("vllm_router_prefix_routing_decisions_total"));
+        drop(attempt);
     }
 
     #[tokio::test]

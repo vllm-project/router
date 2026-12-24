@@ -12,8 +12,6 @@ pub(super) fn with_sampled_load(
     probe: bool,
 ) -> Arc<dyn Worker> {
     Arc::new(PolicyWorker {
-        healthy: inner.is_healthy(),
-        available: inner.is_available(),
         processed: inner.processed_requests(),
         inner,
         load,
@@ -29,8 +27,6 @@ struct PolicyWorker {
     inner: Arc<dyn Worker>,
     load: usize,
     probe: bool,
-    healthy: bool,
-    available: bool,
     processed: usize,
     // The legacy Worker trait requires a mutable breaker handle. Lazily
     // isolate it so no selector can change the registration through a clone.
@@ -49,10 +45,10 @@ impl Worker for PolicyWorker {
         self.inner.connection_mode()
     }
     fn is_healthy(&self) -> bool {
-        self.healthy
+        self.inner.is_healthy()
     }
     fn is_available(&self) -> bool {
-        self.available
+        self.inner.is_available()
     }
     // The selection adapter has no authority to change health, charge work
     // or run probes. PdAttempt attaches and accounts for the chosen workers.
@@ -62,12 +58,12 @@ impl Worker for PolicyWorker {
         self.check_health()
     }
     fn check_health(&self) -> WorkerResult<()> {
-        if self.healthy {
+        if self.is_healthy() {
             Ok(())
         } else {
             Err(crate::core::WorkerError::HealthCheckFailed {
                 url: self.url().to_owned(),
-                reason: "unhealthy when sampled".to_owned(),
+                reason: "worker is unhealthy".to_owned(),
             })
         }
     }
@@ -138,6 +134,11 @@ mod tests {
         assert_eq!(worker.load(), 1);
         worker.decrement_load();
         worker.set_healthy(false);
-        assert!(!with_sampled_load(worker, 0, false).is_available());
+        assert!(!sample.is_healthy());
+        assert!(!sample.is_available());
+        worker.set_healthy(true);
+        worker.circuit_breaker().force_open();
+        assert!(sample.is_healthy());
+        assert!(!sample.is_available());
     }
 }

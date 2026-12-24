@@ -91,9 +91,11 @@ pub(super) fn select_stage(
                 } else {
                     "prefix_cost"
                 };
-                crate::metrics::RouterMetrics::record_prefix_routing_decision(
-                    "kv_aware", "prefill", outcome,
-                );
+                if !context.probe {
+                    crate::metrics::RouterMetrics::record_prefix_routing_decision(
+                        "kv_aware", "prefill", outcome,
+                    );
+                }
                 projected[picked].record_policy_decision(policy.name());
                 return Some((
                     StageDecision {
@@ -202,6 +204,7 @@ pub(super) fn select_stage(
             } else {
                 "decode"
             },
+            context.probe,
         )?;
         (picked, None, None)
     } else {
@@ -228,11 +231,14 @@ pub(super) fn select_stage(
         };
         // Recorded once, here, for every KV-aware decision: what a Decode
         // decision ranked by is part of the answer, not a debugging detail.
-        crate::metrics::RouterMetrics::record_prefix_routing_decision(
-            "kv_aware",
-            phase,
-            decision_outcome,
-        );
+        // Health probes exercise selection without counting as user traffic.
+        if !context.probe {
+            crate::metrics::RouterMetrics::record_prefix_routing_decision(
+                "kv_aware",
+                phase,
+                decision_outcome,
+            );
+        }
     }
     // A held binding reference must never leak on a late selection failure:
     // release it before any bail-out below.
