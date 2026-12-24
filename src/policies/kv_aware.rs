@@ -1752,7 +1752,7 @@ pub struct KvAwarePolicy {
     affinity: Arc<KvAffinityTable>,
     /// Serializes load sampling, selection, and reservation.
     selection_lock: Mutex<()>,
-    /// Policy-local lifecycle counter, also advanced for load-only targets.
+    /// Advances under selection_lock on every insertion, replacement and removal.
     next_generation: AtomicU64,
     completion_history: history::Store,
 }
@@ -2151,6 +2151,7 @@ impl KvAwarePolicy {
     pub fn unregister_target(&self, worker_url: &str) {
         let _guard = self.selection_lock.lock();
         if let Some((_, binding)) = self.targets.remove(worker_url) {
+            self.next_generation.fetch_add(1, Ordering::AcqRel);
             self.remove_target_history(&binding);
             if let Some(slot_manager) = &self.slot_manager {
                 slot_manager.unregister_target(&binding.target);
@@ -2244,6 +2245,8 @@ impl KvAwarePolicy {
         fallback: Option<&'static str>,
         single_use: impl FnOnce() -> bool,
     ) -> (Cow<'a, MatchLookup>, LookupCoverage) {
+        let registered = binding.registered();
+        let binding: &TargetBinding = binding;
         let tokens = cache.hashes.canonical_prompt(tokens);
         let scoped = binding.matches.target_scoped();
         let verify_hits = cache.verify_hits;
@@ -2392,9 +2395,7 @@ impl KvAwarePolicy {
         let available = coverage(observed, range, &cache.hashes);
         if available.local
             && hits.hits.is_empty()
-            && binding
-                .registered()
-                .is_some_and(|b| b.shared_prefix.is_some())
+            && registered.is_some_and(|b| b.shared_prefix.is_some())
             && binding.generation != 0
             && scoped
             && cache.hashes.track_misses
@@ -2563,6 +2564,7 @@ impl KvAwarePolicy {
         // After three stale placement snapshots, score live load and full input
         // work without querying the index or granting KV credit.
         for attempt in 0..=3 {
+            let generation = self.next_generation.load(Ordering::Acquire);
             let fallback_guard = (attempt == 3).then(|| self.selection_lock.lock());
             let mut plan = if fallback_guard.is_some() {
                 let (healthy, bindings) = self.selection_targets(workers)?;
@@ -2608,6 +2610,9 @@ impl KvAwarePolicy {
                 .filter(|_| fallback_guard.is_none())
                 .map(|request| history::Attempt::prepare(request, self, workers, input, &plan));
             let guard = fallback_guard.unwrap_or_else(|| self.selection_lock.lock());
+            // A stable registry needs no second map lookup per candidate. If any
+            // registration changed, retry only for changes to this snapshot.
+            let changed = generation != self.next_generation.load(Ordering::Acquire);
             let stale = plan
                 .healthy
                 .iter()
@@ -2615,11 +2620,12 @@ impl KvAwarePolicy {
                 .any(|(&index, prepared)| {
                     let worker = &workers[index];
                     !worker.is_available()
-                        || self
-                            .targets
-                            .get(worker.url())
-                            .map_or(0, |binding| binding.generation)
-                            != prepared.generation
+                        || (changed
+                            && self
+                                .targets
+                                .get(worker.url())
+                                .map_or(0, |binding| binding.generation)
+                                != prepared.generation)
                 });
             if stale {
                 drop(guard);
@@ -3262,27 +3268,45 @@ impl KvAwarePolicy {
         plan: &SelectionPlan,
         candidates: &[CandidateView<'_>],
     ) -> Option<(Vec<f64>, Vec<CostComponents>)> {
-        let base_params = self.params;
+        let score = |group: &[CandidateView<'_>], params: &CostParams| {
+            let mut costs = vec![0.0; group.len()];
+            for scorer in &self.scorers {
+                scorer.score(group, params, &mut costs).ok()?;
+            }
+            Some(costs)
+        };
+        let params_for = |binding: &WorkerBinding| CostParams {
+            block_size: binding.block_size,
+            ..self.params
+        };
+
+        // Workers serving the same cache identity already form one scoring
+        // group in candidate order. Avoid hashing and copying it on every pick.
+        let first = plan.bindings.first()?;
+        if plan.bindings.iter().all(|b| b.cache_key == first.cache_key) {
+            let params = params_for(first);
+            let costs = score(candidates, &params)?;
+            let components = candidates
+                .iter()
+                .map(|c| cost_components(c, &params))
+                .collect();
+            return Some((costs, components));
+        }
+
         let mut costs = vec![0.0; candidates.len()];
         let mut components = vec![CostComponents::default(); candidates.len()];
-        let mut indices_by_identity: HashMap<Option<CacheKey>, Vec<usize>> = HashMap::new();
+        let mut indices_by_identity: HashMap<Option<&CacheKey>, Vec<usize>> = HashMap::new();
         for (index, binding) in plan.bindings.iter().enumerate() {
             indices_by_identity
-                .entry(binding.cache_key.clone())
+                .entry(binding.cache_key.as_ref())
                 .or_default()
                 .push(index);
         }
         for indices in indices_by_identity.values() {
-            let mut params = base_params;
-            params.block_size = plan.bindings[*indices.first()?].block_size;
-            let identity_candidates: Vec<CandidateView<'_>> =
+            let params = params_for(&plan.bindings[*indices.first()?]);
+            let identity_candidates: Vec<_> =
                 indices.iter().map(|&index| candidates[index]).collect();
-            let mut identity_costs = vec![0.0; identity_candidates.len()];
-            for scorer in &self.scorers {
-                scorer
-                    .score(&identity_candidates, &params, &mut identity_costs)
-                    .ok()?;
-            }
+            let identity_costs = score(&identity_candidates, &params)?;
             for ((&candidate_index, cost), candidate) in indices
                 .iter()
                 .zip(identity_costs)
@@ -4279,7 +4303,8 @@ mod tests {
 
     #[test]
     fn shared_first_page_miss_skips_rank_matching_only_for_one_contract() {
-        struct Counted(Arc<SourceBinding>, AtomicUsize);
+        use std::sync::atomic::AtomicBool;
+        struct Counted(Arc<SourceBinding>, AtomicUsize, AtomicBool);
 
         impl TieredMatchProvider for Counted {
             fn target_scoped(&self) -> bool {
@@ -4299,6 +4324,8 @@ mod tests {
                 cache: &mut RequestHashCache<'a>,
             ) -> ObservedMatches {
                 self.1.fetch_add(1, Ordering::Relaxed);
+                self.2
+                    .store(cache.require_layout_for_pinning, Ordering::Relaxed);
                 self.0
                     .observed_matches_with_cache(tokens, block_size, lora, rank, cache)
             }
@@ -4319,7 +4346,11 @@ mod tests {
             let target = target(worker.url(), 0);
             let source = full_binding(target.clone(), 16).with_shared_index(domain.clone());
             source.begin_empty(0);
-            let provider = Arc::new(Counted(Arc::new(source), AtomicUsize::new(0)));
+            let provider = Arc::new(Counted(
+                Arc::new(source),
+                AtomicUsize::new(0),
+                AtomicBool::new(false),
+            ));
             policy.register_history_worker(
                 worker,
                 Some(&history_worker_info(&target.instance_id, 16)),
@@ -4402,7 +4433,7 @@ mod tests {
             let prefix = prefix_estimate(&candidates[position], &params);
             plan.prediction_at(position, Some(&prefix))
         };
-        for (calls, history) in [(1, false), (2, true)] {
+        for (calls, history) in [(1, false), (2, true), (3, false)] {
             let cold =
                 metrics::with_local_recorder(&prediction_recorder, || plan(&inputs, true, history));
             assert!(cold.grouped.iter().all(Vec::is_empty));
@@ -4417,8 +4448,10 @@ mod tests {
                 assert_eq!(prediction.target().instance_id.as_ref(), worker.url());
                 assert_eq!(prediction.cached_tokens(), Some(0));
             }
-            assert_eq!(first.1.load(Ordering::Relaxed), calls);
-            assert_eq!(second.1.load(Ordering::Relaxed), calls);
+            for provider in [&first, &second] {
+                assert_eq!(provider.1.load(Ordering::Relaxed), calls);
+                assert_eq!(provider.2.load(Ordering::Relaxed), history);
+            }
         }
 
         let observation_metrics = metrics::set_default_local_recorder(&prediction_recorder);
@@ -6075,6 +6108,57 @@ mod tests {
     }
 
     #[test]
+    fn scoring_preserves_cache_groups_and_candidate_order() {
+        #[derive(Debug)]
+        struct GroupOrder;
+        impl Scorer for GroupOrder {
+            fn score(
+                &self,
+                candidates: &[CandidateView<'_>],
+                params: &CostParams,
+                costs: &mut [f64],
+            ) -> Result<(), SelectionError> {
+                assert_eq!(candidates.len(), costs.len());
+                for (position, cost) in costs.iter_mut().enumerate() {
+                    *cost = f64::from(params.block_size) + position as f64;
+                }
+                Ok(())
+            }
+        }
+
+        let policy = KvAwarePolicy {
+            scorers: vec![Arc::new(GroupOrder)],
+            ..Default::default()
+        };
+        let workers = decode_pool(&["http://a", "http://b", "http://c", "http://d"]);
+        let register = |i: usize, model, size| {
+            let url = workers[i].url();
+            register_full(&policy, url, target(url, 0), model, size);
+        };
+        let costs = || {
+            let plan = policy
+                .prepare_selection(
+                    &workers,
+                    history_input(KvRequestTokens::Shared(Some(&[9; 33]))),
+                    &SelectionIdentity::default(),
+                    true,
+                    true,
+                    false,
+                )
+                .unwrap();
+            let candidates = policy.candidate_views(&workers, &plan);
+            policy.score_candidates(&plan, &candidates).unwrap().0
+        };
+        for i in 0..workers.len() {
+            register(i, "model", 16);
+        }
+        assert_eq!(costs(), [16., 17., 18., 19.]);
+        register(1, "other", 16);
+        register(3, "model", 8);
+        assert_eq!(costs(), [16., 16., 17., 8.]);
+    }
+
+    #[test]
     fn selection_queries_each_cache_identity_with_its_own_provider() {
         let policy = KvAwarePolicy::default();
         let first = target("first-instance", 0);
@@ -7705,6 +7789,17 @@ mod tests {
         };
         release_receipt(&workers, &select().unwrap());
         assert_eq!(matches.0.load(Ordering::Relaxed), 2);
+
+        // An unrelated registration change must not repeat the candidate's KV query.
+        let weak = Arc::downgrade(&policy);
+        *matches.1.lock() = Some(Box::new(move || {
+            let policy = weak.upgrade().unwrap();
+            policy.register_target("http://other", target("other", 0));
+            policy.unregister_target("http://other");
+        }));
+        let before = matches.2.load(Ordering::Relaxed);
+        release_receipt(&workers, &select().unwrap());
+        assert_eq!(matches.2.load(Ordering::Relaxed) - before, 1);
 
         // Mutate the live candidate after its snapshot, during a KV query.
         for mutation in 0..3 {

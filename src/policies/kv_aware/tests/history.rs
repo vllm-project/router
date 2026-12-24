@@ -4,6 +4,56 @@
 
 use super::*;
 
+/// CPU report for the default selection path, including reservation and release.
+/// Run in release mode with `-- --ignored --nocapture` on a quiet CPU.
+#[test]
+#[ignore = "manual history-off latency measurement"]
+fn regular_kv_history_off_selection_report() {
+    use std::hint::black_box;
+
+    for count in [1, 8, 64] {
+        let policy = KvAwarePolicy::default();
+        let hit = [9; 33];
+        let workers: Vec<Arc<dyn Worker>> = (0..count)
+            .map(|i| {
+                let url = format!("http://worker-{i}");
+                let source = register_full(&policy, &url, target(&url, 0), "model", 16);
+                if i == 0 {
+                    warm_full(&source, 0, &hit[..32]);
+                }
+                Arc::new(BasicWorker::new(url, WorkerType::Regular)) as Arc<dyn Worker>
+            })
+            .collect();
+        for (tokens, cached) in [(hit, 32), ([10; 33], 0)] {
+            let run = || {
+                let (receipt, prediction, trace) = select_with_kv_observation(
+                    &policy,
+                    black_box(&workers),
+                    history_input(KvRequestTokens::Shared(Some(black_box(&tokens)))),
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                assert_eq!(receipt.new_prefill_tokens, 33 - cached);
+                black_box((prediction, trace));
+                release_receipt(&workers, &receipt);
+            };
+            for _ in 0..100 {
+                run();
+            }
+            let start = Instant::now();
+            for _ in 0..1000 {
+                run();
+            }
+            let ns = start.elapsed().as_nanos() / 1000;
+            println!("workers={count} cached_tokens={cached} ns/selection={ns}");
+            assert!(workers.iter().all(|worker| worker.load() == 0));
+        }
+    }
+}
+
 #[track_caller]
 pub(super) fn history_request(
     policy: &KvAwarePolicy,
