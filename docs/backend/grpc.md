@@ -70,8 +70,9 @@ a configured gRPC worker or authentication proxy, set both `--api-key` and
 shared credential. Use the opt-in on a trusted link or behind transport protection.
 
 With the opt-in, health, inference and control RPCs use the configured key for
-startup-configured gRPC transports and their DP ranks. P/D also uses the
-selected credential for its separate `Control.Abort` cancellation RPC.
+startup-configured gRPC transports and their DP ranks, including encoder URLs
+from `--epd-config`. P/D also uses the selected credential for its separate
+`Control.Abort` cancellation RPC.
 Regular request cancellation drops the inference stream.
 Other registered addresses, including IGW registrations, receive no shared
 credential. An opted-in gRPC pool rejects empty keys, trailing spaces and
@@ -272,7 +273,8 @@ an equivalent parser/response adapter in this router.
 Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
 `--epd-config`, Rust gRPC EPD with `Prompt.Media` sends encoder features to
 PD or P. That handoff needs vLLM 0.36.0 or later; `--epd-config` refuses
-startup when a gRPC encoder or consumer is older. See [EPD routing](../epd.md).
+startup and later worker adds when a gRPC encoder or consumer is older. See
+[EPD routing](../epd.md).
 Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
 is that same Inference server: Python starts `vllm-rs` for you.
 `vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different
@@ -296,7 +298,8 @@ fields such as ports to the engine as floats, so every decode finishes
 At startup the router reads each gRPC P/D worker's `engine_version` and
 warns when it is older than 0.30.0. Colocated gRPC serving works on v0.29.
 Rust gRPC EPD with `Prompt.Media` is a separate requirement: `--epd-config`
-refuses a gRPC encoder, P, D, or combined PD worker older than 0.36.0.
+refuses startup, and later worker adds, when a gRPC encoder, P, D, or
+combined PD worker is older than 0.36.0.
 
 A P or D leg that finishes `abort` fails the request. A streaming decode that
 fails after its stream opened still counts as a decode error. When a leg is

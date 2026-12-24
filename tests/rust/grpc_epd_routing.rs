@@ -524,6 +524,20 @@ async fn epd_startup_refuses_a_consumer_older_than_0_36() {
     assert!(error.contains(&pd.grpc_url), "{error}");
 }
 
+#[tokio::test]
+async fn epd_startup_refuses_an_empty_engine_version() {
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("")).await;
+    let pd = MockVllmRsServer::spawn().await;
+    let error = Router::new(
+        vec![pd.grpc_url.clone()],
+        &create_test_context(epd_config(&encoder, None)),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("0.36.0"), "{error}");
+    assert!(error.contains(&encoder.grpc_url), "{error}");
+}
+
 /// v0.36.0rc0 reports that version and is the build that returns the handoff.
 #[tokio::test]
 async fn epd_startup_accepts_v0_36_workers() {

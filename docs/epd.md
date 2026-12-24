@@ -20,9 +20,11 @@ for a push that never arrives. Text-only requests never call the encoder, so
 they still work without `--epd-config`. PD needs the expanded token ranges and
 the metadata-only kwargs, not only the EC cache.
 
-`--epd-config` therefore refuses startup when a gRPC encoder, PD, P, or D
-reports an engine version older than 0.36.0, or when that version cannot be
-read. Start without `--epd-config` for text-only serving on an older worker.
+`--epd-config` therefore refuses startup, and refuses a later `add_worker`,
+`add_prefill_server`, or `add_decode_server`, when a gRPC encoder, PD, P, or D
+reports an engine version older than 0.36.0, or an empty or unreadable
+version. Start without `--epd-config` for text-only serving on an older
+worker.
 
 Workers speak the Rust `Inference` API on `--grpc-port`. On v0.36,
 `vllm serve --grpc-port` is that same Inference server: Python starts
@@ -68,8 +70,9 @@ whole request is sent raw and the consumer preprocesses every item. In E→P→D
 with gRPC workers, that fallback runs P first and D receives the expanded prompt
 and features P returns, so a language-model-only D never sees raw media. Repeated
 images keep their original positions and independent transfer IDs.
-Other request fields, including sampling options, pass through unchanged.
-Text-only and existing embeds inputs do not call the encoders. Mooncake consumers
+Sampling options pass through unchanged. On gRPC, request options the proto
+cannot express are rejected with 400, including `image_embeds`. Text-only
+inputs do not call the encoders. Mooncake consumers
 with rank-qualified URLs reject caller-provided nonempty `ec_transfer_params`
 with HTTP 400: those handles may belong to a different consumer. Send raw media
 through the router instead. Unranked DP=1 and address-map-free NIXL/Example inputs
@@ -91,7 +94,8 @@ output over gRPC.
 - Native binary CLI only; the Python launcher does not expose `--epd-config` yet.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
-  refuses startup when a gRPC encoder or consumer is older than that.
+  refuses startup, and later worker adds, when a gRPC encoder or consumer is
+  older than that.
 - `grpc://` encoder, prefill, decode, and combined PD workers. The client still
   speaks HTTP to the router.
 - Encoder TP/PP constraints remain backend-specific and unchanged.
@@ -176,6 +180,7 @@ of routing through a partially filtered pool.
 
 ```bash
 cargo test --features cpu,ready --test test_pd_routing test_epd_handoff
+cargo test --features cpu,ready --test grpc_epd_routing
 ```
 
 Focused tests:
