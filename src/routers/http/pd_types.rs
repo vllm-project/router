@@ -255,6 +255,10 @@ pub struct PdRequestContext<'a> {
     pub lora_name: Option<&'a str>,
     /// Request cache salt scoping the binding digest.
     pub cache_salt: Option<&'a str>,
+    /// The request makes the backend compute its whole prompt without reading
+    /// the prefix cache (`skip_reading_prefix_cache`, prompt scoring), so
+    /// nothing a sizing prefill policy credits as cached applies to it.
+    pub skips_prefix_cache: bool,
     /// Prefill work per candidate, validated before admission ranks the workers.
     pub(super) prefill_pricing: Option<StagePricing<'a>>,
     /// Marginal Decode context per candidate, validated at its own commit.

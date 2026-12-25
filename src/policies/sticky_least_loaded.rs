@@ -46,6 +46,11 @@
 //! plus up to one block before it and whatever follows the message list in the
 //! body, and a change earlier in the body is charged from the block it is in.
 //!
+//! A request that skips the prefix cache (`skip_reading_prefix_cache`, or
+//! prompt scoring such as prompt logprobs) has the replica compute its whole
+//! prompt, so P/D admission charges it all of it, sticky hit or not. Its
+//! session still records it, since the replica caches the prompt it computes.
+//!
 //! The router keeps the request's key order, and clients commonly send fields
 //! such as `tools` after `messages` (the OpenAI Python SDK and aiperf do), so
 //! those fields are charged again on every sticky hit: a conservative

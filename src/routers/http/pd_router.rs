@@ -465,6 +465,17 @@ fn select_stage(
         (picked, None, None)
     } else if stage == Stage::Prefill {
         let (picked, charge) = policy.select_prefill(&projected, policy_input, context.headers)?;
+        // A request that skips prefix-cache reads computes its whole prompt on
+        // any worker, so what the policy credits a sticky hit as cached is
+        // charged too, with or without a rendered prompt. Its session still
+        // records it: the worker caches the prompt it computes.
+        let charge = charge.map(|charge| {
+            if context.skips_prefix_cache {
+                charge.uncached()
+            } else {
+                charge
+            }
+        });
         // A health probe has no request text, so a sizing policy cannot size
         // it. It must not count as an unknown-size prefill: like the Decode
         // reservation admission skips for probes, that would put the whole
@@ -555,11 +566,11 @@ fn select_stage(
     };
     // A rendered prompt (a kv_aware decode has every prefill rendered) is the
     // known size of the request, and the prompt Decode books (new + credited).
-    // A charge with nothing cached (a cold or re-placed session, or one
-    // without a session) is charged the whole rendered prompt. Only a sticky
-    // hit, whose policy knows what the worker already holds, is charged its
-    // estimated growth, capped at the rendered length; the credited prefix
-    // makes up the rest.
+    // A charge with nothing cached (a cold or re-placed session, one without
+    // a session, or a request that skips prefix-cache reads) is charged the
+    // whole rendered prompt. Only a sticky hit, whose policy knows what the
+    // worker already holds, is charged its estimated growth, capped at the
+    // rendered length; the credited prefix makes up the rest.
     let (new_prefill_tokens, credited_prefix_tokens) = match (prefill_charge, selected_tokens) {
         (Some(charge), Some(rendered)) if charge.cached_tokens > 0 => {
             let new = charge.new_tokens.min(rendered);
@@ -1840,6 +1851,7 @@ impl PdRouterBase {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: None,
             route: "/health_generate",
@@ -2781,6 +2793,7 @@ mod tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: None,
             route: "/health_generate",
@@ -2814,6 +2827,7 @@ mod tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: None,
             route: "/health_generate",
@@ -4584,6 +4598,7 @@ mod admission_tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: None,
             route: "/v1/completions",
@@ -4932,6 +4947,70 @@ mod admission_tests {
         assert_eq!(prefill_tokens(moved.prefill.worker_index), 5000);
     }
 
+    /// A sticky session that sends a turn with `skip_reading_prefix_cache`
+    /// (or prompt scoring) has the backend compute its whole prompt, so the
+    /// turn is charged all of it, with and without a rendered prompt, however
+    /// much of the body the session's previous turn shares. The session still
+    /// records the turn: sent again normally, it is credited whole.
+    #[test]
+    fn sized_prefill_charges_a_turn_that_skips_the_prefix_cache_its_whole_prompt() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill = token_sticky_policy();
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let rendered: HashMap<String, PdPrefillInput> = p
+            .iter()
+            .map(|worker| {
+                let input = PdPrefillInput {
+                    prompts: Some(Arc::from(vec![vec![7u32; 5000]])),
+                    image: None,
+                    allow_credit: false,
+                    fallback_reason: None,
+                };
+                (worker.base_url().to_string(), input)
+            })
+            .collect();
+        let manager = PdLoadManager::default();
+        let headers = session_headers("session");
+        let admit = |tokens: usize,
+                     prefill_inputs: Option<&HashMap<String, PdPrefillInput>>,
+                     skips_prefix_cache: bool| {
+            let body = "x".repeat(tokens * 4);
+            let context = PdRequestContext {
+                legacy_policy_input: Some(&body),
+                headers: Some(&headers),
+                prefill_inputs,
+                skips_prefix_cache,
+                ..context()
+            };
+            let (selection, _attempt) = manager
+                .admit(|loads| select_pd_pair(loads, &p, &d, &prefill, &decode, &context, true))
+                .unwrap();
+            (
+                selection.prefill.worker_index,
+                selection.prefill.new_prefill_tokens,
+                selection.prefill.credited_prefix_tokens,
+            )
+        };
+
+        let (worker, new, credited) = admit(1024, None, false);
+        assert_eq!((new, credited), (Some(1024), Some(0)));
+        // The session's next turn shares all of its previous body, but skips
+        // the prefix cache: it stays and is charged whole, not its growth.
+        assert_eq!(admit(1124, None, true), (worker, Some(1124), Some(0)));
+        // It was recorded: the same body sent normally is credited whole.
+        assert_eq!(admit(1124, None, false), (worker, Some(0), Some(1124)));
+        // With a rendered prompt: the whole rendered prompt, then credited.
+        assert_eq!(
+            admit(1124, Some(&rendered), true),
+            (worker, Some(5000), Some(0))
+        );
+        assert_eq!(
+            admit(1124, Some(&rendered), false),
+            (worker, Some(0), Some(5000))
+        );
+    }
+
     /// A `/health_generate` probe takes the admission path without request
     /// text. Under a sizing policy it is booked as an empty prefill, so new
     /// sessions placed while it runs are still ranked by prompt tokens. Before,
@@ -5105,6 +5184,7 @@ mod admission_tests {
             affinity_key: Some(affinity_key(session)),
             lora_name: None,
             cache_salt: None,
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: None,
             route: "/v1/completions",
@@ -6027,6 +6107,7 @@ mod admission_tests {
                 affinity_key: None,
                 lora_name: None,
                 cache_salt: None,
+                skips_prefix_cache: false,
                 prefill_pricing: None,
                 decode_pricing: None,
                 route: "/v1/completions",

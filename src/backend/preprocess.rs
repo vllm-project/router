@@ -149,6 +149,54 @@ pub(crate) fn http_cache_read_fallback(body: &serde_json::Value) -> Option<&'sta
     cache_read_fallback(fields, false, false)
 }
 
+/// Whether the backend computes the request's whole prompt without reading
+/// its prefix cache: `skip_reading_prefix_cache`, or prompt scoring (prompt
+/// logprobs, or `echo` with logprobs), at the top level or in `extra_body` /
+/// `sampling_params`. A value the router cannot read counts as well.
+///
+/// [`http_cache_read_fallback`] reports only the first reason a request cannot
+/// be credited, and a cache salt or `skip_reading_external_kv` (which still
+/// reads the local prefix cache) is reported before prompt scoring, so this
+/// checks every field. A bounded scoring request (`prompt_logprob_start` with
+/// `skip_reading_prefix_cache: false`) may read the rows before its start; it
+/// counts here too, a conservative over-estimate.
+pub(crate) fn http_skips_prefix_cache_read(body: &serde_json::Value) -> bool {
+    fn skips(
+        fields: &serde_json::Map<String, serde_json::Value>,
+        echo: &mut bool,
+        logprobs: &mut bool,
+    ) -> bool {
+        let set = |name: &str| {
+            fields.get(name).is_some_and(|value| {
+                !matches!(
+                    value,
+                    serde_json::Value::Null | serde_json::Value::Bool(false)
+                )
+            })
+        };
+        if set("skip_reading_prefix_cache")
+            || set("prompt_logprobs")
+            || ["prompt_logprob_token_ids", "prompt_logprob_start"]
+                .iter()
+                .any(|name| fields.get(*name).is_some_and(|value| !value.is_null()))
+        {
+            return true;
+        }
+        *echo |= set("echo");
+        *logprobs |= set("logprobs") || set("top_logprobs");
+        ["extra_body", "sampling_params", "sampling_parameters"]
+            .iter()
+            .any(|name| match fields.get(*name) {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Object(fields)) => skips(fields, echo, logprobs),
+                Some(_) => true,
+            })
+    }
+    let (mut echo, mut logprobs) = (false, false);
+    body.as_object()
+        .is_some_and(|fields| skips(fields, &mut echo, &mut logprobs) || (echo && logprobs))
+}
+
 fn completion_lora_is_null(request: &CompletionRequest) -> bool {
     // Flattened fields serialize last, including duplicates in borrowed API requests.
     request.other.get("lora_path").map_or_else(
@@ -1963,6 +2011,56 @@ mod tests {
             ),
         ] {
             assert_eq!(http_cache_read_fallback(&body), expected, "{body}");
+        }
+    }
+
+    /// Every field that makes the backend skip its prefix cache counts, also
+    /// behind a reason `http_cache_read_fallback` reports first.
+    #[test]
+    fn http_skips_prefix_cache_read_checks_every_field() {
+        use super::http_skips_prefix_cache_read;
+        use serde_json::json;
+
+        for (body, expected) in [
+            (json!({"prompt":[1,2]}), false),
+            (json!({"skip_reading_prefix_cache":false}), false),
+            (json!({"skip_reading_prefix_cache":null}), false),
+            (json!({"skip_reading_prefix_cache":true}), true),
+            (json!({"skip_reading_prefix_cache":"false"}), true),
+            (
+                json!({"extra_body":{"skip_reading_prefix_cache":true}}),
+                true,
+            ),
+            (json!({"prompt_logprobs":0}), true),
+            (json!({"prompt_logprobs":false}), false),
+            (
+                json!({"sampling_params":{"prompt_logprob_token_ids":[[1]]}}),
+                true,
+            ),
+            (
+                json!({"prompt_logprob_start":32,"skip_reading_prefix_cache":false}),
+                true,
+            ),
+            (json!({"echo":true,"logprobs":1}), true),
+            (json!({"echo":true,"extra_body":{"top_logprobs":2}}), true),
+            (json!({"echo":false,"logprobs":1}), false),
+            (json!({"echo":true,"logprobs":false}), false),
+            (json!({"extra_body":"skip"}), true),
+            // Reasons reported before prompt scoring do not hide it.
+            (
+                json!({"cache_salt":"tenant","echo":true,"logprobs":1}),
+                true,
+            ),
+            (
+                json!({"skip_reading_external_kv":true,"prompt_logprobs":0}),
+                true,
+            ),
+            // These still read the local prefix cache.
+            (json!({"skip_reading_external_kv":true}), false),
+            (json!({"cache_salt":"tenant"}), false),
+            (json!(["not", "an", "object"]), false),
+        ] {
+            assert_eq!(http_skips_prefix_cache_read(&body), expected, "{body}");
         }
     }
 

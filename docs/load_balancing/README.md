@@ -327,7 +327,9 @@ This allows optimizing each stage independently:
   inline media included; a returning session is credited only the prefix its
   request body verifiably shares with its previous one, in whole 1 KiB blocks
   from the start, so an appended turn counts about its growth and a context
-  changed earlier counts from the change on) plus 512 per request. While any of those requests has an unknown size,
+  changed earlier counts from the change on; a request that skips the prefix
+  cache, with `skip_reading_prefix_cache` or prompt logprobs, counts whole)
+  plus 512 per request. While any of those requests has an unknown size,
   for example a Program-scheduled turn, the stage compares request counts.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).

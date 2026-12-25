@@ -69,6 +69,11 @@ impl PrefillCharge {
             cached_tokens: 0,
         }
     }
+
+    /// The same prompt with nothing cached: all of it is charged.
+    pub fn uncached(self) -> Self {
+        Self::whole(self.new_tokens.saturating_add(self.cached_tokens))
+    }
 }
 
 /// Coordinates selection and reservation for one worker pool.
