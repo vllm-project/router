@@ -711,10 +711,11 @@ impl PdRouterBase {
             let model_id = removed.model_id();
             let decode = matches!(removed.worker_type(), WorkerType::Decode);
             self.unregister_kv_worker(removed.url(), decode).await;
-            if let Some(policy) = self.policy_registry.get_policy(model_id) {
-                if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-                    cache_aware.remove_worker_by_url(removed.url());
-                }
+            // Dynamic P/D adds use the default policy. Its tree outlives the
+            // model mapping dropped when the last rank was removed.
+            let policy = self.policy_registry.get_policy_or_default(model_id);
+            if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
+                cache_aware.remove_worker_by_url(removed.url());
             }
             match removed.worker_type() {
                 WorkerType::Prefill { .. } => self.evict_prefill_role_tenants(removed.url()),
@@ -2475,6 +2476,45 @@ mod tests {
     #[tokio::test]
     async fn test_remove_prefill_server_evicts_role_policy_tenants() {
         assert_removal_evicts_role_tenants(RemoveRole::Prefill).await;
+    }
+
+    #[tokio::test]
+    async fn removing_last_dp_group_evicts_default_policy_tenants() {
+        let mut router = create_test_pd_router_with_dp(2);
+        router.policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.1,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+        ));
+        // A separate role policy must not mask missed default-policy cleanup.
+        router
+            .policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        router.add_prefill_server(url.clone(), None).await.unwrap();
+        let ranks = router.worker_registry.get_prefill_workers();
+        assert_eq!(ranks.len(), 2);
+        let policy = router.policy_registry.get_default_policy();
+        let cache = cache_aware_policy(policy.as_ref()).unwrap();
+        // Tag both root tenants with a measurable prefix before removal.
+        for rank in &ranks {
+            cache.commit_placement(rank.model_id(), "probe", rank.url());
+            assert_eq!(cache.tenant_prefix_credit("probe", rank.url()), 5);
+        }
+
+        router.remove_prefill_server(&url).await.unwrap();
+        server.abort();
+        assert!(router
+            .policy_registry
+            .get_policy(ranks[0].model_id())
+            .is_none());
+        for rank in &ranks {
+            assert_eq!(cache.tenant_prefix_credit("probe", rank.url()), 0);
+        }
     }
 
     #[tokio::test]
