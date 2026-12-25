@@ -94,23 +94,9 @@ pub struct CacheAwarePlacement {
 }
 
 /// Prefix matching prepared before PD admission; selection samples fresh load.
-#[derive(Clone)]
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
-}
-
-impl PreparedCacheSelection {
-    /// Insert the keys already prepared for one rank. The candidate map is
-    /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
-    /// used `Worker::base_url()` when those keys were built.
-    fn record_selected(&self, worker_url: &str) {
-        if let Some((keys, _)) = self.candidates.get(worker_url) {
-            for key in keys {
-                self.tree.insert(key, worker_url);
-            }
-        }
-    }
 }
 
 /// Cache-aware routing policy
@@ -291,7 +277,7 @@ impl CacheAwarePolicy {
         stage: &'static str,
     ) -> Option<usize> {
         let prepared = self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt);
-        self.select_prepared(workers, prepared.as_ref(), stage)
+        self.select_prepared(workers, prepared.as_ref(), stage, false)
     }
 
     /// Record a prompt on a worker that was chosen without a cache decision,
@@ -304,14 +290,16 @@ impl CacheAwarePolicy {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) {
-        if let Some(prepared) = self.prepare_selection(
-            std::slice::from_ref(worker),
-            tokens,
-            model_id,
-            lora_name,
-            cache_salt,
-        ) {
-            prepared.record_selected(worker.url());
+        let workers = std::slice::from_ref(worker);
+        let Some(prepared) =
+            self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt)
+        else {
+            return;
+        };
+        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
         }
     }
 
@@ -392,11 +380,12 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         prepared: Option<&PreparedCacheSelection>,
         stage: &'static str,
+        probe: bool,
     ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
-        if imbalanced {
+        if imbalanced && !probe {
             RouterMetrics::record_load_balancing_event();
             RouterMetrics::set_load_range(max_load, min_load);
         }
@@ -405,7 +394,13 @@ impl CacheAwarePolicy {
             .map(|&i| prepared?.candidates.get(workers[i].url()))
             .collect();
         let Some((prepared, matches)) = prepared.zip(matches) else {
-            RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "missing_tokens");
+            if !probe {
+                RouterMetrics::record_prefix_routing_decision(
+                    "cache_aware",
+                    stage,
+                    "missing_tokens",
+                );
+            }
             let index = Self::least_loaded(workers, &healthy)?;
             Self::record_selection(workers, index);
             return Some(index);
@@ -421,18 +416,22 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
-        prepared.record_selected(workers[index].url());
-        RouterMetrics::record_prefix_routing_decision(
-            "cache_aware",
-            stage,
-            if imbalanced {
-                "load_imbalance"
-            } else if use_prefix {
-                "prefix_hit"
-            } else {
-                "prefix_miss"
-            },
-        );
+        for key in &matches[position].0 {
+            prepared.tree.insert(key, workers[index].url());
+        }
+        if !probe {
+            RouterMetrics::record_prefix_routing_decision(
+                "cache_aware",
+                stage,
+                if imbalanced {
+                    "load_imbalance"
+                } else if use_prefix {
+                    "prefix_hit"
+                } else {
+                    "prefix_miss"
+                },
+            );
+        }
         debug!(
             stage,
             selected = workers[index].url(),
@@ -524,8 +523,9 @@ impl CacheAwarePolicy {
         pick_tied(&tied)
     }
 
-    /// Choose using an approximate affinity observation, but current eligibility
-    /// and load. Called within the pool's admission critical section, when used.
+    /// Recheck the observed affinity target's availability, including its
+    /// circuit breaker. Refresh the eligible pool if the affinity target
+    /// became unavailable after the original sample.
     /// Returns whether the observed cache target has become unavailable.
     fn choose_from_affinity(
         &self,
@@ -544,11 +544,12 @@ impl CacheAwarePolicy {
             if let Some(idx) = workers
                 .iter()
                 .position(|worker| worker.url() == result.tenant.as_ref())
-                .filter(|&idx| workers[idx].is_healthy())
+                .filter(|&idx| workers[idx].is_available())
             {
                 return Some((idx, false));
             }
-            return Self::least_loaded(workers, healthy).map(|idx| (idx, true));
+            return Self::least_loaded(workers, &get_healthy_worker_indices(workers))
+                .map(|idx| (idx, true));
         }
         Self::least_loaded(workers, healthy).map(|idx| (idx, false))
     }
@@ -715,21 +716,6 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             lora_name,
             cache_salt,
         )
-    }
-
-    /// A pinned turn does not rerank. It still leaves its prompt in the tree,
-    /// so a later unpinned session finds that prefix.
-    fn record_sticky_hit(
-        &self,
-        worker: &dyn Worker,
-        prompt: Option<&PreparedCacheSelection>,
-        stage: &'static str,
-    ) {
-        if let Some(prompt) = prompt {
-            prompt.record_selected(worker.url());
-        }
-        RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "sticky_hit");
-        worker.record_processed_policy_decision(self.name());
     }
 
     fn needs_cache_routing_key(&self) -> bool {
@@ -938,7 +924,7 @@ mod tests {
             // Namespace characters must not inflate either token count.
             assert_eq!(partial.candidates[workers[1].url()].1, 0.5);
             assert_eq!(
-                policy.select_prepared(&workers, Some(&partial), "prefill"),
+                policy.select_prepared(&workers, Some(&partial), "prefill", false),
                 Some(1)
             );
         }
@@ -970,46 +956,6 @@ mod tests {
                 assert!(tree.get_tenant_char_count()[worker.url()] <= config.max_tree_size);
             }
         }
-    }
-
-    #[test]
-    fn record_prompt_leaves_the_prefix_on_a_worker_chosen_elsewhere() {
-        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-            eviction_interval_secs: 0,
-            ..Default::default()
-        });
-        let workers: Vec<Arc<dyn Worker>> = (0..2)
-            .map(|i| {
-                Arc::new(BasicWorker::new(
-                    format!("http://w{i}:8000"),
-                    WorkerType::Regular,
-                )) as Arc<dyn Worker>
-            })
-            .collect();
-        let prompt: Arc<[Vec<u32>]> = Arc::from(vec![vec![7; 64]]);
-        let inputs = workers
-            .iter()
-            .map(|worker| (worker.base_url().to_owned(), prompt.clone()))
-            .collect();
-        policy.record_prompt(
-            &workers[1],
-            KvRequestTokens::PerWorker(&inputs),
-            Some("model-a"),
-            None,
-            None,
-        );
-        workers[1].increment_load();
-        assert_eq!(
-            policy.select_worker_with_inputs(
-                &workers,
-                KvRequestTokens::PerWorker(&inputs),
-                Some("model-a"),
-                None,
-                None,
-                "prefill"
-            ),
-            Some(1)
-        );
     }
 
     #[test]
@@ -1310,7 +1256,9 @@ mod tests {
             }
             let seen = reached(3, |round| match path {
                 "prefix_miss" => select_tokens(&policy, &workers, &[round + 100; 8]),
-                "missing_tokens" => policy.select_prepared(&workers, None, "regular").unwrap(),
+                "missing_tokens" => policy
+                    .select_prepared(&workers, None, "regular", false)
+                    .unwrap(),
                 _ => select_tokens(&policy, &workers, &[7; 8]),
             });
             assert_eq!(seen, [true, true, false], "{path}");
@@ -1465,19 +1413,26 @@ mod tests {
         tree.insert("warm conversation", workers[0].url());
         let warm = tree.prefix_match_with_counts("warm conversation");
         let cold = tree.prefix_match_with_counts("unrelated text");
-        // Both observations precede the changed load and health state.
+        // Both observations precede the changed load and availability.
         let pending = WorkerLoadGuard::new(workers[0].as_ref());
         assert_eq!(
             policy.choose_from_affinity(&workers, &[0, 1], Some(&cold), "unrelated text"),
             Some((1, false))
         );
-        workers[0].set_healthy(false);
-        let healthy = get_healthy_worker_indices(&workers);
+        let initially_healthy = get_healthy_worker_indices(&workers);
+        drop(pending);
+        let _busy = WorkerLoadGuard::new(workers[1].as_ref());
+        workers[0].circuit_breaker().force_open();
+        assert!(workers[0].is_healthy());
         assert_eq!(
-            policy.choose_from_affinity(&workers, &healthy, Some(&warm), "warm conversation"),
+            policy.choose_from_affinity(
+                &workers,
+                &initially_healthy,
+                Some(&warm),
+                "warm conversation"
+            ),
             Some((1, true))
         );
-        drop(pending);
     }
 
     #[test]

@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-from tests.python.e2e.acc import runtime
+from tests.python.e2e.helpers import kv_runtime as runtime
 from tests.python.helpers import process
 
 

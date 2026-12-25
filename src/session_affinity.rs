@@ -10,7 +10,6 @@
 //! A pin belongs to one worker registration. A worker removed and added again
 //! at the same URL is a new instance: its old pins neither match nor count.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -53,6 +52,29 @@ pub struct PinRequest<'a> {
     pub excluded: &'a [String],
     /// `stage` label of the prefix routing metric.
     pub stage: &'static str,
+    /// Decode commit reuses the admission binder so `finish_session` cannot
+    /// rebind this request through a new map entry.
+    pub(crate) hold: Option<&'a SessionHold>,
+}
+
+/// One keyed request in front of the P/D stage pins.
+#[derive(Clone, Copy)]
+pub struct StageSession<'a> {
+    pub key: &'a str,
+    pub pins: &'a StagePins,
+    pub(crate) hold: Option<&'a SessionHold>,
+}
+
+impl<'a> StageSession<'a> {
+    /// The pin in front of `policy_name` on this stage, if there is one.
+    pub fn pin(&self, prefill: bool, policy_name: &str) -> Option<&'a SessionAffinity> {
+        if prefill {
+            &self.pins.prefill
+        } else {
+            &self.pins.decode
+        }
+        .for_policy(policy_name)
+    }
 }
 
 /// The pin of each P/D stage. The maps are separate, so a prefill URL cannot
@@ -256,7 +278,7 @@ impl SessionAffinity {
         Some(SessionHold {
             affinity: Arc::clone(self),
             key: key.to_string(),
-            binder,
+            binder: Some(binder),
         })
     }
 
@@ -271,13 +293,14 @@ impl SessionAffinity {
         policy: &dyn LoadBalancingPolicy,
         request: PinRequest<'_>,
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
-        prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<Cow<'p, PreparedCacheSelection>>,
+        prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, AffinityOutcome)> {
-        let (idx, outcome) = self.route(
+        let (idx, outcome) = self.route_with(
             request.key,
             request.registered,
             request.excluded,
             policy.ranks_by_load(),
+            request.hold,
             |counts| {
                 let excluded = retry_exclusions(request.candidates, request.excluded);
                 match counts {
@@ -288,11 +311,7 @@ impl SessionAffinity {
         )?;
         if outcome == AffinityOutcome::StickyHit {
             let prompt = prompt(&request.registered[idx]);
-            policy.record_sticky_hit(
-                request.candidates[idx].as_ref(),
-                prompt.as_deref(),
-                request.stage,
-            );
+            policy.record_sticky_hit(request.candidates[idx].as_ref(), prompt, request.stage);
         }
         Some((idx, outcome))
     }
@@ -305,6 +324,11 @@ impl SessionAffinity {
             .get(&instance(worker))
             .copied()
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn binder_count(&self) -> usize {
+        self.store.lock().unwrap().binders.len()
     }
 
     /// Release `session_id` and every `session_id:*` pin. `task-10` is kept.
@@ -345,6 +369,28 @@ impl SessionAffinity {
     where
         F: FnOnce(Option<&SessionCounts>) -> Option<usize>,
     {
+        self.route_with(
+            key,
+            workers,
+            excluded,
+            wants_session_counts,
+            None,
+            first_pick,
+        )
+    }
+
+    fn route_with<F>(
+        &self,
+        key: Option<&str>,
+        workers: &[Arc<dyn Worker>],
+        excluded: &[String],
+        wants_session_counts: bool,
+        held: Option<&SessionHold>,
+        first_pick: F,
+    ) -> Option<(usize, AffinityOutcome)>
+    where
+        F: FnOnce(Option<&SessionCounts>) -> Option<usize>,
+    {
         if !self.enabled {
             let idx = first_pick(None)?;
             return Some((idx, AffinityOutcome::NoSession));
@@ -357,11 +403,21 @@ impl SessionAffinity {
             let idx = first_pick(None)?;
             return Some((idx, AffinityOutcome::NoSession));
         };
+        // A deferred commit carries the admission binder. If finish_session
+        // already aborted it, place without looking up the key — a new binder
+        // would rebind a session that just ended.
+        if held.is_some_and(SessionHold::aborted) {
+            let idx = first_pick(None)?;
+            return Some((idx, AffinityOutcome::NoSession));
+        }
 
-        let binder = {
-            let mut store = self.store.lock().unwrap();
-            evict_expired(&mut store, self.ttl, Instant::now());
-            store.binder(key)
+        let binder = match held.and_then(SessionHold::binder) {
+            Some(binder) => binder,
+            None => {
+                let mut store = self.store.lock().unwrap();
+                evict_expired(&mut store, self.ttl, Instant::now());
+                store.binder(key)
+            }
         };
         let _bind = binder.lock.lock().unwrap();
 
@@ -471,19 +527,26 @@ impl SessionAffinity {
 pub(crate) struct SessionHold {
     affinity: Arc<SessionAffinity>,
     key: String,
-    binder: Arc<Binder>,
+    binder: Option<Arc<Binder>>,
 }
 
 impl SessionHold {
     pub(crate) fn aborted(&self) -> bool {
-        self.binder.aborted.load(Ordering::Acquire)
+        self.binder
+            .as_ref()
+            .is_some_and(|binder| binder.aborted.load(Ordering::Acquire))
+    }
+
+    fn binder(&self) -> Option<Arc<Binder>> {
+        self.binder.clone()
     }
 }
 
 impl Drop for SessionHold {
     fn drop(&mut self) {
-        self.affinity
-            .drop_unused_binder(&self.key, Arc::clone(&self.binder));
+        if let Some(binder) = self.binder.take() {
+            self.affinity.drop_unused_binder(&self.key, binder);
+        }
     }
 }
 
@@ -784,6 +847,7 @@ mod tests {
                         candidates: &candidates,
                         excluded,
                         stage: "regular",
+                        hold: None,
                     },
                     |_| panic!("a counted policy ranks by session counts"),
                     |_| None,
@@ -1153,6 +1217,54 @@ mod tests {
         assert_eq!(affinity.active_sessions(old[0].as_ref()), 1);
         assert_eq!(affinity.finish_session("b"), 1);
         assert_eq!(affinity.active_sessions(old[0].as_ref()), 0);
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn dropping_holds_without_a_pin_releases_the_binder() {
+        let affinity = Arc::new(SessionAffinity::hard(7200));
+        {
+            let holds: Vec<_> = (0..8)
+                .map(|i| affinity.hold(Some(&format!("k{i}"))))
+                .collect();
+            assert_eq!(affinity.binder_count(), 8);
+            drop(holds);
+        }
+        assert_eq!(affinity.binder_count(), 0);
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn a_held_binder_does_not_rebind_after_finish_session() {
+        let affinity = Arc::new(SessionAffinity::hard(7200));
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let hold = affinity.hold(Some("task-1")).unwrap();
+        assert_eq!(affinity.finish_session("task-1"), 0);
+        assert!(hold.aborted());
+        let policy = crate::policies::RoundRobinPolicy::new();
+        let (idx, outcome) = affinity
+            .select(
+                &policy,
+                PinRequest {
+                    key: Some("task-1"),
+                    registered: &workers,
+                    candidates: &workers,
+                    excluded: &[],
+                    stage: "decode",
+                    hold: Some(&hold),
+                },
+                |_| Some(0),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::NoSession));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
+        drop(hold);
+        let (_idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        assert_eq!(outcome, AffinityOutcome::Bind);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
         assert_index_matches(&affinity);
     }
 

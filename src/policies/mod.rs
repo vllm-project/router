@@ -13,6 +13,7 @@ mod consistent_hash;
 mod factory;
 mod kv_aware;
 mod least_load;
+pub(crate) mod pd;
 mod power_of_two;
 mod random;
 mod registry;
@@ -40,7 +41,9 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput,
+    register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
     ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
@@ -292,12 +295,13 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Helper function to filter healthy workers and return their indices
+/// Ask the worker for live availability. P/D projections delegate this
+/// check while isolating the mutable breaker handle.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }

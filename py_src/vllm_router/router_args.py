@@ -135,6 +135,7 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    kv_aware_completion_history: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -296,6 +297,12 @@ class RouterArgs:
             "(1-31536000). P/D uses decode-only soft affinity based on pending "
             "plus active decode requests. Prefill remains token-cost based. "
             "Omit to disable affinity.",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-aware-completion-history",
+            action="store_true",
+            default=RouterArgs.kv_aware_completion_history,
+            help="Use bounded prefix history to break eligible Regular kv_aware ties",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",
