@@ -197,18 +197,19 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
-        self.record_outcome_from(self.circuit_breaker().period(), success);
+        self.record_outcome_from(self.circuit_breaker().times_opened(), success);
     }
 
-    /// Record the outcome of a request sent during a circuit breaker period
-    fn record_outcome_from(&self, period: u64, success: bool) {
+    /// Record the outcome of a request sent when the circuit had opened
+    /// `times_opened` times
+    fn record_outcome_from(&self, times_opened: u64, success: bool) {
         with_metric_label(self, |label| {
             let worker = label.counter_label();
             let (before, after) = {
                 let _status = self.load_state().map(|load| load.status.lock());
                 let breaker = self.circuit_breaker();
                 let before = breaker.state();
-                breaker.record_outcome_from(period, success);
+                breaker.record_outcome_from(times_opened, success);
                 let after = breaker.state();
                 if matches!(label, MetricTarget::Active(_)) {
                     RouterMetrics::set_cb_state(worker, after.metric_code());

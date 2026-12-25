@@ -8932,3 +8932,98 @@ async fn circuit_breaker_counts_a_2xx_when_its_body_ends() {
         }
     }
 }
+
+/// Starts a worker that answers 200 with one chunk and then either floods the
+/// router with data or goes silent, and a router that gives requests one second.
+async fn router_with_endless_body(flood: bool) -> (Router, Arc<dyn Worker>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        WorkerType::Regular,
+    ));
+    let app = axum::Router::new().fallback(move || async move {
+        let chunk = bytes::Bytes::from(format!("data: {}\n\n", "x".repeat(64 * 1024)));
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(chunk.clone())]);
+        let rest = futures_util::stream::repeat_with(move || Ok(chunk.clone()));
+        Response::new(if flood {
+            Body::from_stream(first.chain(rest))
+        } else {
+            Body::from_stream(first.chain(futures_util::stream::pending()))
+        })
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut router = create_test_regular_router();
+    router.client = Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.worker_registry.register(worker.clone());
+    router.retry_config.max_retries = 0;
+    (router, worker)
+}
+
+/// The request timeout keeps running while a slow client holds up the reads, so
+/// it can expire on a healthy worker.
+#[tokio::test]
+async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
+    for transparent in [false, true] {
+        for slow_client in [true, false] {
+            let case = format!("transparent={transparent} slow_client={slow_client}");
+            let (router, worker) = router_with_endless_body(slow_client).await;
+            let payload = serde_json::json!({
+                "model": "test", "stream": true, "messages": [{"role": "user", "content": "hi"}],
+            });
+            let path = "/v1/chat/completions";
+            let response = if transparent {
+                router
+                    .route_transparent(None, path, &Method::POST, payload)
+                    .await
+            } else {
+                let request: ChatCompletionRequest = serde_json::from_value(payload).unwrap();
+                router.route_typed_request(None, &request, path, None).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            assert!(body.next().await.unwrap().is_ok());
+            if slow_client {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            // The timed-out body repeats its error, so stop at the first one.
+            let ended = async { while body.next().await.is_some_and(|item| item.is_ok()) {} };
+            tokio::time::timeout(Duration::from_secs(10), ended)
+                .await
+                .unwrap_or_else(|_| panic!("the request timeout never ended the body: {case}"));
+            let breaker = worker.circuit_breaker();
+            assert_eq!(
+                (breaker.total_successes(), breaker.total_failures()),
+                if slow_client { (1, 0) } else { (0, 1) },
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Program scheduling reads a whole JSON body before answering. A client that
+/// leaves during the read must not make the outcome disappear.
+#[tokio::test]
+async fn circuit_breaker_counts_a_cancelled_buffered_read() {
+    let (mut router, worker) = router_with_endless_body(false).await;
+    router.client = Client::new();
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+        ProgramSchedulerConfig::default(),
+    )));
+    let payload = serde_json::json!({
+        "model": "test", "messages": [{"role": "user", "content": "hi"}],
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}},
+    });
+    let request = router.route_transparent(None, "/v1/chat/completions", &Method::POST, payload);
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), request).await;
+    assert!(cancelled.is_err(), "the body was not buffered");
+    let breaker = worker.circuit_breaker();
+    assert_eq!(
+        (breaker.total_successes(), breaker.total_failures()),
+        (1, 0)
+    );
+}

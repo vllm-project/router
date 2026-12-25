@@ -19,6 +19,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 pub(super) struct WorkerAttempt {
@@ -65,7 +66,7 @@ impl WorkerAttempt {
 impl Router {
     pub(super) fn worker_outcome(&self, worker: Arc<dyn Worker>) -> WorkerOutcome {
         WorkerOutcome {
-            period: worker.circuit_breaker().period(),
+            times_opened: worker.circuit_breaker().times_opened(),
             worker,
             registry: self.worker_registry.clone(),
         }
@@ -77,8 +78,8 @@ impl Router {
 pub(super) struct WorkerOutcome {
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
-    /// Breaker period the attempt was sent in.
-    period: u64,
+    /// How often the circuit had opened when the attempt was sent.
+    times_opened: u64,
 }
 
 impl WorkerOutcome {
@@ -91,7 +92,7 @@ impl WorkerOutcome {
     /// admission.
     pub(super) fn record(self, success: bool) {
         let was_available = self.worker.is_available();
-        self.worker.record_outcome_from(self.period, success);
+        self.worker.record_outcome_from(self.times_opened, success);
         if was_available != self.worker.is_available() {
             self.registry.notify_worker_state_change();
         }
@@ -101,29 +102,54 @@ impl WorkerOutcome {
 /// Reports the outcome of a 2xx response when its body ends. A success resets
 /// the breaker's failure count, so recording one at the headers would hide a
 /// worker that breaks every body. This wraps the bytes read from the worker, so
-/// it never sees an error raised by the router or the client.
+/// the only error a client can cause is the request timeout, which keeps running
+/// while a slow client holds up the reads.
 pub(super) struct OutcomeStream<S> {
     body: S,
     outcome: Option<WorkerOutcome>,
+    /// Time spent waiting for the worker to send more.
+    worker_wait: Duration,
+    /// Time spent waiting to be asked for the first or next chunk.
+    client_wait: Duration,
+    last_poll: Instant,
+    waiting_for_client: bool,
 }
 
 impl<S> OutcomeStream<S> {
     pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
-        Self { body, outcome }
+        Self {
+            body,
+            outcome,
+            worker_wait: Duration::ZERO,
+            client_wait: Duration::ZERO,
+            last_poll: Instant::now(),
+            waiting_for_client: true,
+        }
     }
 }
 
-impl<S, T, E> futures_util::Stream for OutcomeStream<S>
+impl<S, T> futures_util::Stream for OutcomeStream<S>
 where
-    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
 {
-    type Item = Result<T, E>;
+    type Item = reqwest::Result<T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let waited = self.last_poll.elapsed();
+        if self.waiting_for_client {
+            self.client_wait += waited;
+        } else {
+            self.worker_wait += waited;
+        }
         let item = Pin::new(&mut self.body).poll_next(cx);
+        self.last_poll = Instant::now();
+        self.waiting_for_client = item.is_ready();
         let success = match &item {
             Poll::Ready(None) => true,
-            Poll::Ready(Some(Err(_))) => false,
+            // A timeout is the worker's fault only if it used up more of the time.
+            Poll::Ready(Some(Err(error))) => {
+                error.is_timeout() && self.client_wait >= self.worker_wait
+            }
             _ => return item,
         };
         if let Some(outcome) = self.outcome.take() {
@@ -366,53 +392,86 @@ mod tests {
         regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
     };
 
+    type TestBody =
+        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<()>>>>;
+
+    /// A worker whose open circuit becomes half-open at once.
+    fn worker_with_breaker(failure_threshold: u32) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
+                .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                    failure_threshold,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..Default::default()
+                }),
+        )
+    }
+
+    fn start_body(worker: &Arc<dyn Worker>, broken: bool) -> TestBody {
+        let outcome = WorkerOutcome {
+            times_opened: worker.circuit_breaker().times_opened(),
+            worker: worker.clone(),
+            registry: Arc::new(WorkerRegistry::new()),
+        };
+        let error = || reqwest::Client::new().get("http://").build().unwrap_err();
+        let items = if broken { vec![Err(error())] } else { vec![] };
+        OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
+    }
+
+    fn finish_body(body: TestBody) {
+        futures::executor::block_on(futures_util::StreamExt::count(body));
+    }
+
     /// Streams that started before the circuit opened must not decide whether the
     /// worker has recovered.
     #[test]
     fn late_stream_outcomes_do_not_drive_recovery() {
-        use crate::core::{CircuitBreakerConfig, CircuitState};
-        type Body = futures_util::stream::Iter<std::vec::IntoIter<Result<(), ()>>>;
-
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
-                .with_circuit_breaker_config(CircuitBreakerConfig {
-                    failure_threshold: 1,
-                    success_threshold: 1,
-                    timeout_duration: std::time::Duration::ZERO,
-                    ..Default::default()
-                }),
-        );
-        let start = |items: Vec<Result<(), ()>>| -> OutcomeStream<Body> {
-            let outcome = WorkerOutcome {
-                period: worker.circuit_breaker().period(),
-                worker: worker.clone(),
-                registry: Arc::new(WorkerRegistry::new()),
-            };
-            OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
-        };
-        let finish = |stream: OutcomeStream<Body>| {
-            futures::executor::block_on(futures_util::StreamExt::count(stream));
-        };
+        use crate::core::CircuitState;
+        let worker = worker_with_breaker(1);
         let breaker = worker.circuit_breaker();
 
-        let (complete, broken, abandoned) = (start(vec![]), start(vec![Err(())]), start(vec![]));
-        // Opens the circuit, whose zero timeout then makes it half-open.
+        let complete = start_body(&worker, false);
+        let abandoned = start_body(&worker, false);
+        let broken = start_body(&worker, true);
         worker.record_outcome(false);
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        let period = breaker.period();
 
-        finish(complete);
+        finish_body(complete);
         drop(abandoned);
-        finish(broken);
+        finish_body(broken);
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
-        assert_eq!(breaker.period(), period, "a late outcome moved the breaker");
+        assert_eq!(
+            breaker.times_opened(),
+            1,
+            "a late failure reopened the circuit"
+        );
         assert_eq!(
             (breaker.total_successes(), breaker.total_failures()),
             (2, 2)
         );
 
-        finish(start(vec![]));
+        finish_body(start_body(&worker, false));
         assert_eq!(breaker.state(), CircuitState::Closed);
+    }
+
+    /// Several recovery probes can be in flight. One that fails after another
+    /// closed the circuit must still count towards opening it again.
+    #[test]
+    fn failed_recovery_probes_count_after_another_probe_closes_the_circuit() {
+        use crate::core::CircuitState;
+        let worker = worker_with_breaker(2);
+        let breaker = worker.circuit_breaker();
+        worker.record_outcome(false);
+        worker.record_outcome(false);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        let good = start_body(&worker, false);
+        let bad = [start_body(&worker, true), start_body(&worker, true)];
+        finish_body(good);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        bad.into_iter().for_each(finish_body);
+        assert_eq!(breaker.times_opened(), 2);
     }
 
     #[test]

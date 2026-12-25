@@ -28,6 +28,8 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use futures_util::TryStreamExt;
 use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -728,12 +730,17 @@ impl Router {
                             .into_response()
                     })
                 } else if !is_stream {
-                    let body = response.bytes().await;
-                    if let Some(outcome) = outcome {
-                        outcome.record(body.is_ok());
-                    }
+                    // Read through `OutcomeStream`, which also records an
+                    // outcome if this request is cancelled partway.
+                    let body = OutcomeStream::new(response.bytes_stream(), outcome)
+                        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                            body.extend_from_slice(&chunk);
+                            Ok(body)
+                        })
+                        .await;
                     match body {
-                        Ok(bytes) => {
+                        Ok(body) => {
+                            let bytes = body.freeze();
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
