@@ -4,7 +4,7 @@
 //! Periodic ticks evaluate existing deadlines and never create request facts.
 
 use super::return_time;
-use super::scheduler::ProgramScheduler;
+use super::scheduler::Admission;
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{
     CapacityRepairPolicy, ProgramDispatch, ProgramRef, ProgramState, ProgramStatus,
@@ -68,9 +68,9 @@ impl CapacityVictim {
     }
 }
 
-impl ProgramScheduler {
+impl Admission {
     /// Run the historical request-arrival decision sequence before dispatch.
-    pub(crate) fn run_request_arrival_decisions(
+    pub(super) fn run_request_arrival_decisions(
         &self,
         state: &mut ProgramSchedulerState,
         now: Instant,
@@ -90,7 +90,7 @@ impl ProgramScheduler {
         usage: impl Into<ProgramUsageObservation>,
         decode_seconds: Option<f64>,
     ) {
-        self.complete_with_pd_ttl(
+        self.settle(
             dispatch,
             success,
             terminate,
@@ -100,9 +100,9 @@ impl ProgramScheduler {
         );
     }
 
-    /// A trusted PD adapter supplies its independently calibrated keep/drop TTL.
-    /// Capacity repair and the existing generation/placement/deadline transaction remain authoritative.
-    pub fn complete_with_pd_ttl(
+    /// Returns true exactly once for a live attempt. Late or duplicate
+    /// terminal callbacks cannot alter the new generation's ledger.
+    pub(crate) fn settle(
         &self,
         dispatch: &ProgramDispatch,
         success: bool,
@@ -110,19 +110,19 @@ impl ProgramScheduler {
         usage: ProgramUsageObservation,
         decode_seconds: Option<f64>,
         pd_ttl: Option<std::time::Duration>,
-    ) {
+    ) -> bool {
         let now = Instant::now();
         let mut state = self.state.lock();
         // Reject duplicate/stale callbacks before any verification or ledger
         // side effects, including when another attempt is still in flight.
         if !state.runtime.is_live_attempt(dispatch) {
-            return;
+            return false;
         }
         let Some(runtime_before) = state.runtime.view(dispatch.program()) else {
-            return;
+            return false;
         };
         if runtime_before.placement.as_deref() != Some(dispatch.target_id.as_str()) {
-            return;
+            return false;
         }
         // Zero prompt usage is missing evidence, as in fingerprint verification.
         // Normalize it before runtime, capacity and TTL accounting so it cannot
@@ -179,7 +179,7 @@ impl ProgramScheduler {
             .unwrap_or(0)
             .min(observed_prompt_tokens);
         let Some(decision_before) = state.decisions.get(dispatch.program()) else {
-            return;
+            return false;
         };
         let accounted_tokens_before =
             decision_before.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
@@ -225,7 +225,7 @@ impl ProgramScheduler {
             observed_prompt_tokens.saturating_sub(shared_prefix_for_cost);
         let freshness = self.shared_prefix_freshness(&state, &target_id);
         if !state.runtime.complete_request(dispatch, usage) {
-            return;
+            return false;
         }
         let runtime_after = state.runtime.view(dispatch.program());
         let next_output_reservation = state
@@ -460,9 +460,14 @@ impl ProgramScheduler {
                 });
             }
             if completion_action == Some(CompletionAction::StartActingTtl) {
+                // Queueing and execution have advanced the clock since parsing.
+                // Expire an unrepresentable hint like a zero TTL, releasing the
+                // seat in this settlement and recording the effective duration.
+                let deadline = now.checked_add(acting_ttl).unwrap_or(now);
+                acting_ttl = deadline.duration_since(now);
                 decision.last_applied_acting_ttl = acting_ttl;
                 decision.acting_since = Some(now);
-                decision.ttl_deadline = Some(now + acting_ttl);
+                decision.ttl_deadline = Some(deadline);
                 RouterMetrics::record_agent_aware_armed_ttl(
                     &target_id,
                     if dispatch.request_hints().kv_retention_ttl.is_some() {
@@ -604,6 +609,7 @@ impl ProgramScheduler {
             state.runtime.notify_front(dispatch.program());
         }
         self.run_periodic_decisions(&mut state, now);
+        true
     }
 
     /// Evaluate deadlines, repair capacity, and admit rank-local waiters.
@@ -615,7 +621,7 @@ impl ProgramScheduler {
         self.publish_metrics(&state);
     }
 
-    pub(crate) fn run_periodic_decisions(&self, state: &mut ProgramSchedulerState, now: Instant) {
+    pub(super) fn run_periodic_decisions(&self, state: &mut ProgramSchedulerState, now: Instant) {
         state.runtime.prune_released_generations(
             now,
             self.config
@@ -713,7 +719,7 @@ impl ProgramScheduler {
         !expired.is_empty()
     }
 
-    pub(crate) fn release_program(
+    pub(super) fn release_program(
         &self,
         state: &mut ProgramSchedulerState,
         program: &ProgramRef,
@@ -948,7 +954,8 @@ impl ProgramScheduler {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::routers::program::ProgramScheduler;
     use serde_json::json;
     use std::time::Duration;
 
@@ -975,7 +982,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("p"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -992,7 +999,7 @@ mod tests {
             },
             Some(0.1),
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         assert_eq!(decision.ttl_deadline, None);
         assert_eq!(
@@ -1007,13 +1014,13 @@ mod tests {
 
     #[tokio::test]
     async fn return_prediction_does_not_replace_baseline_ttl_in_shadow() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.return_time_min_support = 1;
         let scheduler = ProgramScheduler::new(config);
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             let global = ReturnTimeKey {
                 workflow_profile_id: None,
                 profile_version: None,
@@ -1048,7 +1055,7 @@ mod tests {
             },
             Some(0.1),
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         let prediction = decision
             .pending_return_prediction
@@ -1065,14 +1072,14 @@ mod tests {
 
     #[tokio::test]
     async fn mature_return_prediction_replaces_baseline_ttl_in_active_mode() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
         config.prediction_profile.return_time_min_support = 1;
         let scheduler = ProgramScheduler::new(config);
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             let global = ReturnTimeKey {
                 workflow_profile_id: None,
                 profile_version: None,
@@ -1108,7 +1115,7 @@ mod tests {
             Some(0.1),
         );
 
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         let prediction = decision
             .pending_return_prediction
@@ -1125,7 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn active_mode_falls_back_to_fitted_ttl_without_a_mature_prediction() {
-        use crate::program_scheduling::ContinuitySample;
+        use crate::program_core::ContinuitySample;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
@@ -1142,6 +1149,7 @@ mod tests {
             .await
             .unwrap();
         scheduler
+            .test_ledger()
             .state
             .lock()
             .rank_factors
@@ -1166,7 +1174,7 @@ mod tests {
             Some(0.1),
         );
 
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         assert!(decision
             .pending_return_prediction
@@ -1200,7 +1208,7 @@ mod tests {
             },
             Some(0.1),
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let (_, snapshot) = state.prediction_profiles.snapshot().unwrap();
         assert!(snapshot
             .return_time_profiles
@@ -1226,6 +1234,7 @@ mod tests {
             .await
             .unwrap();
         scheduler
+            .test_ledger()
             .state
             .lock()
             .decisions
@@ -1235,7 +1244,7 @@ mod tests {
 
         scheduler.complete(&dispatch, true, false, None, None);
         {
-            let state = scheduler.state.lock();
+            let state = scheduler.test_ledger().state.lock();
             let decision = &state.decisions[dispatch.program()];
             assert_eq!(
                 decision.last_pause_reason,
@@ -1253,21 +1262,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let (_, snapshot) = state.prediction_profiles.snapshot().unwrap();
         assert!(!snapshot.return_time_profiles.is_empty());
     }
 
     #[tokio::test]
     async fn request_retention_ttl_overrides_the_policy_ttl_once() {
-        use crate::program_scheduling::prediction_profile::ReturnTimeKey;
+        use crate::program_core::prediction_profile::ReturnTimeKey;
 
         let mut config = ProgramSchedulerConfig::default();
         config.prediction_profile.mode = PredictionMode::Active;
         config.prediction_profile.return_time_min_support = 1;
         let scheduler = ProgramScheduler::new(config);
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             state.prediction_profiles.observe_return(
                 &[ReturnTimeKey {
                     workflow_profile_id: None,
@@ -1299,14 +1308,14 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
             .await
             .unwrap();
         scheduler.complete(&dispatch, true, false, Some(100), Some(0.1));
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         let deadline = decision.ttl_deadline.unwrap();
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1317,7 +1326,7 @@ mod tests {
 
     #[tokio::test]
     async fn zero_prompt_usage_preserves_retained_context_and_capacity() {
-        use crate::program_scheduling::{ArrivalTokenFacts, TokenFacts, TokenizerFingerprint};
+        use crate::program_core::{ArrivalTokenFacts, TokenFacts, TokenizerFingerprint};
 
         let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
             token_count_verification_settlements: 0,
@@ -1363,7 +1372,7 @@ mod tests {
             snapshot.ranks[0].router_estimated_used_tokens,
             reserved_before
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[dispatch.program()];
         assert_eq!(decision.last_context_tokens, Some(1000));
         assert!(decision.last_cache_miss_impact_seconds > 0.0);
@@ -1382,7 +1391,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("first"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1391,7 +1400,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("second"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -1399,7 +1408,7 @@ mod tests {
             .unwrap();
         let now = Instant::now();
         {
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             state
                 .decisions
                 .get_mut(first.program())
@@ -1415,7 +1424,7 @@ mod tests {
                 .get_mut(second.program())
                 .unwrap()
                 .set_context_tokens(140);
-            assert!(!scheduler.repair_capacity(&mut state, now));
+            assert!(!scheduler.test_ledger().repair_capacity(&mut state, now));
             assert!(state.decisions[first.program()].pause_when_idle);
             assert!(!state.decisions[second.program()].pause_when_idle);
         }
@@ -1532,7 +1541,7 @@ mod tests {
         scheduler.complete(&low_value, true, false, Some(100), Some(0.1));
 
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         for dispatch in [&high_value, &low_value] {
             state
                 .decisions
@@ -1547,7 +1556,7 @@ mod tests {
         low.ttl_deadline = Some(now + Duration::from_secs(1));
         low.last_cache_miss_impact_seconds = 0.5;
 
-        assert!(scheduler.repair_capacity(&mut state, now));
+        assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
         assert_eq!(
             state.runtime.view(high_value.program()).unwrap().state,
             ProgramState::Active
@@ -1556,8 +1565,13 @@ mod tests {
             state.runtime.view(low_value.program()).unwrap().state,
             ProgramState::Paused
         );
-        let remaining_usage = state.decisions[high_value.program()]
-            .private_tokens(scheduler.config.progress_ttl.decode_buffer_tokens);
+        let remaining_usage = state.decisions[high_value.program()].private_tokens(
+            scheduler
+                .test_ledger()
+                .config
+                .progress_ttl
+                .decode_buffer_tokens,
+        );
         assert!(remaining_usage <= 500.0);
     }
 
@@ -1572,7 +1586,7 @@ mod tests {
         let first = scheduler
             .acquire(
                 identity("segment"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )
@@ -1581,7 +1595,7 @@ mod tests {
         let second = scheduler
             .acquire(
                 identity("segment"),
-                crate::program_scheduling::ContextTokens::estimated(130),
+                crate::program_core::ContextTokens::estimated(130),
                 &[target],
                 None,
             )
@@ -1611,7 +1625,7 @@ mod tests {
             },
             Some(0.1),
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         let decision = &state.decisions[second.program()];
         assert_eq!(decision.segment_served_rounds, 2);
         assert_eq!(decision.shared_prefix_tokens, 20);
@@ -1628,7 +1642,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("missing-cache"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
@@ -1645,7 +1659,7 @@ mod tests {
             },
             Some(0.1),
         );
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(state.decisions[dispatch.program()].shared_prefix_tokens, 0);
     }
 
@@ -1660,18 +1674,18 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity("terminal"),
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 &[target],
                 None,
             )
             .await
             .unwrap();
         assert_eq!(
-            scheduler.state.lock().observations["rank-0"].active_program_token_delta,
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta,
             200.0
         );
         scheduler.complete(&dispatch, true, true, Some(100), Some(0.1));
-        let state = scheduler.state.lock();
+        let state = scheduler.test_ledger().state.lock();
         assert_eq!(state.observations["rank-0"].active_program_token_delta, 0.0);
         assert!(!state.decisions.contains_key(dispatch.program()));
     }
@@ -1729,7 +1743,7 @@ mod tests {
                     assert_eq!(first_key.spawn_reason.as_deref(), Some("first"));
                     assert_eq!(second_key.spawn_reason.as_deref(), Some("second"));
                     {
-                        let mut state = scheduler.state.lock();
+                        let mut state = scheduler.test_ledger().state.lock();
                         state
                             .prediction_profiles
                             .observe_return(std::slice::from_ref(&first_key), 1.0);
@@ -1741,7 +1755,7 @@ mod tests {
                     scheduler.complete(&first, true, terminal, Some(50_000), Some(0.1));
                     if !terminal {
                         {
-                            let state = scheduler.state.lock();
+                            let state = scheduler.test_ledger().state.lock();
                             let decision = &state.decisions[first.program()];
                             let pending = decision.pending_return_prediction.as_ref().unwrap();
                             assert_eq!(pending.keys[0], first_key);
@@ -1764,7 +1778,7 @@ mod tests {
                             .unwrap();
                         scheduler.complete(&next, true, true, Some(50_000), Some(0.1));
                     }
-                    let state = scheduler.state.lock();
+                    let state = scheduler.test_ledger().state.lock();
                     let predict = |key| {
                         state
                             .prediction_profiles
@@ -1820,6 +1834,7 @@ mod tests {
         let first = spawn(0, "first");
         tokio::time::timeout(Duration::from_secs(2), async {
             while scheduler
+                .test_ledger()
                 .state
                 .lock()
                 .runtime
@@ -1836,6 +1851,7 @@ mod tests {
         let second = spawn(1, "second");
         tokio::time::timeout(Duration::from_secs(2), async {
             while scheduler
+                .test_ledger()
                 .state
                 .lock()
                 .runtime
@@ -1902,7 +1918,7 @@ mod tests {
                 .await
                 .unwrap();
             let now = Instant::now();
-            let mut state = scheduler.state.lock();
+            let mut state = scheduler.test_ledger().state.lock();
             // The old reservation is valuable but observed; zero on a fresh
             // in-flight request must not mean a measured zero-value prefix.
             let decision = state.decisions.get_mut(old.program()).unwrap();
@@ -1915,7 +1931,7 @@ mod tests {
                 .unwrap()
                 .set_context_tokens(300);
             assert_eq!(state.decisions[fresh.program()].completed_requests, 0);
-            assert!(scheduler.repair_capacity(&mut state, now));
+            assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
             assert!(!state.decisions[fresh.program()].pause_when_idle);
             assert_eq!(
                 state.runtime.view(old.program()).unwrap().state,
@@ -1944,7 +1960,7 @@ mod tests {
             .await
             .unwrap();
         let now = Instant::now();
-        let mut state = scheduler.state.lock();
+        let mut state = scheduler.test_ledger().state.lock();
         state
             .decisions
             .get_mut(first.program())
@@ -1960,7 +1976,7 @@ mod tests {
             .get_mut(second.program())
             .unwrap()
             .set_context_tokens(300);
-        assert!(scheduler.repair_capacity(&mut state, now));
+        assert!(scheduler.test_ledger().repair_capacity(&mut state, now));
         assert!(state.decisions[first.program()].pause_when_idle);
         assert!(!state.decisions[second.program()].pause_when_idle);
     }

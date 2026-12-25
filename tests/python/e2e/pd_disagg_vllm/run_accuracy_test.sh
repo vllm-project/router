@@ -62,6 +62,11 @@ DECODE_NIXL_HTTP_BASE_PORT=${DECODE_NIXL_HTTP_BASE_PORT:-8098}
 
 # Find script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BYPASS_HASH_ARGS=()
+BYPASS_DECODE_ARGS=()
+if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  source "$SCRIPT_DIR/prefill_bypass.sh"
+fi
 
 # Detect number of GPUs
 SMI_BIN=$(which nvidia-smi || which rocm-smi || echo "")
@@ -184,6 +189,7 @@ for i in $(seq 0 $((NUM_PREFILL_INSTANCES - 1))); do
   UCX_NET_DEVICES=all \
   vllm serve "$MODEL_NAMES" \
     --port $PORT \
+    "${BYPASS_HASH_ARGS[@]}" \
     --block-size ${PREFILL_BLOCK_SIZE} \
     --gpu-memory-utilization $GPU_MEMORY_UTILIZATION \
     --data-parallel-size $INTRA_NODE_DP_SIZE \
@@ -234,6 +240,7 @@ for i in $(seq 0 $((NUM_DECODE_INSTANCES - 1))); do
   UCX_NET_DEVICES=all \
   vllm serve "$MODEL_NAMES" \
     --port $PORT \
+    "${BYPASS_HASH_ARGS[@]}" "${BYPASS_DECODE_ARGS[@]}" \
     --block-size ${DECODE_BLOCK_SIZE} \
     --gpu-memory-utilization $GPU_MEMORY_UTILIZATION \
     --data-parallel-size $INTRA_NODE_DP_SIZE \
@@ -356,6 +363,9 @@ python3 "${SCRIPT_DIR}/test_pd_accuracy.py" \
   --skip-streaming
 
 SANITY_EXIT_CODE=$?
+if [[ "$SANITY_EXIT_CODE" == "0" && "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  check_prefill_bypass vllm-router "${PREFILL_URLS[0]}" "${DECODE_URLS[0]}" "$MODEL_NAMES" "$DECODE_BLOCK_SIZE"
+fi
 
 if [ $SANITY_EXIT_CODE -ne 0 ]; then
   echo "❌ Router P/D disaggregation sanity test FAILED"
