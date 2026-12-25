@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Custom error type for PD router operations
 #[derive(Debug, thiserror::Error)]
@@ -200,7 +201,57 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+/// Admission state. Dispatch timestamps remain private to the ledger so the
+/// public load sample can be constructed without knowledge of routing internals.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Loads {
+    samples: HashMap<(Stage, PdEndpoint), PdLoadSample>,
+    decode_dispatches: HashMap<PdEndpoint, Instant>,
+}
+
+impl Loads {
+    pub(super) fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
+        self.decode_dispatches.get(endpoint).copied()
+    }
+}
+
+impl std::ops::Deref for Loads {
+    type Target = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.samples
+    }
+}
+
+impl std::ops::DerefMut for Loads {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.samples
+    }
+}
+
+impl IntoIterator for Loads {
+    type Item = ((Stage, PdEndpoint), PdLoadSample);
+    type IntoIter = std::collections::hash_map::IntoIter<(Stage, PdEndpoint), PdLoadSample>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.samples.into_iter()
+    }
+}
+
+impl FromIterator<((Stage, PdEndpoint), PdLoadSample)> for Loads {
+    fn from_iter<T: IntoIterator<Item = ((Stage, PdEndpoint), PdLoadSample)>>(iter: T) -> Self {
+        Self {
+            samples: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl<const N: usize> From<[((Stage, PdEndpoint), PdLoadSample); N]> for Loads {
+    fn from(samples: [((Stage, PdEndpoint), PdLoadSample); N]) -> Self {
+        samples.into_iter().collect()
+    }
+}
 
 /// Backend-effective tokens prepared outside the admission transaction.
 #[derive(Debug, Clone)]
@@ -222,6 +273,8 @@ pub(super) enum StagePricing<'a> {
 #[derive(Clone)]
 pub struct PdRequestContext<'a> {
     pub worker_pairs: Option<&'a HashSet<(PdEndpoint, PdEndpoint)>>,
+    /// Optional stage-specific pressure observations; selection performs no I/O.
+    pub(crate) pressure: Option<&'a dyn crate::policies::cache_pressure::PressureReader>,
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
@@ -244,6 +297,9 @@ pub struct PdRequestContext<'a> {
     /// True when this admission is a health probe: it takes a pair but starts
     /// no sequence, so it must not reserve Decode occupancy.
     pub probe: bool,
+    /// `DecodeFit` only estimates one sequence. Requests with `n` or `best_of`
+    /// greater than one use the ordinary policy until aggregate admission is modeled.
+    pub decode_fit_single_sequence: bool,
 }
 
 impl<'a> StagePricing<'a> {
@@ -333,9 +389,17 @@ pub(super) struct ObservedPdSelection {
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
     loads: Arc<Mutex<Loads>>,
+    track_decode_dispatch: bool,
 }
 
 impl PdLoadManager {
+    pub(super) fn new(track_decode_dispatch: bool) -> Self {
+        Self {
+            track_decode_dispatch,
+            ..Self::default()
+        }
+    }
+
     /// Prefill request counts for these workers, copied under the admission lock.
     ///
     /// Program prefill calls this before policy selection. Discovery rebuilds
@@ -358,7 +422,18 @@ impl PdLoadManager {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn snapshot(&self) -> Loads {
-        self.loads.lock().clone()
+        self.loads
+            .lock()
+            .iter()
+            .filter(|(_, sample)| !sample.idle())
+            .map(|(key, sample)| (key.clone(), *sample))
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
+        self.loads.lock().last_decode_dispatch_at(endpoint)
     }
 
     /// The router supplies selection; this manager owns only admission and
@@ -388,6 +463,9 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
+        if self.track_decode_dispatch {
+            prune_idle_decode_dispatches(&mut loads);
+        }
         let (selection, prediction) = select(&loads)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
@@ -421,6 +499,7 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: now,
             loads: self.loads.clone(),
+            track_decode_dispatch: self.track_decode_dispatch,
             prefill: selection.prefill.endpoint.clone(),
             prefill_trace: selection.prefill_trace.clone(),
             prefill_worker: Mutex::new(None),
@@ -472,6 +551,9 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
+        if self.track_decode_dispatch {
+            prune_idle_decode_dispatches(&mut loads);
+        }
         let (decision, receipt) = select(&loads)?;
         let d = loads
             .entry((Stage::Decode, decision.endpoint.clone()))
@@ -522,6 +604,9 @@ impl PdLoadManager {
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
         {
             let mut loads = self.loads.lock();
+            if self.track_decode_dispatch {
+                prune_idle_decode_dispatches(&mut loads);
+            }
             let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
             p.charge_prefill(None);
             p.publish(Stage::Prefill, &prefill);
@@ -533,6 +618,7 @@ impl PdLoadManager {
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
+            track_decode_dispatch: self.track_decode_dispatch,
             prefill,
             prefill_trace,
             prefill_worker: Mutex::new(None),
@@ -557,6 +643,21 @@ impl PdLoadManager {
         attempt.attach_workers(prefill_worker, decode_worker);
         attempt
     }
+}
+
+fn prune_idle_decode_dispatches(loads: &mut Loads) {
+    const DISPATCH_RETENTION: Duration = Duration::from_millis(2_000);
+    loads.decode_dispatches.retain(|endpoint, at| {
+        let active = loads
+            .samples
+            .get(&(Stage::Decode, endpoint.clone()))
+            .is_some_and(|sample| !sample.idle());
+        active || at.elapsed() <= DISPATCH_RETENTION
+    });
+    let dispatches = &loads.decode_dispatches;
+    loads.samples.retain(|(stage, endpoint), sample| {
+        !sample.idle() || (*stage == Stage::Decode && dispatches.contains_key(endpoint))
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,6 +687,7 @@ struct AttemptState {
 }
 
 struct AttemptInner {
+    track_decode_dispatch: bool,
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<Loads>>,
@@ -650,6 +752,11 @@ impl AttemptInner {
             return;
         };
         let mut loads = self.loads.lock();
+        if self.track_decode_dispatch {
+            loads
+                .decode_dispatches
+                .insert(endpoint.clone(), Instant::now());
+        }
         let load = loads
             .get_mut(&(Stage::Decode, endpoint.clone()))
             .expect("admitted decode");
@@ -704,7 +811,7 @@ impl AttemptInner {
                 load.unknown_decode_requests = load.unknown_decode_requests.saturating_sub(1);
             }
             load.publish(Stage::Decode, &endpoint);
-            if load.idle() {
+            if load.idle() && !loads.decode_dispatches.contains_key(&endpoint) {
                 loads.remove(&key);
             }
         }

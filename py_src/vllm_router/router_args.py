@@ -130,6 +130,7 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    pd_pressure_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -168,6 +169,13 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+
+        parser.add_argument(
+            f"--{prefix}pd-pressure-config",
+            type=str,
+            default=RouterArgs.pd_pressure_config,
+            help="Native P/D pressure JSON configuration (off/shadow/on; default off; mini-lb unsupported)",
         )
 
         parser.add_argument(

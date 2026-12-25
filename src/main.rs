@@ -141,6 +141,10 @@ struct CliArgs {
     #[arg(long)]
     program_scheduling_config_json: Option<String>,
 
+    /// Native P/D pressure JSON configuration (off/shadow/on; default off).
+    #[arg(long)]
+    pd_pressure_config: Option<String>,
+
     /// Enable vLLM PD (Prefill-Decode) disaggregated mode with vLLM-specific two-stage processing
     #[arg(long, default_value_t = false)]
     vllm_pd_disaggregation: bool,
@@ -708,6 +712,9 @@ impl CliArgs {
 
         // Build RouterConfig
         Ok(RouterConfig {
+            pd_pressure: vllm_router_rs::config::parse_pd_pressure_config(
+                self.pd_pressure_config.as_deref(),
+            )?,
             epd: self
                 .epd_config
                 .as_deref()

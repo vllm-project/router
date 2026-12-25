@@ -9,8 +9,10 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
+pub mod engine_pressure;
 pub mod kv_decision;
 pub mod kv_index;
+pub mod kv_pressure;
 pub mod metrics;
 pub mod middleware;
 pub mod otel_http;
@@ -160,6 +162,7 @@ struct Router {
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
+    pd_pressure_config: Option<String>,
 }
 
 impl Router {
@@ -269,6 +272,7 @@ impl Router {
 
         Ok(config::RouterConfig {
             epd: None,
+            pd_pressure: config::parse_pd_pressure_config(self.pd_pressure_config.as_deref())?,
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
@@ -460,7 +464,8 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        pd_pressure_config = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,6 +561,7 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        pd_pressure_config: Option<String>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -569,6 +575,9 @@ impl Router {
                 )))
             }
         };
+        config::parse_pd_pressure_config(pd_pressure_config.as_deref()).map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!("Configuration error: {error}"))
+        })?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -683,6 +692,7 @@ impl Router {
             otlp_traces_endpoint,
             kv_connector,
             program_scheduling_config_json,
+            pd_pressure_config,
         })
     }
 
