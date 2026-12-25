@@ -204,11 +204,33 @@ Rust and Python use the same flags. Omit `--pd-bypass-policy` to keep bypass off
 | `--pd-bypass-policy busy_prefill --pd-bypass-p-busy-ratio 0.8` | P uses more than 80% of its batch token budget. |
 | `--pd-bypass-policy short_suffix_or_busy_prefill --pd-bypass-p-busy-ratio 0.8` | Either condition holds. |
 
-- **D** must be idle and have a cached prefix for a single text request (`n=1`). All policies require fewer than `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
-- **P** must report its batch token budget for load checks. Both load-based policies require `--pd-bypass-p-busy-ratio` (`0.8` is an example).
+- **D** must be idle and have a verified cached prefix for a single text request (`n=1`). All policies require an estimate below `2048` uncached tokens (`--pd-bypass-d-max-tokens`). Set `--pd-bypass-d-max-ratio` to change the short-suffix threshold (default `0.7`).
+- **P** must report its batch token budget for load checks. If unavailable, `busy_prefill` uses P→D and the combined policy uses only the short-suffix check.
 
-Use a D that reports its own KV sources and `nixl_pull_local_prefill: true`.
-Leave D out of `--pd-kv-events` and `--kv-hybrid-layout`. EPD and IGW are unsupported.
+For stock vLLM with single-group full attention, enable [KV events](#set-the-event-ports)
+on D with its own ports and topic. No worker patch or middleware is required.
+Router sends the full request directly to D without `kv_transfer_params`.
+The thresholds apply to Router's estimate. If cached blocks are evicted before
+execution, D may recompute the entire prompt. Once Router dispatches to D,
+it returns D's result without retrying through P.
+
+Use automatic D event discovery on gRPC from vLLM 0.30.0 and HTTP from 0.31.0.
+On **HTTP vLLM 0.30.0**, D has no `/kv_event_sources` endpoint. For single-group
+full attention, add these Router flags using D's URL, reachable event ports,
+current topic, served model ID and block size.
+
+```bash
+--pd-kv-events "$D_URL=tcp://127.0.0.1:5557" \
+--kv-event-replay-source "$D_URL=tcp://127.0.0.1:5558" \
+--kv-event-topic "$D_URL=$KV_TOPIC" \
+--kv-event-model "$SERVED_MODEL" --kv-event-block-size 16
+```
+
+Use a fresh topic for each D start and restart Router with the updated topic.
+HTTP 0.30.0 cannot report a change of publisher. A live address alone does
+not enable bypass. Static gRPC sources, static hybrid layouts, EPD and IGW
+are unsupported for bypass.
+
 Bypass probes send `--api-key` only to configured worker URLs. For `grpc://`
 workers, also set [`--allow-plaintext-grpc-worker-auth`](../backend/grpc.md#worker-authentication).
 Use static URLs if probes require authentication.
@@ -434,6 +456,8 @@ A numeric field with insufficient evidence is JSON `null` in
 numeric zero credit. A zero-weight tier can also yield zero credit for a
 real hit. Only a verified prefix miss produces `no_reusable_prefix`, and
 a session pin keeps its `sticky_hit` reason even at zero credit.
+When Regular history breaks a tie, the receipt records `history_hint`.
+The selected worker still incurs the full Prefill charge with zero credited tokens.
 For a batch, every prompt must have usable evidence.
 If Store access expires, a local hit for one prompt cannot establish credit
 for the whole batch. Integers above `i64::MAX` appear as decimal strings in OTel.
@@ -448,6 +472,28 @@ An accepted Prefill bypass sends only a Decode request, so no
 A transport span alone does not imply a routing decision. For example,
 some health checks use the same HTTP client without selecting a KV target.
 
+## Optional prefix history
+
+**Experimental, off by default.** Try this for recurring prefixes such as shared system prompts. When workers tie and every eligible worker has verified zero KV credit, the router may prefer the worker with the longest matching prefix seen in the last 60 seconds. History never discounts the input cost.
+
+**Before you start**
+
+- Use [Regular mode (colocated prefill and decode)](#colocated-prefill-and-decode) with at least two workers serving the same model. Enable [prefix caching and KV events](#worker-requirements) on each.
+- Keep `--intra-node-data-parallel-size` at `1`. Leave Inference Gateway and Program scheduling off.
+- Each worker URL must route to a single publisher rank. The router counts distinct ranks before filtering for subscribable endpoints. A gRPC live stream on a second rank disables history even if the static configuration subscribes only to rank 0. Two transports for the same rank count once. If the engine has no source discovery endpoint, verify the rank mapping before enabling history.
+
+```bash
+vllm-router --policy kv_aware --router-temperature 0 --kv-aware-completion-history \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+Omit `--kv-aware-completion-history` to disable both observation and tie-breaking. Worker discovery, recovery, KV credit and load accounting work independently of the option.
+
+**Supported requests** use the base model without LoRA or `cache_salt`.
+
+- **HTTP workers** — One prompt at `/v1/completions` or text chat at `/v1/chat/completions` with rendering enabled. With E+PD (`--epd-config`), all Chat requests, including text-only requests, use the transparent proxy and neither read nor record history. Eligible `/v1/completions` requests still use history.
+- **gRPC workers** — One list of token IDs at `/v1/completions` only.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -460,6 +506,18 @@ some health checks use the same HTTP client without selecting a KV target.
 | Worker reports `Address already in use` | Check HTTP, gRPC, event and connector ports. Reserve separate ranges for DP ranks. |
 | Worker or Router restarted | If you set a worker topic manually, generate a fresh one on worker restart and update `--kv-event-topic` for static sources. Router uses the available replay history on restart. |
 | Decode has no remote read | Check whether the prompt was already cached on Decode, the connector and role settings, and Decode's transfer log. |
+
+For history, query `vllm_router_history_decisions_total{phase="regular_history"}` and inspect the `reason` label. It counts policy selection attempts, including retries. A history override does not imply a worker APC hit.
+
+| History reason | What it means |
+| --- | --- |
+| `override` | History changed the worker choice. |
+| `eligible_ordinary` | Normal routing already chose a worker with the best prefix match. |
+| `no_overlap` | No tied worker recently handled a matching prefix. |
+| `no_tie` | Normal routing found no tie to break. |
+| `positive_credit` | At least one eligible worker had positive KV credit. |
+| `missing_evidence` | Check the [request type](#optional-prefix-history) and [KV events on every worker](#worker-requirements). |
+| `session_binding` | Session affinity took precedence. |
 
 ## Router options
 
@@ -506,6 +564,7 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-external` | Float in `[0, 1]` | `0.6` | Set credit for confirmed external KV. Stock worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. |
+| `--kv-aware-completion-history` | Flag | Off | Use [recent prompt prefixes](#optional-prefix-history) to break ties between workers. |
 | `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 

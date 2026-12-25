@@ -16,7 +16,7 @@ use super::pd_types::{
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
-use super::router::{hold_request_load_until_body_done, prepare_error_status, RequestLoadGuard};
+use super::router::prepare_error_status;
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -30,7 +30,7 @@ use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::{
     kv_aware_ops, AffinityKey, LoadBalancingPolicy, PolicyRegistry, WorkerTokenInputs,
 };
-use crate::program_scheduling::ProgramIdentity;
+use crate::program_core::ProgramIdentity;
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
 use async_trait::async_trait;
 use axum::{
@@ -471,7 +471,7 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         .get::<crate::backend::grpc::GrpcStreamTask>()
         .is_some()
     {
-        hold_request_load_until_body_done(response, RequestLoadGuard::new(None, None))
+        super::producer_stream::own_grpc_producer(response)
     } else {
         attempt.finish_decode();
         response
@@ -1522,7 +1522,10 @@ impl VllmPDRouter {
         let decode_cache = decode_cache.map(Arc::new);
         let context = PdRequestContext {
             worker_pairs: None,
-            pressure: self.pressure.as_deref(),
+            pressure: self
+                .pressure
+                .as_deref()
+                .map(|reader| reader as &dyn crate::policies::cache_pressure::PressureReader),
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),
@@ -1738,7 +1741,10 @@ impl VllmPDRouter {
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,
             prefill_cache: None,
-            pressure: self.pressure.as_deref(),
+            pressure: self
+                .pressure
+                .as_deref()
+                .map(|reader| reader as &dyn crate::policies::cache_pressure::PressureReader),
             decode_cache: decode_cache.as_ref(),
             headers: None,
             affinity_key: input.affinity_key.clone(),

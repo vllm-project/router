@@ -1,5 +1,5 @@
 use super::*;
-use crate::program_scheduling::ProgramBindingStrategy;
+use crate::program_core::ProgramBindingStrategy;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -324,7 +324,7 @@ impl ConfigValidator {
                         reason: format!("Unable to read prediction profile '{path}': {error}"),
                     }
                 })?;
-                crate::program_scheduling::prediction_profile::validate_profile_json(
+                crate::program_core::prediction_profile::validate_profile_json(
                     &raw,
                     &prediction.return_time_bucket_bounds_seconds,
                     &prediction.output_length_bucket_bounds_tokens,
@@ -1214,7 +1214,7 @@ mod tests {
     #[test]
     fn pd_pressure_all_off_preserves_legacy_modes_but_still_validates_body() {
         let mut config = RouterConfig {
-            pd_pressure: Some(crate::kv_pressure::PdPressureConfig::default()),
+            pd_pressure: Some(crate::config::PdPressureConfig::default()),
             ..RouterConfig::default()
         };
         assert!(config.validate().is_ok());
@@ -1254,7 +1254,7 @@ mod tests {
                 .contains("discovery_address"));
             config.pd_pressure = None;
             assert!(config.validate().is_ok());
-            config.pd_pressure = Some(crate::kv_pressure::PdPressureConfig::default());
+            config.pd_pressure = Some(crate::config::PdPressureConfig::default());
             assert!(config.validate().is_ok());
         }
     }
@@ -1345,28 +1345,28 @@ mod tests {
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     linear_seconds_per_1k_tokens: f64::NAN,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     decode_throughput_alpha: 1.1,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     fixed_step_seconds: 0.0,
                     ..valid.decode_throughput_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     context_step_seconds_per_token: -1.0,
                     ..valid.decode_throughput_model
                 },

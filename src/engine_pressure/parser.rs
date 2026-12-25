@@ -1,5 +1,5 @@
-use super::config::{RUNNING, WAITING, WAITING_BY_REASON};
 use super::{store::SchedulerQueue, InvalidReason, MetricSelector, PressureMapping, PressureStage};
+use crate::config::engine_pressure::{RUNNING, WAITING, WAITING_BY_REASON};
 use std::{collections::BTreeMap, sync::Arc};
 
 struct Point {
@@ -276,7 +276,7 @@ fn parse_point(rest: &str) -> Result<Point, InvalidReason> {
             while chars.peek().is_some_and(|c| c.is_whitespace()) {
                 chars.next();
             }
-            if !super::config::label_name(&key) || chars.next() != Some('=') {
+            if !crate::config::engine_pressure::label_name(&key) || chars.next() != Some('=') {
                 return Err(InvalidReason::MalformedResponse);
             }
             while chars.peek().is_some_and(|c| c.is_whitespace()) {

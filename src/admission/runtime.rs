@@ -23,6 +23,12 @@ pub struct ProgramRuntime {
 }
 
 impl ProgramRuntime {
+    pub(super) fn current(&self, identity: &ProgramIdentity) -> Option<&ProgramRef> {
+        self.programs
+            .get(&RuntimeKey::from(identity))
+            .map(|p| &p.reference)
+    }
+
     /// Materialize or update a Program, then retain the arriving request.
     pub fn retain_request(
         &mut self,
@@ -89,11 +95,30 @@ impl ProgramRuntime {
         target_id: String,
         dispatched_at: Instant,
     ) -> Option<ProgramDispatch> {
+        let dispatch = self.take_dispatch(handle, target_id, dispatched_at)?;
+        self.notify_front(handle.program());
+        Some(dispatch)
+    }
+
+    pub(super) fn take_dispatch(
+        &mut self,
+        handle: &ProgramRequestHandle,
+        target_id: String,
+        dispatched_at: Instant,
+    ) -> Option<ProgramDispatch> {
         let key = RuntimeKey::from(handle.program());
         let program = self.programs.get_mut(&key)?;
         if &program.reference != handle.program() {
             return None;
         }
+        if program.state == ProgramState::Active
+            && program.placement.as_deref() != Some(target_id.as_str())
+        {
+            return None;
+        }
+        // A rejected tail or a cancelled handle must leave the placement and
+        // its first-dispatch marker intact. All fallible checks precede mutation.
+        let request = self.request_pool.take_front(handle)?;
         let starts_placement = match program.state {
             ProgramState::Paused => {
                 self.next_placement_epoch = self.next_placement_epoch.saturating_add(1);
@@ -102,15 +127,9 @@ impl ProgramRuntime {
                 program.placement_epoch = self.next_placement_epoch;
                 true
             }
-            ProgramState::Active => {
-                if program.placement.as_deref() != Some(target_id.as_str()) {
-                    return None;
-                }
-                program.placement_start_request_pending
-            }
+            ProgramState::Active => program.placement_start_request_pending,
         };
         program.placement_start_request_pending = false;
-        let request = self.request_pool.take_front(handle)?;
         program.status = ProgramStatus::Reasoning;
         self.next_attempt_id = self
             .next_attempt_id
@@ -118,7 +137,6 @@ impl ProgramRuntime {
             .expect("Program attempt ID exhausted");
         program.active_attempts.insert(self.next_attempt_id);
         program.in_flight_requests = program.in_flight_requests.saturating_add(1);
-        self.request_pool.notify_front(&program.reference);
         Some(ProgramDispatch::new(
             self.next_attempt_id,
             program.reference.clone(),
@@ -210,12 +228,17 @@ impl ProgramRuntime {
 
     /// Cancel one retained request and report whether it was present.
     pub fn cancel_request(&mut self, handle: &ProgramRequestHandle) -> bool {
-        let Some(was_front) = self.request_pool.cancel(handle) else {
+        let Some(was_front) = self.withdraw_request(handle) else {
             return false;
         };
         if was_front {
-            self.request_pool.notify_front(handle.program());
+            self.notify_front(handle.program());
         }
+        true
+    }
+
+    pub(super) fn withdraw_request(&mut self, handle: &ProgramRequestHandle) -> Option<bool> {
+        let was_front = self.request_pool.cancel(handle)?;
         let key = RuntimeKey::from(handle.program());
         if let Some(program) = self.programs.get_mut(&key) {
             if &program.reference == handle.program()
@@ -229,7 +252,15 @@ impl ProgramRuntime {
                 }
             }
         }
-        true
+        Some(was_front)
+    }
+
+    pub(super) fn is_front(&self, handle: &ProgramRequestHandle) -> bool {
+        self.request_pool.front(handle).is_some()
+    }
+
+    pub(super) fn front_arrived_at(&self, program: &ProgramRef) -> Option<Instant> {
+        self.request_pool.front_arrived_at(program)
     }
 
     /// Pause an idle active Program and clear its runtime placement.
@@ -490,7 +521,7 @@ struct RuntimeProgram {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ContextTokens as CT;
+    use crate::program_core::ContextTokens as CT;
     use serde_json::json;
 
     fn identity(program_id: &str) -> ProgramIdentity {
@@ -576,6 +607,29 @@ mod tests {
         );
         assert!(runtime.last_generations.is_empty());
         assert!(runtime.released_generations_at.is_empty());
+    }
+
+    #[test]
+    fn rejecting_a_tail_request_cannot_start_or_consume_a_placement() {
+        for preactivated in [false, true] {
+            let mut runtime = ProgramRuntime::default();
+            let program = identity("fifo");
+            let now = Instant::now();
+            let first = runtime.retain_request(&program, CT::estimated(100), None, now);
+            let tail = runtime.retain_request(&program, CT::estimated(110), None, now);
+            if preactivated {
+                assert!(runtime.activate(first.program(), "rank-0".into()));
+            }
+            assert!(runtime.admit_front(&tail, "rank-0".into(), now).is_none());
+            assert_eq!(
+                runtime.placement(first.program()),
+                preactivated.then_some("rank-0")
+            );
+            assert_eq!(runtime.retained_request_count(), 2);
+            let dispatch = runtime.admit_front(&first, "rank-0".into(), now).unwrap();
+            assert!(dispatch.placement_start_request());
+            assert_eq!(dispatch.placement_epoch(), 1);
+        }
     }
 
     #[test]

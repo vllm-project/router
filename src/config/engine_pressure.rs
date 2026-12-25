@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, HashSet};
 
 // These engine metrics count requests. Counts of zero or one can otherwise
 // pass the numeric range check for KV occupancy.
-pub(super) const RUNNING: &str = "vllm:num_requests_running";
-pub(super) const WAITING: &str = "vllm:num_requests_waiting";
-pub(super) const WAITING_BY_REASON: &str = "vllm:num_requests_waiting_by_reason";
+pub(crate) const RUNNING: &str = "vllm:num_requests_running";
+pub(crate) const WAITING: &str = "vllm:num_requests_waiting";
+pub(crate) const WAITING_BY_REASON: &str = "vllm:num_requests_waiting_by_reason";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,8 +143,8 @@ impl StageObservationConfig {
                 return Err(format!("{name} must be in 1..=3600000"));
             }
         }
-        if self.timeout_ms > super::MAX_SCRAPE_DURATION.as_millis() as u64
-            || self.max_age_ms > super::MAX_OBSERVATION_AGE.as_millis() as u64
+        if self.timeout_ms > MAX_SCRAPE_DURATION.as_millis() as u64
+            || self.max_age_ms > MAX_OBSERVATION_AGE.as_millis() as u64
         {
             return Err(
                 "timeout_ms must not exceed 500 and max_age_ms must not exceed 2000".into(),
@@ -283,7 +283,7 @@ impl PressureMapping {
     }
 }
 
-pub(super) fn label_name(name: &str) -> bool {
+pub(crate) fn label_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -291,10 +291,14 @@ pub(super) fn label_name(name: &str) -> bool {
             .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
 }
 
-pub(super) fn metric_name(name: &str) -> bool {
+pub(crate) fn metric_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && name.bytes().enumerate().all(|(i, c)| {
             c == b':' || c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
         })
 }
+
+/// Limits shared by observation producers and consumers.
+pub const MAX_SCRAPE_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
+pub const MAX_OBSERVATION_AGE: std::time::Duration = std::time::Duration::from_secs(2);

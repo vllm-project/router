@@ -86,7 +86,9 @@ def l1_stack(l1_case, l1_output_dir):  # noqa: ARG001
     stack = L1Stack(l1_case, l1_case.model)
     stack.prepare()
     try:
-        stack.start()
-        yield stack
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("MODEL_DIR", stack.tokenizer_dir)
+            stack.start()
+            yield stack
     finally:
         stack.stop()

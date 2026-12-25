@@ -88,10 +88,6 @@ pub struct PdLoadSample {
     /// Admitted Decode requests whose prompt length the Router does not know.
     /// Any candidate holding one is compared by request counts.
     pub unknown_decode_requests: usize,
-    /// Latest local Decode dispatch represented by this endpoint/rank's ledger.
-    /// Kept briefly after completion so equal request counts cannot validate an
-    /// engine sample that predates a replacement request.
-    pub last_decode_dispatch_at: Option<Instant>,
 }
 
 impl PdLoadSample {
@@ -205,7 +201,57 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+/// Admission state. Dispatch timestamps remain private to the ledger so the
+/// public load sample can be constructed without knowledge of routing internals.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Loads {
+    samples: HashMap<(Stage, PdEndpoint), PdLoadSample>,
+    decode_dispatches: HashMap<PdEndpoint, Instant>,
+}
+
+impl Loads {
+    pub(super) fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
+        self.decode_dispatches.get(endpoint).copied()
+    }
+}
+
+impl std::ops::Deref for Loads {
+    type Target = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.samples
+    }
+}
+
+impl std::ops::DerefMut for Loads {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.samples
+    }
+}
+
+impl IntoIterator for Loads {
+    type Item = ((Stage, PdEndpoint), PdLoadSample);
+    type IntoIter = std::collections::hash_map::IntoIter<(Stage, PdEndpoint), PdLoadSample>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.samples.into_iter()
+    }
+}
+
+impl FromIterator<((Stage, PdEndpoint), PdLoadSample)> for Loads {
+    fn from_iter<T: IntoIterator<Item = ((Stage, PdEndpoint), PdLoadSample)>>(iter: T) -> Self {
+        Self {
+            samples: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl<const N: usize> From<[((Stage, PdEndpoint), PdLoadSample); N]> for Loads {
+    fn from(samples: [((Stage, PdEndpoint), PdLoadSample); N]) -> Self {
+        samples.into_iter().collect()
+    }
+}
 
 /// Backend-effective tokens prepared outside the admission transaction.
 #[derive(Debug, Clone)]
@@ -228,7 +274,7 @@ pub(super) enum StagePricing<'a> {
 pub struct PdRequestContext<'a> {
     pub worker_pairs: Option<&'a HashSet<(PdEndpoint, PdEndpoint)>>,
     /// Optional stage-specific pressure observations; selection performs no I/O.
-    pub(crate) pressure: Option<&'a crate::kv_pressure::KvPressureRuntime>,
+    pub(crate) pressure: Option<&'a dyn crate::policies::cache_pressure::PressureReader>,
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
     pub legacy_policy_input: Option<&'a str>,
@@ -387,10 +433,7 @@ impl PdLoadManager {
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
-        self.loads
-            .lock()
-            .get(&(Stage::Decode, endpoint.clone()))
-            .and_then(|sample| sample.last_decode_dispatch_at)
+        self.loads.lock().last_decode_dispatch_at(endpoint)
     }
 
     /// The router supplies selection; this manager owns only admission and
@@ -604,16 +647,16 @@ impl PdLoadManager {
 
 fn prune_idle_decode_dispatches(loads: &mut Loads) {
     const DISPATCH_RETENTION: Duration = Duration::from_millis(2_000);
-    loads.retain(|(stage, _), load| {
-        if *stage == Stage::Decode
-            && load.idle()
-            && load
-                .last_decode_dispatch_at
-                .is_some_and(|at| at.elapsed() > DISPATCH_RETENTION)
-        {
-            load.last_decode_dispatch_at = None;
-        }
-        !load.idle() || load.last_decode_dispatch_at.is_some()
+    loads.decode_dispatches.retain(|endpoint, at| {
+        let active = loads
+            .samples
+            .get(&(Stage::Decode, endpoint.clone()))
+            .is_some_and(|sample| !sample.idle());
+        active || at.elapsed() <= DISPATCH_RETENTION
+    });
+    let dispatches = &loads.decode_dispatches;
+    loads.samples.retain(|(stage, endpoint), sample| {
+        !sample.idle() || (*stage == Stage::Decode && dispatches.contains_key(endpoint))
     });
 }
 
@@ -709,6 +752,11 @@ impl AttemptInner {
             return;
         };
         let mut loads = self.loads.lock();
+        if self.track_decode_dispatch {
+            loads
+                .decode_dispatches
+                .insert(endpoint.clone(), Instant::now());
+        }
         let load = loads
             .get_mut(&(Stage::Decode, endpoint.clone()))
             .expect("admitted decode");
@@ -717,9 +765,6 @@ impl AttemptInner {
         let tokens = self.decode_charge();
         load.pending_decode_tokens = load.pending_decode_tokens.saturating_sub(tokens);
         load.active_decode_tokens += tokens;
-        if self.track_decode_dispatch {
-            load.last_decode_dispatch_at = Some(Instant::now());
-        }
         load.publish(Stage::Decode, &endpoint);
         if let Some(since) = state.pending_since {
             metrics::histogram!("vllm_router_pd_decode_pending_seconds")
@@ -766,7 +811,7 @@ impl AttemptInner {
                 load.unknown_decode_requests = load.unknown_decode_requests.saturating_sub(1);
             }
             load.publish(Stage::Decode, &endpoint);
-            if load.idle() && load.last_decode_dispatch_at.is_none() {
+            if load.idle() && !loads.decode_dispatches.contains_key(&endpoint) {
                 loads.remove(&key);
             }
         }

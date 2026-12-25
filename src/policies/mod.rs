@@ -10,23 +10,24 @@ use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
-mod decode_fit;
 mod factory;
 mod kv_aware;
 mod least_load;
 mod power_of_two;
 mod random;
 mod registry;
+pub(crate) mod regular;
 mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
 
 pub use cache_aware::PreparedCacheSelection;
-pub(crate) use cache_aware::{cache_aware_policy, PreparedCacheDecision};
+pub(crate) use cache_aware::{
+    cache_aware_policy, pressure as cache_pressure, PreparedCacheDecision,
+};
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
-pub use decode_fit::DecodeFit;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
@@ -41,7 +42,9 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput,
+    register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
     ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
