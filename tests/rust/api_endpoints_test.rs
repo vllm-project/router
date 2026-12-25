@@ -50,6 +50,8 @@ impl TestContext {
             worker_startup_check_interval_secs: 1,
             discovery: None,
             intra_node_data_parallel_size: 1,
+            decode_intra_node_data_parallel_size: None,
+
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
@@ -1654,6 +1656,8 @@ mod error_tests {
             worker_startup_timeout_secs: 10,
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
+            decode_intra_node_data_parallel_size: None,
+
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
@@ -2035,6 +2039,8 @@ mod pd_mode_tests {
             metrics: None,
             log_dir: None,
             intra_node_data_parallel_size: 1,
+            decode_intra_node_data_parallel_size: None,
+
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
@@ -2215,6 +2221,8 @@ mod request_id_tests {
             discovery: None,
             metrics: None,
             intra_node_data_parallel_size: 1,
+            decode_intra_node_data_parallel_size: None,
+
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
