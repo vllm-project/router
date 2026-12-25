@@ -36,6 +36,15 @@ fn counts(value: &Value) -> Counts {
     (count(input, other_input), count(output, other_output))
 }
 
+fn failed_generation(value: &Value) -> bool {
+    is_failed_response(value)
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"] == "error")
+        })
+}
+
 fn successful_response(value: &Value) -> bool {
     !is_failed_response(value)
         && (value["status"] == "completed"
@@ -48,6 +57,7 @@ pub(super) struct FinalUsage {
     scanner: Option<FrameScanner>,
     pending: Vec<u8>,
     first: bool,
+    last_frame_at_limit: bool,
     terminal: bool,
     failed: bool,
     usage: Counts,
@@ -66,6 +76,7 @@ impl FinalUsage {
             scanner: stream.then(FrameScanner::default),
             pending: Vec::new(),
             first: true,
+            last_frame_at_limit: false,
             terminal: false,
             failed: false,
             usage: (None, None),
@@ -77,6 +88,11 @@ impl FinalUsage {
             let end = if let Some(scanner) = &mut self.scanner {
                 if self.pending.is_empty() && std::mem::take(&mut scanner.skip_lf) {
                     if let Some(rest) = bytes.strip_prefix(b"\n") {
+                        // A split LF is the last byte of the previous CRLF.
+                        if self.last_frame_at_limit {
+                            self.failed = true;
+                            return;
+                        }
                         bytes = rest;
                         continue;
                     }
@@ -93,6 +109,7 @@ impl FinalUsage {
             self.pending.extend_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
             if end.is_some() {
+                self.last_frame_at_limit = self.pending.len() == LIMIT;
                 let mut frame = std::mem::take(&mut self.pending);
                 let raw = if std::mem::take(&mut self.first) {
                     frame.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&frame)
@@ -111,7 +128,10 @@ impl FinalUsage {
         let kind = kind
             .and_then(|v| std::str::from_utf8(v).ok())
             .unwrap_or_default();
-        if matches!(kind, "error" | "response.failed" | "response.cancelled") {
+        if matches!(
+            kind,
+            "abort" | "error" | "response.failed" | "response.cancelled"
+        ) {
             self.failed = true;
             return;
         }
@@ -130,7 +150,7 @@ impl FinalUsage {
             self.failed = true;
             return;
         };
-        if is_failed_response(&value) || self.terminal {
+        if failed_generation(&value) || self.terminal {
             self.failed = true;
             return;
         }
@@ -168,7 +188,7 @@ impl FinalUsage {
         let ok = if self.route == "/v1/responses" {
             successful_response(&value)
         } else {
-            !is_failed_response(&value)
+            !failed_generation(&value)
                 && value["status"] != "incomplete"
                 && value["choices"].as_array().is_some_and(|v| !v.is_empty())
         };
@@ -344,6 +364,35 @@ mod tests {
     }
 
     #[test]
+    fn failed_choice_cannot_contribute_usage() {
+        let error = r#"{"choices":[{"finish_reason":"error"}],"usage":{"prompt_tokens":7}}"#;
+        assert_eq!(parse(CHAT, false, error), None);
+        assert_eq!(
+            parse(CHAT, true, &format!("data: {error}\n\n{USAGE}{DONE}")),
+            None
+        );
+    }
+
+    #[test]
+    fn split_crlf_counts_toward_the_event_limit() {
+        let mut event = USAGE.trim_end().as_bytes().to_vec();
+        event.resize(LIMIT - 2, b' ');
+        event.extend_from_slice(b"\r\r");
+        for (tail, expected) in [
+            (DONE, Some((Some(7), Some(0)))),
+            ("\ndata: [DONE]\n\n", None),
+        ] {
+            let mut usage = FinalUsage::new(CHAT, true).unwrap();
+            usage.observe(&event);
+            usage.observe(tail.as_bytes());
+            assert_eq!(usage.finish(), expected);
+            let mut whole = FinalUsage::new(CHAT, true).unwrap();
+            whole.observe(&[event.as_slice(), tail.as_bytes()].concat());
+            assert_eq!(whole.finish(), expected);
+        }
+    }
+
+    #[test]
     fn only_the_last_usage_event_before_done_counts() {
         assert_eq!(
             parse(CHAT, true, &format!("{USAGE}{DONE}")),
@@ -352,6 +401,7 @@ mod tests {
         assert_eq!(parse(CHAT, true, USAGE), None);
         for bad in [
             "event: error\n\n",
+            "event: abort\n\n",
             "data: nope\n\n",
             "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\n",
         ] {

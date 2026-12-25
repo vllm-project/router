@@ -426,9 +426,10 @@ def router_command(run: RouterPolicyStack):
     rp = run.case.router
     ports = run.ports
     policy = str(rp.get("policy", run.case.policy))
-    # kv_aware_aff is this suite's label for kv_aware plus the affinity TTL flag.
-    # Every other JSON policy is passed through unchanged.
-    router_policy = "kv_aware" if policy == "kv_aware_aff" else policy
+    # Keep distinct result series for variants of the same Router policy.
+    router_policy = (
+        "kv_aware" if policy in {"kv_aware_aff", "kv_aware_bypass"} else policy
+    )
     scheme = str(rp.get("protocol", "grpc"))
     url_key = "grpc" if scheme == "grpc" else "http"
     ttl = rp.get("kv_aware_session_affinity_ttl_secs")
@@ -445,6 +446,8 @@ def router_command(run: RouterPolicyStack):
         prometheus_host="127.0.0.1",
         prometheus_port=ports["metrics"],
         policy=router_policy,
+        pd_bypass_policy=rp.get("pd_bypass_policy"),
+        pd_bypass_d_max_tokens=rp.get("pd_bypass_d_max_tokens"),
         worker_startup_check_interval=1,
         router_temperature=rp.get("router_temperature", 0),
         kv_penalty_host=rp.get("kv_penalty_host", 0.8),

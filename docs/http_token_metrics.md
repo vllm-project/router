@@ -13,7 +13,8 @@ running usage across deltas. Missing counts are skipped.
 Program scheduling can request usage for accounting. The router observes
 that stream before filtering and records the sample when the downstream
 body finishes. Dropping the body with unread frames discards the sample.
-The metrics do not request extra usage or
-change the client response. Without a final report, a request contributes
-no samples. Observation stops on malformed JSON, an upstream error,
-or a JSON body or SSE event larger than 1 MiB.
+The metrics do not request extra usage or change the client response.
+
+Malformed JSON, an upstream error, an `abort` event or a choice ending in
+`error` or `abort` discards the sample. The 1 MiB bound applies to the JSON
+body or each SSE event, including its line endings.
