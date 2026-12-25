@@ -369,7 +369,9 @@ class RealStorePair:
             for prefix in g["object_prefixes"]
         }
 
-    def start_router(self):
+    def start_router(self, *, automatic=False):
+        if self.router is not None:
+            self.router.stop()
         self.router_log = self.directory / f"router-{uuid4().hex[:8]}.log"
         self.url = f"http://127.0.0.1:{self.ports[12]}"
         # 0.30 uses the documented operator binding path. Read declarations
@@ -389,7 +391,8 @@ class RealStorePair:
                 ],
             }
         layout_path = self.directory / "operator-layout.json"
-        layout_path.write_text(json.dumps(configured, indent=2))
+        if not automatic:
+            layout_path.write_text(json.dumps(configured, indent=2))
         prefix = launch.router_launch_prefix()
         command = router_cmd(
             prefix[0],
@@ -402,11 +405,16 @@ class RealStorePair:
             policy="kv_aware",
             router_temperature=0,
             mooncake_store_events=self.events,
-            kv_hybrid_layout=str(layout_path),
+            kv_hybrid_layout=None if automatic else str(layout_path),
             disable_retries=True,
             log_level="debug",
         )
         command[1:1] = prefix[1:]
+        binding = "automatic" if automatic else "operator"
+        self.store_binding = binding
+        (self.directory / f"router-{binding}-command.json").write_text(
+            json.dumps(command, indent=2)
+        )
         self.router = launch_router(
             command,
             router_url=self.url,
@@ -752,6 +760,7 @@ class RealStorePair:
             log_start = len(self.router_text())
             result = self.completion(self.url, receiver, tokens)
             observation = {
+                "store_binding": self.store_binding,
                 "receiver": receiver,
                 "request_id": result["id"],
                 "prompt_token_ids": tokens,
@@ -870,7 +879,7 @@ class RealStorePair:
             },
             "models": self.models,
             "worker_batch_invariant": self.batch_invariant,
-            "store_binding": "operator-layout-from-native-worker-rpc",
+            "store_binding": self.store_binding,
             "checkpoints": {model: self.manifest[model] for model in set(self.models)},
             "gpus": self.gpus,
             "hardware": self.hardware,
