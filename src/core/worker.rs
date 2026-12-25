@@ -1,5 +1,5 @@
 use super::worker_canary::CanaryState;
-use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
+use super::{CircuitAdmission, CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
@@ -207,27 +207,16 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
-        with_metric_label(self, |label| {
-            let worker = label.counter_label();
-            let (before, after) = {
-                let _status = self.load_state().map(|load| load.status.lock());
-                let breaker = self.circuit_breaker();
-                let before = breaker.state();
-                breaker.record_outcome(success);
-                let after = breaker.state();
-                if matches!(label, MetricTarget::Active(_)) {
-                    RouterMetrics::set_cb_state(worker, after.metric_code());
-                }
-                (before, after)
-            };
-            RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
-            if before != after {
-                RouterMetrics::record_cb_state_transition(
-                    worker,
-                    before.metric_label(),
-                    after.metric_label(),
-                );
-            }
+        record_breaker_outcome(self, success, |breaker| breaker.record_outcome(success));
+    }
+
+    /// Record the outcome of a request admitted with
+    /// [`CircuitBreaker::try_admit`], then free its admission. Only a current
+    /// outcome can move the breaker; see
+    /// [`CircuitBreaker::record_admitted_outcome`].
+    fn record_admitted_outcome(&self, admission: CircuitAdmission, success: bool) {
+        record_breaker_outcome(self, success, |breaker| {
+            breaker.record_admitted_outcome(admission, success);
         });
     }
 
@@ -418,6 +407,37 @@ impl<'a> MetricTarget<'a> {
             }
         }
     }
+}
+
+/// Records a circuit breaker outcome for `worker` with its metrics; `record`
+/// applies the outcome to the breaker.
+fn record_breaker_outcome<W: Worker + ?Sized>(
+    worker_ref: &W,
+    success: bool,
+    record: impl FnOnce(&CircuitBreaker),
+) {
+    with_metric_label(worker_ref, |label| {
+        let worker = label.counter_label();
+        let (before, after) = {
+            let _status = worker_ref.load_state().map(|load| load.status.lock());
+            let breaker = worker_ref.circuit_breaker();
+            let before = breaker.state();
+            record(breaker);
+            let after = breaker.state();
+            if matches!(label, MetricTarget::Active(_)) {
+                RouterMetrics::set_cb_state(worker, after.metric_code());
+            }
+            (before, after)
+        };
+        RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
+        if before != after {
+            RouterMetrics::record_cb_state_transition(
+                worker,
+                before.metric_label(),
+                after.metric_label(),
+            );
+        }
+    });
 }
 
 fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(MetricTarget<'_>)) {

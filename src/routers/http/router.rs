@@ -205,6 +205,12 @@ impl SseForward {
         }
     }
 
+    /// Resolves once the response body is dropped, for example when the
+    /// client disconnects.
+    pub(crate) async fn client_gone(&self) {
+        self.tx.closed().await;
+    }
+
     /// Records the error without waiting for capacity. The caller must then
     /// return and drop this forwarder so the body wakes to read the error.
     pub(crate) fn fail(&self, message: String) {

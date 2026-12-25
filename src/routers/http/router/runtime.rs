@@ -61,9 +61,10 @@ impl WorkerAttempt {
 
 impl Router {
     /// A client error leaves a healthy worker available. Records the outcome
-    /// on the worker's circuit breaker, then frees the attempt's half-open
-    /// admission. Only circuit transitions invalidate the cached membership
-    /// used for Program admission.
+    /// on the worker's circuit breaker against the attempt's admission, which
+    /// it then frees: an attempt admitted before the breaker's last transition
+    /// is counted but cannot close or reopen it. Only circuit transitions
+    /// invalidate the cached membership used for Program admission.
     pub(super) fn record_worker_outcome(
         &self,
         worker: &dyn Worker,
@@ -71,8 +72,11 @@ impl Router {
         admission: Option<CircuitAdmission>,
     ) {
         let before = worker.circuit_breaker().state();
-        worker.record_outcome(status.is_success() || status.is_client_error());
-        drop(admission);
+        let success = status.is_success() || status.is_client_error();
+        match admission {
+            Some(admission) => worker.record_admitted_outcome(admission, success),
+            None => worker.record_outcome(success),
+        }
         if before != worker.circuit_breaker().state() {
             self.worker_registry.notify_worker_state_change();
         }

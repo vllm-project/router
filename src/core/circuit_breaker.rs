@@ -66,12 +66,17 @@ impl CircuitState {
     }
 }
 
-/// Holds the single request slot a half-open circuit admits. Dropping it, on
-/// completion, cancellation or any error path, frees the slot, so the breaker
-/// cannot stay half-open with a probe nobody will finish.
+/// Admission of one request, taken before it is sent. It records the breaker
+/// epoch (bumped on every state transition) and, in half-open, the probe slot
+/// this request holds. Pass it to [`CircuitBreaker::record_admitted_outcome`]
+/// so only an outcome from the current epoch, or from the current probe, can
+/// move the breaker. Dropping it without an outcome, on cancellation or any
+/// error path, frees the slot, so the breaker cannot stay half-open with a
+/// probe nobody will finish.
 #[must_use = "dropping the admission immediately frees the half-open probe slot"]
 #[derive(Debug)]
 pub struct CircuitAdmission {
+    epoch: u64,
     probe: Option<(Arc<AtomicU64>, u64)>,
 }
 
@@ -96,6 +101,9 @@ impl Drop for CircuitAdmission {
 #[derive(Debug)]
 pub struct CircuitBreaker {
     state: Arc<RwLock<CircuitState>>,
+    /// Bumped, under the state write lock, on every transition. An outcome
+    /// admitted in an earlier epoch is counted in the totals only.
+    epoch: Arc<AtomicU64>,
     /// Token of the request holding the half-open probe slot; 0 when free.
     probe_slot: Arc<AtomicU64>,
     next_probe_token: Arc<AtomicU64>,
@@ -118,6 +126,7 @@ impl CircuitBreaker {
     pub fn with_config(config: CircuitBreakerConfig) -> Self {
         Self {
             state: Arc::new(RwLock::new(CircuitState::Closed)),
+            epoch: Arc::new(AtomicU64::new(0)),
             probe_slot: Arc::new(AtomicU64::new(0)),
             next_probe_token: Arc::new(AtomicU64::new(1)),
             consecutive_failures: Arc::new(AtomicU32::new(0)),
@@ -179,8 +188,9 @@ impl CircuitBreaker {
         // lock and clear the slot, so a claim cannot land in a state it no
         // longer matches.
         let state = self.state.read().unwrap();
+        let epoch = self.epoch.load(Ordering::Acquire);
         match *state {
-            CircuitState::Closed => Some(CircuitAdmission { probe: None }),
+            CircuitState::Closed => Some(CircuitAdmission { epoch, probe: None }),
             CircuitState::Open => None,
             CircuitState::HalfOpen => {
                 let token = self.next_probe_token.fetch_add(1, Ordering::Relaxed);
@@ -188,10 +198,63 @@ impl CircuitBreaker {
                     .compare_exchange(0, token, Ordering::AcqRel, Ordering::Acquire)
                     .ok()
                     .map(|_| CircuitAdmission {
+                        epoch,
                         probe: Some((Arc::clone(&self.probe_slot), token)),
                     })
             }
         }
+    }
+
+    /// Record the outcome of an admitted request, then free its admission.
+    /// The outcome always counts in the totals. It drives the breaker only if
+    /// it is current: admitted in this epoch while closed, or the probe that
+    /// holds the slot while half-open. A request admitted before the last
+    /// transition (for example while closed, finishing during a later
+    /// half-open probe) cannot close or reopen the circuit. Returns whether the
+    /// outcome was current.
+    pub fn record_admitted_outcome(&self, admission: CircuitAdmission, success: bool) -> bool {
+        debug_assert!(admission
+            .probe
+            .as_ref()
+            .is_none_or(|(slot, _)| Arc::ptr_eq(slot, &self.probe_slot)));
+        if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+            *self.last_failure_time.write().unwrap() = Some(Instant::now());
+        }
+
+        let mut state = self.state.write().unwrap();
+        let current = admission.epoch == self.epoch.load(Ordering::Acquire)
+            && match *state {
+                CircuitState::Closed => true,
+                CircuitState::Open => false,
+                CircuitState::HalfOpen => admission
+                    .probe
+                    .as_ref()
+                    .is_some_and(|(slot, token)| slot.load(Ordering::Acquire) == *token),
+            };
+        if current {
+            if success {
+                self.consecutive_failures.store(0, Ordering::Release);
+                let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
+                if *state == CircuitState::HalfOpen && successes >= self.config.success_threshold {
+                    self.transition_locked(&mut state, CircuitState::Closed);
+                }
+            } else {
+                self.consecutive_successes.store(0, Ordering::Release);
+                let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                let reopen =
+                    *state == CircuitState::HalfOpen || failures >= self.config.failure_threshold;
+                if reopen {
+                    self.transition_locked(&mut state, CircuitState::Open);
+                }
+            }
+        }
+        drop(state);
+        // A transition already cleared the slot; otherwise this frees it.
+        drop(admission);
+        current
     }
 
     /// Test helper: put the breaker in the half-open state directly.
@@ -280,24 +343,32 @@ impl CircuitBreaker {
 
     /// Check and update state based on timeout
     fn check_and_update_state(&self) {
-        let current_state = *self.state.read().unwrap();
-
-        if current_state == CircuitState::Open {
-            // Check if timeout has expired
-            let last_change = *self.last_state_change.read().unwrap();
-            if last_change.elapsed() >= self.config.timeout_duration {
-                self.transition_to(CircuitState::HalfOpen);
-            }
+        if *self.state.read().unwrap() != CircuitState::Open {
+            return;
+        }
+        // Recheck under the write lock: a probe may have failed and reopened
+        // the circuit since the read, and that new open period needs its own
+        // full timeout.
+        let mut state = self.state.write().unwrap();
+        let elapsed = self.last_state_change.read().unwrap().elapsed();
+        if *state == CircuitState::Open && elapsed >= self.config.timeout_duration {
+            self.transition_locked(&mut state, CircuitState::HalfOpen);
         }
     }
 
     /// Transition to a new state
     fn transition_to(&self, new_state: CircuitState) {
         let mut state = self.state.write().unwrap();
+        self.transition_locked(&mut state, new_state);
+    }
+
+    fn transition_locked(&self, state: &mut CircuitState, new_state: CircuitState) {
         let old_state = *state;
 
         if old_state != new_state {
             *state = new_state;
+            // Outcomes of requests admitted before this point are stale.
+            self.epoch.fetch_add(1, Ordering::AcqRel);
 
             // Update last state change time
             let mut last_change = self.last_state_change.write().unwrap();
@@ -411,6 +482,7 @@ impl Clone for CircuitBreaker {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            epoch: Arc::clone(&self.epoch),
             probe_slot: Arc::clone(&self.probe_slot),
             next_probe_token: Arc::clone(&self.next_probe_token),
             consecutive_failures: Arc::clone(&self.consecutive_failures),
@@ -651,6 +723,76 @@ mod tests {
         assert!(cb.try_admit().is_none());
         drop(current);
         assert!(cb.try_admit().is_some());
+    }
+
+    #[test]
+    fn test_stale_closed_era_success_does_not_close_half_open() {
+        let cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration: Duration::from_secs(3600),
+            ..Default::default()
+        });
+        // Admitted while closed; still running when another request fails.
+        let old = cb.try_admit().expect("closed admits");
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+        cb.transition_to(CircuitState::HalfOpen);
+        let probe = cb.try_admit().expect("half-open admits the probe");
+
+        // The old success is counted but does not close the circuit or free
+        // the probe slot.
+        assert!(!cb.record_admitted_outcome(old, true));
+        assert_eq!(cb.total_successes(), 1);
+        assert_eq!(cb.success_count(), 0);
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.try_admit().is_none());
+
+        // Only the probe's own outcome closes it.
+        assert!(cb.record_admitted_outcome(probe, true));
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_stale_outcomes_do_not_reopen_or_close() {
+        let cb = half_open_breaker(1);
+        // A probe from an earlier half-open period, then a closed-era request
+        // from before that.
+        let stale_probe = cb.try_admit().expect("probe");
+        cb.force_open();
+        cb.transition_to(CircuitState::HalfOpen);
+        let probe = cb.try_admit().expect("new probe");
+
+        assert!(!cb.record_admitted_outcome(stale_probe, false));
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.try_admit().is_none(), "stale outcome kept the slot");
+        assert_eq!(cb.total_failures(), 2);
+
+        assert!(cb.record_admitted_outcome(probe, false));
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        // A closed-era failure cannot reopen a circuit that recovered since.
+        cb.reset();
+        let before_cycle = cb.try_admit().expect("closed admits");
+        cb.force_open();
+        cb.reset();
+        assert!(!cb.record_admitted_outcome(before_cycle, false));
+        assert_eq!(cb.failure_count(), 0);
+        assert_eq!(cb.state(), CircuitState::Closed);
+    }
+
+    #[test]
+    fn test_current_closed_outcomes_still_open_the_circuit() {
+        let cb = CircuitBreaker::with_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        });
+        let a = cb.try_admit().expect("closed admits");
+        let b = cb.try_admit().expect("closed admits");
+        assert!(cb.record_admitted_outcome(a, false));
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.record_admitted_outcome(b, false));
+        assert_eq!(cb.state(), CircuitState::Open);
     }
 
     #[test]

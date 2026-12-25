@@ -242,10 +242,10 @@ impl super::super::RouterTrait for OpenAIRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        // Held until this handler returns, after the response status is
-        // recorded as the outcome, so a half-open circuit admits one probe at
-        // a time.
-        let Some(_admission) = self.circuit_breaker.try_admit() else {
+        // Held until the outcome is recorded: for a streaming 2xx, when the
+        // stream ends, so a half-open circuit admits one probe at a time and
+        // closes only on a stream that finished. Any early return frees it.
+        let Some(admission) = self.circuit_breaker.try_admit() else {
             let reason = if self.circuit_breaker.state() == CircuitState::HalfOpen {
                 "Circuit breaker half-open with a probe in flight"
             } else {
@@ -318,7 +318,8 @@ impl super::super::RouterTrait for OpenAIRouter {
         {
             Ok(r) => r,
             Err(e) => {
-                self.circuit_breaker.record_failure();
+                self.circuit_breaker
+                    .record_admitted_outcome(admission, false);
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Failed to contact upstream: {}", e),
@@ -338,7 +339,8 @@ impl super::super::RouterTrait for OpenAIRouter {
             let content_type = resp.headers().get(CONTENT_TYPE).cloned();
             match resp.bytes().await {
                 Ok(body) => {
-                    self.circuit_breaker.record_outcome(upstream_ok);
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, upstream_ok);
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     if let Some(ct) = content_type {
@@ -347,7 +349,8 @@ impl super::super::RouterTrait for OpenAIRouter {
                     response
                 }
                 Err(e) => {
-                    self.circuit_breaker.record_failure();
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, false);
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Failed to read response: {}", e),
@@ -356,10 +359,17 @@ impl super::super::RouterTrait for OpenAIRouter {
                 }
             }
         } else {
-            // Record the outcome from the status before streaming: without
-            // it, a half-open circuit serving only streaming traffic would
-            // never reach the success threshold and never close.
-            self.circuit_breaker.record_outcome(upstream_ok);
+            // A 2xx stream is judged when it ends, not by its status: a
+            // stream that hangs or breaks must not close a half-open circuit.
+            // Any other status is the outcome.
+            let mut pending = Some(admission);
+            if !status.is_success() {
+                if let Some(admission) = pending.take() {
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, upstream_ok);
+                }
+            }
+            let breaker = self.circuit_breaker.clone();
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.
@@ -372,18 +382,31 @@ impl super::super::RouterTrait for OpenAIRouter {
             );
             tokio::spawn(async move {
                 let mut s = stream;
-                while let Some(chunk) = s.next().await {
+                // Some(ok) is the stream's outcome. None means the client left
+                // or stopped reading first: that says nothing about upstream,
+                // so the admission is dropped without an outcome, which frees
+                // a half-open probe slot for the next probe.
+                let outcome = loop {
+                    let chunk = tokio::select! {
+                        biased;
+                        chunk = s.next() => chunk,
+                        _ = forward.client_gone() => break None,
+                    };
                     match chunk {
-                        Ok(bytes) => {
+                        None => break Some(true),
+                        Some(Ok(bytes)) => {
                             if forward.send(bytes).await != super::router::HandOff::Sent {
-                                break;
+                                break None;
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             forward.fail(format!("Stream error: {}", e));
-                            break;
+                            break Some(false);
                         }
                     }
+                };
+                if let (Some(admission), Some(ok)) = (pending, outcome) {
+                    breaker.record_admitted_outcome(admission, ok);
                 }
             });
             let mut response = Response::new(Body::from_stream(body_stream));
