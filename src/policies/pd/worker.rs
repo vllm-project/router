@@ -54,6 +54,7 @@ impl Worker for PolicyWorker {
     // or run probes. PdAttempt attaches and accounts for the chosen workers.
     fn set_healthy(&self, _: bool) {}
     fn record_outcome(&self, _: bool) {}
+    fn record_outcome_from(&self, _: u64, _: bool) {}
     async fn check_health_async(&self) -> WorkerResult<()> {
         self.check_health()
     }

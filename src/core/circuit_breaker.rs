@@ -76,6 +76,8 @@ pub struct CircuitBreaker {
     total_successes: Arc<AtomicU64>,
     last_failure_time: Arc<RwLock<Option<Instant>>>,
     last_state_change: Arc<RwLock<Instant>>,
+    /// Number of state transitions so far.
+    period: Arc<AtomicU64>,
     config: CircuitBreakerConfig,
 }
 
@@ -95,6 +97,7 @@ impl CircuitBreaker {
             total_successes: Arc::new(AtomicU64::new(0)),
             last_failure_time: Arc::new(RwLock::new(None)),
             last_state_change: Arc::new(RwLock::new(Instant::now())),
+            period: Arc::new(AtomicU64::new(0)),
             config,
         }
     }
@@ -125,6 +128,25 @@ impl CircuitBreaker {
     /// Registration publishes the initial gauge without advancing the breaker.
     pub(super) fn observed_state(&self) -> CircuitState {
         *self.state.read().unwrap()
+    }
+
+    /// Identifies the current stretch between two state transitions.
+    pub(crate) fn period(&self) -> u64 {
+        self.check_and_update_state();
+        self.period.load(Ordering::Acquire)
+    }
+
+    /// Record the outcome of a request sent during `period`. If the state has
+    /// changed since, only the totals count it: a stream that started before the
+    /// circuit opened says nothing about whether the worker has recovered.
+    pub(crate) fn record_outcome_from(&self, period: u64, success: bool) {
+        if self.period() == period {
+            self.record_outcome(success);
+        } else if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record the outcome of a request
@@ -214,6 +236,7 @@ impl CircuitBreaker {
 
         if old_state != new_state {
             *state = new_state;
+            self.period.fetch_add(1, Ordering::AcqRel);
 
             // Update last state change time
             let mut last_change = self.last_state_change.write().unwrap();
@@ -328,6 +351,7 @@ impl Clone for CircuitBreaker {
             total_successes: Arc::clone(&self.total_successes),
             last_failure_time: Arc::clone(&self.last_failure_time),
             last_state_change: Arc::clone(&self.last_state_change),
+            period: Arc::clone(&self.period),
             config: self.config.clone(),
         }
     }

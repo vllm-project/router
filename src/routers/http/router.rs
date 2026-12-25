@@ -342,6 +342,9 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    /// Taken when the response body will report the outcome; otherwise the
+    /// caller records it from the status.
+    outcome: &'a mut Option<runtime::WorkerOutcome>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -1934,6 +1937,7 @@ impl Router {
                         worker.url(),
                     )
                 });
+                let mut outcome = Some(self.worker_outcome(worker.clone()));
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -1949,6 +1953,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            outcome: &mut outcome,
                         },
                         program_completion,
                     )
@@ -1958,7 +1963,9 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
-                self.record_worker_outcome(worker.as_ref(), status);
+                if let Some(outcome) = outcome {
+                    outcome.record_status(status);
+                }
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {

@@ -3,7 +3,7 @@
 //! This module never selects a fallback worker or creates a Program binding.
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
-use crate::core::{Worker, WorkerType};
+use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::policies::{
@@ -63,13 +63,82 @@ impl WorkerAttempt {
 }
 
 impl Router {
-    /// A client error leaves a healthy worker available. Only transitions
-    /// invalidate the cached membership used for Program admission.
-    pub(super) fn record_worker_outcome(&self, worker: &dyn Worker, status: StatusCode) {
-        let was_available = worker.is_available();
-        worker.record_outcome(status.is_success() || status.is_client_error());
-        if was_available != worker.is_available() {
-            self.worker_registry.notify_worker_state_change();
+    pub(super) fn worker_outcome(&self, worker: Arc<dyn Worker>) -> WorkerOutcome {
+        WorkerOutcome {
+            period: worker.circuit_breaker().period(),
+            worker,
+            registry: self.worker_registry.clone(),
+        }
+    }
+}
+
+/// Reports one attempt to the worker's circuit breaker. Consumed on use, so an
+/// attempt is counted once.
+pub(super) struct WorkerOutcome {
+    worker: Arc<dyn Worker>,
+    registry: Arc<WorkerRegistry>,
+    /// Breaker period the attempt was sent in.
+    period: u64,
+}
+
+impl WorkerOutcome {
+    /// A client error leaves a healthy worker available.
+    pub(super) fn record_status(self, status: StatusCode) {
+        self.record(status.is_success() || status.is_client_error());
+    }
+
+    /// Only transitions invalidate the cached membership used for Program
+    /// admission.
+    pub(super) fn record(self, success: bool) {
+        let was_available = self.worker.is_available();
+        self.worker.record_outcome_from(self.period, success);
+        if was_available != self.worker.is_available() {
+            self.registry.notify_worker_state_change();
+        }
+    }
+}
+
+/// Reports the outcome of a 2xx response when its body ends. A success resets
+/// the breaker's failure count, so recording one at the headers would hide a
+/// worker that breaks every body. This wraps the bytes read from the worker, so
+/// it never sees an error raised by the router or the client.
+pub(super) struct OutcomeStream<S> {
+    body: S,
+    outcome: Option<WorkerOutcome>,
+}
+
+impl<S> OutcomeStream<S> {
+    pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
+        Self { body, outcome }
+    }
+}
+
+impl<S, T, E> futures_util::Stream for OutcomeStream<S>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+{
+    type Item = Result<T, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.body).poll_next(cx);
+        let success = match &item {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Err(_))) => false,
+            _ => return item,
+        };
+        if let Some(outcome) = self.outcome.take() {
+            outcome.record(success);
+        }
+        item
+    }
+}
+
+impl<S> Drop for OutcomeStream<S> {
+    /// The body was dropped before it ended: the client left or stalled. That is
+    /// not a worker failure, and clients may close right after `[DONE]`.
+    fn drop(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            outcome.record(true);
         }
     }
 }
@@ -296,6 +365,55 @@ mod tests {
     use crate::policies::{
         regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
     };
+
+    /// Streams that started before the circuit opened must not decide whether the
+    /// worker has recovered.
+    #[test]
+    fn late_stream_outcomes_do_not_drive_recovery() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        type Body = futures_util::stream::Iter<std::vec::IntoIter<Result<(), ()>>>;
+
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let start = |items: Vec<Result<(), ()>>| -> OutcomeStream<Body> {
+            let outcome = WorkerOutcome {
+                period: worker.circuit_breaker().period(),
+                worker: worker.clone(),
+                registry: Arc::new(WorkerRegistry::new()),
+            };
+            OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
+        };
+        let finish = |stream: OutcomeStream<Body>| {
+            futures::executor::block_on(futures_util::StreamExt::count(stream));
+        };
+        let breaker = worker.circuit_breaker();
+
+        let (complete, broken, abandoned) = (start(vec![]), start(vec![Err(())]), start(vec![]));
+        // Opens the circuit, whose zero timeout then makes it half-open.
+        worker.record_outcome(false);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        let period = breaker.period();
+
+        finish(complete);
+        drop(abandoned);
+        finish(broken);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert_eq!(breaker.period(), period, "a late outcome moved the breaker");
+        assert_eq!(
+            (breaker.total_successes(), breaker.total_failures()),
+            (2, 2)
+        );
+
+        finish(start(vec![]));
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
 
     #[test]
     fn program_adopts_kv_receipt_and_cancellation_frees_only_its_slot() {
