@@ -67,6 +67,7 @@ fn decode_event(event: Value) -> Result<KVEvent, String> {
         "ownership",
         "session_id", // Accepted for older publishers. Residency does not use it.
         "lookahead_token_ids",
+        "mm_lengths", // Tokens of each multimodal input in a block. Residency does not use it.
     ];
     let pairs = event.as_map().ok_or("KV event must be a tagged map")?;
     let mut keys = HashSet::with_capacity(pairs.len().min(STORED_FIELDS.len()));
@@ -255,6 +256,10 @@ mod tests {
             ("ownership", "TRANSFERRED".into()),
             ("locality", "REMOTE".into()),
             ("session_id", 42.into()),
+            (
+                "mm_lengths",
+                Value::Array(vec![Value::Array(vec![1.into()])]),
+            ),
             ("lora_id", 9.into()),
             ("lora_name", "adapter".into()),
             ("extra_keys", Value::Array(vec!["salt".into()])),
@@ -308,6 +313,33 @@ mod tests {
             change(&mut event, "lookahead_token_ids", malformed);
             assert!(decode_batch(&encode(vec![event.clone()], None)).is_err());
         }
+    }
+
+    #[test]
+    fn mm_lengths_do_not_reject_a_batch_with_older_events() {
+        let mut with_lengths = stored();
+        change(
+            &mut with_lengths,
+            "mm_lengths",
+            Value::Array(vec![Value::Array(vec![2.into()])]),
+        );
+        let removed = Value::Map(vec![
+            ("type".into(), "BlockRemoved".into()),
+            (
+                "block_hashes".into(),
+                Value::Array(vec![Value::Binary(vec![7; 32])]),
+            ),
+            ("medium".into(), "GPU".into()),
+        ]);
+        let batch = decode_batch(&encode(vec![stored(), with_lengths, removed], None)).unwrap();
+        assert!(matches!(
+            batch.events.as_slice(),
+            [
+                KVEvent::BlockStored(_),
+                KVEvent::BlockStored(_),
+                KVEvent::BlockRemoved(_)
+            ]
+        ));
     }
 
     #[test]
