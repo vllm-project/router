@@ -449,6 +449,10 @@ def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
         prefix="router_policy",
         verify_ownership=True,
     )
+    if gateway:
+        from tests.python.e2e.perf.router_policy.gateways.launch import verify_workers
+
+        verify_workers(run, deadline=deadline)
 
 
 def router_command(run: RouterPolicyStack):
@@ -848,12 +852,6 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             start_workers(run)
             if ports != configured_ports:
                 config = runtime_config(run)
-            if gateway:
-                from tests.python.e2e.perf.router_policy.gateways.launch import (
-                    verify_workers,
-                )
-
-                verify_workers(run)
             if gateway in (None, "dynamo"):
                 _require_resolved_kv_events(run)
             print(f"ENGINES_READY {time.monotonic() - started:.0f}s", flush=True)

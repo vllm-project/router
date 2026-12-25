@@ -197,7 +197,7 @@ def external_router_command(run: RouterPolicyStack) -> list[str]:
     return dynamo_router_command(run)
 
 
-def verify_workers(run: RouterPolicyStack) -> None:
+def verify_workers(run: RouterPolicyStack, *, deadline: float) -> None:
     """Verify each engine's model/context before the replay uses it."""
     expected = run.case.per_worker["max_model_len"]
     facts = []
@@ -208,10 +208,18 @@ def verify_workers(run: RouterPolicyStack) -> None:
 
         for i, port in enumerate(run.ports["grpc"]):
             with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
-                grpc.channel_ready_future(channel).result(timeout=60)
-                deadline = time.monotonic() + 60
+                # SMG exposes /metrics before vLLM finishes compiling kernels.
+                # Use the remaining group startup budget for all engines.
+                grpc.channel_ready_future(channel).result(
+                    timeout=min(60, max(0, deadline - time.monotonic()))
+                )
                 health = health_pb2_grpc.HealthStub(channel)
                 while time.monotonic() < deadline:
+                    for worker in run.stack:
+                        if worker.proc.poll() is not None:
+                            raise RuntimeError(
+                                f"{worker.label} exited during SMG startup"
+                            )
                     status = health.Check(health_pb2.HealthCheckRequest(), timeout=5)
                     if status.status == health_pb2.HealthCheckResponse.SERVING:
                         break
