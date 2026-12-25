@@ -129,13 +129,14 @@ class RouterArgs:
     worker_metric_label: str = "slot"
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
+    kv_aware_completion_history: bool = False
     # P/D stage pins. Unset inherits session_affinity and its TTL.
-    # Appended for the same positional-binding reason as above.
+    # Appended after main's last native slot so existing positional callers keep
+    # binding kv_aware_completion_history.
     prefill_session_affinity: Optional[str] = None
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
-    kv_aware_completion_history: bool = False
 
     @staticmethod
     def add_cli_args(

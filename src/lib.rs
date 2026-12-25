@@ -468,11 +468,11 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
+        kv_aware_completion_history = false,
         prefill_session_affinity = None,
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
-        decode_session_affinity_ttl_secs = None,
-        kv_aware_completion_history = false
+        decode_session_affinity_ttl_secs = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -567,11 +567,11 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        kv_aware_completion_history: bool,
         prefill_session_affinity: Option<String>,
         decode_session_affinity: Option<String>,
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
-        kv_aware_completion_history: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)

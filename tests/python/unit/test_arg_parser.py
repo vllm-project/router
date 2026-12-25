@@ -409,6 +409,7 @@ class TestSessionAffinityArgs:
             "pd_bypass_p_busy_ratio",
             "worker_metric_label",
             "allow_plaintext_grpc_worker_auth",
+            "kv_aware_completion_history",
             "prefill_session_affinity",
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",
