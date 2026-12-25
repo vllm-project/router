@@ -115,34 +115,41 @@ fn test_no_other_fields_gives_empty_map() {
 }
 
 #[test]
-fn test_stream_options_extra_fields_survive_roundtrip() {
-    let options = json!({
-        "include_usage": true,
-        "continuous_usage_stats": true,
-        "some_custom_option": {"nested": 1}
-    });
+fn test_continuous_usage_stats_survives_roundtrip() {
+    for enabled in [true, false] {
+        let options = json!({"include_usage": true, "continuous_usage_stats": enabled});
+        let chat: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": true,
+            "stream_options": options
+        }))
+        .unwrap();
+        let completion: CompletionRequest = serde_json::from_value(json!({
+            "prompt": "Hello",
+            "stream": true,
+            "stream_options": options
+        }))
+        .unwrap();
 
-    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        assert_eq!(
+            serde_json::to_value(&chat).unwrap()["stream_options"],
+            options
+        );
+        assert_eq!(
+            serde_json::to_value(&completion).unwrap()["stream_options"],
+            options
+        );
+    }
+}
+
+#[test]
+fn test_continuous_usage_stats_must_be_a_boolean() {
+    let request = json!({
         "messages": [{"role": "user", "content": "Hello"}],
         "stream": true,
-        "stream_options": options
-    }))
-    .unwrap();
-    let completion: CompletionRequest = serde_json::from_value(json!({
-        "prompt": "Hello",
-        "stream": true,
-        "stream_options": options
-    }))
-    .unwrap();
-
-    assert_eq!(
-        serde_json::to_value(&chat).unwrap()["stream_options"],
-        options
-    );
-    assert_eq!(
-        serde_json::to_value(&completion).unwrap()["stream_options"],
-        options
-    );
+        "stream_options": {"continuous_usage_stats": "yes"}
+    });
+    assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
 }
 
 #[test]
@@ -162,7 +169,7 @@ fn test_stream_options_does_not_gain_fields() {
 }
 
 #[tokio::test]
-async fn test_http_worker_receives_extra_stream_options() {
+async fn test_http_worker_receives_continuous_usage_stats() {
     for data_parallel_size in [1, 2] {
         let (url, mut received) = spawn_recording_upstream().await;
         let config = RouterConfig {

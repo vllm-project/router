@@ -447,7 +447,7 @@ mod test_pd_routing {
     }
 
     #[tokio::test]
-    async fn test_pd_decode_receives_extra_stream_options() {
+    async fn test_pd_decode_receives_continuous_usage_stats() {
         let (bodies, mut received) = tokio::sync::mpsc::unbounded_channel();
         let decode = move |Json(body): Json<Value>| async move {
             bodies.send(body).unwrap();

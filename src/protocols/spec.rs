@@ -1923,9 +1923,9 @@ pub struct StreamOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
 
-    /// Additional options passed through transparently to the backend
-    #[serde(flatten)]
-    pub other: serde_json::Map<String, serde_json::Value>,
+    /// vLLM extension: report usage on every chunk, not only the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_usage_stats: Option<bool>,
 }
 
 // ============= Tool Choice Types =============
