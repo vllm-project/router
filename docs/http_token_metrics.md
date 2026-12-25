@@ -11,7 +11,9 @@ response or a response that reached `max_output_tokens`. It never sums
 running usage across deltas. Missing counts are skipped.
 
 Program scheduling can request usage for accounting. The router observes
-that stream before filtering. The metrics do not request extra usage or
+that stream before filtering and records the sample when the downstream
+body finishes. Dropping the body with unread frames discards the sample.
+The metrics do not request extra usage or
 change the client response. Without a final report, a request contributes
 no samples. Observation stops on malformed JSON, an upstream error,
 or a JSON body or SSE event larger than 1 MiB.

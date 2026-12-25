@@ -106,7 +106,7 @@ async fn sse_forward_distinguishes_disconnect_from_stall() {
         forward.send(bytes::Bytes::from_static(b"a")).await,
         HandOff::ClientGone
     );
-    assert!(forward.state.take_error().is_none());
+    assert!(forward.state.terminal.lock().is_none());
     let rendered = handle.render();
     assert!(rendered.contains(
         "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
@@ -7488,6 +7488,75 @@ async fn injected_usage_preserves_content_deltas_and_client_usage_opt_in() {
         }
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn queued_done_only_counts_usage_when_the_body_drains() {
+    for include_usage in [false, true] {
+        for drain in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let mut fixture = completion_response_fixture().await;
+            let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+            Arc::get_mut(&mut fixture.router).unwrap().program_scheduler = Some(scheduler.clone());
+            let raw = bytes::Bytes::from(
+                serde_json::json!({
+                    "model":"m","prompt":[1,2,3],"add_special_tokens":false,"stream":true,
+                    "stream_options":{"include_usage":include_usage},
+                    "vllm_xargs":{"agentic_context":{"program_id":"p"}}
+                })
+                .to_string(),
+            );
+            let request = Arc::new(serde_json::from_slice::<CompletionRequest>(&raw).unwrap());
+            let sse = concat!(
+                "data: {\"choices\":[{\"text\":\"hello\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            fixture
+                .responses
+                .send(Response::new(Body::from(sse)))
+                .unwrap();
+            let response = fixture
+                .router
+                .route_completion_raw(None, request, raw, None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            // Program settlement follows the last enqueue. Leave the body unread until then.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while scheduler
+                    .diagnostics()
+                    .ranks
+                    .iter()
+                    .any(|rank| rank.router_in_flight_requests != 0)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("producer did not settle");
+            if drain {
+                let bytes = to_bytes(response.into_body(), 10_000).await.unwrap();
+                assert!(bytes.ends_with(b"data: [DONE]\n\n"));
+                assert_eq!(
+                    std::str::from_utf8(&bytes).unwrap().contains("\"usage\""),
+                    include_usage
+                );
+            } else {
+                drop(response);
+            }
+            let metrics = recorder.handle().render();
+            for kind in ["input", "output"] {
+                let count =
+                    format!(r#"vllm_router_{kind}_tokens_count{{route="/v1/completions"}} 1"#);
+                assert_eq!(
+                    metrics.contains(&count),
+                    drain,
+                    "include_usage={include_usage}, drain={drain}: {metrics}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -471,8 +471,12 @@ impl Router {
                 {
                     stream_succeeded = forward.send(tail).await == HandOff::Sent;
                 }
-                if let Some(usage) = raw_usage.filter(|_| stream_succeeded) {
-                    usage.record();
+                if let Some(sample) = raw_usage
+                    .filter(|_| stream_succeeded)
+                    .and_then(usage_metrics::FinalUsage::sample)
+                {
+                    // The client may still drop the body with [DONE] queued.
+                    forward.state.terminal.lock().get_or_insert(Ok(sample));
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);

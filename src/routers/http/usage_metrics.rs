@@ -175,15 +175,26 @@ impl FinalUsage {
         ok.then(|| counts(&value))
     }
 
+    pub(super) fn sample(self) -> Option<UsageSample> {
+        let route = self.route;
+        self.finish().map(|counts| UsageSample { route, counts })
+    }
+}
+
+pub(super) struct UsageSample {
+    route: &'static str,
+    counts: Counts,
+}
+
+impl UsageSample {
     pub(super) fn record(self) {
         let route = self.route;
-        if let Some((input, output)) = self.finish() {
-            if let Some(n) = input {
-                histogram!("vllm_router_input_tokens","route"=>route).record(n as f64);
-            }
-            if let Some(n) = output {
-                histogram!("vllm_router_output_tokens","route"=>route).record(n as f64);
-            }
+        let (input, output) = self.counts;
+        if let Some(n) = input {
+            histogram!("vllm_router_input_tokens","route"=>route).record(n as f64);
+        }
+        if let Some(n) = output {
+            histogram!("vllm_router_output_tokens","route"=>route).record(n as f64);
         }
     }
 }
@@ -249,7 +260,7 @@ impl HttpBody for UsageBody {
             None => matches!(frame, Poll::Ready(None)) || self.body.is_end_stream(),
         };
         if complete {
-            if let Some(usage) = self.usage.take() {
+            if let Some(usage) = self.usage.take().and_then(FinalUsage::sample) {
                 usage.record();
             }
         }
