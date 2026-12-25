@@ -823,10 +823,16 @@ pub(super) async fn execute(
             }
         }
     }
-    // A handled turn is done routing. Early fallbacks leave the same timer
-    // with the caller so the native path does not record a second sample.
-    drop(routing_stage.take());
     let event_revision = warm_remote.revision_for(d);
+    // End selection before the capacity wait. Each subsequent epoch check
+    // can require another capability request, including on the cold retry.
+    drop(routing_stage.take());
+    let revalidate = async |target: &ProgramTarget| {
+        let _routing = stage_metrics::stage(Stage::Route);
+        warm_remote
+            .identify(client, target, headers, topology_revision)
+            .await
+    };
     let started = Instant::now();
     // Charge the same native P/D accounting the native two-stage path uses so
     // load-aware policies and
@@ -855,8 +861,7 @@ pub(super) async fn execute(
                 .await
                 .map_err(|_| "P capacity timeout")?;
             if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
+                || revalidate(p)
                     .await?
                     != pe
             {
@@ -965,7 +970,7 @@ pub(super) async fn execute(
         };
         // Revalidate endpoint epochs after P waiting/compute and before D dispatch.
         if runtime.worker_registry.revision() != topology_revision
-            || warm_remote.identify(client, d, headers, topology_revision).await? != de
+            || revalidate(d).await? != de
         {
             warm_remote.invalidate_target(&d.base_url, d.dp_rank);
             return Err("D epoch changed before dispatch".into());
@@ -1050,12 +1055,7 @@ pub(super) async fn execute(
                 Err(_) => return Some(Err(error)),
             };
             if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await
-                    .as_ref()
-                    .ok()
-                    != Some(&pe)
+                || revalidate(p).await.as_ref().ok() != Some(&pe)
             {
                 return Some(Err("P epoch changed before local cold retry".into()));
             }
@@ -1093,10 +1093,7 @@ pub(super) async fn execute(
                     return Err("P retry response instance epoch mismatch".into());
                 }
                 if runtime.worker_registry.revision() != topology_revision
-                    || warm_remote
-                        .identify(client, d, headers, topology_revision)
-                        .await?
-                        != de
+                    || revalidate(d).await? != de
                 {
                     warm_remote.invalidate_target(&d.base_url, d.dp_rank);
                     return Err("D epoch changed during cold fallback".into());

@@ -5,7 +5,9 @@ The histogram `vllm_router_stage_duration_seconds{stage}` measures each
 operation, so retries can contribute multiple samples. With prefill bypass
 enabled, checking local KV reuse and committing to Decode is a separate
 `route` operation after pair selection. It includes tokenization and ends
-before dispatch.
+before dispatch. Program P/D also records each worker epoch recheck as a
+`route` operation, including capability probes on a cold retry. Waiting
+for a prefill permit is excluded.
 
 | Stage | Interval |
 | --- | --- |
