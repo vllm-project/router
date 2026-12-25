@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -40,11 +39,11 @@ def install() -> None:
     from agentinfer.agentbench.replay.transport import ReplayTransport
     from transformers import AutoTokenizer
 
-    gateway = os.environ["ROUTER_COMPARISON_GATEWAY"]
-    context_limit = int(os.environ["ROUTER_COMPARISON_CONTEXT_LIMIT"])
-    prompt_hashes = Path(os.environ["ROUTER_COMPARISON_PROMPTS"])
+    gateway = os.environ["ROUTER_REPLAY_GATEWAY"]
+    context_limit = int(os.environ["ROUTER_REPLAY_CONTEXT_LIMIT"])
+    out = Path(os.environ["ROUTER_REPLAY_OUT"])
     tokenizer = AutoTokenizer.from_pretrained(
-        os.environ["ROUTER_COMPARISON_MODEL"], local_files_only=True
+        os.environ["ROUTER_REPLAY_MODEL"], local_files_only=True
     )
     original_init = ReplayTransport.__init__
     original_send = ReplayTransport.send
@@ -73,7 +72,9 @@ def install() -> None:
     def headers(self, task, node):
         values = original_headers(self, task, node)
         program_id = f"{task.runtime_session_id}:{node.actor_id}"
-        values["x-smg-routing-key"] = program_id
+        if gateway == "smg":
+            values["x-smg-routing-key"] = program_id
+            return values
         values["x-dynamo-session-id"] = program_id
         if node.parent_actor_id:
             values["x-dynamo-parent-session-id"] = (
@@ -89,22 +90,7 @@ def install() -> None:
 
     async def send(self, task, node, prompt):
         if prompt.token_ids is None:
-            raise ValueError("gateway comparison requires token-ID prompts")
-        # Audit the exact token sequence before sending. These source keys are
-        # stable across fresh arm runs, unlike runtime request identifiers.
-        digest = hashlib.sha256(json.dumps(prompt.token_ids).encode()).hexdigest()
-        with prompt_hashes.open("a", encoding="utf-8") as output:
-            output.write(
-                json.dumps(
-                    {
-                        "source_session_id": task.source_session_id,
-                        "source_key": node.source_key,
-                        "sha256": digest,
-                    }
-                )
-                + "\n"
-            )
-
+            raise ValueError("gateway replay requires token-ID prompts")
         result = await original_send(self, task, node, prompt)
         await release_dynamo_program(self, task, node, prompt, result)
         return result
@@ -142,7 +128,7 @@ def install() -> None:
             1,
         ):
             raise ValueError(f"Dynamo session-final exceeded its token budget: {usage}")
-        with prompt_hashes.with_name("dynamo-session-final.jsonl").open("a") as output:
+        with (out / "dynamo-session-final.jsonl").open("a") as output:
             output.write(
                 json.dumps(
                     {
@@ -158,7 +144,7 @@ def install() -> None:
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
         if gateway == "smg":
-            from tests.python.e2e.perf.router_policy.comparison.smg_transport import (
+            from tests.python.e2e.perf.router_policy.gateways.smg_transport import (
                 SMGReplayClient,
             )
 

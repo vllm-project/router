@@ -67,7 +67,7 @@ def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies
     ]
 
 
-def test_gateway_audit_checks_tokens_after_shared_replay_validation(tmp_path):
+def test_gateway_checks_tokens_after_shared_replay_validation(tmp_path):
     result = tmp_path / "result"
     result.mkdir()
     rows = _write_replay_artifacts(result, {"s": ["r"]}, ["s"])
@@ -78,22 +78,15 @@ def test_gateway_audit_checks_tokens_after_shared_replay_validation(tmp_path):
         planned_input_tokens=8, planned_output_tokens=2
     )
     plan_path.write_text(json.dumps(plan))
-    (result / "summary.json").write_text(
-        json.dumps({"tasks": {"completed": 1, "failed": 0}})
-    )
-    (tmp_path / "prompt-hashes.jsonl").write_text(
-        json.dumps({"source_session_id": "s", "source_key": "r", "sha256": "digest"})
-    )
     rows[0].update(input_tokens=8, output_tokens=2)
 
     def validate():
         return validate_replay(
-            result, rows, task_num=1, expected_inventory=(1, 1), audit_prompts=True
+            result, rows, task_num=1, expected_inventory=(1, 1), validate_usage=True
         )
 
     checks = validate()
     assert not checks["errors"]
-    assert checks["prompt_hashes"] == [("s", "r", "digest")]
     assert checks["workload_fingerprint"] == "workload"
     rows[0]["output_tokens"] = 1
     assert validate()["errors"] == ["usage differs from plan for r"]
@@ -1326,3 +1319,71 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     assert prefill["new_prompt_tokens_max_mean"] is None
     assert prefill["prefix_cache_hit_rate"] is None
     assert prefill["unavailable_metrics"] == []
+
+
+@pytest.mark.parametrize(
+    "gateway,policy,metrics",
+    [
+        (
+            "smg",
+            "smg_sticky_cache_aware",
+            'smg_scheduler_admit_total{outcome="admitted"} 1\nsmg_kv_index_lookup_seconds_count 1\nsmg_kv_event_batches_total{disposition="applied"} 1\n',
+        ),
+        (
+            "dynamo",
+            "dynamo_thunderagent_kv",
+            'dynamo_router_overhead_indexer_find_matches_ms_count 1\ndynamo_component_kv_cache_events_applied{event_type="stored",status="ok"} 1\n',
+        ),
+    ],
+)
+def test_gateway_publishes_its_own_valid_cell(
+    calibration_run, gateway, policy, metrics
+):
+    run = calibration_run
+    run.case = SimpleNamespace(
+        policy=policy,
+        router={"gateway": gateway},
+        scenario=f"pd_merge_agentx_{gateway}",
+        prefill_count=0,
+        concurrency=8,
+        task_num=1,
+        worker_count=0,
+        model="model",
+        trace_sha256="digest",
+        sample_seed=4773,
+        gap_scale=0.1,
+        max_inflight=1,
+        per_worker={"block_size": 16},
+    )
+    row = dict(
+        request_id="req",
+        session_id="s",
+        status="success",
+        ttft_seconds=0.1,
+        latency_seconds=0.5,
+        output_tokens=3,
+        duration_seconds=1.0,
+    )
+    (run.out / "result/requests.jsonl").write_text(json.dumps(row) + "\n")
+
+    def publish():
+        log_summary.write_calibration(
+            run,
+            replay_validator=accepted_replay,
+            result_dir=run.out / "result",
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+        )
+
+    with pytest.raises(SystemExit):
+        publish()
+    assert not list((run.out / "published").rglob("*.json"))
+    (run.out / "after/router.prom").write_text(metrics)
+    publish()
+    dest = case_loader.router_policy_result_path(run.case.scenario, 8, 1, "unit_test")
+    stats = json.loads(dest.read_text())
+    assert stats["router_policy"] == policy
+    assert stats["gateway"] == gateway
+    assert stats["trace_sha256"] == "digest"
+    assert stats["topology"] == "pd_merged"

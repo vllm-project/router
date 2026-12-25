@@ -286,8 +286,8 @@ steps:
           - "tests/python/e2e/results/perf/router_policy/**/*"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
 
-      - label: ":bar_chart: Perf · AgentX SMG vs Dynamo (c8)"
-        key: "router-gateway-comparison-e2e"
+      - label: ":bar_chart: Perf · AgentX SMG (c8)"
+        key: "router-smg-perf-e2e"
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 180
         mirror_hardwares: l4_4
@@ -296,10 +296,26 @@ steps:
           - "image-build"
         command: |
           set -e
-          bash tests/python/e2e/perf/router_policy/comparison/install.sh
-          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway-comparison
+          bash tests/python/e2e/perf/router_policy/gateways/install.sh smg
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway smg
         artifact_paths:
-          - "tests/python/e2e/run/perf/router_policy/c*-*/comparison-*/**/*"
+          - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*"
+
+      - label: ":bar_chart: Perf · AgentX Dynamo (c8)"
+        key: "router-dynamo-perf-e2e"
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 180
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        command: |
+          set -e
+          bash tests/python/e2e/perf/router_policy/gateways/install.sh dynamo
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway dynamo
+        artifact_paths:
+          - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
           - "tests/python/e2e/results/perf/router_policy/**/*"
 
   - group: "AMD Test"

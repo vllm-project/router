@@ -1,10 +1,10 @@
 {
   "id": "pd_merge_agentx",
   "workload_from": "pd_merge_cache_aware.json",
-  "gateways": [
-    "smg",
-    "dynamo"
-  ],
+  "gateways": {
+    "smg": "smg_sticky_cache_aware",
+    "dynamo": "dynamo_thunderagent_kv"
+  },
   "runtime": {
     "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl",
     "trace_type": "agentX",

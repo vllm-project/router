@@ -1,14 +1,8 @@
 {
   "id": "pd_disagg_agentx",
   "workload_from": "pd_disagg_cache_aware.json",
-  "gateways": [
-    "dynamo",
-    "smg"
-  ],
-  "workers": {
-    "per_worker": {
-      "block_size": 16,
-      "enforce_eager": true
-    }
+  "gateways": {
+    "smg": "smg_sticky_cache_aware",
+    "dynamo": "dynamo_thunderagent_kv"
   }
 }

@@ -322,44 +322,42 @@ existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.
 
-## AgentX gateway baselines
+## Independent AgentX gateway runs
 
-Nightly runs `router-gateway-comparison-e2e` on four L4 GPUs. It cold-starts
-SMG and Dynamo sequentially for each layout. Both use Qwen3-4B-Instruct-2507,
-vLLM 0.30.0, 12 GiB of GPU KV per worker and two waves of eight sessions.
-The [merged case](cases/pd_merge_gateways.json) sends 64 requests to four
-workers. The [disaggregated case](cases/pd_disagg_gateways.json) sends 34
-requests through two prefill and two decode workers using NIXL.
-
-The same pytest entry point collects the ordinary Router cases by default.
-Use `--gateway-comparison` to select only manifests with a `gateways` list.
-The list sets the cold-start order. Each manifest takes `runtime`,
-`benchmark_params` and the worker topology from its sibling `workload_from`
-case, then overrides the specified runtime, benchmark and per-worker fields.
-Router policies, thresholds and retries stay with the original case.
-
-Both gateways share the engine options, process lifecycle, NIXL setup and
-AgentInfer replay. Dynamo attaches sidecars to the usual vLLM Rust workers.
-SMG requires its own vLLM gRPC servicer and native streaming adapter.
+Nightly runs `router-smg-perf-e2e` and `router-dynamo-perf-e2e` in separate
+four-L4 jobs. Each job installs its gateway, then runs both layouts with
+Qwen3-4B-Instruct-2507, vLLM 0.30.0 and 12 GiB of GPU KV per worker.
+The default pytest selection still runs only vLLM Router.
 
 Run from the repository root in a fresh NVIDIA CI container with four GPUs.
-The installer adds gateway packages to the active environment.
+Set `gateway` to `smg` or `dynamo` before installing the corresponding packages.
 
 ```bash
-bash tests/python/e2e/perf/router_policy/comparison/install.sh
-python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway-comparison
+gateway=smg
+bash tests/python/e2e/perf/router_policy/gateways/install.sh "$gateway"
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway "$gateway"
 ```
 
-Each gateway must finish the same plan with matching prompt hashes, token
-counts and KV capacities. SMG uses native token-ID generation. Dynamo sends
-an extra session-final request per program. Its control tokens are recorded
-separately, and the control calls can affect elapsed time.
+Each layout has one workload for both gateways. The manifest inherits the
+runtime, benchmark and workers from `workload_from`. The `gateways` map sets
+the dashboard policy label for the selected gateway.
 
-Inspect `comparison.json` under `tests/python/e2e/run/perf/router_policy/c*-*/comparison-*/`.
-Positive percentages favor SMG relative to Dynamo. There is no performance
-threshold. Each validated pair produces two result files under
-`tests/python/e2e/results/perf/router_policy/`. These baselines do not measure
-vLLM Router performance.
+- [Merged](cases/pd_merge_gateways.json) replays 64 requests on four workers
+  with a 65,536-token context. The existing merged Router series uses
+  TraceLab and is a different workload.
+- [Disaggregated](cases/pd_disagg_gateways.json) uses the existing Router
+  AgentX workload and worker settings, with 34 requests on two prefill
+  and two decode workers using NIXL.
+
+Both run two waves of eight sessions. SMG uses its vLLM gRPC servicer and
+native generation API. Dynamo attaches sidecars to the usual vLLM Rust workers.
+Its extra session-final control requests are logged separately and can affect
+elapsed time.
+
+Each successful cell publishes its own JSON to
+`tests/python/e2e/results/perf/router_policy/`. Compare the series on the
+dashboard by topology and policy. Check the trace SHA-256, worker settings
+and replay parameters before comparing results from different runs.
 
 The merged slice uses four consecutive requests per session from the same
 [pinned AgentX source](data/README.md) as the disaggregated slice.

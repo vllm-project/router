@@ -379,7 +379,9 @@ def concurrency_levels(case: dict[str, Any]) -> list[int]:
     return [int(raw)]
 
 
-def case_at_concurrency(case: dict[str, Any], concurrency: int) -> dict[str, Any]:
+def case_at_concurrency(
+    case: dict[str, Any], concurrency: int, *, gateway: str | None = None
+) -> dict[str, Any]:
     """Copy a scenario JSON and pin one concurrency.
 
     Each scenario/concurrency pair needs its own output directory so cells
@@ -392,13 +394,19 @@ def case_at_concurrency(case: dict[str, Any], concurrency: int) -> dict[str, Any
     stamped["benchmark_params"] = bench
     router = case.get("router_params") or {}
     scenario = str(case.get("id") or router.get("policy") or "router_policy")
+    if gateway is not None:
+        policy = case["gateways"][gateway]
+        stamped["router_params"] = {"gateway": gateway, "policy": policy}
+        scenario = f"{scenario}_{gateway}"
+    elif "gateways" in case:
+        raise ValueError(f"{scenario} requires --gateway smg or --gateway dynamo")
     stamped["scenario"] = scenario
     stamped["id"] = f"c{int(concurrency)}-{scenario}"
     return stamped
 
 
 def load_router_policy_case(
-    case_file: Path, *, concurrency: int | None = None
+    case_file: Path, *, concurrency: int | None = None, gateway: str | None = None
 ) -> RouterPolicyCase:
     """Load one case JSON into ``RouterPolicyCase``."""
 
@@ -411,7 +419,7 @@ def load_router_policy_case(
             raise RuntimeError(f"{case_file}: pass concurrency; file lists {levels}")
     elif int(concurrency) not in levels:
         raise RuntimeError(f"{case_file}: concurrency {concurrency} not in {levels}")
-    raw = case_at_concurrency(raw, int(concurrency))
+    raw = case_at_concurrency(raw, int(concurrency), gateway=gateway)
     runtime = resolve_runtime(raw)
     bench = raw.get("benchmark_params") or {}
     workers = raw.get("workers") or {}

@@ -7,7 +7,7 @@ Flow:
   4. Run AgentInfer replay against the gateway.
 
 Merged Router cases use TraceLab. Disaggregated Router cases and both
-gateway comparisons replay 16 AgentX sessions in two eight-session waves.
+gateway workloads replay 16 AgentX sessions in two eight-session waves.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
@@ -319,7 +319,7 @@ def engine_command(run: RouterPolicyStack, i: int):
     if pw.get("enforce_eager"):
         engine["enforce_eager"] = True
     if run.case.router.get("gateway") == "smg":
-        from tests.python.e2e.perf.router_policy.comparison.gateways import (
+        from tests.python.e2e.perf.router_policy.gateways.launch import (
             smg_worker_command,
         )
 
@@ -775,10 +775,10 @@ def _run_cell(
             )
         )
         run.env.update(
-            ROUTER_COMPARISON_GATEWAY=case.router["gateway"],
-            ROUTER_COMPARISON_MODEL=case.model,
-            ROUTER_COMPARISON_CONTEXT_LIMIT=str(case.per_worker["max_model_len"]),
-            ROUTER_COMPARISON_PROMPTS=str(run.out.resolve() / "prompt-hashes.jsonl"),
+            ROUTER_REPLAY_GATEWAY=case.router["gateway"],
+            ROUTER_REPLAY_MODEL=case.model,
+            ROUTER_REPLAY_CONTEXT_LIMIT=str(case.per_worker["max_model_len"]),
+            ROUTER_REPLAY_OUT=str(run.out.resolve()),
         )
     entry = run.out / "replay_entry.py"
     entry.write_text(
@@ -804,8 +804,8 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
 
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
 
-if os.environ.get("ROUTER_COMPARISON_GATEWAY"):
-    from tests.python.e2e.perf.router_policy.comparison.replay_hooks import install
+if os.environ.get("ROUTER_REPLAY_GATEWAY"):
+    from tests.python.e2e.perf.router_policy.gateways.replay import install
     install()
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
@@ -849,7 +849,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             if ports != configured_ports:
                 config = runtime_config(run)
             if gateway:
-                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                from tests.python.e2e.perf.router_policy.gateways.launch import (
                     verify_workers,
                 )
 
@@ -859,7 +859,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             print(f"ENGINES_READY {time.monotonic() - started:.0f}s", flush=True)
             release_router_port_holders(run.port_holders, case.worker_count)
             if gateway in ("smg", "dynamo"):
-                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                from tests.python.e2e.perf.router_policy.gateways.launch import (
                     external_router_command,
                 )
 
@@ -881,7 +881,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
                 )
             )
             if gateway:
-                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                from tests.python.e2e.perf.router_policy.gateways.launch import (
                     wait_gateways_ready,
                 )
 
@@ -1001,13 +1001,6 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
         replay_rc = replay.returncode
         if replay_rc not in (0, None):
             print(f"REPLAY exit code {replay_rc}", flush=True)
-        elif case.router.get("gateway") == "dynamo":
-            # A native functional check after the measured replay and metrics.
-            from tests.python.e2e.perf.router_policy.comparison.gateways import (
-                verify_dynamo_program_activity,
-            )
-
-            verify_dynamo_program_activity(run)
         cleanup(run)
         write_calibration(
             run,

@@ -67,11 +67,6 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats = json.loads(cal.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return []
-    return publish_result(stats)
-
-
-def publish_result(stats: dict) -> list[tuple[str, Path]]:
-    """Publish a validated cell after any cross-gateway checks have passed."""
     if not isinstance(stats, dict) or stats.get("ok") is not True:
         return []
     required = ("scenario", "router_policy", "concurrency", "task_num")
@@ -87,7 +82,7 @@ def publish_result(stats: dict) -> list[tuple[str, Path]]:
         cell_run_suffix(),
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
     return [("results_json", dest)]
 
 
@@ -108,11 +103,7 @@ def emit_run_summary(
 
     out = run.out
     workers = run.case.worker_count
-    summary_extra = (
-        []
-        if getattr(run.case, "router", {}).get("gateway")
-        else _write_results_summary_from_calibration(out)
-    )
+    summary_extra = _write_results_summary_from_calibration(out)
     failed = False
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -266,7 +257,12 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
     """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    if run.case.policy not in {"kv_aware", "kv_aware_aff", "kv_aware_bypass"}:
+    gateway = getattr(run.case, "router", {}).get("gateway")
+    if not gateway and run.case.policy not in {
+        "kv_aware",
+        "kv_aware_aff",
+        "kv_aware_bypass",
+    }:
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
@@ -289,6 +285,23 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
                 for outcome in outcomes
             }
         )
+
+    if gateway == "smg":
+        selectors = {
+            "admitted": ("smg_scheduler_admit_total", {"outcome": "admitted"}),
+            "kv_lookups": ("smg_kv_index_lookup_seconds_count", {}),
+            "kv_events": ("smg_kv_event_batches_total", {"disposition": "applied"}),
+        }
+        if run.case.prefill_count:
+            selectors["nixl"] = ("smg_pd_kv_connector_mode_total", {"mode": "nixl"})
+    elif gateway == "dynamo":
+        selectors = {
+            "kv_lookups": ("dynamo_router_overhead_indexer_find_matches_ms_count", {}),
+            "kv_events": (
+                "dynamo_component_kv_cache_events_applied",
+                {"event_type": "stored", "status": "ok"},
+            ),
+        }
 
     counters: dict[str, float | None] = dict.fromkeys(selectors, 0.0)
     snapshot = run.out / "after/router.prom"
@@ -322,6 +335,15 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
         return all(value is not None for value in values) and any(
             value > 0 for value in values
         )
+
+    if gateway:
+        checks["gateway_activity"] = counters
+        for field in selectors:
+            if not active((field,)):
+                checks["errors"].append(
+                    f"Missing or invalid {gateway} activity for {field} in {snapshot}"
+                )
+        return checks
 
     checks["placement_lookups"] = {field: counters[field] for field in ("hit", "miss")}
     if not active(("hit", "miss")):
@@ -587,8 +609,6 @@ def write_calibration(
             "mean": statistics.mean(lat) if lat else None,
             "p50": pct(lat, 50),
             "p90": pct(lat, 90),
-            "p95": pct(lat, 95),
-            "p99": pct(lat, 99),
             "max": max(lat) if lat else None,
         },
         "worker_requests": worker_requests,
@@ -636,6 +656,18 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
+    if gateway := getattr(case, "router", {}).get("gateway"):
+        stats.update(
+            gateway=gateway,
+            model=case.model,
+            trace_sha256=case.trace_sha256,
+            sample_seed=case.sample_seed,
+            gap_scale=case.gap_scale,
+            max_inflight=case.max_inflight,
+            worker_count=case.worker_count,
+            prefill_count=case.prefill_count,
+            per_worker=case.per_worker,
+        )
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:

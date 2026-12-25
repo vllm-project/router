@@ -180,7 +180,7 @@ def validate_replay(
     task_num: int,
     expected_inventory: tuple[int, int] | None,
     expected_waves: tuple[frozenset[str], ...] = (),
-    audit_prompts: bool = False,
+    validate_usage: bool = False,
 ) -> dict[str, Any]:
     """Validate request identities and the pinned AgentX execution plan."""
     errors: list[str] = []
@@ -236,19 +236,26 @@ def validate_replay(
         errors.append(
             f"request identity mismatch: {len(expected - actual)} missing, {len(actual - expected)} unexpected"
         )
-    if audit_prompts and not errors:
-        from tests.python.e2e.perf.router_policy.comparison.measurements import (
-            audit_replay,
-        )
-
-        audit_replay(result_dir, plan, rows, task_num, checks)
+    if validate_usage and not errors:
+        checks["workload_fingerprint"] = plan["workload_fingerprint"]
+        by_id = {row["request_id"]: row for row in rows}
+        for task in plan["tasks"]:
+            for node in _requests(task["requests"], "node_type"):
+                row = by_id[node["runtime_request_id"]]
+                if any(
+                    row.get(key) != node[f"planned_{key}"]
+                    for key in ("input_tokens", "output_tokens")
+                ):
+                    errors.append(f"usage differs from plan for {node['source_key']}")
     return checks
 
 
-def _run_cell(case_file: Path, concurrency: int) -> Path:
-    config = case_at_concurrency(load_case(case_file), concurrency)
+def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> Path:
+    config = case_at_concurrency(load_case(case_file), concurrency, gateway=gateway)
     baseline_config = BaselineConfig.from_case(config, where=case_file)
-    case = load_router_policy_case(case_file.resolve(), concurrency=concurrency)
+    case = load_router_policy_case(
+        case_file.resolve(), concurrency=concurrency, gateway=gateway
+    )
     trace_file = case.trace_path.name
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
@@ -273,11 +280,9 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
-    comparison = "gateways" in config
-    if comparison or baseline_config.metrics:
+    if baseline_config.metrics:
         out.mkdir(parents=True, exist_ok=True)
-        prefix = "comparison-" if comparison else "execution-"
-        out = Path(tempfile.mkdtemp(prefix=prefix, dir=out))
+        out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
         case,
         trace_path=prepare_trace(
@@ -292,12 +297,8 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         validate_replay,
         expected_inventory=expected_inventory,
         expected_waves=expected_waves,
-        audit_prompts=comparison,
+        validate_usage=gateway is not None,
     )
-    if comparison:
-        from tests.python.e2e.perf.router_policy.comparison.runner import run_comparison
-
-        return run_comparison(case, config["gateways"], out, validator)
 
     def run(attempt: BaselineAttempt) -> Path:
         return run_router_policy_cell(
@@ -311,6 +312,8 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     return run_with_baseline(baseline_config, run)
 
 
-def test_router_policy_replay_cell(case_file: Path, concurrency: int):
+def test_router_policy_replay_cell(
+    case_file: Path, concurrency: int, gateway: str | None
+):
     """Workers → router → replay; one concurrency from a scenario JSON."""
-    _run_cell(case_file, concurrency)
+    _run_cell(case_file, concurrency, gateway)

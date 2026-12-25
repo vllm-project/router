@@ -109,22 +109,13 @@ def matches_baseline_workload(
     )
 
 
-def metric_value(result: dict[str, Any], path: str) -> float | None:
+def _metric_value(result: dict[str, Any], path: str) -> float | None:
     value: Any = result
     for key in path.split("."):
         if not isinstance(value, dict):
             return None
         value = value.get(key)
     return value if _is_finite_number(value) and value >= 0 else None
-
-
-def improvement_percent(actual: float, baseline: float, direction: str) -> Decimal:
-    """Preserve exact percentage boundaries for threshold and paired comparisons."""
-    reference = Decimal(str(baseline))
-    delta = Decimal(str(actual)) - reference
-    if direction == "lower":
-        delta = -delta
-    return delta * 100 / reference
 
 
 class BaselineRegression(AssertionError):
@@ -157,16 +148,19 @@ class BaselineAttempt:
         valid_metrics = True
         comparisons = {}
         for metric in self.metrics:
-            actual = metric_value(result, metric.path)
+            actual = _metric_value(result, metric.path)
             improvement = None
             passed = False
             if actual is None:
                 valid_metrics = False
                 failures.append(f"invalid or missing metric {metric.path}")
             else:
-                improvement = improvement_percent(
-                    actual, metric.baseline, metric.direction
-                )
+                # Decimal preserves exact percentage boundaries from JSON numbers.
+                reference = Decimal(str(metric.baseline))
+                delta = Decimal(str(actual)) - reference
+                if metric.direction == "lower":
+                    delta = -delta
+                improvement = delta * 100 / reference
                 target = Decimal(str(metric.improvement_pct))
                 passed = improvement > target or (
                     metric.allow_equal and improvement == target

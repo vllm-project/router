@@ -1,8 +1,7 @@
-"""Native SMG and Dynamo gateways for the four-GPU policy comparison."""
+"""Native SMG and Dynamo gateways for the four-GPU policy suite."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -18,7 +17,7 @@ if TYPE_CHECKING:
 
 
 def smg_worker_command(run: RouterPolicyStack, i: int, engine: dict) -> list[str]:
-    """Use SMG's vLLM gRPC servicer with the comparison's engine options."""
+    """Use SMG's vLLM gRPC servicer with the shared engine options."""
     return vllm_serve_cmd(
         "vllm",
         run.case.model,
@@ -53,7 +52,7 @@ def smg_router_command(run: RouterPolicyStack) -> list[str]:
         "--policy",
         "cache_aware",
         "--block-size",
-        str(run.case.per_worker["block_size"]),
+        str(run.case.per_worker.get("block_size", 16)),
         "--cache-index",
         "tree",
         "--routing-key-override",
@@ -256,7 +255,7 @@ def wait_gateways_ready(run: RouterPolicyStack) -> None:
     while time.monotonic() < deadline:
         for proc in run.stack:
             if proc.proc.poll() is not None:
-                raise RuntimeError(f"{proc.label} exited before comparison was ready")
+                raise RuntimeError(f"{proc.label} exited before the gateway was ready")
         try:
             if gateway == "dynamo":
                 # v1.6 readiness URL lookup rejects some model names containing
@@ -313,87 +312,6 @@ def dynamo_workers_ready(run: RouterPolicyStack, models: dict, health: dict) -> 
                 instance["instance_id"]
             )
     return {role: len(ids) for role, ids in instances.items()} == expected
-
-
-def verify_dynamo_program_activity(run: RouterPolicyStack) -> None:
-    """Prove native same-session admission, even when the trace never pauses."""
-    endpoint = f"http://127.0.0.1:{run.ports['router']}/v1/completions"
-    model = run.case.served_model_name
-
-    async def probe():
-        first_token = asyncio.Event()
-        async with httpx.AsyncClient(timeout=60) as client:
-
-            async def generate(session, count, started=None):
-                headers = {"x-dynamo-session-id": session}
-                body = {
-                    "model": model,
-                    "prompt": list(range(1200, 1232)),
-                    "max_tokens": count,
-                    "min_tokens": count,
-                    "ignore_eos": True,
-                    "stream": True,
-                    "stream_options": {"include_usage": True},
-                    "nvext": {"agent_hints": {"osl": count}},
-                }
-                first = None
-                usage = None
-                async with client.stream(
-                    "POST", endpoint, headers=headers, json=body
-                ) as response:
-                    response.raise_for_status()
-                    async for line in response.aiter_lines():
-                        if not line.startswith("data:") or line[5:].strip() == "[DONE]":
-                            continue
-                        payload = json.loads(line[5:])
-                        if first is None and any(
-                            choice.get("text") for choice in payload.get("choices", [])
-                        ):
-                            first = time.monotonic()
-                            if started is not None:
-                                started.set()
-                        if payload.get("usage"):
-                            usage = payload["usage"]
-                if first is None or not usage or usage["completion_tokens"] != count:
-                    raise RuntimeError(
-                        f"Dynamo program probe did not generate {count} tokens"
-                    )
-                return {"first_token": first, "completed": time.monotonic()}
-
-            first = asyncio.create_task(generate("ci-program-probe", 256, first_token))
-            await asyncio.wait_for(first_token.wait(), timeout=30)
-            same = asyncio.create_task(generate("ci-program-probe", 1))
-            independent = asyncio.create_task(generate("ci-independent-probe", 1))
-            first, same, independent = await asyncio.gather(first, same, independent)
-            for session in ("ci-program-probe", "ci-independent-probe"):
-                response = await client.post(
-                    endpoint,
-                    headers={
-                        "x-dynamo-session-id": session,
-                        "x-dynamo-session-final": "true",
-                    },
-                    json={"model": model, "prompt": [1200], "max_tokens": 1},
-                )
-                response.raise_for_status()
-            return {
-                "first": first,
-                "same_session": same,
-                "independent_session": independent,
-            }
-
-    evidence = asyncio.run(probe())
-    # Small stream-delivery skew may let the next first token arrive just
-    # before the preceding terminal SSE. A separate session must overlap.
-    completed = evidence["first"]["completed"]
-    evidence["serialized"] = (
-        evidence["same_session"]["first_token"] >= completed - 0.15
-        and evidence["independent_session"]["first_token"] < completed - 0.15
-    )
-    (run.out / "dynamo-program-probe.json").write_text(json.dumps(evidence, indent=2))
-    if not evidence["serialized"]:
-        raise RuntimeError(
-            f"Dynamo same-session admission was not observed: {evidence}"
-        )
 
 
 def validate_dynamo_policy():

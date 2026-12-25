@@ -372,14 +372,15 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
     ]
 
 
-def test_nightly_gateway_comparison(upload_pipeline):
+@pytest.mark.parametrize("gateway", ["smg", "dynamo"])
+def test_nightly_gateway_job(upload_pipeline, gateway):
     pipeline = yaml.safe_load(
         upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
     )
     (step,) = [
         item
         for item in _leaf_steps(pipeline["steps"])
-        if item.get("key") == "router-gateway-comparison-e2e"
+        if item.get("key") == f"router-{gateway}-perf-e2e"
     ]
     pod = step["plugins"][0]["kubernetes"]["podSpec"]
     assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
@@ -387,11 +388,11 @@ def test_nightly_gateway_comparison(upload_pipeline):
     assert step["if"] == 'build.env("ROCM_ONLY") != "1"'
     assert "image-build" in step["depends_on"]
     command = "\n".join(step["command"])
-    assert command.index("comparison/install.sh") < command.index(
-        "test_router_policy_scenarios.py --gateway-comparison"
+    assert command.index(f"gateways/install.sh {gateway}") < command.index(
+        f"test_router_policy_scenarios.py --gateway {gateway}"
     )
     assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
-    assert any("comparison-*" in path for path in step["artifact_paths"])
+    assert "tests/python/e2e/run/perf/router_policy/c*-*/**/*" in step["artifact_paths"]
 
 
 def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
