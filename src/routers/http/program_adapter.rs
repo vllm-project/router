@@ -140,7 +140,7 @@ impl ProgramCompletion {
             .finish(transport_success, stream_end, before_settle);
     }
 
-    /// Terminal Engine outcome channel for the gRPC producer.
+    /// Terminal Engine outcome shared by the gRPC producer and P/D observer.
     pub(super) fn engine_observer(&self) -> Arc<EngineOutcomeObserver> {
         self.inner.observer.clone()
     }
@@ -313,7 +313,7 @@ fn sse_event_name(line: &[u8]) -> Option<&[u8]> {
     Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
-fn is_error_frame(value: &Value) -> bool {
+pub(super) fn is_error_frame(value: &Value) -> bool {
     value.get("error").is_some_and(|error| !error.is_null())
         || value.get("object").and_then(Value::as_str) == Some("error")
 }

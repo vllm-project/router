@@ -238,7 +238,7 @@ struct StateData {
     calls: Arc<Mutex<Vec<Value>>>,
     epoch: Arc<AtomicU64>,
     fail_warm: bool,
-    sse_tail: &'static str,
+    sse_tail: Arc<str>,
     fail_local: Arc<AtomicBool>,
     capability_probes: Arc<AtomicU64>,
     reject_status: Arc<AtomicU64>,
@@ -266,7 +266,7 @@ async fn engine(p: bool, fail_warm: bool, partial: bool) -> Engine {
 async fn engine_with_options(
     p: bool,
     fail_warm: bool,
-    sse_tail: &'static str,
+    sse_tail: impl Into<Arc<str>>,
     cold_metadata: bool,
 ) -> Engine {
     let state = StateData {
@@ -274,7 +274,7 @@ async fn engine_with_options(
         calls: Arc::new(Mutex::new(vec![])),
         epoch: Arc::new(AtomicU64::new(1)),
         fail_warm,
-        sse_tail,
+        sse_tail: sse_tail.into(),
         fail_local: Arc::new(AtomicBool::new(false)),
         capability_probes: Arc::new(AtomicU64::new(0)),
         reject_status: Arc::new(AtomicU64::new(0)),
@@ -813,6 +813,31 @@ async fn restart_at_same_url_invalidates_candidate() {
         .pointer("/kv_transfer_params/remote_request_id")
         .is_none());
 }
+#[tokio::test]
+async fn oversized_chunked_error_followed_by_done_fails_the_program_turn() {
+    let p = engine(true, false, false).await;
+    let tail = format!(
+        "data: {}\n\n{DONE}",
+        json!({"error": "x".repeat(2 * 1024 * 1024)})
+    );
+    let d = engine_with_options(false, false, tail, false).await;
+    let r = router(&p, &d).await;
+    let (status, body) = call(&r, vec![1, 2, 3], true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.len() > 2 * 1024 * 1024 && body.ends_with(DONE.as_bytes()));
+    let loads = r.get_worker_loads().await;
+    let bytes = axum::body::to_bytes(loads.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let loads: Value = serde_json::from_slice(&bytes).unwrap();
+    let pd = &loads["program_scheduling"];
+    assert_eq!(
+        pd["scheduler"]["ranks"][0]["programs"][0]["state"],
+        "paused"
+    );
+    assert_eq!(pd["warm_remote"]["candidate_count"], 0);
+}
+
 #[tokio::test]
 async fn fixed_length_turn_finishes_without_an_eof_poll() {
     use futures_util::StreamExt;
