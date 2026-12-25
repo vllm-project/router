@@ -382,58 +382,130 @@ impl Admission {
             } else {
                 0
             };
-            let mut omitted_undispatched: HashMap<ProgramRef, f64> = HashMap::new();
-            let still_undispatched_tokens = if !self.config.pd_mode && running > 0 {
-                let decode_buffer = self.config.progress_ttl.decode_buffer_tokens;
-                checkpoint
-                    .undispatched_reasoning_tokens
-                    .iter()
-                    .map(
-                        |(program_ref, &(checkpoint_tokens, checkpoint_dispatch_seq))| {
-                            let decision = state.decisions.get(program_ref);
-                            let dispatched_mid_observation = state
-                                .runtime
-                                .view(program_ref)
-                                .zip(decision)
-                                .filter(|(view, decision)| {
-                                    view.state == ProgramState::Active
-                                        && view.placement.as_deref() == Some(target_id.as_str())
-                                        && ((view.status == ProgramStatus::Reasoning
-                                            && view.in_flight_requests > 0)
-                                            || view.status == ProgramStatus::Acting)
-                                        && decision.dispatch_seq > checkpoint_dispatch_seq
-                                        && decision.last_dispatched_at.is_some_and(
-                                            |dispatched_at| dispatched_at > raw.observed_at,
-                                        )
-                                })
-                                .map(|(_, decision)| {
-                                    checkpoint_tokens.min(decision.private_tokens(decode_buffer))
-                                });
-                            let retained = if let Some(retained) = dispatched_mid_observation {
-                                retained
-                            } else {
-                                checkpoint_tokens.min(self.undispatched_reasoning_tokens(
-                                    &state,
-                                    program_ref,
-                                    &target_id,
-                                ))
-                            };
-                            let dispatched_by_obs = decision.is_some_and(|decision| {
-                                decision.dispatch_seq > checkpoint_dispatch_seq
-                                    && decision.last_dispatched_at.is_some_and(|dispatched_at| {
-                                        dispatched_at <= raw.observed_at
-                                    })
-                            });
-                            if !dispatched_by_obs {
-                                let omitted = (checkpoint_tokens - retained).max(0.0);
-                                if omitted > 0.0 {
-                                    omitted_undispatched.insert(program_ref.clone(), omitted);
+            let (before_or_at_obs, after_obs_by_program, after_obs_unattributed, deltas_complete) =
+                if !self.config.pd_mode && running > 0 && native_used_tokens.is_some() {
+                    if let Some(observation) = state.observations.get(&target_id) {
+                        if checkpoint.delta_seq >= observation.dropped_usage_delta_seq {
+                            let mut before: HashMap<Option<ProgramRef>, f64> = HashMap::new();
+                            let mut after_by_program: HashMap<ProgramRef, f64> = HashMap::new();
+                            let mut after_unattributed = 0.0_f64;
+                            for event in &observation.pending_usage_deltas {
+                                if event.seq <= checkpoint.delta_seq {
+                                    continue;
+                                }
+                                if event.at <= raw.observed_at {
+                                    *before.entry(event.program.clone()).or_default() +=
+                                        event.delta_tokens;
+                                } else if let Some(program) = &event.program {
+                                    *after_by_program.entry(program.clone()).or_default() +=
+                                        event.delta_tokens;
+                                } else {
+                                    after_unattributed += event.delta_tokens;
                                 }
                             }
-                            retained
-                        },
-                    )
-                    .sum::<f64>()
+                            (before, after_by_program, after_unattributed, true)
+                        } else {
+                            (HashMap::new(), HashMap::new(), 0.0, false)
+                        }
+                    } else {
+                        (HashMap::new(), HashMap::new(), 0.0, true)
+                    }
+                } else {
+                    (HashMap::new(), HashMap::new(), 0.0, false)
+                };
+            let mut omitted_undispatched: HashMap<ProgramRef, f64> = HashMap::new();
+            let mut retained_by_program: HashMap<ProgramRef, f64> = HashMap::new();
+            let still_undispatched_tokens = if !self.config.pd_mode && running > 0 {
+                let decode_buffer = self.config.progress_ttl.decode_buffer_tokens;
+                for (program_ref, &(checkpoint_tokens, checkpoint_dispatch_seq)) in
+                    &checkpoint.undispatched_reasoning_tokens
+                {
+                    let decision = state.decisions.get(program_ref);
+                    let first_dispatch_at = decision.and_then(|decision| {
+                        decision.first_dispatch_after(checkpoint_dispatch_seq)
+                    });
+                    let dispatched_by_obs =
+                        first_dispatch_at.is_some_and(|at| at <= raw.observed_at);
+                    let dispatched_after_obs =
+                        first_dispatch_at.is_some_and(|at| at > raw.observed_at);
+                    let retained = if dispatched_after_obs {
+                        state
+                            .runtime
+                            .view(program_ref)
+                            .zip(decision)
+                            .filter(|(view, _)| {
+                                view.state == ProgramState::Active
+                                    && view.placement.as_deref() == Some(target_id.as_str())
+                                    && ((view.status == ProgramStatus::Reasoning
+                                        && view.in_flight_requests > 0)
+                                        || view.status == ProgramStatus::Acting)
+                            })
+                            .map(|(_, decision)| {
+                                checkpoint_tokens.min(decision.private_tokens(decode_buffer))
+                            })
+                            .unwrap_or(0.0)
+                    } else if dispatched_by_obs {
+                        0.0
+                    } else {
+                        checkpoint_tokens.min(self.undispatched_reasoning_tokens(
+                            &state,
+                            program_ref,
+                            &target_id,
+                        ))
+                    };
+                    if !dispatched_by_obs {
+                        let omitted = (checkpoint_tokens - retained).max(0.0);
+                        if omitted > 0.0 {
+                            omitted_undispatched.insert(program_ref.clone(), omitted);
+                        }
+                    }
+                    retained_by_program.insert(program_ref.clone(), retained);
+                }
+                // Revisit all Active+Reasoning Programs currently waiting on
+                // `target_id`. If a larger in-flight turn settled during the
+                // scrape, a queued successor's uncovered demand can grow
+                // without emitting a ledger delta; add any uncovered waiting
+                // demand not already retained or reflected in positive deltas.
+                for view in state.runtime.iter_views() {
+                    if view.state != ProgramState::Active
+                        || view.status != ProgramStatus::Reasoning
+                        || view.placement != Some(target_id.as_str())
+                        || view.waiting_requests == 0
+                    {
+                        continue;
+                    }
+                    let current_undispatched =
+                        self.undispatched_reasoning_tokens(&state, view.reference, &target_id);
+                    if current_undispatched <= 0.0 {
+                        continue;
+                    }
+                    let already_retained = retained_by_program
+                        .get(view.reference)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let positive_delta = if deltas_complete {
+                        let before_pos = before_or_at_obs
+                            .get(&Some(view.reference.clone()))
+                            .copied()
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        let after_pos = after_obs_by_program
+                            .get(view.reference)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .max(0.0);
+                        before_pos + after_pos
+                    } else {
+                        0.0
+                    };
+                    let extra = (current_undispatched - already_retained - positive_delta).max(0.0);
+                    if extra > 0.0 {
+                        *retained_by_program
+                            .entry(view.reference.clone())
+                            .or_default() += extra;
+                    }
+                }
+                retained_by_program.values().sum::<f64>()
             } else {
                 0.0
             };
@@ -462,26 +534,54 @@ impl Admission {
                 estimated_reasoning_tokens
                     .map(|reasoning| reasoning + checkpoint.active_acting_private_tokens)
             };
-            let observation = state.observations.entry(target_id.clone()).or_default();
-            if !self.config.pd_mode && running > 0 && native_used_tokens.is_some() {
-                if checkpoint.delta_seq >= observation.dropped_usage_delta_seq {
-                    let mut before_or_at_obs: HashMap<Option<ProgramRef>, f64> = HashMap::new();
-                    let mut after_obs_by_program: HashMap<ProgramRef, f64> = HashMap::new();
-                    let mut after_obs_unattributed = 0.0_f64;
-                    for event in &observation.pending_usage_deltas {
-                        if event.seq <= checkpoint.delta_seq {
+            let accounted_program_tokens =
+                if !self.config.pd_mode && estimated_active_program_tokens.is_some() {
+                    let decode_buffer = self.config.progress_ttl.decode_buffer_tokens;
+                    let mut accounted = HashMap::new();
+                    for view in state.runtime.iter_views() {
+                        if view.state != ProgramState::Active
+                            || view.placement != Some(target_id.as_str())
+                        {
                             continue;
                         }
-                        if event.at <= raw.observed_at {
-                            *before_or_at_obs.entry(event.program.clone()).or_default() +=
-                                event.delta_tokens;
-                        } else if let Some(program) = &event.program {
-                            *after_obs_by_program.entry(program.clone()).or_default() +=
-                                event.delta_tokens;
+                        let Some(decision) = state.decisions.get(view.reference) else {
+                            continue;
+                        };
+                        let max_private = decision.private_tokens(decode_buffer);
+                        let tokens = if running == 0 || view.status == ProgramStatus::Acting {
+                            max_private
                         } else {
-                            after_obs_unattributed += event.delta_tokens;
-                        }
+                            let retained = retained_by_program
+                                .get(view.reference)
+                                .copied()
+                                .unwrap_or(0.0);
+                            let positive_delta = if deltas_complete {
+                                let before_pos = before_or_at_obs
+                                    .get(&Some(view.reference.clone()))
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                                let after_pos = after_obs_by_program
+                                    .get(view.reference)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                    .max(0.0);
+                                before_pos + after_pos
+                            } else {
+                                0.0
+                            };
+                            (decision.dispatched_private_tokens() + retained + positive_delta)
+                                .min(max_private)
+                        };
+                        accounted.insert(view.reference.clone(), tokens);
                     }
+                    accounted
+                } else {
+                    HashMap::new()
+                };
+            let observation = state.observations.entry(target_id.clone()).or_default();
+            if !self.config.pd_mode && running > 0 && native_used_tokens.is_some() {
+                if deltas_complete {
                     // Releases, cancels, or pauses that completed at or before
                     // `raw.observed_at` may already be excluded from
                     // `native_used_tokens`. Do not allow them to subtract into
@@ -530,6 +630,7 @@ impl Admission {
             observation
                 .pending_usage_deltas
                 .retain(|event| event.seq > checkpoint.delta_seq);
+            observation.accounted_program_tokens = accounted_program_tokens;
             observation.kv_cache_usage = raw.kv_cache_usage;
             observation.running_requests = raw.running_requests;
             observation.waiting_requests = raw.waiting_requests;

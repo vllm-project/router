@@ -1312,7 +1312,7 @@ impl AdmissionTransaction<'_> {
                 .in_flight_private_tokens
                 .insert(dispatch.attempt_id(), dispatch_private);
             decision.dispatch_seq = decision.dispatch_seq.saturating_add(1);
-            decision.last_dispatched_at = Some(dispatch.dispatched_at());
+            decision.record_dispatch(decision.dispatch_seq, dispatch.dispatched_at());
         }
         RouterMetrics::record_agent_aware_queue_wait(
             &dispatch.target_id,

@@ -25,7 +25,7 @@ pub struct BackendObservation {
     pub running_requests: Option<usize>,
     /// Native requests waiting inside the engine.
     pub waiting_requests: Option<usize>,
-    /// Local monotonic time at which the response was converted.
+    /// Local monotonic time at which this target's metrics scrape started.
     pub observed_at: Instant,
 }
 
@@ -134,6 +134,7 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
                 let api_key = self.api_key.clone();
                 let timeout = self.request_timeout;
                 async move {
+                    let observed_at = Instant::now();
                     let url = format!("{base_url}/metrics");
                     let mut request = client.get(&url).timeout(timeout);
                     if let Some(api_key) = api_key {
@@ -147,15 +148,17 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
                         Ok(response) => Err(format!("HTTP {}", response.status())),
                         Err(error) => Err(error.to_string()),
                     };
-                    (base_url, targets, result)
+                    (base_url, targets, observed_at, result)
                 }
             });
 
         let mut observations = Vec::new();
         let mut failures = unresolved;
-        for (base_url, targets, result) in join_all(scrapes).await {
+        for (base_url, targets, observed_at, result) in join_all(scrapes).await {
             match result {
-                Ok(text) => observations.extend(observations_from_metrics(&targets, &text)),
+                Ok(text) => {
+                    observations.extend(observations_from_metrics(&targets, &text, observed_at))
+                }
                 Err(error) => failures.push(BackendObservationFailure { base_url, error }),
             }
         }
@@ -170,9 +173,12 @@ struct VllmEngineMetrics {
     waiting_requests: Option<usize>,
 }
 
-fn observations_from_metrics(targets: &[ProgramTarget], text: &str) -> Vec<BackendObservation> {
+fn observations_from_metrics(
+    targets: &[ProgramTarget],
+    text: &str,
+    observed_at: Instant,
+) -> Vec<BackendObservation> {
     let parsed = parse_vllm_metrics(text);
-    let observed_at = Instant::now();
     targets
         .iter()
         .filter_map(|target| {
@@ -309,7 +315,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
                 dp_rank: Some(1),
             },
         ];
-        let observations = observations_from_metrics(&targets, METRICS);
+        let observations = observations_from_metrics(&targets, METRICS, Instant::now());
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].target_id, "worker@0");
         assert_eq!(observations[0].kv_cache_usage, Some(0.25));
@@ -339,7 +345,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
             base_url: "http://worker".into(),
             dp_rank: Some(2),
         }];
-        assert!(observations_from_metrics(&targets, METRICS).is_empty());
+        assert!(observations_from_metrics(&targets, METRICS, Instant::now()).is_empty());
     }
 
     #[test]

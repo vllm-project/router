@@ -4,8 +4,9 @@
 use serde_json::json;
 use std::time::{Duration, Instant};
 use vllm_router_rs::program_scheduling::{
-    BackendObservation, ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy,
-    ProgramBindings, ProgramIdentity, ProgramScheduler, ProgramSchedulerConfig, ProgramTarget,
+    BackendObservation, BackendObservationProvider, ContextTokens, ProgramBindingCandidate,
+    ProgramBindingStrategy, ProgramBindings, ProgramIdentity, ProgramScheduler,
+    ProgramSchedulerConfig, ProgramTarget, VllmMetricsObservationProvider,
 };
 
 fn identity(pool: &str, name: &str) -> ProgramIdentity {
@@ -1595,11 +1596,313 @@ async fn mixed_traffic_overlapping_in_flight_recomputes_dispatched_demand() {
     let r3 = r3.await.unwrap();
     scheduler.complete(&r2, true, false, Some(100), None);
     scheduler.complete(&r3, true, true, Some(1_500), None);
-    // Terminal release subtracts the Program's 2,100-token high-water reservation
-    // (`4,600 - 2,100 = 2,500`), and the next fresh observation rebases to ordinary traffic.
-    assert_eq!(usage(&scheduler), 2_500);
+    // Terminal release must only subtract the Program's 1,600-token accounted
+    // contribution in the rebased observation (`4,600 - 1,600 = 3,000`), not
+    // R1's 2,100-token high-water mark which would debit 500 tokens from
+    // unrelated ordinary traffic.
+    assert_eq!(usage(&scheduler), 3_000);
+
+    // Ordinary traffic (3,000) must still protect capacity: a competitor
+    // needing 7,100 tokens (7,000 prompt + 100 output) must stay queued.
+    let mut competitor = Box::pin(scheduler.acquire(
+        legacy_identity("competitor-recompute", false),
+        ContextTokens::estimated(7_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut competitor).is_pending());
+    drop(competitor);
 
     let fresh_epoch = scheduler.begin_observation(&ranks);
     scheduler.apply_observations(fresh_epoch, [sample(0.30, 1)]);
     assert_eq!(usage(&scheduler), 3_000);
+}
+
+#[tokio::test]
+async fn mixed_traffic_promoted_head_dispatched_before_sample_then_overlap_after_sample() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // Set up an undispatched promoted head (700 tokens) in the observation checkpoint.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-order", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut head = Box::pin(scheduler.acquire(
+        legacy_identity("p-order", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut promoted = Box::pin(scheduler.acquire(
+        legacy_identity("p-order", false),
+        ContextTokens::estimated(600),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut head).is_pending());
+    assert!(futures::poll!(&mut promoted).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    drop(head);
+
+    let epoch = scheduler.begin_observation(&ranks);
+    // Promoted head (700) dispatches BEFORE the native sample is taken.
+    let promoted = promoted.await.unwrap();
+    // Native sample sees 3,000 ordinary + 700 promoted head = 3,700 (2 running).
+    let pre_overlap_sample = sample(0.37, 2);
+    // Later overlap (2,100 = 2,000 prompt + 100 output) arrives and dispatches
+    // AFTER the native sample (`+1,400` delta).
+    let overlap = scheduler
+        .acquire(
+            legacy_identity("p-order", false),
+            ContextTokens::estimated(2_000),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Must not re-add the already-sampled 700-token head (`5,100`, not `5,800`).
+    scheduler.apply_observations(epoch, [pre_overlap_sample]);
+    assert_eq!(usage(&scheduler), 5_100);
+
+    // A competitor needing 4,600 tokens (4,500 prompt + 100 output) must be
+    // admitted immediately (`5,100 + 4,600 = 9,700 <= 10,000`).
+    let competitor = scheduler
+        .acquire(
+            legacy_identity("competitor-order", false),
+            ContextTokens::estimated(4_500),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    scheduler.complete(&competitor, true, true, Some(4_500), None);
+    scheduler.complete(&promoted, true, false, Some(600), None);
+    scheduler.complete(&overlap, true, true, Some(2_000), None);
+}
+
+#[tokio::test]
+async fn mixed_traffic_queued_reservation_survives_in_flight_completion_during_scrape() {
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    let [rank, _] = targets();
+    let ranks = [rank];
+
+    let sample = |kv_cache_usage, running_requests| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_cache_usage),
+        running_requests: Some(running_requests),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
+
+    // Queue R1 (2,100), R2 (200), and R3 (1,600) for the same Program.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-mid-settle", false),
+            ContextTokens::estimated(9_900),
+            &ranks,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut r1 = Box::pin(scheduler.acquire(
+        legacy_identity("p-mid-settle", false),
+        ContextTokens::estimated(2_000),
+        &ranks,
+        None,
+    ));
+    let mut r2 = Box::pin(scheduler.acquire(
+        legacy_identity("p-mid-settle", false),
+        ContextTokens::estimated(100),
+        &ranks,
+        None,
+    ));
+    let mut r3 = Box::pin(scheduler.acquire(
+        legacy_identity("p-mid-settle", false),
+        ContextTokens::estimated(1_500),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut r1).is_pending());
+    assert!(futures::poll!(&mut r2).is_pending());
+    assert!(futures::poll!(&mut r3).is_pending());
+
+    scheduler.complete(&blocker, true, true, None, None);
+    let r1 = r1.await.unwrap();
+    let r2 = r2.await.unwrap();
+
+    // Start observation BEFORE R1 completes: at checkpoint, R1 (2,100) covers
+    // queued R3 (1,600), so checkpoint undispatched demand is 0.
+    let epoch = scheduler.begin_observation(&ranks);
+    // R1 settles before the native sample (no logical reservation change).
+    scheduler.complete(&r1, true, false, Some(2_000), None);
+    // Native sample sees 3,000 ordinary + 200 R2 = 3,200 (2 running).
+    // Queued R3 (1,600) must still contribute `1,600 - 200 = 1,400` -> `4,600`.
+    scheduler.apply_observations(epoch, [sample(0.32, 2)]);
+    assert_eq!(usage(&scheduler), 4_600);
+
+    let r3 = r3.await.unwrap();
+    scheduler.complete(&r2, true, false, Some(100), None);
+    scheduler.complete(&r3, true, true, Some(1_500), None);
+    assert_eq!(usage(&scheduler), 3_000);
+}
+
+#[tokio::test]
+async fn mixed_traffic_slow_second_worker_does_not_shift_fast_worker_scrape_boundary() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    async fn spawn_metrics_server(
+        body: &'static str,
+        gate: Option<Arc<Notify>>,
+        served: Option<Arc<Notify>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+            if let Some(served) = served {
+                served.notify_one();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    let worker_a_served = Arc::new(Notify::new());
+    let release_worker_b = Arc::new(Notify::new());
+    let (url_a, handle_a) = spawn_metrics_server(
+        "vllm:kv_cache_usage_perc{engine=\"0\"} 0.02\n\
+         vllm:num_requests_running{engine=\"0\"} 1\n\
+         vllm:num_requests_waiting{engine=\"0\"} 0\n",
+        None,
+        Some(Arc::clone(&worker_a_served)),
+    )
+    .await;
+    let (url_b, handle_b) = spawn_metrics_server(
+        "vllm:kv_cache_usage_perc{engine=\"0\"} 0.0\n\
+         vllm:num_requests_running{engine=\"0\"} 0\n\
+         vllm:num_requests_waiting{engine=\"0\"} 0\n",
+        Some(Arc::clone(&release_worker_b)),
+        None,
+    )
+    .await;
+
+    let worker_a = ProgramTarget {
+        id: "worker-a".into(),
+        base_url: url_a,
+        dp_rank: Some(0),
+    };
+    let worker_b = ProgramTarget {
+        id: "worker-b".into(),
+        base_url: url_b,
+        dp_rank: Some(0),
+    };
+    let all_targets = [worker_a.clone(), worker_b.clone()];
+    let rank_a_only = [worker_a.clone()];
+
+    let mut config = ProgramSchedulerConfig::default();
+    config.progress_ttl.token_capacity = Some(10_000);
+    let scheduler = ProgramScheduler::new(config);
+    scheduler.sync_targets("pool", &all_targets);
+
+    // Pin a 700-token undispatched promoted head onto worker-a.
+    let blocker = scheduler
+        .acquire(
+            legacy_identity("blocker-slow-b", false),
+            ContextTokens::estimated(9_900),
+            &rank_a_only,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut head = Box::pin(scheduler.acquire(
+        legacy_identity("p-slow-b", false),
+        ContextTokens::estimated(100),
+        &rank_a_only,
+        None,
+    ));
+    let mut promoted = Box::pin(scheduler.acquire(
+        legacy_identity("p-slow-b", false),
+        ContextTokens::estimated(600),
+        &rank_a_only,
+        None,
+    ));
+    assert!(futures::poll!(&mut head).is_pending());
+    assert!(futures::poll!(&mut promoted).is_pending());
+    scheduler.complete(&blocker, true, true, None, None);
+    drop(head);
+
+    // Re-sync both targets before starting the multi-worker scrape.
+    scheduler.sync_targets("pool", &all_targets);
+    let epoch = scheduler.begin_observation(&all_targets);
+
+    let provider = VllmMetricsObservationProvider::new(reqwest::Client::new(), None);
+    let scrape_targets = all_targets.to_vec();
+    let scrape_task = tokio::spawn(async move { provider.observe(&scrape_targets).await });
+
+    // Wait until worker-a has already served its 200-token sample while
+    // worker-b's scrape is still blocked.
+    worker_a_served.notified().await;
+    // Dispatch the 700-token promoted head onto worker-a during worker-b's delay.
+    let promoted = promoted.await.unwrap();
+    assert_eq!(promoted.target_id, "worker-a");
+
+    // Now let worker-b finish and apply the collected observations.
+    release_worker_b.notify_one();
+    let (observations, failures) = scrape_task.await.unwrap();
+    assert!(
+        failures.is_empty(),
+        "unexpected scrape failures: {failures:?}"
+    );
+    scheduler.apply_observations(epoch, observations);
+
+    let worker_a_usage = scheduler
+        .diagnostics()
+        .ranks
+        .into_iter()
+        .find(|rank| rank.target_id == "worker-a")
+        .unwrap()
+        .router_estimated_used_tokens;
+    assert_eq!(worker_a_usage, 900);
+
+    scheduler.complete(&promoted, true, true, Some(600), None);
+    handle_a.await.unwrap();
+    handle_b.await.unwrap();
 }
