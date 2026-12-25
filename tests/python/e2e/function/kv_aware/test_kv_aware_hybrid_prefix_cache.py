@@ -86,7 +86,8 @@ def _hybrid_parameters(deployment: str):
             marks = [
                 mark
                 for mark in hardware_marks(
-                    res={"cuda": "H100" if ready else "H20"}, num_cards=cards
+                    res=case.get("hardware", {"cuda": "H100" if ready else "H20"}),
+                    num_cards=cards,
                 )
                 if mark.name != "skipif"
             ]
