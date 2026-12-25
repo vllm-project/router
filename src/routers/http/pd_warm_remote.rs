@@ -1,14 +1,18 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
-use super::{dp_utils, pd_program_adapter::PdProgramRuntime, program_adapter::ProgramCompletion};
+use super::{
+    dp_utils,
+    pd_program_adapter::{check_queue_deadline, PdObservations, PdProgramExecution},
+    pd_types::PendingPrefill,
+    program_adapter::ProgramCompletion,
+};
 use crate::config::types::PdProgramSchedulingConfig;
 use crate::core::Worker;
 use crate::kv_decision::KvDecisionTrace;
 use crate::metrics::RouterMetrics;
 use crate::program_core::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
-use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget};
+use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget, ScheduleError};
 use crate::routers::header_utils;
-use crate::routers::program::ProgramScheduler;
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
@@ -477,6 +481,8 @@ async fn identify_uncached(
 }
 /// Why an internal prefill call failed.
 enum PrefillError {
+    /// The attempt did not start before the Program's queue deadline.
+    QueueTimeout,
     /// The prefill target rejected the request; forward this response intact.
     Upstream(reqwest::Response),
     /// Transport or protocol failure detected before any output.
@@ -500,10 +506,22 @@ enum TurnResult {
 }
 
 /// Rebuild a forwarded backend response with its original status and headers.
-fn forward_backend_response(response: reqwest::Response) -> Response {
+fn forward_backend_response(
+    response: reqwest::Response,
+    mut prefill: Option<PendingPrefill>,
+) -> Response {
     let status = response.status();
     let headers = header_utils::preserve_response_headers(response.headers());
-    let body = Body::from_stream(response.bytes_stream());
+    // A forwarded error is streamed intact. Its P slot follows the upstream
+    // body through EOF or failure, including a client drop before the first poll.
+    let mut stream = response.bytes_stream();
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        let item = stream.poll_next_unpin(cx);
+        if matches!(item, std::task::Poll::Ready(None | Some(Err(_)))) {
+            prefill.take();
+        }
+        item
+    }));
     let mut result = Response::new(body);
     *result.status_mut() = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     *result.headers_mut() = headers;
@@ -535,8 +553,8 @@ async fn prefill(
     request: &Value,
     headers: Option<&HeaderMap>,
     params: Option<&Value>,
-    max_metadata: usize,
-    max_response: usize,
+    config: &PdProgramSchedulingConfig,
+    deadline: tokio::time::Instant,
 ) -> Result<Value, PrefillError> {
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
@@ -552,14 +570,16 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
-    let response =
-        crate::otel_http::send_request(builder(client, p, "/v1/completions", headers).json(&r))
-            .await
-            .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
+    let request = builder(client, p, "/v1/completions", headers).json(&r);
+    // Retry admission and request preparation can consume the remaining budget.
+    check_queue_deadline(deadline).map_err(|_| PrefillError::QueueTimeout)?;
+    let response = crate::otel_http::send_request(request)
+        .await
+        .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
     if !response.status().is_success() {
         return Err(PrefillError::Upstream(response));
     }
-    let bytes = read_bounded(response, max_response, Some("prefill"))
+    let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
         .await
         .map_err(PrefillError::Failed)?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -567,7 +587,7 @@ async fn prefill(
     if value.get("error").is_some()
         || !value
             .get("kv_transfer_params")
-            .is_some_and(|p| bounded_metadata(p, max_metadata))
+            .is_some_and(|p| bounded_metadata(p, config.max_metadata_bytes))
     {
         return Err(PrefillError::Failed(
             "Missing verified P transfer metadata".into(),
@@ -619,543 +639,43 @@ async fn local_prefix(
         .and_then(|n| usize::try_from(n).ok())
 }
 
-/// Fully separate from native PD: unsupported exact-token/capability requests use
-/// the native two-stage path.
-///
-/// `None` hands the turn back to the caller *unconsumed*: the caller then
-/// dispatches the prefill it already selected. Every `None` exit therefore has
-/// to stay above `claim()`, `pd_load.admit_bound_with_trace()` and
-/// `runtime.reserve_prefill()`; an early `None` after any of those points would
-/// let the caller claim, charge and reserve twice for one turn. This is checked
-/// by `cold_fallback_consumes_one_prefill_selection_per_turn` only indirectly
-/// (`round_robin` alternation), so keep the exits grouped at the top.
-///
-/// `prefills` carries the target and the worker it charges together: both are
-/// derived from `policy_prefill`, so a caller cannot pass a target whose
-/// capacity is charged to a different worker.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn execute(
-    runtime: &PdProgramRuntime,
-    warm_remote: Arc<PdWarmRemoteRuntime>,
-    client: &reqwest::Client,
-    completion: &ProgramCompletion,
-    request: &Value,
-    path: &str,
-    headers: Option<&HeaderMap>,
-    prefills: &[(ProgramTarget, Arc<dyn Worker>)],
-    targets: &[ProgramTarget],
-    policy_prefill: usize,
-    pd_load: &Arc<super::pd_types::PdLoadManager>,
-    decode_worker: Arc<dyn Worker>,
-    prefill_trace: Option<KvDecisionTrace>,
-) -> Option<Result<(Response, Option<PdResponseContext>), String>> {
-    // Discovery lacks a registration incarnation fence for this protocol.
-    if runtime.discovery {
-        warm_remote.count("unverified_discovery_fallback");
-        return None;
+/// Declined leaves the original selection and reservation untouched.
+/// A local queue rejection releases the turn before returning an error body.
+pub(super) enum WarmOutcome {
+    Declined,
+    Rejected(ScheduleError),
+    Handled(Result<(Response, Option<Box<PdResponseContext>>), String>),
+}
+
+/// A warm transport can request a restart but cannot finish a Program,
+/// clone its completion, or change the active dispatch directly.
+pub(super) struct RunningTurn<'a>(pub(super) &'a mut ProgramCompletion);
+
+impl RunningTurn<'_> {
+    fn dispatch(&self) -> &ProgramDispatch {
+        self.0.dispatch()
     }
-    let topology_revision = runtime.worker_registry.revision();
-    let prompt = match exact_request(request, path, warm_remote.config.max_prefix_tokens) {
-        Some(prompt) => prompt,
-        None => {
-            // Text prompts, n>1, missing return_token_ids, or an over-budget
-            // context: all fall back to the native path, but operators need to see why.
-            warm_remote.count("request_shape_unsupported");
-            return None;
-        }
-    };
-    let mut dispatch = completion.dispatch().clone();
-    let d = targets.iter().find(|t| t.id == dispatch.target_id)?;
-    let (p, prefill_worker) = prefills.get(policy_prefill)?;
-    // Capability failure is a conservative fallback to the native path, never a
-    // warm/local guess.
-    let (de, pe) = match tokio::join!(
-        warm_remote.identify(client, d, headers, topology_revision),
-        warm_remote.identify(client, p, headers, topology_revision)
-    ) {
-        (Ok(d), Ok(p)) if d.profile == p.profile => (d, p),
-        _ => {
-            warm_remote.count("capability_cold_fallback");
-            warm_remote.invalidate_target(&d.base_url, d.dp_rank);
-            return None;
-        }
-    };
-    let identity = request_identity(request);
-    // Without warm reads or local reuse there is no consumer for a candidate;
-    // claiming one would only consume it and inflate the claim counters.
-    let mut candidate = if warm_remote.config.warm_remote || warm_remote.config.local_append {
-        warm_remote.claim(&dispatch, &prompt, identity)
-    } else {
-        None
-    };
-    if let Some(c) = candidate.as_ref() {
-        // A candidate must be validated against a *fresh* source identity:
-        // a restart at the same URL keeps the URL but drops the retained KV.
-        let source = identify_uncached(client, &c.source, headers, &warm_remote.config).await;
-        if c.topology_revision != topology_revision
-            || source.as_ref().ok() != Some(&c.engine)
-            || c.engine.profile != de.profile
-            || !c.engine.bidirectional
-        {
-            candidate = None;
-            warm_remote.count("source_epoch_rejected");
-        }
-    }
-    let coverage = candidate.as_ref().map_or(0, |c| c.prefix.len());
-    let local_coverage = if warm_remote.config.local_append
-        && de.local_miss_guard
-        && de.local_prefix_probe
-        && candidate
-            .as_ref()
-            .is_some_and(|c| c.source == *d && c.engine == de)
-    {
-        local_prefix(
-            client,
-            d,
-            request,
-            headers,
-            &de,
-            warm_remote.config.max_metadata_bytes,
-        )
-        .await
-        .filter(|n| *n <= prompt.len())
-    } else {
-        None
-    };
-    let running = runtime.scheduler.pd_rank_load(&d.id);
-    // P targets have no rank observation: read the per-P metrics scrape.
-    // Native PD metrics label engines without the http:// scheme.
-    let p_metric = p.base_url.strip_prefix("http://").unwrap_or(&p.base_url);
-    let d_metric = d.base_url.strip_prefix("http://").unwrap_or(&d.base_url);
-    let p_kv_usage = runtime.scheduler.pd_prefill_kv_usage(&p.base_url);
-    let p_running = runtime.scheduler.pd_prefill_load(&p.base_url);
-    let warm_pressure_ok = p_kv_usage
-        .is_none_or(|usage| usage >= warm_remote.config.warm_min_p_kv_usage)
-        && p_running.is_none_or(|running| running <= warm_remote.config.warm_max_p_running);
-    let mut route = if warm_remote.config.warm_remote
-        && pe.bidirectional
-        && pe.fail_on_load_error
-        && candidate.is_some()
-        && warm_pressure_ok
-    {
-        PdPath::WarmRemote
-    } else {
-        if warm_remote.config.warm_remote && candidate.is_some() && !warm_pressure_ok {
-            warm_remote.count("warm_skipped_pressure");
-        }
-        PdPath::ColdRemote
-    };
-    let mut predicted = None;
-    let mut local_permit = None;
-    let mut local_running_limit = 0;
-    if let (Some(table), Some(running)) = (&warm_remote.config.calibration, running) {
-        if table.profile == de.profile {
-            predicted = table.estimate(
-                route,
-                prompt.len(),
-                prompt.len().saturating_sub(if route == PdPath::WarmRemote {
-                    coverage
-                } else {
-                    0
-                }),
-                running,
-                warm_remote.correction(route, &d.id),
-            );
-            // Warm availability alone does not establish it as the cheapest route.
-            if route == PdPath::WarmRemote {
-                let cold = table.estimate(
-                    PdPath::ColdRemote,
-                    prompt.len(),
-                    prompt.len(),
-                    running,
-                    warm_remote.correction(PdPath::ColdRemote, &d.id),
-                );
-                if let (Some(warm), Some(cold)) = (predicted, cold) {
-                    if warm + table.min_route_gain_seconds >= cold {
-                        route = PdPath::ColdRemote;
-                        predicted = Some(cold);
-                        warm_remote.count("calibrated_cold_preferred");
-                    }
-                }
-            }
-            if warm_remote.config.local_append
-                && de.local_miss_guard
-                && candidate
-                    .as_ref()
-                    .is_some_and(|c| c.source == *d && c.engine == de)
-            {
-                let miss = local_coverage.map(|h| prompt.len().saturating_sub(h));
-                if let Some(miss) =
-                    miss.filter(|m| *m <= warm_remote.config.local_execution_budget_tokens)
-                {
-                    let local = table.estimate(
-                        PdPath::LocalAppend,
-                        prompt.len(),
-                        miss,
-                        running,
-                        warm_remote.correction(PdPath::LocalAppend, &d.id),
-                    );
-                    if let (Some(remote), Some(local)) = (predicted, local) {
-                        if local + table.min_route_gain_seconds < remote {
-                            local_permit = warm_remote.local_permit(&d.id);
-                            if local_permit.is_some() {
-                                route = PdPath::LocalAppend;
-                                predicted = Some(local);
-                                local_running_limit = table
-                                    .cells
-                                    .iter()
-                                    .find(|c| {
-                                        c.path == PdPath::LocalAppend
-                                            && (c.context_min..=c.context_max)
-                                                .contains(&prompt.len())
-                                            && (c.miss_min..=c.miss_max).contains(&miss)
-                                            && (c.running_min..=c.running_max).contains(&running)
-                                    })
-                                    .map_or(0, |c| c.running_max);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let event_revision = warm_remote.revision_for(d);
-    let started = Instant::now();
-    // Charge the same native P/D accounting the native two-stage path uses so
-    // load-aware policies and
-    // the published PD occupancy metrics see Program traffic too.
-    // admit_bound_with_trace charges PdLoadManager and attaches the workers itself, so
-    // do not attach again: finish/Drop decrement exactly once.
-    let attempt = pd_load.admit_bound_with_trace(prefill_worker.clone(), decode_worker, None);
-    // The load reservation and selection survive a retry. Its scheduler attempt does not.
-    let trace_attempt = |current: &ProgramDispatch| {
-        prefill_trace
-            .as_ref()
-            .map_or_else(tracing::Span::none, |trace| {
-                trace.program_attempt_span(
-                    current.attempt_id() != completion.dispatch().attempt_id(),
-                )
-            })
-    };
-    let mut attempt_span = trace_attempt(&dispatch);
-    let result = async {
-        let d_params = if route == PdPath::LocalAppend {
-            attempt.finish_prefill();
-            json!({"do_remote_decode":false,"do_remote_prefill":false,"pd_local_max_miss_tokens":warm_remote.config.local_execution_budget_tokens,"pd_local_max_running_requests":local_running_limit,"pd_local_max_local_prefills":warm_remote.config.max_local_requests_per_target})
-        } else {
-            let permit = runtime
-                .reserve_prefill(&p.id)
-                .await
-                .map_err(|_| "P capacity timeout")?;
-            if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await?
-                    != pe
-            {
-                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
-                return Err("P epoch changed after capacity wait".into());
-            }
-            let warm = candidate.as_ref().filter(|c| {
-                route == PdPath::WarmRemote
-                    && c.expires
-                        > Instant::now()
-                            + Duration::from_secs_f64(
-                                warm_remote
-                                    .config
-                                    .lease_margin_seconds
-                                    .max(c.engine.read_margin_millis as f64 / 1000.0),
-                            )
-            });
-            if route == PdPath::WarmRemote && warm.is_none() {
-                route = PdPath::ColdRemote;
-                predicted = None;
-                warm_remote.count("expired_before_read");
-            }
-            RouterMetrics::record_pd_prefill_request(p_metric);
-            let mut value = prefill(
-                client,
-                p,
-                request,
-                headers,
-                warm.map(|c| &c.params),
-                warm_remote.config.max_metadata_bytes,
-                warm_remote.config.max_response_bytes,
-            )
-            .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
-            .await;
-            // Only a warm read failure is retried cold. Ordinary upstream
-            // rejections are forwarded so the client keeps the status/body.
-            let retry_cold = warm.is_some()
-                && match &value {
-                    Err(PrefillError::Upstream(response)) => response.status().is_server_error(),
-                    Err(PrefillError::Failed(_)) => true,
-                    Ok(_) => false,
-                };
-            if retry_cold {
-                dispatch = completion
-                    .restart_pd_attempt()
-                    .ok_or("Cold retry resource recheck failed")?;
-                attempt_span = trace_attempt(&dispatch);
-                warm_remote.count("warm_read_cold_retry");
-                warm_remote.read_outcome_in_profile(false, &de.profile);
-                route = PdPath::ColdRemote;
-                predicted = None;
-                // New transport ID, one bounded retry; no source metadata is reinserted.
-                value = prefill(
-                    client,
-                    p,
-                    request,
-                    headers,
-                    None,
-                    warm_remote.config.max_metadata_bytes,
-                    warm_remote.config.max_response_bytes,
-                )
-                .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
-                .await;
-            }
-            drop(permit);
-            attempt.finish_prefill();
-            let value = match value {
-                Ok(value) => value,
-                Err(PrefillError::Upstream(response)) => {
-                    RouterMetrics::record_pd_prefill_error(&p.base_url);
-                    return Ok(TurnResult::Forward(forward_backend_response(response)));
-                }
-                Err(PrefillError::Failed(error)) => {
-                    RouterMetrics::record_pd_prefill_error(&p.base_url);
-                    return Err(error);
-                }
-            };
-            if value
-                .pointer("/kv_transfer_params/pd_instance_epoch")
-                .and_then(Value::as_str)
-                != Some(pe.instance_epoch.as_str())
-            {
-                warm_remote.invalidate_target(&p.base_url, p.dp_rank);
-                return Err("P response instance epoch mismatch".into());
-            }
-            if let Some(f) = value.pointer("/kv_transfer_params/pd_feedback") {
-                let external = f
-                    .get("external_cached_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if route == PdPath::WarmRemote {
-                    warm_remote.count(if external > 0 {
-                        "warm_external_read"
-                    } else {
-                        "warm_local_cache_hit"
-                    });
-                    if external > 0 {
-                        warm_remote.read_outcome_in_profile(true, &de.profile);
-                    }
-                }
-            }
-            let mut params = value["kv_transfer_params"].clone();
-            params["do_remote_prefill"] = json!(true);
-            params["do_remote_decode"] = json!(false);
-            params
-        };
-        // Revalidate endpoint epochs after P waiting/compute and before D dispatch.
-        if runtime.worker_registry.revision() != topology_revision
-            || warm_remote.identify(client, d, headers, topology_revision).await? != de
-        {
-            warm_remote.invalidate_target(&d.base_url, d.dp_rank);
-            return Err("D epoch changed before dispatch".into());
-        }
-        let mut dr = request.clone();
-        dr["kv_transfer_params"] = d_params;
-        let d_started = Instant::now();
-        RouterMetrics::record_pd_decode_request(d_metric);
-        attempt.begin_decode();
-        let response = crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
-            .await
-            .map_err(|_| "PD decode transport failure")?;
-        let streaming = request.get("stream") == Some(&Value::Bool(true));
-        match gate_response(
-            response,
-            streaming,
-            warm_remote.config.max_metadata_bytes,
-            warm_remote.config.max_response_bytes,
-        )
-        .await?
-        {
-            GateOutcome::Ready(response) => Ok(TurnResult::Dispatch(response, d_started)),
-            GateOutcome::Forward(response) => {
-                RouterMetrics::record_pd_decode_error(d_metric);
-                Ok(TurnResult::Forward(response))
-            }
-        }
-    }
-    .await;
-    match result {
-        Ok(TurnResult::Dispatch(response, d_started)) => {
-            drop(local_permit.take());
-            let response = attempt.track_response(response);
-            Some(Ok((
-                response,
-                Some(PdResponseContext {
-                    runtime: warm_remote,
-                    scheduler: runtime.scheduler.clone(),
-                    worker_registry: runtime.worker_registry.clone(),
-                    topology_revision,
-                    dispatch: dispatch.clone(),
-                    source: d.clone(),
-                    engine: de,
-                    prompt,
-                    identity,
-                    path: route,
-                    predicted,
-                    started,
-                    d_started,
-                    output: Vec::new(),
-                    observed_prompt: None,
-                    observed_output_count: None,
-                    params: None,
-                    invalid: false,
-                    local_permit,
-                    first_output: None,
-                    event_revision,
-                }),
-            )))
-        }
-        Ok(TurnResult::Forward(response)) => {
-            drop(local_permit.take());
-            attempt.finish_decode();
-            // The upstream error is forwarded unchanged; the body tracker
-            // settles the Program turn as failed without publishing candidates.
-            Some(Ok((response, None)))
-        }
-        Err(error) if route == PdPath::LocalAppend => {
-            drop(local_permit);
-            dispatch = match completion.restart_pd_attempt() {
-                Some(d) => d,
-                None => return Some(Err("Cold retry resource recheck failed".into())),
-            };
-            attempt_span = trace_attempt(&dispatch);
-            warm_remote.count("local_guard_cold_retry");
-            // One remote retry while the same D reservation still covers the exact work.
-            // Local rejected before output; use a fresh backend attempt and P permit.
-            let permit = match runtime.reserve_prefill(&p.id).await {
-                Ok(p) => p,
-                Err(_) => return Some(Err(error)),
-            };
-            if runtime.worker_registry.revision() != topology_revision
-                || warm_remote
-                    .identify(client, p, headers, topology_revision)
-                    .await
-                    .as_ref()
-                    .ok()
-                    != Some(&pe)
-            {
-                return Some(Err("P epoch changed before local cold retry".into()));
-            }
-            RouterMetrics::record_pd_prefill_request(p_metric);
-            let value = prefill(
-                client,
-                p,
-                request,
-                headers,
-                None,
-                warm_remote.config.max_metadata_bytes,
-                warm_remote.config.max_response_bytes,
-            )
-            .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
-            .await;
-            drop(permit);
-            let fallback = async {
-                let value = match value {
-                    Ok(value) => value,
-                    Err(PrefillError::Upstream(response)) => {
-                        RouterMetrics::record_pd_prefill_error(&p.base_url);
-                        return Ok(TurnResult::Forward(forward_backend_response(response)));
-                    }
-                    Err(PrefillError::Failed(error)) => {
-                        RouterMetrics::record_pd_prefill_error(&p.base_url);
-                        return Err(error);
-                    }
-                };
-                if value
-                    .pointer("/kv_transfer_params/pd_instance_epoch")
-                    .and_then(Value::as_str)
-                    != Some(pe.instance_epoch.as_str())
-                {
-                    warm_remote.invalidate_target(&p.base_url, p.dp_rank);
-                    return Err("P retry response instance epoch mismatch".into());
-                }
-                if runtime.worker_registry.revision() != topology_revision
-                    || warm_remote
-                        .identify(client, d, headers, topology_revision)
-                        .await?
-                        != de
-                {
-                    warm_remote.invalidate_target(&d.base_url, d.dp_rank);
-                    return Err("D epoch changed during cold fallback".into());
-                }
-                let mut dr = request.clone();
-                dr["kv_transfer_params"] = value["kv_transfer_params"].clone();
-                dr["kv_transfer_params"]["do_remote_decode"] = json!(false);
-                dr["kv_transfer_params"]["do_remote_prefill"] = json!(true);
-                let d_started = Instant::now();
-                RouterMetrics::record_pd_decode_request(d_metric);
-                // The first local attempt may have failed before decode began.
-                attempt.begin_decode();
-                let response =
-                    crate::otel_http::send_request(builder(client, d, path, headers).json(&dr))
-                        .await
-                        .map_err(|_| "Cold fallback transport failure")?;
-                let gate = gate_response(
-                    response,
-                    request.get("stream") == Some(&Value::Bool(true)),
-                    warm_remote.config.max_metadata_bytes,
-                    warm_remote.config.max_response_bytes,
-                )
-                .await?;
-                match gate {
-                    GateOutcome::Ready(response) => Ok(TurnResult::Dispatch(response, d_started)),
-                    GateOutcome::Forward(response) => {
-                        RouterMetrics::record_pd_decode_error(d_metric);
-                        Ok(TurnResult::Forward(response))
-                    }
-                }
-            }
-            .await;
-            Some(fallback.map(|turn| match turn {
-                TurnResult::Dispatch(response, d_started) => (
-                    attempt.track_response(response),
-                    Some(PdResponseContext {
-                        runtime: warm_remote,
-                        scheduler: runtime.scheduler.clone(),
-                        worker_registry: runtime.worker_registry.clone(),
-                        topology_revision,
-                        dispatch: dispatch.clone(),
-                        source: d.clone(),
-                        engine: de,
-                        prompt,
-                        identity,
-                        path: PdPath::ColdRemote,
-                        predicted: None,
-                        started,
-                        d_started,
-                        output: Vec::new(),
-                        observed_prompt: None,
-                        observed_output_count: None,
-                        params: None,
-                        invalid: false,
-                        local_permit: None,
-                        first_output: None,
-                        event_revision,
-                    }),
-                ),
-                TurnResult::Forward(response) => {
-                    attempt.finish_decode();
-                    (response, None)
-                }
-            }))
-        }
-        Err(e) => Some(Err(e)),
+    fn restart(&mut self) -> Option<ProgramDispatch> {
+        self.0.restart_pd_attempt()
     }
 }
+
+fn current_warm_worker(registry: &crate::core::WorkerRegistry, worker: &Arc<dyn Worker>) -> bool {
+    registry.is_current(worker) && worker.is_available()
+}
+
+// Planning needs the selected registrations and a live D. LocalAppend
+// can still run if P's breaker opened after selection.
+fn can_plan_warm_turn(
+    registry: &crate::core::WorkerRegistry,
+    p: &Arc<dyn Worker>,
+    d: &Arc<dyn Worker>,
+) -> bool {
+    registry.is_current(p) && current_warm_worker(registry, d)
+}
+
+mod turn;
+pub(super) use turn::WarmRequest;
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 /// Buffer only until a first output or a terminal pre-output error. Never splice
@@ -1170,7 +690,9 @@ async fn gate_response(
     if !status.is_success() {
         // Keep the upstream status, body and headers (validation errors,
         // overload with Retry-After) instead of collapsing them into a 503.
-        return Ok(GateOutcome::Forward(forward_backend_response(response)));
+        return Ok(GateOutcome::Forward(forward_backend_response(
+            response, None,
+        )));
     }
     let headers = header_utils::preserve_response_headers(response.headers());
     let mut stream: ByteStream = Box::pin(response.bytes_stream());
@@ -1259,7 +781,7 @@ async fn gate_response(
 
 pub(super) struct PdResponseContext {
     runtime: Arc<PdWarmRemoteRuntime>,
-    scheduler: Arc<ProgramScheduler>,
+    observations: PdObservations,
     worker_registry: Arc<crate::core::WorkerRegistry>,
     topology_revision: u64,
     dispatch: ProgramDispatch,
@@ -1277,7 +799,6 @@ pub(super) struct PdResponseContext {
     params: Option<Value>,
     invalid: bool,
     event_revision: (u64, u64, u64),
-    local_permit: Option<OwnedSemaphorePermit>,
     first_output: Option<Instant>,
 }
 impl PdResponseContext {
@@ -1341,13 +862,12 @@ impl PdResponseContext {
         }
     }
     pub fn finish(&mut self, success: bool, completion: &ProgramCompletion) {
-        self.local_permit.take();
         self.runtime.refresh_loss();
         if !success
             || self.invalid
             || self.worker_registry.revision() != self.topology_revision
             || self.runtime.revision_for(&self.source) != self.event_revision
-            || !self.scheduler.dispatch_is_current(&self.dispatch)
+            || !self.observations.dispatch_is_current(&self.dispatch)
         {
             self.runtime.count("incomplete_candidate_discarded");
             return;
@@ -1460,10 +980,11 @@ impl PdResponseContext {
             let mut chosen = 0.0_f64;
             if let (Some(table), Some(running)) = (
                 &self.runtime.config.calibration,
-                self.scheduler.pd_rank_load(&self.source.id),
+                self.observations.pd_rank_load(&self.source.id),
             ) {
                 if table.profile == self.engine.profile {
-                    let (intervals, growth, max) = self.scheduler.pd_ttl_factors(&self.source.id);
+                    let (intervals, growth, max) =
+                        self.observations.pd_ttl_factors(&self.source.id);
                     let context = prefix.len().saturating_add(growth);
                     let keep = table.estimate(
                         PdPath::WarmRemote,
@@ -1512,7 +1033,10 @@ impl PdResponseContext {
                 // observed inter-turn intervals and the estimated cost of
                 // recomputing the served prefix. The verified source lease still
                 // bounds the result.
-                if let Some(online) = self.scheduler.pd_fitted_ttl(&self.source.id, prefix.len()) {
+                if let Some(online) = self
+                    .observations
+                    .pd_fitted_ttl(&self.source.id, prefix.len())
+                {
                     chosen = online.as_secs_f64();
                     self.runtime.count("automatic_ttl_online");
                 }
@@ -1528,7 +1052,7 @@ impl PdResponseContext {
             });
         }
         // Explicit TTL is still bounded by source availability when it relies on it.
-        if self.scheduler.pd_explicit_ttl_enabled() {
+        if self.observations.pd_explicit_ttl_enabled() {
             if let Some(hint) = self.dispatch.request_hints().kv_retention_ttl {
                 completion.set_pd_ttl(hint.min(bounded_pd_duration(budget)));
             }
@@ -1585,7 +1109,54 @@ impl PdResponseContext {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
     use crate::program_core::ProgramRequestHints;
+
+    fn prefill_worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ))
+    }
+
+    fn decode_worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode))
+    }
+
+    #[test]
+    fn warm_entry_allows_prefill_breaker_to_open_after_selection() {
+        let registry = WorkerRegistry::new();
+        let (p, d) = (prefill_worker(), decode_worker());
+        registry.register(p.clone());
+        registry.register(d.clone());
+        let revision = registry.revision();
+        p.circuit_breaker().force_open();
+        assert!(!p.is_available());
+        assert_eq!(registry.revision(), revision);
+        assert!(can_plan_warm_turn(&registry, &p, &d));
+        d.circuit_breaker().force_open();
+        assert!(!can_plan_warm_turn(&registry, &p, &d));
+    }
+
+    #[test]
+    fn warm_queue_rejects_same_address_replacements() {
+        let registry = WorkerRegistry::new();
+        let (p, d) = (prefill_worker(), decode_worker());
+        registry.register(p.clone());
+        registry.register(d.clone());
+        assert!(can_plan_warm_turn(&registry, &p, &d));
+        registry.remove_by_url(d.url()).unwrap();
+        let next_d = decode_worker();
+        registry.register(next_d.clone());
+        assert!(!can_plan_warm_turn(&registry, &p, &d));
+        assert!(can_plan_warm_turn(&registry, &p, &next_d));
+        registry.remove_by_url(p.url()).unwrap();
+        registry.register(prefill_worker());
+        assert!(!can_plan_warm_turn(&registry, &p, &next_d));
+    }
+
     fn dispatch(attempt: u64, epoch: u64, generation: u64) -> ProgramDispatch {
         ProgramDispatch::new(
             attempt,
