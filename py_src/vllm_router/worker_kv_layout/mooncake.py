@@ -98,7 +98,7 @@ def _worker_lookup_layout(
             (
                 db.chunk_size if hasattr(db, "chunk_size") else db.block_size,
                 [f"{prefix}@" for prefix in prefixes],
-                group.kv_cache_spec.prefix_cacheable,
+                getattr(group, "kv_cache_spec", group).prefix_cacheable,
             )
             for db, prefixes, group in zip(
                 store.token_dbs,

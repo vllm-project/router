@@ -145,8 +145,12 @@ def _runtime_group_capability(
         issubclass(group.manager_cls, MambaManager)
         and group.manager_config.params.enable_prefix_caching is True
     )
+    specs = getattr(group, "distinct_specs", None)
+    if specs is None:
+        # vLLM 0.36+ exposes one spec per layer, including repeated specs.
+        specs = dict.fromkeys(group.kv_cache_specs.values())
     entries = []
-    for spec in group.distinct_specs:
+    for spec in specs:
         entry = _group_capability(
             metadata,
             spec,

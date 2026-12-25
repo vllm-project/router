@@ -256,6 +256,13 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
     both_sizes = engine_layout._engine_rank_capabilities(engine, publisher)
     assert both_sizes["mooncake_store"]["groups"][1]["chunk_tokens"] == 64
 
+    # Manager-owned groups expose the cache policy directly.
+    store._kv_cache_groups = [
+        SimpleNamespace(prefix_cacheable=groups[i].kv_cache_spec.prefix_cacheable)
+        for i in worker_group_ids
+    ]
+    assert engine_layout._engine_rank_capabilities(engine, publisher) == report
+
     connector.connector_scheduler.enable_lookup = False
     assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
         engine, publisher
@@ -465,6 +472,16 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
     assert (entry["cache_role"], entry["tokens_per_state"]) == ("indexer", "4")
     sparse.participates_in_prefix_caching = False
     assert engine_layout._runtime_group_capability(metadata, mla) is None
+
+    # Per-layer specs may repeat each role across multiple layers.
+    spec = make_dataclass("Spec", ["cache_role", "tokens_per_state"], frozen=True)
+    del mla.distinct_specs
+    mla.kv_cache_specs = {
+        "kv.0": spec("sparse", 1),
+        "kv.1": spec("sparse", 1),
+        "indexer": spec("indexer", 4),
+    }
+    assert engine_layout._runtime_group_capability(metadata, mla) == entry
 
 
 def test_decode_tail_drop_uses_the_effective_lookup_groups():
