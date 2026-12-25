@@ -13,8 +13,8 @@ from uuid import uuid4
 import msgpack
 import zmq
 
-from tests.python.e2e.acc.kv_events import KvEventProxy
-from tests.python.e2e.acc.runtime import (
+from tests.python.e2e.helpers.kv_events import KvEventProxy
+from tests.python.e2e.helpers.kv_runtime import (
     ResponseGate,
     Scenario,
     Worker,

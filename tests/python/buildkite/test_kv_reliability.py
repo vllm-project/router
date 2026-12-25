@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 import pytest
 import yaml
 
-from tests.python.e2e.acc.request_pause import RequestPause
+from tests.python.e2e.reliability.request_pause import RequestPause
 
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -240,7 +240,9 @@ if [ "$ACC_FAILURE_STAGE:$phase" = mooncake_timing_tests:mooncake-timing ]; then
         "mooncake_tests": 3,
         "mooncake_timing_tests": 3,
     }[failed_stage]
-    acceptance = [args for args in pytest_calls if "tests/python/e2e/acc" in args]
+    acceptance = [
+        args for args in pytest_calls if "tests/python/e2e/reliability" in args
+    ]
     assert len(acceptance) == count
     expected_selectors = [
         "not requires_gdb and not timing_sensitive",
@@ -248,6 +250,11 @@ if [ "$ACC_FAILURE_STAGE:$phase" = mooncake_timing_tests:mooncake-timing ]; then
         "requires_gdb",
     ]
     for index, args in enumerate(acceptance):
+        assert "--confcutdir=tests/python/e2e" in args
+        assert sorted(arg for arg in args if arg.startswith("tests/")) == [
+            "tests/python/e2e/function/observability",
+            "tests/python/e2e/reliability",
+        ]
         assert args[args.index("-m") + 1] == expected_selectors[index]
         assert "-k" not in args
         assert ("-n" in args) == (index == 0)

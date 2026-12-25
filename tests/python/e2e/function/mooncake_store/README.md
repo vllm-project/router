@@ -8,9 +8,9 @@ ready CI. Heavy vLLM imports and model downloads are lazy and GPU-only.
 | File | Responsibility / reuse |
 | --- | --- |
 | `test_mooncake_store.py` | Grouped CPU assertions. |
-| `runtime.py` | Store events/credit; reuses `acc.runtime.Scenario`, `Worker`, `WorkerGateway`, `ResponseGate`, `wait_for`, `KvEventProxy` and `mock_worker.kv_store`. |
+| `runtime.py` | Store events/credit; reuses `e2e.helpers.kv_runtime.Scenario`, `Worker`, `WorkerGateway`, `ResponseGate`, `wait_for`, `KvEventProxy` and `mock_worker.kv_store`. |
 | `test_mooncake_store_real.py` | Two physical checks, one worker per GPU. |
-| `real_worker.py` | Native Store inventory/checkpoints and output oracle; reuses `helpers.launch` for worker launch, health, leased ports and cleanup, `helpers.process` for Master/Router lifecycle and argv, `acc.runtime.wait_for`, shared log parsers and `kv_events.batch_events`. Includes the read-only layout probe. |
+| `real_worker.py` | Native Store inventory/checkpoints and output oracle; reuses `helpers.launch` for worker launch, health, leased ports and cleanup, `helpers.process` for Master/Router lifecycle and argv, `e2e.helpers.kv_runtime.wait_for`, shared log parsers and `kv_events.batch_events`. Includes the read-only layout probe. |
 | `conftest.py` | Mock/real fixtures; pinned downloads use `huggingface_hub.snapshot_download` and CI's existing HF cache/token setup. |
 
 No separate test image, download CLI or resource-monitoring framework is needed.
@@ -117,5 +117,5 @@ per-case durations and the numerical-control evidence.
 The exact pool lookup-to-commit race remains outside this Python suite. Existing
 coverage is
 [`store_revocation_preserves_local_prefill_and_decode_occupancy`](../../../../../src/policies/kv_aware/tests/mooncake_store.rs)
-and native-worker [`test_kv_credit_revalidation.py`](../../acc/test_kv_credit_revalidation.py).
+and native-worker [`test_kv_credit_revalidation.py`](../../reliability/test_kv_credit_revalidation.py).
 Different-real-model interoperability remains outside the two physical checks.

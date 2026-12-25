@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from tests.python.e2e.acc.runtime import ResponseGate, wait_for
+from tests.python.e2e.helpers.kv_runtime import ResponseGate, wait_for
 from tests.python.e2e.function.mooncake_store.runtime import BLOCK, pool
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]

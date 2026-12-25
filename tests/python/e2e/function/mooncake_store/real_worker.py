@@ -22,8 +22,8 @@ import zmq
 from prometheus_client.parser import text_string_to_metric_families
 
 from tests.python.e2e.function.helpers import launch
-from tests.python.e2e.acc.kv_events import batch_events
-from tests.python.e2e.acc.runtime import ANSI_ESCAPE, wait_for
+from tests.python.e2e.helpers.kv_events import batch_events
+from tests.python.e2e.helpers.kv_runtime import ANSI_ESCAPE, wait_for
 from tests.python.e2e.function.mooncake_store.runtime import (
     _DECISION_LOG,
     _SEQUENCE_LOG,
