@@ -1,5 +1,7 @@
 //! SSE framing shared by local response consumers; payload semantics stay local.
 
+use super::response_usage::is_failed_response;
+
 #[derive(Default)]
 pub(super) struct FrameScanner {
     line_has_bytes: bool,
@@ -97,17 +99,21 @@ impl ErrorObserver {
     }
 
     fn frame_failed(&self) -> bool {
-        // Avoid parsing ordinary token events; escaped JSON keys still need inspection.
-        if !self.frame.windows(5).any(|bytes| bytes == b"error") && !self.frame.contains(&b'\\') {
+        // Skip ordinary token events, but inspect escaped JSON keys and values.
+        let frame = self.frame.as_slice();
+        let needs_parse = frame.contains(&b'\\')
+            || frame
+                .windows(5)
+                .any(|bytes| matches!(bytes, b"error" | b"abort"))
+            || frame
+                .windows(6)
+                .any(|bytes| matches!(bytes, b"status" | b"failed"));
+        if !needs_parse {
             return false;
         }
         let mut data = Vec::new();
         let mut event = None;
-        for (line, _) in sse_lines(
-            self.frame
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(&self.frame),
-        ) {
+        for (line, _) in sse_lines(frame.strip_prefix(b"\xef\xbb\xbf").unwrap_or(frame)) {
             if let Some(value) = line.strip_prefix(b"event:") {
                 event = Some(value.strip_prefix(b" ").unwrap_or(value));
             } else if let Some(value) = line.strip_prefix(b"data:") {
@@ -118,14 +124,12 @@ impl ErrorObserver {
             }
         }
         event == Some(b"error".as_slice())
-            || serde_json::from_slice::<serde_json::Value>(&data).is_ok_and(|value| {
-                value.get("error").is_some_and(|error| !error.is_null())
-                    || value.get("type").and_then(serde_json::Value::as_str) == Some("error")
-            })
+            || serde_json::from_slice(&data).is_ok_and(|value| is_failed_response(&value))
     }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -136,6 +140,10 @@ mod tests {
             b"data: {\"error\":\ndata: \"failed\"}\n\n",
             b"data: {\"type\":\"error\"}\r\r",
             b"data: {\"\\u0065rror\":\"failed\"}\n\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"},{\"finish_reason\":\"abort\"}]}\n\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"\\u0061bort\"}]}\n\n",
+            b"data: {\"type\":\"response.failed\"}\n\n",
+            b"data: {\"response\":{\"status\":\"cancelled\"}}\n\n",
         ] {
             for split in 0..=frame.len() {
                 let mut observer = ErrorObserver::default();
@@ -148,6 +156,7 @@ mod tests {
             !observer.observe(b"data: {\"choices\":[{\"text\":\"error\"}]}\n\ndata: [DONE]\n\n")
         );
         assert!(!observer.observe(b"data: {\"error\":null,\"choices\":[]}\n\n"));
+        assert!(!observer.observe(b"data: {\"choices\":[{\"text\":\"abort\"}]}\n\n"));
         assert!(!observer.observe(b"data: {\"error\":\"unterminated\"}"));
     }
 
