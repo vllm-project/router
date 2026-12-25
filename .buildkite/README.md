@@ -66,12 +66,24 @@ Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
 H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
 unresolved PR diff keep all jobs eligible.
 
-On a `nightly-test` PR, changes matching `shared_source_file_dependencies`
-(including Router source, build inputs and the nightly pipeline itself) keep
-all GPU jobs eligible. Otherwise each P/D job matches its own scripts and
-helpers. Each GPU performance job matches its suite and shared performance helpers.
-For example, changing only a `router_policy/cases/` JSON selects the router
-policy GPU jobs. CPU jobs keep their existing conditions.
+Each of the seven GPU jobs on a `nightly-test` PR declares its own inputs.
+A step can include one level of YAML list aliases alongside individual paths.
+For example, all seven jobs include the Router runtime, and only CUDA jobs
+include the CI image. CPU jobs keep their existing conditions.
+
+| Changed input alone | Eligible nightly GPU jobs |
+| --- | --- |
+| `src/policies/power_of_two.rs` | HTTP and gRPC P/D accuracy |
+| `src/policies/consistent_hash.rs` | MoRI xGMI and RDMA |
+| `src/backend/grpc.rs` | gRPC P/D accuracy and all three performance jobs |
+| `src/policies/cache_aware.rs` | gRPC prefix KV (CLI default) and both Router Policy jobs |
+| `src/policies/kv_aware.rs` | Both Router Policy jobs |
+| Router Policy case JSON or trace | The corresponding merged or disaggregated job |
+| `wit/router-middleware.wit` | None of these jobs enables a WASM plugin |
+
+When adding a Router Policy case, list its manifest and trace on the job
+that runs that layout. Update each job's inputs when its launcher, policy,
+transport or runtime dependencies change.
 Setting `ROCM_ONLY=1`, `RUN_ROCM_XGMI=1` or
 `RUN_ROCM_RDMA=1` bypasses nightly path filtering. Job-level conditions still apply.
 

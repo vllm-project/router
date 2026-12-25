@@ -11,8 +11,8 @@ shell runs.
 
 With ``--filter-pr-changes``, omit steps whose ``source_file_dependencies``
 match no changed files. A dependency is a file path or a directory ending in
-``/``. A match in the pipeline's ``shared_source_file_dependencies`` keeps
-all steps. Steps without dependencies and builds without a verified diff run.
+``/``. A step may include lists of paths via YAML aliases.
+Steps without dependencies and builds without a verified diff run.
 
 Usage:
   python3 .buildkite/scripts/upload_pipeline.py .buildkite/test-ready.yml
@@ -112,22 +112,20 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
-def _matches_changes(
-    dependencies: Any, changed_files: list[str] | None, label: str
-) -> bool:
-    if (
-        not isinstance(dependencies, list)
-        or not dependencies
-        or any(not isinstance(path, str) or not path.strip() for path in dependencies)
-    ):
-        raise SystemExit(
-            f"source_file_dependencies must be a non-empty list of paths in {label}"
-        )
-    return changed_files is None or any(
-        path == dependency or (dependency.endswith("/") and path.startswith(dependency))
-        for path in changed_files
-        for dependency in dependencies
-    )
+def _dependency_paths(dependencies: Any, label: str) -> list[str]:
+    """Allow one level of YAML list aliases alongside job-specific paths."""
+    error = f"source_file_dependencies must be a non-empty list of paths in {label}"
+    if not isinstance(dependencies, list) or not dependencies:
+        raise SystemExit(error)
+    paths = []
+    for item in dependencies:
+        group = item if isinstance(item, list) else [item]
+        if not group or any(
+            not isinstance(path, str) or not path.strip() for path in group
+        ):
+            raise SystemExit(error)
+        paths.extend(group)
+    return paths
 
 
 def expand_steps(
@@ -142,9 +140,14 @@ def expand_steps(
             continue
         step = dict(step)
         if "source_file_dependencies" in step:
-            dependencies = step.pop("source_file_dependencies")
-            if not _matches_changes(
-                dependencies, changed_files, f"step {_step_label(step)!r}"
+            dependencies = _dependency_paths(
+                step.pop("source_file_dependencies"), f"step {_step_label(step)!r}"
+            )
+            if changed_files is not None and not any(
+                path == dependency
+                or (dependency.endswith("/") and path.startswith(dependency))
+                for path in changed_files
+                for dependency in dependencies
             ):
                 print(
                     f"Skipping {_step_label(step)!r}: no matching changes", file=sys.stderr
@@ -188,10 +191,6 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
     doc = dict(doc)
-    if "shared_source_file_dependencies" in doc and _matches_changes(
-        doc.pop("shared_source_file_dependencies"), changed_files, str(pipeline_path)
-    ):
-        changed_files = None
     doc["steps"] = expand_steps(doc["steps"], load_presets(), changed_files)
     return yaml.dump(
         doc,
