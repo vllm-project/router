@@ -69,9 +69,13 @@ Pod discovery does not have an encode selector. Give encoder Pods a distinct lab
 
 The router tracks Pods by `namespace/name` and uses the UID to identify the current incarnation, storing the role and base URL for that registration. The worker registry indexes the ranks at that URL. Duplicate watch events for the same eligible Pod are a no-op. Note that a Pod UID survives container restarts, so do not assume KV cache state is still valid just because the UID, IP, or rank did not change. When `--service-discovery` is disabled, static URLs and manual registration work without Kubernetes credentials.
 
-**Keep each base URL and all of its DP ranks under one registration source.** Static `--prefill` and `--decode` URLs and manually registered workers can use different endpoints alongside Kubernetes discovery. If the base URL or any rank is already registered, Router rejects the Pod registration, even if the role or detected DP size differs. The watcher does not track a failed add for removal. The existing worker can still receive traffic after the Pod becomes unready or matches both selectors.
+**Keep each base URL and all of its DP ranks under one registration source.** Static `--prefill` and `--decode` URLs and manually registered workers can use different endpoints alongside Kubernetes discovery. In P/D mode, if the base URL or any rank is already registered, Router rejects the Pod registration, even if the role or detected DP size differs. The watcher does not track a failed add for removal. The existing worker can still receive traffic after the Pod becomes unready or matches both selectors.
 
-For example, if a static worker falls back to DP size 1 while `/metrics` is unavailable, a later Pod update reporting two engines cannot add `@0` and `@1` alongside it. This check compares URL strings after stripping the rank suffix. It does not resolve DNS aliases or protect against a later direct replacement in the registry.
+For example, if a static P/D worker falls back to DP size 1 while `/metrics` is unavailable, a later Pod update reporting two engines cannot add `@0` and `@1` alongside it. This check compares URL strings after stripping the rank suffix. It does not resolve DNS aliases or protect against a later direct replacement in the registry.
+
+For manual P/D registration, use the Rust methods `add_prefill_server` and `add_decode_server`. In single-router P/D mode, `POST /workers` rejects generic worker registrations.
+
+In regular mode, Router checks individual ranks. With `--intra-node-data-parallel-size 2`, discovery can skip a static `@0` and add `@1` at the same base URL. If the Pod then becomes unready, removing the base URL can remove **both** ranks, including the static one.
 
 ## Lifecycle and rollout
 

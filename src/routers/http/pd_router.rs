@@ -1205,7 +1205,15 @@ impl PdRouterBase {
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         self.worker_registry
-            .try_register_pd(&url, &workers, before_publish)
+            .try_register_pd(&url, &workers, |url| {
+                before_publish(url);
+                // A concurrent removal must see all rank counts or none.
+                // Keep cache tree updates and KV cleanup outside the writer lock.
+                for worker in &workers {
+                    self.policy_registry
+                        .on_worker_added(worker.model_id(), None);
+                }
+            })
             .map_err(|owner| PDRouterError::WorkerAlreadyExists {
                 url: owner.url().to_owned(),
             })?;
@@ -1217,7 +1225,7 @@ impl PdRouterBase {
             workers.len()
         );
         for worker in workers {
-            self.notify_worker_added(worker.as_ref());
+            self.refresh_worker_policies(worker.as_ref());
         }
 
         Ok(format!("Successfully added {} server: {}", role, url))
@@ -1227,12 +1235,17 @@ impl PdRouterBase {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker: Arc<dyn Worker>) {
         self.worker_registry.register(worker.clone());
-        self.notify_worker_added(worker.as_ref());
+        self.policy_registry
+            .on_worker_added(worker.model_id(), None);
+        self.refresh_worker_policies(worker.as_ref());
     }
 
-    fn notify_worker_added(&self, worker: &dyn Worker) {
+    fn refresh_worker_policies(&self, worker: &dyn Worker) {
         let model_id = worker.model_id();
-        let policy = self.policy_registry.on_worker_added(model_id, None);
+        let Some(policy) = self.policy_registry.get_policy(model_id) else {
+            // The last rank was removed before this refresh.
+            return;
+        };
         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
             let model_workers = self.worker_registry.get_by_model_fast(model_id);
             cache_aware.init_workers(&model_workers);
@@ -1316,7 +1329,9 @@ impl PdRouterBase {
     }
 
     async fn remove_server(&self, url: &str, role: &str) -> Result<String, PDRouterError> {
-        let workers = self.worker_registry.remove_pd_endpoint(url);
+        let workers = self.worker_registry.remove_pd_endpoint(url, |worker| {
+            self.policy_registry.on_worker_removed(worker.model_id());
+        });
         let Some(first) = workers.first() else {
             return Err(PDRouterError::WorkerNotFound {
                 url: url.to_string(),
@@ -1328,7 +1343,6 @@ impl PdRouterBase {
             let model_id = removed.model_id();
             let decode = matches!(removed.worker_type(), WorkerType::Decode);
             self.unregister_kv_worker(removed.url(), decode).await;
-            self.policy_registry.on_worker_removed(model_id);
             if let Some(policy) = self.policy_registry.get_policy(model_id) {
                 if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
                     cache_aware.remove_worker_by_url(removed.url());
@@ -3731,6 +3745,111 @@ mod tests {
     // expand bare URLs (without @rank) from K8s service discovery into
     // dp_size DPAwareWorkers. Without expansion, all traffic pins to rank 0
     // via unwrap_or(0), bypassing vLLM's hybrid load balancer.
+
+    // Stop the first rank at its role-policy lookup, outside the registry lock.
+    // The other operation can then finish before this one processes rank 1.
+    #[derive(Debug)]
+    struct PauseFirstLookup {
+        entered: tokio::sync::Notify,
+        resume: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl LoadBalancingPolicy for PauseFirstLookup {
+        fn select_worker_with_headers(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: Option<&str>,
+            _: Option<&crate::policies::RequestHeaders>,
+        ) -> Option<usize> {
+            unreachable!()
+        }
+
+        fn name(&self) -> &'static str {
+            "pause-first-lookup"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            let resume = self.resume.lock().take();
+            if let Some(resume) = resume {
+                self.entered.notify_one();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self
+        }
+    }
+
+    fn pause_prefill_lookup(
+        router: &PdRouterBase,
+    ) -> (Arc<PauseFirstLookup>, std::sync::mpsc::Sender<()>) {
+        let (resume, rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(PauseFirstLookup {
+            entered: tokio::sync::Notify::new(),
+            resume: parking_lot::Mutex::new(Some(rx)),
+        });
+        router.policy_registry.set_prefill_policy(gate.clone());
+        (gate, resume)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_removal_during_add_clears_policy_counts_and_mapping() {
+        let router = Arc::new(create_test_pd_router_with_dp(2));
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        let (gate, resume) = pause_prefill_lookup(&router);
+
+        let add = tokio::spawn({
+            let router = router.clone();
+            let url = url.clone();
+            async move { router.add_prefill_server(url, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        let ranks = router.worker_registry.get_prefill_workers();
+        assert_eq!(ranks.len(), 2);
+        let model = ranks[0].model_id();
+        let at_pause = router.policy_registry.get_worker_counts();
+        router.remove_prefill_server(&url).await.unwrap();
+        resume.send(()).unwrap();
+        add.await.unwrap().unwrap();
+        server.abort();
+
+        assert!(router.worker_registry.get_prefill_workers().is_empty());
+        let counts = router.policy_registry.get_worker_counts();
+        assert!(counts.is_empty(), "policy counts after removal: {counts:?}");
+        assert!(router.policy_registry.get_policy(model).is_none());
+        assert_eq!(at_pause.get(model), Some(&2));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_readd_during_cleanup_only_counts_the_replacement() {
+        let router = Arc::new(create_test_pd_router_with_dp(2));
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        router.add_prefill_server(url.clone(), None).await.unwrap();
+        let (gate, resume) = pause_prefill_lookup(&router);
+        let remove = tokio::spawn({
+            let router = router.clone();
+            let url = url.clone();
+            async move { router.remove_prefill_server(&url).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        assert!(router.worker_registry.get_prefill_workers().is_empty());
+        let at_pause = router.policy_registry.get_worker_counts();
+        router.add_decode_server(url).await.unwrap();
+        let before_cleanup = router.policy_registry.get_worker_counts();
+        resume.send(()).unwrap();
+        remove.await.unwrap().unwrap();
+        server.abort();
+
+        let ranks = router.worker_registry.get_decode_workers();
+        assert_eq!(ranks.len(), 2);
+        let model = ranks[0].model_id();
+        assert!(at_pause.is_empty(), "counts during cleanup: {at_pause:?}");
+        assert_eq!(before_cleanup.get(model), Some(&2));
+        assert_eq!(router.policy_registry.get_worker_counts(), before_cleanup);
+        assert!(router.policy_registry.get_policy(model).is_some());
+    }
 
     #[tokio::test]
     async fn test_add_prefill_bare_url_expands_to_dp_size_workers() {

@@ -409,22 +409,31 @@ impl WorkerRegistry {
         self.remove_locked(&worker_id, &mut state)
     }
 
-    /// Remove an exact worker or the ranks indexed for a bare URL. Capture all
-    /// removed workers before releasing the lock for asynchronous policy cleanup.
-    pub(crate) fn remove_pd_endpoint(&self, url: &str) -> Vec<Arc<dyn Worker>> {
+    /// Remove an exact worker or the ranks indexed for a bare URL. Account
+    /// for each removal under the same writer lock as P/D admission. The
+    /// callback must not re-enter registry mutations or do async cleanup.
+    pub(crate) fn remove_pd_endpoint(
+        &self,
+        url: &str,
+        on_removed: impl Fn(&dyn Worker),
+    ) -> Vec<Arc<dyn Worker>> {
         let mut state = self.mutation_lock.lock();
         let exact = self.url_to_id.get(url).map(|id| id.clone());
-        if let Some(id) = exact {
-            return self.remove_locked(&id, &mut state).into_iter().collect();
-        }
-        let Some(ranks) = state.ranks.remove(url) else {
+        let removed: Vec<_> = if let Some(id) = exact {
+            self.remove_locked(&id, &mut state).into_iter().collect()
+        } else if let Some(ranks) = state.ranks.remove(url) {
+            ranks
+                .ids
+                .into_iter()
+                .filter_map(|id| self.remove_locked(&id, &mut state))
+                .collect()
+        } else {
             return Vec::new();
         };
-        ranks
-            .ids
-            .into_iter()
-            .filter_map(|id| self.remove_locked(&id, &mut state))
-            .collect()
+        for worker in &removed {
+            on_removed(worker.as_ref());
+        }
+        removed
     }
 
     /// Snapshot of registered URLs and their metric slots, as in GET /list_workers.
@@ -813,7 +822,9 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(winners.len(), 1);
-        let removed = registry.remove_pd_endpoint(base);
+        let removed = registry.remove_pd_endpoint(base, |_| {
+            assert!(registry.mutation_lock.is_locked());
+        });
         assert_eq!(removed.len(), winners[0].len());
         for worker in winners[0] {
             assert!(removed.iter().any(|w| Arc::ptr_eq(w, worker)));
@@ -830,6 +841,7 @@ mod tests {
         registry.remove_by_url(base).unwrap();
         registry
             .try_register_pd(base, &contenders[1].1, |url| {
+                assert!(registry.mutation_lock.is_locked());
                 assert_eq!(url, base);
                 assert!(registry.get_by_url("http://worker:8000@0").is_none());
                 assert!(registry.get_by_url("http://worker:8000@1").is_none());
@@ -871,7 +883,7 @@ mod tests {
         registry
             .try_register_pd(base, &[pin(0), pin(1)], |_| {})
             .unwrap();
-        assert_eq!(registry.remove_pd_endpoint(base).len(), 2);
+        assert_eq!(registry.remove_pd_endpoint(base, |_| {}).len(), 2);
     }
 
     #[test]
