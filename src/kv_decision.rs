@@ -29,6 +29,7 @@ impl KvDecisionStage {
 pub enum KvDecisionOutcome {
     PrefixCost,
     StickyHit,
+    HistoryHint,
     NoReusablePrefix,
     MissingTokens,
     CacheSalt,
@@ -68,6 +69,7 @@ impl KvDecisionOutcome {
         match reason {
             "prefix_cost" => Self::PrefixCost,
             "sticky_hit" => Self::StickyHit,
+            "history_hint" => Self::HistoryHint,
             "missing_tokens" | "empty_input" => Self::MissingTokens,
             "cache_salt" => Self::CacheSalt,
             "unverified_identity" | "unverified_placement" => Self::UnverifiedIdentity,
@@ -96,6 +98,7 @@ impl KvDecisionOutcome {
         match self {
             Self::PrefixCost => "prefix_cost",
             Self::StickyHit => "sticky_hit",
+            Self::HistoryHint => "history_hint",
             Self::NoReusablePrefix => "no_reusable_prefix",
             Self::MissingTokens => "missing_tokens",
             Self::CacheSalt => "cache_salt",

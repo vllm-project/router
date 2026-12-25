@@ -3,8 +3,8 @@
 # CPU tests have no extra if. The NVIDIA smoke skips
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
-# General CPU tests exclude e2e. The same Python job then runs every
-# mock KV reliability acceptance case, including GDB timing.
+# General CPU tests exclude e2e. The same Python job then runs the mock KV
+# reliability and observability suites, including GDB timing.
 # GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
@@ -89,14 +89,17 @@ steps:
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
                   prepare_kv_reliability
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v -n 4 \
                     -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
                     --junitxml=/tmp/kv-reliability/release/junit.xml
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
                     -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
                     --junitxml=/tmp/kv-reliability/timing/junit.xml
                   prepare_kv_reliability_debug
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
                     -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
                     --junitxml=/tmp/kv-reliability/gdb/junit.xml
         artifact_paths:
@@ -123,13 +126,18 @@ steps:
       - .buildkite/ci_apt_packages.conf
       - .buildkite/scripts/install_packages.sh
       - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
+      - tests/python/helpers/router_manager.py
+      - tests/python/helpers/process.py
       - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
     mirror_hardwares: l4_2
     # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
-    # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
+    # Reuse these workers for cold and warm bypass probes after the sanity request.
     env:
       INTRA_NODE_DP_SIZE: "1"
       SKIP_LM_EVAL: "true"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
       NUM_SANITY_REQUESTS: "1"
     command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
     depends_on:
@@ -188,7 +196,7 @@ steps:
       - "/tmp/kv-aware-hybrid/results.xml"
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
-  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
+  # Probe both completion endpoints after the standard gRPC chat smoke.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
@@ -208,11 +216,14 @@ steps:
       - tests/python/integration/conftest.py
       - tests/python/integration/test_grpc_pd_disagg.py
       - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
       - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
     mirror_hardwares: l4_2
     # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:
       LOG_DIR: "/tmp/vllm-router-grpc-pd"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
     command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_2"
     depends_on:
       - "upload-ready-pipeline"
