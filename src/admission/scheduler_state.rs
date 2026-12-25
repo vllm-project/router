@@ -73,6 +73,7 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) shared_prefix_fresh_until: Option<Instant>,
     pub(crate) lifetime_generated_tokens: usize,
     pub(crate) last_request_finished_at: Option<Instant>,
+    pub(crate) continuity_sampled_since_completion: bool,
     pub(crate) last_cache_miss_impact_seconds: f64,
     pub(crate) last_applied_acting_ttl: Duration,
     pub(crate) acting_since: Option<Instant>,
@@ -134,6 +135,7 @@ impl ProgramDecisionState {
             shared_prefix_fresh_until: None,
             lifetime_generated_tokens: 0,
             last_request_finished_at: None,
+            continuity_sampled_since_completion: false,
             last_cache_miss_impact_seconds: 0.0,
             last_applied_acting_ttl: Duration::ZERO,
             acting_since: None,
@@ -199,14 +201,19 @@ impl ProgramDecisionState {
         self.context_shrink_observations = 0;
     }
 
-    /// Clear queue wait and force-resume metadata when leaving the wait queue.
-    pub(crate) fn clear_wait_state(&mut self) {
-        self.queued_at = None;
+    /// Clear force-resume deadline and estimation metadata while preserving `queued_at`.
+    pub(crate) fn clear_force_resume_state(&mut self) {
         self.force_resume_deadline = None;
         self.force_resume_timeout = None;
         self.force_resume_active_remaining_rounds = 0.0;
         self.force_resume_pool_remaining_rounds = 0.0;
         self.force_resume_request_throughput_per_second = 0.0;
+    }
+
+    /// Clear queue wait and force-resume metadata when leaving the wait queue.
+    pub(crate) fn clear_wait_state(&mut self) {
+        self.queued_at = None;
+        self.clear_force_resume_state();
     }
 
     /// Reconcile an Engine-observed context with the current ledger demand.

@@ -400,6 +400,7 @@ impl Admission {
                     .lifetime_generated_tokens
                     .saturating_add(completion_tokens);
                 decision.last_request_finished_at = Some(now);
+                decision.continuity_sampled_since_completion = false;
                 decision.last_cache_miss_impact_seconds = cache_miss_impact_seconds;
                 if usage.cached_prompt_tokens.is_some()
                     && previous_context.is_some()

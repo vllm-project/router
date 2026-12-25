@@ -48,6 +48,9 @@ impl Admission {
         anchor: Instant,
         now: Instant,
     ) {
+        if let Some(decision) = state.decisions.get_mut(candidate) {
+            decision.clear_force_resume_state();
+        }
         let estimate = if self.config.global_queue {
             self.global_force_resume_timeout(state, candidate, now)
         } else {
@@ -450,6 +453,154 @@ mod tests {
                 state.runtime.view(yielding.program()).unwrap().state,
                 ProgramState::Paused
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn head_promotion_clears_expired_deadline_before_estimating_pool_remaining_rounds() {
+        use crate::program_core::{ContextTokens, ProgramResumeOrder, RequestSample};
+
+        for global_queue in [false, true] {
+            let mut config = ProgramSchedulerConfig {
+                global_queue,
+                max_active_programs_per_target: 1,
+                resume_order: ProgramResumeOrder::Fcfs,
+                queue_timeout: Duration::from_secs(600),
+                force_resume_timeout: Duration::from_secs(300),
+                ..Default::default()
+            };
+            config.progress_ttl.stats_window_size = 2;
+            config.progress_ttl.max_segment_rounds = 20;
+            let scheduler = ProgramScheduler::new(config);
+            let target = ProgramTarget {
+                id: "rank-0".into(),
+                base_url: "http://rank-0".into(),
+                dp_rank: Some(0),
+            };
+            let identity_for = |name: &str, deadline_seconds: Option<f64>| {
+                let mut ctx = json!({
+                    "program_id": name,
+                    "task_id": null,
+                    "expected_resume": true
+                });
+                if let Some(deadline) = deadline_seconds {
+                    ctx["deadline_seconds"] = json!(deadline);
+                }
+                ProgramIdentity::from_request(
+                    None,
+                    Some(&json!({"vllm_xargs":{"agentic_context": ctx}})),
+                    Some("model"),
+                )
+                .unwrap()
+                .unwrap()
+            };
+
+            let blocker = scheduler
+                .acquire(
+                    identity_for("blocker", None),
+                    100,
+                    std::slice::from_ref(&target),
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let base = Instant::now();
+            {
+                let mut state = scheduler.test_ledger().state.lock();
+                let factors = state.rank_factors.entry(target.id.clone()).or_default();
+                // Two samples 2 seconds apart -> throughput = 0.5 req/s,
+                // average_rounds_since_ttl_pause = 5 -> target_rounds = 10.
+                for offset_secs in [0, 2] {
+                    factors.push_request(
+                        RequestSample {
+                            prompt_tokens: 100,
+                            completion_tokens: 10,
+                            cached_prompt_tokens: 0,
+                            context_growth_tokens: None,
+                            e2e_seconds: 1.0,
+                            decode_seconds: Some(0.5),
+                            queue_seconds: 0.0,
+                            rounds_since_ttl_pause: 5,
+                            finished_at: base + Duration::from_secs(offset_secs),
+                        },
+                        2,
+                    );
+                }
+            }
+
+            let t_b = base + Duration::from_secs(10);
+            let t_a_head = base + Duration::from_secs(15);
+            let t_a_tail = base + Duration::from_secs(20);
+            // Cancel A's head well after its 10s deadline (t_a_head + 10s = base + 25s) has expired.
+            let t_cancel = base + Duration::from_secs(40);
+
+            let b_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_for("program-b", None),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_b,
+                )
+                .register(Some(target.id.clone()))
+                .unwrap();
+            let a_head = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_for("program-a", Some(10.0)),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_a_head,
+                )
+                .register(Some(target.id.clone()))
+                .unwrap();
+            let a_tail = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_for("program-a", None),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_a_tail,
+                )
+                .register(Some(target.id.clone()))
+                .unwrap();
+            let a_ref = a_head.handle().program().clone();
+
+            {
+                let state = scheduler.test_ledger().state.lock();
+                assert_eq!(
+                    state.decisions[&a_ref].force_resume_deadline,
+                    Some(t_a_head + Duration::from_secs(10))
+                );
+            }
+
+            scheduler
+                .test_ledger()
+                .cancel_retained_request_at(a_head.handle(), t_cancel);
+            drop(a_head);
+
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&a_ref];
+                // Program B is an earlier ordinary waiter with target_rounds = 10.
+                // Clearing A's expired head deadline before sorting ensures B is counted
+                // in pool_remaining_rounds: 3 * (10 + 10) / 0.5 = 120s (not 60s).
+                assert_eq!(decision.queued_at, Some(t_a_head));
+                assert_eq!(decision.force_resume_pool_remaining_rounds, 10.0);
+                assert_eq!(
+                    decision.force_resume_timeout,
+                    Some(Duration::from_secs(120))
+                );
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t_a_tail + Duration::from_secs(120))
+                );
+            }
+
+            drop(a_tail);
+            drop(b_turn);
+            scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
         }
     }
 }

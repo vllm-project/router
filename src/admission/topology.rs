@@ -21,6 +21,12 @@ pub(crate) struct Rebinding {
     target_disappeared: bool,
 }
 
+impl Rebinding {
+    pub(crate) fn has_waiting_requests(&self) -> bool {
+        self.waiting_requests > 0
+    }
+}
+
 impl AdmissionTransaction<'_> {
     pub(crate) fn update_targets(
         &mut self,
@@ -185,14 +191,46 @@ impl AdmissionTransaction<'_> {
                     .entry(program.model_pool().to_string())
                     .or_default()
                     .push_back(program.clone());
-            } else if let Some(target) = replacement {
+            } else if let Some(target) = replacement.as_ref() {
                 state
                     .rank_queues
-                    .entry(target)
+                    .entry(target.clone())
                     .or_default()
                     .push_back(program.clone());
             }
+            if let Some(target) = replacement.as_deref() {
+                let needs_deadline = state
+                    .runtime
+                    .view(&program)
+                    .is_some_and(|view| view.placement.is_none())
+                    && state
+                        .decisions
+                        .get(&program)
+                        .is_some_and(|decision| decision.force_resume_deadline.is_none());
+                if needs_deadline {
+                    let now = Instant::now();
+                    let promoted_arrived_at =
+                        state.runtime.front_arrived_at(&program).unwrap_or(now);
+                    if let Some(decision) = state.decisions.get_mut(&program) {
+                        decision.queued_at.get_or_insert(promoted_arrived_at);
+                    }
+                    self.ledger.set_force_resume_deadline_at(
+                        state,
+                        target,
+                        &program,
+                        promoted_arrived_at,
+                        now,
+                    );
+                }
+            }
             state.runtime.notify_front(&program);
+        }
+    }
+
+    pub(crate) fn schedule_waiting(&mut self) {
+        if !self.ledger.config.binding_only {
+            self.ledger
+                .schedule_waiting(&mut self.state, Instant::now());
         }
     }
 }

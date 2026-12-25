@@ -65,11 +65,16 @@ impl ProgramScheduler {
             for target in &change.removed {
                 self.selector.remove_target(&pool, target);
             }
+            let mut requeued_waiting = false;
             for item in change.affected {
+                requeued_waiting |= item.has_waiting_requests();
                 tx.detach(&item, &change.removed);
                 let replacement =
                     self.select_legacy(&item.identity, &tx.legacy_candidates(&item.identity), None);
                 tx.requeue(item, replacement);
+            }
+            if requeued_waiting {
+                tx.schedule_waiting();
             }
         }
     }
