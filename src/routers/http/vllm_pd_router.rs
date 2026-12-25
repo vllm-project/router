@@ -1605,11 +1605,19 @@ impl VllmPDRouter {
                 .checked_add(self.pd_decode_commit_wait)
                 .ok_or(DecodeCommitError::InvalidDeadline)?;
             refresh.deadline = Some(deadline);
+            let mut retry_delay = Duration::from_millis(10).min(self.pd_decode_commit_wait / 2);
+            let timer_resolution = Duration::from_millis(1);
             loop {
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(10)).min(deadline),
-                )
-                .await;
+                if retry_delay < timer_resolution {
+                    // A sub-millisecond timer can wake at the deadline. Yield once first.
+                    tokio::task::yield_now().await;
+                    retry_delay = timer_resolution;
+                } else {
+                    tokio::time::sleep_until(
+                        (tokio::time::Instant::now() + retry_delay).min(deadline),
+                    )
+                    .await;
+                }
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
@@ -4625,6 +4633,67 @@ mod tests {
             );
             assert_eq!(worker.load(), 0);
             assert!(test.router.pd_router.pd_load.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_decode_wait_recovers_within_short_budget() {
+        for wait_ms in [5, 10, 1] {
+            let mut router = test_vllm_pd_router().await;
+            router.pd_decode_commit_wait = Duration::from_millis(wait_ms);
+            router
+                .policy_registry
+                .set_decode_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                "http://prefill".into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode));
+            let request = json!({"model": "test", "prompt": "hello"});
+            let admission = router
+                .admit_pair(
+                    &[prefill],
+                    std::slice::from_ref(&decode),
+                    &request,
+                    "/v1/completions",
+                    None,
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            let input = DecodeCommitInput::for_request(
+                DecodePoolSource::Registry,
+                admission.selection.decode.endpoint,
+                admission.decode_tokens,
+                admission.affinity_key,
+                &request,
+                "/v1/completions",
+                None,
+            );
+            let attempt = admission.attempt;
+            attempt.finish_prefill();
+            assert!(attempt.decode_pending_commit());
+            let started = tokio::time::Instant::now();
+            let committed =
+                router.select_and_commit_decode(&attempt, &input, &request, None, false);
+            tokio::pin!(committed);
+            assert!(futures_util::poll!(committed.as_mut()).is_pending());
+
+            // Register the worker only after the first selection found an empty pool.
+            if wait_ms > 1 {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            router.pd_router.worker_registry.register(decode.clone());
+            let worker = committed.await.unwrap_or_else(|err| {
+                panic!("Decode failed to retry within {wait_ms} ms: {err:?}")
+            });
+            assert!(Arc::ptr_eq(&worker, &decode));
+            assert!(started.elapsed() < router.pd_decode_commit_wait);
+            attempt.release();
         }
     }
 
