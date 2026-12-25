@@ -5,22 +5,24 @@
 
 use crate::core::{Worker, WorkerLoadGuard};
 use rand::Rng;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
 mod factory;
-pub(crate) mod hash_key;
 mod kv_aware;
+mod least_load;
+pub(crate) mod pd;
 mod power_of_two;
 mod random;
 mod registry;
+pub(crate) mod regular;
 mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
 
+pub(crate) use cache_aware::cache_aware_policy;
 pub use cache_aware::PreparedCacheSelection;
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
@@ -28,6 +30,8 @@ pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
+#[doc(hidden)]
+pub use kv_aware::PdWorkPrices;
 pub use kv_aware::{
     cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
     CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
@@ -36,6 +40,13 @@ pub use kv_aware::{
     SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
     WorkerTokenInputs,
 };
+pub(crate) use kv_aware::{
+    register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
+    ValidatedWorkPrices,
+};
+pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
@@ -43,9 +54,7 @@ pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
 pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
-/// HTTP headers passed to policies for routing decisions
-/// Key is lowercase header name, value is header value
-pub type RequestHeaders = HashMap<String, String>;
+pub use crate::request_identity::RequestHeaders;
 
 /// Coordinates selection and reservation for one worker pool.
 ///
@@ -130,6 +139,23 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
             self.select_worker_with_headers(prefill_workers, request_text, headers)?;
         let decode_idx = self.select_worker_with_headers(decode_workers, request_text, headers)?;
         Some((prefill_idx, decode_idx))
+    }
+
+    /// Whether this policy can rank workers by a load the caller supplies,
+    /// through [`Self::select_by_loads`]. The session pin uses this to place a
+    /// new session by live pin counts.
+    fn ranks_by_load(&self) -> bool {
+        false
+    }
+
+    /// Pick from `(worker index, load)` pairs the caller built from healthy,
+    /// allowed workers. Called only when [`Self::ranks_by_load`] is true.
+    fn select_by_loads(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _loads: &[(usize, usize)],
+    ) -> Option<usize> {
+        None
     }
 
     /// Update policy state after request completion
@@ -257,12 +283,13 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Helper function to filter healthy workers and return their indices
+/// Ask the worker for live availability. P/D projections delegate this
+/// check while isolating the mutable breaker handle.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }

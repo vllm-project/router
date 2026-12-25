@@ -1,23 +1,26 @@
 //! Read worker model metadata and KV event source endpoints.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tonic::client::Grpc;
 use tonic_prost::ProstCodec;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use super::lifecycle::WorkerLifecycle;
+use super::lifecycle::{WorkerLifecycle, OPTIONAL_METADATA_BUDGET};
+use super::metrics_meta::{reported_prefix_hash, EngineCacheConfigs};
 use super::{
-    discovered_block_size, metrics_meta, CacheCapabilities, KvEventSourceEntry,
-    KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe, SourcesUnavailable,
-    WorkerDiscovery, CONTROL_TIMEOUT,
+    discovered_block_size, events_enabled, metrics_meta, split_worker_rank, CacheCapabilities,
+    KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, ServerInfo, SourcesProbe,
+    SourcesUnavailable, StartupHashReport, WorkerDiscovery, CONTROL_TIMEOUT, NATIVE_HASH_ALGORITHM,
 };
-use crate::backend::control::control_channel;
+use crate::backend::control::{control_channel, get_grpc_server_info_with_auth};
 use crate::backend::pb::{GetKvEventSourcesRequest, KvEventSource};
 use crate::core::worker::{worker_get, UNLABELED_WORKER_MODEL_ID};
 use crate::core::Worker;
+use crate::otel_http::send_request;
 
 pub(super) struct RegistrationProbe {
     pub(super) descriptor: WorkerDescriptor,
@@ -35,10 +38,26 @@ pub(super) struct WorkerDescriptor {
 }
 
 impl WorkerDescriptor {
+    pub(super) fn layout(&self) -> Option<&CacheCapabilities> {
+        self.hybrid.as_ref()
+    }
+
     pub(super) fn has_nonplain_layout(&self) -> bool {
         self.hybrid
             .as_ref()
             .is_some_and(|layout| !layout.is_plain_full_attention())
+    }
+
+    pub(super) fn different_instance(&self, url: &str, instance: Option<&str>) -> bool {
+        // Only explicit boot identities can establish that an engine changed.
+        let named = |id: &&str| !id.is_empty() && *id != url;
+        self.server_info
+            .instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(named)
+            .zip(instance.map(str::trim).filter(named))
+            .is_some_and(|(old, new)| old != new)
     }
 }
 
@@ -53,7 +72,7 @@ pub(super) fn worker_descriptor(worker: &WorkerDiscovery) -> Result<WorkerDescri
         server_info,
         sources,
         model_id: worker.model_id.clone(),
-        hybrid: worker.hybrid.clone(),
+        hybrid: worker.hybrid.as_ref().map(CacheCapabilities::local_layout),
         assumed_plain_full: worker.assumed_plain_full,
         connector: None,
     })
@@ -66,8 +85,31 @@ impl KvIndexSupervisor {
         plain_only: bool,
         connector: Option<crate::config::KvConnector>,
         lifecycle: &WorkerLifecycle,
+        deadline: Instant,
     ) -> Result<RegistrationProbe, String> {
         let mut worker = self.discover_for_role(base, connector).await;
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            // An empty report completes discovery. Nonempty sources may still
+            // need a retry if their layout is temporarily unavailable.
+            let stop_retry = match &worker.sources {
+                Ok(sources) => sources.is_empty(),
+                Err(error) => !error.probe.retryable(),
+            };
+            if stop_retry {
+                state.retry_sources = false;
+            }
+            state.hash_fence.is_active()
+        };
+        if fenced {
+            let report = self.probe_startup_hash(base, &mut worker, true).await;
+            let state = lifecycle.state.lock();
+            let replacement = state.readmission_hash(report.as_ref());
+            if replacement.is_none() {
+                return Err("hash-fenced worker has no verified replacement instance".into());
+            }
+            worker.native_startup = report;
+        }
         if plain_only
             && worker
                 .hybrid
@@ -98,23 +140,174 @@ impl KvIndexSupervisor {
             };
             worker.base_models = Some(match cached {
                 Some(models) => models,
-                None => query_model_list(&self.client, base, self.api_key.as_deref())
-                    .await
-                    .as_ref()
-                    .map(base_model_names)
-                    .unwrap_or_default(),
+                None => query_model_list(
+                    &self.client,
+                    base,
+                    self.worker_auth.key_for(base).as_deref(),
+                )
+                .await
+                .as_ref()
+                .map(base_model_names)
+                .unwrap_or_default(),
             });
+        }
+        if fenced
+            || lifecycle.external_rank.is_some()
+            || !lifecycle.keeps_descriptor(&lifecycle.state.lock(), &descriptor)
+        {
+            self.probe_admission_hashes(base, &mut worker, Some(deadline))
+                .await;
+            if !fenced {
+                worker.native_startup = self.probe_startup_hash(base, &mut worker, false).await;
+            }
+        } else {
+            worker.native_startup = None;
         }
         Ok(RegistrationProbe { descriptor, worker })
     }
+
+    pub(super) async fn probe_startup_hash(
+        &self,
+        url: &str,
+        worker: &mut WorkerDiscovery,
+        fenced: bool,
+    ) -> Option<StartupHashReport> {
+        if !self.full_attention_http || split_worker_rank(url).1.is_some() {
+            return None;
+        }
+        let api_key = self.worker_auth.key_for(url);
+        if crate::backend::is_grpc_url(url) {
+            let mut report = worker.native_startup.take()?;
+            let hash = report.hash.as_deref()?;
+            if fenced {
+                return worker.hybrid.is_some().then_some(report);
+            }
+            if worker.hybrid.is_some() || hash == NATIVE_HASH_ALGORITHM {
+                return None;
+            }
+            // The first layout and instance probes run in parallel. Re-read the layout
+            // after observing the ID, then verify the ID again before attributing the fence.
+            let confirm = async {
+                let (sources, layout) =
+                    fetch_native_sources(&self.client, url, api_key.as_deref(), CONTROL_TIMEOUT)
+                        .await;
+                sources.is_ok_and(|report| {
+                    report.entries.len() == 1
+                        && report.entries.get("0").is_some_and(events_enabled)
+                }) && layout.ok().flatten().is_some_and(|layout| {
+                    matches!(layout.ranks.as_slice(), [rank] if rank.rank == 0 && rank.hash_algorithm == hash)
+                }) && get_grpc_server_info_with_auth(url, api_key.as_deref(), CONTROL_TIMEOUT)
+                    .await
+                    .is_ok_and(|server| server.instance_id == report.instance_id)
+            };
+            let attributed = tokio::time::timeout(CONTROL_TIMEOUT, confirm)
+                .await
+                .unwrap_or(false);
+            if !attributed {
+                // Keep the rejection eligible for a later descriptor refresh.
+                report.hash = None;
+            }
+            return Some(report);
+        }
+        let layout = worker.hybrid.as_ref()?;
+        let sources = worker.sources.as_ref().ok()?;
+        if layout.ranks.len() != 1 || sources.len() != 1 || !sources.contains_key("0") {
+            return None;
+        }
+        let contract = layout.rank_capability(0)?;
+        if !fenced {
+            let configs = worker.engine_cache_configs.as_ref()?;
+            contract.reported_hash_mismatch(reported_prefix_hash(configs, url, 0))?;
+        }
+        if self.resolved_static_source(url).is_none() {
+            return worker.native_startup.take();
+        }
+        let request = query_server_info_json(&self.client, url, api_key.as_deref());
+        let response = tokio::time::timeout(CONTROL_TIMEOUT, request).await;
+        response.ok()?.ok()?.1
+    }
+
+    pub(super) async fn probe_admission_hashes(
+        &self,
+        worker_url: &str,
+        worker: &mut WorkerDiscovery,
+        deadline: Option<Instant>,
+    ) {
+        let (base, _) = split_worker_rank(worker_url);
+        if !needs_admission_hashes(base, worker) {
+            return;
+        }
+        // Leave enough time for the optional scrape inside the refresh deadline.
+        if deadline.is_some_and(|deadline| {
+            deadline.saturating_duration_since(Instant::now()) <= OPTIONAL_METADATA_BUDGET
+        }) {
+            debug!(
+                worker_url,
+                "Skipping KV hash probe because the refresh budget is exhausted"
+            );
+            return;
+        }
+        match tokio::time::timeout(
+            OPTIONAL_METADATA_BUDGET,
+            query_engine_cache_configs(
+                &self.client,
+                base,
+                self.worker_auth.key_for(base).as_deref(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(configs)) => worker.engine_cache_configs = Some(configs),
+            Ok(Err(error)) => debug!(worker_url, %error, "Optional KV hash probe failed"),
+            Err(_) => debug!(worker_url, "Optional KV hash probe timed out"),
+        }
+    }
 }
 
-pub(super) fn grpc_kv_event_source_entries(
+pub(super) fn needs_admission_hashes(base: &str, worker: &WorkerDiscovery) -> bool {
+    worker.engine_cache_configs.is_none()
+        && worker.hybrid.is_some()
+        && !crate::backend::is_grpc_url(base)
+        && worker
+            .sources
+            .as_ref()
+            .is_ok_and(|sources| sources.values().any(events_enabled))
+}
+
+/// Dispatch can reach ranks with no subscribable endpoint. Keep that evidence
+/// separate from the publishers used for KV registration and layout checks.
+pub(super) struct SourceReport {
+    pub(super) entries: KvEventSourcesResponse,
+    pub(super) rank_count: usize,
+}
+
+impl SourceReport {
+    fn from_grpc(worker_url: &str, sources: Vec<KvEventSource>) -> Self {
+        // One rank may advertise both ZMQ and a live-only gRPC stream.
+        // An unranked stream cannot establish single-rank dispatch either.
+        let rank_count = sources
+            .iter()
+            .map(|source| source.data_parallel_rank)
+            .collect::<HashSet<_>>()
+            .len();
+        Self {
+            entries: grpc_kv_event_source_entries(worker_url, sources),
+            rank_count,
+        }
+    }
+
+    pub(super) fn has_extra_publishers(&self) -> bool {
+        self.rank_count > self.entries.len()
+    }
+}
+
+fn grpc_kv_event_source_entries(
     worker_url: &str,
     sources: Vec<crate::backend::pb::KvEventSource>,
 ) -> KvEventSourcesResponse {
     sources
         .into_iter()
+        .filter(has_kv_event_endpoint)
         .filter_map(|source| {
             let Some(rank) = source.data_parallel_rank else {
                 warn!(
@@ -141,6 +334,12 @@ pub(super) fn grpc_kv_event_source_entries(
             ))
         })
         .collect()
+}
+
+fn has_kv_event_endpoint(source: &KvEventSource) -> bool {
+    // The native frontend also advertises its live-only stream for each rank.
+    // Router subscribes to the ZMQ publisher, which has a replay endpoint.
+    source.transport != "grpc" || !source.endpoint.is_empty()
 }
 
 pub(super) fn server_model_id(server_info: &ServerInfo) -> Option<String> {
@@ -172,7 +371,9 @@ pub(super) fn layout_model<'a>(
 ) -> &'a str {
     info.model_path
         .as_deref()
-        .filter(|path| layout.ranks.iter().all(|rank| rank.model == *path))
+        .into_iter()
+        .chain(info.served_model_aliases.iter().map(String::as_str))
+        .find(|name| layout.ranks.iter().all(|rank| rank.model == *name))
         .unwrap_or(served_model)
 }
 
@@ -198,7 +399,15 @@ pub async fn get_grpc_kv_event_sources(
     worker_url: &str,
     timeout: Duration,
 ) -> Result<GrpcKvEventSourcesResponse, tonic::Status> {
-    let channel = control_channel(worker_url, timeout)
+    get_grpc_kv_event_sources_with_auth(worker_url, None, timeout).await
+}
+
+async fn get_grpc_kv_event_sources_with_auth(
+    worker_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<GrpcKvEventSourcesResponse, tonic::Status> {
+    let channel = control_channel(worker_url, api_key, timeout)
         .await
         .map_err(tonic::Status::unavailable)?;
     let mut client = Grpc::new(channel);
@@ -231,15 +440,24 @@ pub(super) async fn fetch_kv_event_sources(
     worker_url: &str,
     api_key: Option<&str>,
 ) -> Result<KvEventSourcesResponse, SourcesUnavailable> {
+    fetch_source_report(client, worker_url, api_key)
+        .await
+        .map(|report| report.entries)
+}
+
+pub(super) async fn fetch_source_report(
+    client: &reqwest::Client,
+    worker_url: &str,
+    api_key: Option<&str>,
+) -> Result<SourceReport, SourcesUnavailable> {
     if crate::backend::is_grpc_url(worker_url) {
-        let response = get_grpc_kv_event_sources(worker_url, CONTROL_TIMEOUT)
+        let response = get_grpc_kv_event_sources_with_auth(worker_url, api_key, CONTROL_TIMEOUT)
             .await
             .map_err(|status| grpc_sources_unavailable(worker_url, status))?;
-        return Ok(grpc_kv_event_source_entries(worker_url, response.sources));
+        return Ok(SourceReport::from_grpc(worker_url, response.sources));
     }
     let url = format!("{}/kv_event_sources", worker_url.trim_end_matches('/'));
-    let response = worker_get(client, &url, api_key)
-        .send()
+    let response = send_request(worker_get(client, &url, api_key))
         .await
         .map_err(|error| SourcesUnavailable {
             probe: SourcesProbe::Failed,
@@ -258,9 +476,14 @@ pub(super) async fn fetch_kv_event_sources(
             detail: format!("kv_event_sources {url}: status {status}"),
         });
     }
-    response.json().await.map_err(|error| SourcesUnavailable {
-        probe: SourcesProbe::Failed,
-        detail: format!("kv_event_sources {url} parse: {error}"),
+    let entries: KvEventSourcesResponse =
+        response.json().await.map_err(|error| SourcesUnavailable {
+            probe: SourcesProbe::Failed,
+            detail: format!("kv_event_sources {url} parse: {error}"),
+        })?;
+    Ok(SourceReport {
+        rank_count: entries.len(),
+        entries,
     })
 }
 
@@ -271,17 +494,22 @@ pub(super) async fn fetch_native_sources(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> (
-    Result<KvEventSourcesResponse, SourcesUnavailable>,
+    Result<SourceReport, SourcesUnavailable>,
     Result<Option<CacheCapabilities>, String>,
 ) {
     if crate::backend::is_grpc_url(worker_url) {
-        let response = match get_grpc_kv_event_sources(worker_url, timeout).await {
+        let response = match get_grpc_kv_event_sources_with_auth(worker_url, api_key, timeout).await
+        {
             Ok(response) => response,
             Err(status) => return (Err(grpc_sources_unavailable(worker_url, status)), Ok(None)),
         };
-        let rank_count = response.sources.len();
-        let sources = grpc_kv_event_source_entries(worker_url, response.sources);
-        if sources.len() != rank_count {
+        let endpoint_count = response
+            .sources
+            .iter()
+            .filter(|source| has_kv_event_endpoint(source))
+            .count();
+        let sources = SourceReport::from_grpc(worker_url, response.sources);
+        if sources.entries.len() != endpoint_count {
             return (Ok(sources), Err("invalid KV event source ranks".into()));
         }
         let layout = match response.kv_routing_capabilities.as_deref() {
@@ -295,7 +523,7 @@ pub(super) async fn fetch_native_sources(
     }
 
     let (sources, layout) = tokio::join!(
-        fetch_kv_event_sources(client, worker_url, api_key),
+        fetch_source_report(client, worker_url, api_key),
         tokio::time::timeout(
             timeout,
             fetch_http_layout(client, worker_url, api_key, timeout / 3)
@@ -317,7 +545,12 @@ async fn fetch_http_layout(
         "{}/kv_routing_capabilities",
         worker_url.trim_end_matches('/')
     );
-    let fetch = || tokio::time::timeout(attempt_timeout, worker_get(client, &url, api_key).send());
+    let fetch = || {
+        tokio::time::timeout(
+            attempt_timeout,
+            send_request(worker_get(client, &url, api_key)),
+        )
+    };
     let mut response = fetch().await;
     if !matches!(&response, Ok(Ok(response)) if !response.status().is_server_error()) {
         // Retry a transient probe failure before deciding the worker's cache shape.
@@ -400,8 +633,7 @@ async fn query_worker_text(
     } else {
         client.get(&url)
     };
-    let response = request
-        .send()
+    let response = send_request(request)
         .await
         .map_err(|e| format!("{path} {url}: {e}"))?;
     if !response.status().is_success() {
@@ -430,7 +662,7 @@ pub(super) async fn query_vllm_version(
     api_key: Option<&str>,
 ) -> Option<(u32, u32)> {
     if crate::backend::is_grpc_url(worker_url) {
-        let info = crate::backend::control::get_grpc_server_info(worker_url, CONTROL_TIMEOUT)
+        let info = get_grpc_server_info_with_auth(worker_url, api_key, CONTROL_TIMEOUT)
             .await
             .ok()?;
         return parse_vllm_version(&info.engine_version);
@@ -446,6 +678,15 @@ pub(super) fn parse_vllm_version(version: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+#[derive(Debug)]
+pub(super) struct WorkerMetadata {
+    pub(super) server_info: Result<ServerInfo, String>,
+    pub(super) base_models: Option<HashSet<String>>,
+    /// Parsed reports can remain available when cache geometry is rejected.
+    pub(super) engine_cache_configs: Option<EngineCacheConfigs>,
+    pub(super) native_startup: Option<StartupHashReport>,
+}
+
 /// Worker cache metadata, tried in the order a deployment is likely to answer it:
 /// the multi-backend control contract, the engine config endpoint, then the
 /// always-on `/metrics` scrape.
@@ -457,18 +698,37 @@ pub(super) async fn query_worker_metadata_and_models(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<(ServerInfo, Option<HashSet<String>>), String> {
+) -> WorkerMetadata {
     let control_error = match query_worker_control_metadata(client, worker_url, api_key).await {
-        Ok(info) => return Ok((info, None)),
+        Ok((server_info, native_startup)) => {
+            return WorkerMetadata {
+                server_info: Ok(server_info),
+                base_models: None,
+                engine_cache_configs: None,
+                native_startup,
+            };
+        }
         Err(error) => error,
     };
 
-    query_metrics_metadata(client, worker_url, api_key)
-        .await
-        .and_then(|(info, models)| {
-            validate_worker_metadata(worker_url, "metrics", Ok(info)).map(|info| (info, models))
-        })
-        .map_err(|error| format!("{control_error}; {error}"))
+    let (metadata, engine_cache_configs) =
+        match query_engine_cache_configs(client, worker_url, api_key).await {
+            Ok(engines) => (
+                query_metrics_metadata(client, worker_url, api_key, &engines).await,
+                Some(engines),
+            ),
+            Err(error) => (Err(error), None),
+        };
+    let (server_info, base_models) = match metadata {
+        Ok((info, models)) => (Ok(info), models),
+        Err(error) => (Err(format!("{control_error}; {error}")), None),
+    };
+    WorkerMetadata {
+        server_info,
+        base_models,
+        engine_cache_configs,
+        native_startup: None,
+    }
 }
 
 /// The control endpoints can report server aliases. A metrics scrape cannot.
@@ -476,24 +736,24 @@ async fn query_worker_control_metadata(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     // 1. Multi-backend control metadata. Absent from stock vLLM.
     let first_error = match validate_worker_metadata(
         worker_url,
         "get_server_info",
         query_worker_json(client, worker_url, "get_server_info", true, api_key).await,
     ) {
-        Ok(info) => return Ok(info),
+        Ok(info) => return Ok((info, None)),
         Err(error) => error,
     };
 
     // 2. Native engine configuration. Requires VLLM_SERVER_DEV_MODE=1.
-    validate_worker_metadata(
-        worker_url,
-        "server_info",
-        query_server_info_json(client, worker_url, api_key).await,
-    )
-    .map_err(|error| format!("{first_error}; {error}"))
+    let native = query_server_info_json(client, worker_url, api_key).await;
+    native
+        .and_then(|(info, report)| {
+            validate_worker_metadata(worker_url, "server_info", Ok(info)).map(|info| (info, report))
+        })
+        .map_err(|error| format!("{first_error}; {error}"))
 }
 
 fn validate_worker_metadata(
@@ -512,7 +772,7 @@ pub(super) async fn query_server_info_json(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<ServerInfo, String> {
+) -> Result<(ServerInfo, Option<StartupHashReport>), String> {
     let body: serde_json::Value = query_worker_json(
         client,
         worker_url,
@@ -544,15 +804,44 @@ pub(super) async fn query_server_info_json(
     {
         Some("MooncakeHybridConnector" | "MooncakeConnectorV1") => Some(true),
         Some("MooncakeConnector") => Some(false),
+        Some("MooncakeConnectorV2") => config
+            .pointer("/model_config/hf_config")
+            .and_then(serde_json::Value::as_object)
+            .map(|config| {
+                config
+                    .get("compress_ratios")
+                    .is_some_and(|value| value.is_array() || value.is_object())
+            }),
         _ => None,
     };
-    Ok(ServerInfo {
+    let info = ServerInfo {
         model_id: model.clone(),
         model_path: model,
         kv_block_size: block_size,
         effective_attention_block_size,
         mooncake_truncates_compressed,
         ..Default::default()
+    };
+    Ok((info, parse_startup_hash(config)))
+}
+
+fn parse_startup_hash(config: &serde_json::Value) -> Option<StartupHashReport> {
+    let id = config["instance_id"].as_str()?.trim();
+    let parallel = &config["parallel_config"];
+    // Older vLLM can omit the internal API process count. Discovery still requires one rank and source.
+    if id.is_empty()
+        || parallel["data_parallel_size"].as_u64() != Some(1)
+        || !matches!(parallel["_api_process_count"].as_u64(), None | Some(1))
+    {
+        return None;
+    }
+    let hash = config["cache_config"]["prefix_caching_hash_algo"]
+        .as_str()
+        .filter(|hash| !hash.trim().is_empty())
+        .map(str::to_owned);
+    Some(StartupHashReport {
+        instance_id: id.to_owned(),
+        hash,
     })
 }
 
@@ -561,9 +850,9 @@ async fn query_metrics_metadata(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
+    engines: &EngineCacheConfigs,
 ) -> Result<(ServerInfo, Option<HashSet<String>>), String> {
-    let engines = query_engine_cache_configs(client, worker_url, api_key).await?;
-    let hash_unit = metrics_meta::shared_hash_unit(&engines).map_err(|units| {
+    let hash_unit = metrics_meta::shared_hash_unit(engines).map_err(|units| {
         format!("metrics: engines disagree on block size {units:?} — refusing to index")
     })?;
     if let Some(layout) = engines
@@ -583,16 +872,28 @@ async fn query_metrics_metadata(
         kv_block_size: hash_unit,
         ..Default::default()
     };
-    Ok((info, models.as_ref().map(base_model_names)))
+    Ok((
+        validate_worker_metadata(worker_url, "metrics", Ok(info))?,
+        models.as_ref().map(base_model_names),
+    ))
 }
 
 pub(super) async fn query_engine_cache_configs(
     client: &reqwest::Client,
     worker_url: &str,
     api_key: Option<&str>,
-) -> Result<BTreeMap<u32, metrics_meta::EngineCacheConfig>, String> {
+) -> Result<EngineCacheConfigs, String> {
     let text = query_worker_text(client, worker_url, "metrics", true, api_key).await?;
-    let engines = metrics_meta::parse_cache_config_info(&text);
+    let (engines, malformed_ranks) = metrics_meta::parse_cache_config_info(&text);
+    if malformed_ranks > 0 {
+        tracing::debug!(
+            worker_url,
+            metric = metrics_meta::CACHE_CONFIG_INFO,
+            label = "engine",
+            malformed_ranks,
+            "ignoring cache config samples with invalid engine ranks"
+        );
+    }
     if engines.is_empty() {
         return Err("metrics: no vllm:cache_config_info series".to_string());
     }
@@ -631,7 +932,7 @@ pub(crate) async fn served_model_labels(
         if let Some(rank) = dp_rank {
             probe = probe.header("X-data-parallel-rank", rank.to_string());
         }
-        let served = match probe.send().await {
+        let served = match send_request(probe).await {
             Ok(response) if response.status().is_success() => {
                 response.json::<serde_json::Value>().await.ok()
             }
@@ -644,7 +945,7 @@ pub(crate) async fn served_model_labels(
             .map(str::to_owned)
             .collect()
     };
-    if let Ok(Ok(info)) = tokio::time::timeout(
+    if let Ok(Ok((info, _))) = tokio::time::timeout(
         timeout,
         query_worker_control_metadata(client, worker_url, api_key),
     )
@@ -820,5 +1121,46 @@ mod tests {
         assert_eq!(entries["0"].encoding, None);
         assert_eq!(entries["0"].schema_version, None);
         assert!(super::super::events_enabled(&entries["0"]));
+    }
+
+    #[test]
+    fn grpc_live_stream_does_not_shadow_the_zmq_publisher() {
+        let publisher = KvEventSource {
+            transport: "zmq".to_owned(),
+            endpoint: "tcp://*:5557".to_owned(),
+            replay_endpoint: "tcp://*:5657".to_owned(),
+            topic: "boot-42".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let live_stream = KvEventSource {
+            transport: "grpc".to_owned(),
+            data_parallel_rank: Some(5),
+            ..Default::default()
+        };
+        let report = SourceReport::from_grpc(
+            "grpc://worker:50051",
+            vec![publisher.clone(), live_stream.clone()],
+        );
+        assert_eq!(report.rank_count, 1);
+        assert!(!report.has_extra_publishers());
+        let entries = report.entries;
+        assert_eq!(entries["5"].topic, "boot-42");
+        assert_eq!(
+            entries["5"].replay_endpoint.as_deref(),
+            Some("tcp://*:5657")
+        );
+
+        let other_rank = KvEventSource {
+            data_parallel_rank: Some(1),
+            ..live_stream.clone()
+        };
+        let report = SourceReport::from_grpc(
+            "grpc://worker:50051",
+            vec![publisher, live_stream, other_rank],
+        );
+        assert_eq!(report.entries, entries);
+        assert_eq!(report.rank_count, 2);
+        assert!(report.has_extra_publishers());
     }
 }

@@ -6,6 +6,8 @@
 //! this only fills proto.
 
 use crate::backend::pb;
+use crate::backend::pb::decoding_parameters::LegacyStructuredOutput as StructuredOutput;
+use crate::backend::pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
@@ -56,7 +58,7 @@ pub fn requires_worker_output_text(request: &ChatCompletionRequest) -> bool {
             .is_some_and(|ids| !ids.is_empty()))
 }
 
-/// Wire adapter: OpenAI chat fields → crates.io `vllm-proto` 0.2.
+/// Wire adapter: OpenAI chat fields → `vllm-proto` GenerateRequest.
 pub fn chat_to_generate_request(
     request: &ChatCompletionRequest,
     token_ids: Vec<u32>,
@@ -115,14 +117,15 @@ pub fn chat_to_generate_request(
         .transpose()?
         .unwrap_or_default();
 
-    let mut decoding = pb::DecodingParameters {
-        presence_penalty: request.presence_penalty.unwrap_or(0.0),
-        frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-        repetition_penalty: request.repetition_penalty.unwrap_or(0.0),
+    let decoding = pb::DecodingParameters {
+        presence_penalty: request.presence_penalty,
+        frequency_penalty: request.frequency_penalty,
+        repetition_penalty: request.repetition_penalty,
         logit_bias,
+        // Keep the original field numbers for workers predating the nested message.
+        legacy_structured_output: structured_output(request)?,
         ..Default::default()
     };
-    decoding.structured_output = structured_output(request)?;
 
     if let Some(top_k) = request.top_k {
         if top_k == -1 {
@@ -149,9 +152,9 @@ pub fn chat_to_generate_request(
         temperature: Some(request.temperature.unwrap_or(1.0)),
         sampling: Some(pb::RandomSampling {
             num_sequences: request.n.unwrap_or(0),
-            top_k: request.top_k.unwrap_or(0) as u32,
-            top_p: request.top_p.unwrap_or(0.0),
-            min_p: request.min_p.unwrap_or(0.0),
+            top_k: request.top_k.map(|k| k as u32),
+            top_p: request.top_p,
+            min_p: request.min_p,
             seed: request.seed,
         }),
         decoding: Some(decoding),
@@ -162,6 +165,7 @@ pub fn chat_to_generate_request(
             stop_strings,
             include_stop_strings: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
+            thinking_token_budget: None,
         }),
         response: Some(pb::ResponseOptions {
             // Worker text carries the exact character-level trim boundary for
@@ -190,11 +194,7 @@ pub fn chat_to_generate_request(
     })
 }
 
-fn structured_output(
-    request: &ChatCompletionRequest,
-) -> Result<Option<pb::decoding_parameters::StructuredOutput>, String> {
-    use pb::decoding_parameters::StructuredOutput;
-
+fn structured_output(request: &ChatCompletionRequest) -> Result<Option<StructuredOutput>, String> {
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
         selected.push(StructuredOutput::Regex(regex.clone()));
@@ -222,7 +222,7 @@ fn structured_output(
         }
         if let Some(choices) = &params.choice {
             selected.push(StructuredOutput::Choice(
-                pb::decoding_parameters::StringChoices {
+                pb::structured_output::StringChoices {
                     choices: choices.clone(),
                 },
             ));
@@ -325,10 +325,8 @@ pub fn set_kv_transfer_params(
     proto: &mut pb::GenerateRequest,
     params: &serde_json::Value,
 ) -> Result<(), String> {
-    proto
-        .kv
-        .get_or_insert_with(Default::default)
-        .kv_transfer_params = Some(json_to_proto_struct(params)?);
+    let kv = proto.kv.get_or_insert_with(Default::default);
+    kv.kv_transfer_params_encoding = Some(KvTransferParams(json_to_proto_struct(params)?));
     Ok(())
 }
 
@@ -397,7 +395,23 @@ fn proto_value_to_json(value: &prost_types::Value) -> serde_json::Value {
     }
 }
 
-/// A `/v1/completions` request lowered onto the gRPC pipeline.
+/// One prompt sequence after lowering, before any router-side tokenize.
+///
+/// Text prompts are encoded by the frontend (once, outside policy and
+/// retry); client ids pass through untouched. A batched request lowers to
+/// one entry per prompt, in client order; dispatching more than one is
+/// Stage 3's fan-out, not this lowering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionPrompt {
+    Ids(Vec<u32>),
+    Text(String),
+}
+
+/// A `/v1/completions` request lowered onto the gRPC pipeline: token ids only.
+///
+/// This is the lower the gRPC P/D completions path shares (`#563`): it reads
+/// `token_ids` straight off the result, so this struct keeps that field and
+/// this function keeps rejecting anything but a single `list[int]`.
 #[derive(Debug)]
 pub struct PreparedCompletion {
     pub chat: ChatCompletionRequest,
@@ -405,28 +419,70 @@ pub struct PreparedCompletion {
     pub emit_token_ids: bool,
 }
 
-/// Completions → chat shape, prompt ids, and response options for a gRPC pool.
+/// A `/v1/completions` request lowered for the regular-pool path: one entry
+/// per prompt sequence, text included.
 ///
-/// The gRPC wire protocol is token_ids-only, so the client's ids go straight
-/// through: no chat template and no router-side tokenize. Fields without a
-/// chat-shape equivalent are rejected — dropping them would answer a different
-/// request than the client sent.
-pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCompletion, String> {
-    let PromptInput::IntArray(ids) = &request.prompt else {
-        return Err(
-            "gRPC /v1/completions requires a single token-id prompt (list[int])".to_string(),
-        );
-    };
-    if ids.is_empty() {
-        return Err("completion prompt token_ids must not be empty".to_string());
-    }
-    let token_ids = ids
-        .iter()
+/// Only `EngineFrontend::prepare_completions` calls this lower; the gRPC P/D
+/// route never does, so a `Text` entry can never reach it.
+#[derive(Debug)]
+pub struct PreparedCompletionPrompts {
+    pub chat: ChatCompletionRequest,
+    pub prompts: Vec<CompletionPrompt>,
+    pub emit_token_ids: bool,
+}
+
+fn completion_ids(ids: &[i32]) -> Result<Vec<u32>, String> {
+    ids.iter()
         .map(|id| {
             u32::try_from(*id)
                 .map_err(|_| format!("prompt token ids must be non-negative 32-bit integers: {id}"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+/// Completions → chat shape, prompt ids, and response options for a gRPC pool.
+///
+/// The gRPC wire protocol is token_ids-only. Token-id prompts go straight
+/// through; text prompts are lowered to `CompletionPrompt::Text` for the
+/// frontend to encode once with the model tokenizer — no chat template is
+/// applied. Fields without a chat-shape equivalent are rejected — dropping
+/// them would answer a different request than the client sent.
+///
+/// Regular-pool path only: the gRPC P/D completions path (`#563`) calls the
+/// token-id-only `prepare_grpc_completion` instead, so text never flows
+/// through a function that path reads.
+pub fn prepare_grpc_completion_prompts(
+    request: &CompletionRequest,
+) -> Result<PreparedCompletionPrompts, String> {
+    let prompts = match &request.prompt {
+        PromptInput::String(text) => vec![CompletionPrompt::Text(text.clone())],
+        PromptInput::StringArray(texts) => {
+            if texts.is_empty() {
+                return Err("completion prompt must not be empty".to_string());
+            }
+            texts.iter().cloned().map(CompletionPrompt::Text).collect()
+        }
+        PromptInput::IntArray(ids) => {
+            if ids.is_empty() {
+                return Err("completion prompt token_ids must not be empty".to_string());
+            }
+            vec![CompletionPrompt::Ids(completion_ids(ids)?)]
+        }
+        PromptInput::IntBatch(batch) => {
+            if batch.is_empty() {
+                return Err("completion prompt must not be empty".to_string());
+            }
+            batch
+                .iter()
+                .map(|ids| {
+                    if ids.is_empty() {
+                        return Err("completion prompt token_ids must not be empty".to_string());
+                    }
+                    completion_ids(ids).map(CompletionPrompt::Ids)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
     let rejected: [(&str, bool, Option<&str>); 7] = [
         ("suffix", request.suffix.is_some(), None),
         ("best_of", request.best_of.is_some(), None),
@@ -519,6 +575,40 @@ pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCo
         other,
         ..Default::default()
     };
+    Ok(PreparedCompletionPrompts {
+        chat,
+        prompts,
+        emit_token_ids,
+    })
+}
+
+/// Completions → chat shape, prompt ids, and response options for a gRPC pool.
+///
+/// Token ids only: this is the lower the gRPC P/D completions path (`#563`)
+/// shares — it reads `lowered.token_ids` straight off the result. Text and
+/// batched prompts are rejected here; text goes through
+/// `prepare_grpc_completion_prompts` on the regular-pool path, which the P/D
+/// route never calls.
+pub fn prepare_grpc_completion(request: &CompletionRequest) -> Result<PreparedCompletion, String> {
+    let PromptInput::IntArray(ids) = &request.prompt else {
+        return Err(
+            "gRPC /v1/completions requires a single token-id prompt (list[int])".to_string(),
+        );
+    };
+    if ids.is_empty() {
+        return Err("completion prompt token_ids must not be empty".to_string());
+    }
+    let lowered = prepare_grpc_completion_prompts(request)?;
+    let PreparedCompletionPrompts {
+        chat,
+        mut prompts,
+        emit_token_ids,
+    } = lowered;
+    let token_ids = match prompts.pop() {
+        Some(CompletionPrompt::Ids(ids)) if prompts.is_empty() => ids,
+        // An `IntArray` lowers to exactly one `Ids` entry.
+        _ => unreachable!("IntArray lowers to exactly one Ids prompt"),
+    };
     Ok(PreparedCompletion {
         chat,
         token_ids,
@@ -533,6 +623,62 @@ mod tests {
 
     fn chat(json: serde_json::Value) -> ChatCompletionRequest {
         serde_json::from_value(json).unwrap()
+    }
+
+    fn completion_request(prompt: serde_json::Value) -> CompletionRequest {
+        serde_json::from_value(serde_json::json!({"prompt": prompt})).unwrap()
+    }
+
+    #[test]
+    fn completion_prompts_lowering_accepts_all_four_prompt_forms() {
+        let request = completion_request(serde_json::json!("hello"));
+        let lowered = prepare_grpc_completion_prompts(&request).unwrap();
+        assert_eq!(
+            lowered.prompts,
+            vec![CompletionPrompt::Text("hello".to_string())]
+        );
+
+        let request = completion_request(serde_json::json!(["first", "second"]));
+        let lowered = prepare_grpc_completion_prompts(&request).unwrap();
+        assert_eq!(
+            lowered.prompts,
+            vec![
+                CompletionPrompt::Text("first".to_string()),
+                CompletionPrompt::Text("second".to_string()),
+            ]
+        );
+
+        let request = completion_request(serde_json::json!([1, 2]));
+        let lowered = prepare_grpc_completion_prompts(&request).unwrap();
+        assert_eq!(lowered.prompts, vec![CompletionPrompt::Ids(vec![1, 2])]);
+
+        let request = completion_request(serde_json::json!([[1], [2, 3]]));
+        let lowered = prepare_grpc_completion_prompts(&request).unwrap();
+        assert_eq!(
+            lowered.prompts,
+            vec![
+                CompletionPrompt::Ids(vec![1]),
+                CompletionPrompt::Ids(vec![2, 3]),
+            ]
+        );
+    }
+
+    #[test]
+    fn completion_prompts_lowering_rejects_empty_and_negative_prompts() {
+        for prompt in [
+            serde_json::json!([]),
+            serde_json::json!([[]]),
+            serde_json::json!([[1], []]),
+        ] {
+            let request = completion_request(prompt);
+            let error = prepare_grpc_completion_prompts(&request).unwrap_err();
+            assert!(error.contains("must not be empty"), "{error}");
+        }
+        for prompt in [serde_json::json!([1, -2]), serde_json::json!([[1], [-1]])] {
+            let request = completion_request(prompt);
+            let error = prepare_grpc_completion_prompts(&request).unwrap_err();
+            assert!(error.contains("non-negative 32-bit integers"), "{error}");
+        }
     }
 
     #[test]
@@ -566,6 +712,7 @@ mod tests {
             "model": "qwen",
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 32,
+            "top_k": 0,
             "temperature": 0.2
         }));
         let proto = chat_to_generate_request(&req, vec![11, 22, 33], "req-1".into()).unwrap();
@@ -577,6 +724,10 @@ mod tests {
         }
         assert_eq!(proto.stopping.unwrap().max_new_tokens, 32);
         assert_eq!(proto.temperature, Some(0.2));
+        let sampling = proto.sampling.unwrap();
+        assert_eq!(sampling.top_k, Some(0));
+        assert_eq!(sampling.top_p, None);
+        assert_eq!(proto.decoding.unwrap().repetition_penalty, None);
         assert_eq!(proto.model, "qwen");
         assert_eq!(proto.response.unwrap().output_text, Some(false));
     }
@@ -693,8 +844,8 @@ mod tests {
         let decoding = proto.decoding.unwrap();
         assert_eq!(decoding.logit_bias.get(&42), Some(&-10.0));
         assert!(matches!(
-            decoding.structured_output,
-            Some(pb::decoding_parameters::StructuredOutput::Json(_))
+            decoding.legacy_structured_output,
+            Some(StructuredOutput::Json(_))
         ));
     }
 
@@ -741,14 +892,15 @@ mod tests {
         }));
         let mut proto = chat_to_generate_request(&req, vec![1, 2], "r".into()).unwrap();
         limit_to_prefill(&mut proto);
-        set_kv_transfer_params(&mut proto, &serde_json::json!({"do_remote_decode": true})).unwrap();
+        let params = serde_json::json!({"do_remote_decode": true});
+        set_kv_transfer_params(&mut proto, &params).unwrap();
         let stopping = proto.stopping.unwrap();
         assert_eq!((stopping.max_new_tokens, stopping.min_new_tokens), (1, 1));
         let kv = proto.kv.unwrap();
         assert_eq!(kv.cache_salt, "salt");
         assert_eq!(
-            proto_struct_to_json(kv.kv_transfer_params.as_ref().unwrap()),
-            serde_json::json!({"do_remote_decode": true})
+            kv.kv_transfer_params_encoding,
+            Some(KvTransferParams(json_to_proto_struct(&params).unwrap()))
         );
     }
 
@@ -858,9 +1010,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_prompts_without_usable_token_ids() {
-        let text = prepare_grpc_completion(&completion(serde_json::json!({"prompt": "hello"})))
-            .unwrap_err();
+    fn accepts_text_prompts_but_rejects_negative_ids() {
+        // Stage 1: a text prompt lowers to `Text` for the frontend to encode,
+        // on the regular-pool path only; the shared token-id lower still
+        // rejects it for not being `list[int]`.
+        let request = completion(serde_json::json!({"prompt": "hello"}));
+        let lowered = prepare_grpc_completion_prompts(&request).unwrap();
+        assert_eq!(
+            lowered.prompts,
+            vec![CompletionPrompt::Text("hello".to_string())]
+        );
+        let text = prepare_grpc_completion(&request).unwrap_err();
         assert!(text.contains("list[int]"), "{text}");
 
         let negative = prepare_grpc_completion(&completion(serde_json::json!({"prompt": [1, -2]})))

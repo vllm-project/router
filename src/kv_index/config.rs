@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 mod layout_file;
 pub use layout_file::apply_kv_layout_file;
 
-/// Statically configured KV event sources for one prefill worker.
+/// Statically configured KV event sources for one prefill or decode worker.
 ///
 /// This is authoritative for engines that cannot report their own sources:
 /// the HTTP `/kv_event_sources` route exists only since vLLM 0.31.0, and
@@ -31,6 +31,19 @@ pub struct PdKvEventSources {
     /// Router-managed cache layout for this prefill or decode worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hybrid: Option<crate::kv_index::CacheCapabilities>,
+}
+
+impl PdKvEventSources {
+    /// HTTP vLLM 0.30 has no event discovery. A declared full-attention
+    /// layout binds each publisher to a per-boot topic and replay endpoint.
+    pub(crate) fn supports_prefill_bypass(&self, worker: &str) -> bool {
+        !crate::backend::is_grpc_url(worker)
+            && !self.endpoints.is_empty()
+            && self
+                .hybrid
+                .as_ref()
+                .is_some_and(|layout| layout.is_plain_full_attention())
+    }
 }
 
 fn default_pd_kv_block_size() -> u32 {
@@ -155,6 +168,7 @@ impl KvSourceOptions<'_> {
                 .map(|(index, topic)| (pinned_rank.unwrap_or(index as u32), topic));
             let layout = layout.get_or_insert_with(|| crate::kv_index::CacheCapabilities {
                 schema_version: 1,
+                mooncake_pools: Vec::new(),
                 adapters: Vec::new(),
                 ranks: ranked
                     .clone()
@@ -360,18 +374,13 @@ impl StaticKvEventSources {
     }
 }
 
-fn is_reachable_tcp_endpoint(endpoint: &str) -> bool {
-    url::Url::parse(endpoint).is_ok_and(|parsed| {
-        parsed.scheme() == "tcp"
-            && parsed.host_str().is_some_and(|host| {
-                let host = host.trim_start_matches('[').trim_end_matches(']');
-                host != "*"
-                    && !host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_unspecified())
-            })
-            && parsed.port().is_some_and(|port| port != 0)
-    })
+fn validate_pd_kv_endpoint(endpoint: &str) -> Result<(), String> {
+    match endpoint.strip_prefix("ipc://") {
+        Some(path) if !path.is_empty() => return Ok(()),
+        Some(_) => return Err("ipc:// requires a non-empty path".into()),
+        None => {}
+    }
+    crate::kv_index::canonical_endpoint(endpoint).map(|_| ())
 }
 
 pub(crate) fn validate_regular_sources(config: &RouterConfig) -> ConfigResult<()> {
@@ -543,15 +552,10 @@ pub(crate) fn validate_pd_sources(config: &RouterConfig) -> ConfigResult<()> {
                     .iter()
                     .chain(sources.replay_endpoints.iter().flatten())
                 {
-                    if !is_reachable_tcp_endpoint(endpoint)
-                        && endpoint
-                            .strip_prefix("ipc://")
-                            .is_none_or(|path| path.is_empty())
-                    {
+                    if let Err(reason) = validate_pd_kv_endpoint(endpoint) {
                         return Err(ConfigError::IncompatibleConfig {
                             reason: format!(
-                                "pd_kv_event_sources['{url}'] endpoint '{endpoint}' must be \
-                                 a reachable ZMQ address (tcp://HOST:PORT or ipc://PATH)"
+                                "pd_kv_event_sources['{url}'] endpoint '{endpoint}' is invalid: {reason}"
                             ),
                         });
                     }

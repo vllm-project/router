@@ -5,16 +5,15 @@
 //! headers. Request and trace identifiers never become Program identifiers.
 
 use super::ScheduleError;
-use crate::policies::{hash_key, RequestHeaders};
+use crate::routing_key::consistent_hash_request_key;
 use http::HeaderMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::time::Duration;
 
 use crate::request_identity::{
-    canonical_context, context_string, framework_identity_headers, identity_from_parts,
-    normalized_agent_component, read_nonempty_header, scoped_program_id, IdentityError,
-    IdentitySource, StableIdentity, CLAUDE_SESSION_HEADER, CODEX_SESSION_HEADER,
-    GENERIC_SESSION_HEADER, MAX_IDENTITY_COMPONENT_BYTES,
+    canonical_context, context_string, framework_identity_headers, has_framework_session_header,
+    identity_from_parts, normalized_agent_component, scoped_program_id, IdentityError,
+    IdentitySource, StableIdentity, MAX_IDENTITY_COMPONENT_BYTES,
 };
 
 const MAX_PLACEMENT_HASH_KEY_BYTES: usize = 512;
@@ -89,15 +88,7 @@ impl ProgramIdentity {
         }
         enable_key == ProgramSchedulingEnableKey::Auto
             && (other.contains_key("agent_hint")
-                || headers.is_some_and(|headers| {
-                    [
-                        CLAUDE_SESSION_HEADER,
-                        CODEX_SESSION_HEADER,
-                        GENERIC_SESSION_HEADER,
-                    ]
-                    .iter()
-                    .any(|name| headers.contains_key(*name))
-                }))
+                || headers.is_some_and(has_framework_session_header))
     }
 
     /// Reserve at least the wire output limit, regardless of a smaller hint.
@@ -365,39 +356,6 @@ impl ProgramIdentity {
     }
 }
 
-fn consistent_hash_request_key(headers: Option<&HeaderMap>, request: Option<&JsonValue>) -> String {
-    if let Some(headers) = headers {
-        for name in [
-            CLAUDE_SESSION_HEADER,
-            CODEX_SESSION_HEADER,
-            GENERIC_SESSION_HEADER,
-        ] {
-            if let Ok(Some(value)) = read_nonempty_header(headers, name) {
-                return format!("header:{name}:{value}");
-            }
-        }
-    }
-    let request_headers = headers.map(|headers| {
-        headers
-            .iter()
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_lowercase(), value.to_string()))
-            })
-            .collect::<RequestHeaders>()
-    });
-    if let Some(key) = request_headers
-        .as_ref()
-        .and_then(hash_key::extract_hash_key_from_headers)
-    {
-        return key;
-    }
-    let request_text = request.and_then(|request| serde_json::to_string(request).ok());
-    hash_key::extract_hash_key(request_text.as_deref(), None)
-}
-
 fn apply_canonical_scheduling(
     identity: &mut ProgramIdentity,
     context: &JsonMap<String, JsonValue>,
@@ -585,8 +543,8 @@ fn context_duration(
 mod tests {
     use super::*;
     use crate::request_identity::{
-        resolve_stable_identity, CLAUDE_AGENT_HEADER, CODEX_THREAD_HEADER,
-        MAX_AGENTIC_CONTEXT_BYTES,
+        resolve_stable_identity, CLAUDE_AGENT_HEADER, CLAUDE_SESSION_HEADER, CODEX_SESSION_HEADER,
+        CODEX_THREAD_HEADER, DSH_SESSION_HEADER, GENERIC_SESSION_HEADER, MAX_AGENTIC_CONTEXT_BYTES,
     };
 
     #[test]
@@ -641,6 +599,43 @@ mod tests {
             "header:x-session-id:session-d"
         );
         assert!(identity.expected_resume());
+
+        let mut dsh_headers = HeaderMap::new();
+        dsh_headers.insert(DSH_SESSION_HEADER, "dsh-session".parse().unwrap());
+        dsh_headers.insert("x-deepseek-harness-user-id", "anon-user".parse().unwrap());
+        let identity = ProgramIdentity::from_request(Some(&dsh_headers), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.program_id(), "dsh-session:lead");
+        assert_eq!(identity.session_id(), Some("dsh-session"));
+        assert_eq!(identity.placement_key(), "dsh-session");
+        assert_eq!(
+            identity.placement_hash_key(),
+            "header:x-deepseek-harness-session-id:dsh-session"
+        );
+        assert!(identity.expected_resume());
+        assert_ne!(identity.agent_id(), Some("anon-user"));
+        assert_eq!(identity.agent_id(), None);
+    }
+
+    #[test]
+    fn two_dsh_turns_resolve_to_same_lead_program() {
+        // Simulates two requests from one harness session under `auto`.
+        let mut turn1 = HeaderMap::new();
+        turn1.insert(DSH_SESSION_HEADER, "session-shared".parse().unwrap());
+        let mut turn2 = HeaderMap::new();
+        turn2.insert(DSH_SESSION_HEADER, "session-shared".parse().unwrap());
+        turn2.insert("x-deepseek-harness-user-id", "user-a".parse().unwrap());
+
+        let first = ProgramIdentity::from_request(Some(&turn1), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        let second = ProgramIdentity::from_request(Some(&turn2), None, Some("model"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.program_id(), "session-shared:lead");
+        assert_eq!(second.program_id(), first.program_id());
+        assert_eq!(second.placement_hash_key(), first.placement_hash_key());
     }
 
     #[test]
@@ -694,6 +689,36 @@ mod tests {
             .unwrap();
         assert_eq!(identity.program_id(), "child-session");
         assert!(!identity.expected_resume());
+    }
+
+    #[test]
+    fn placement_key_preserves_framework_header_body_and_content_precedence() {
+        let mut request = serde_json::json!({
+            "vllm_xargs": {"agentic_context": {"program_id": "p"}},
+            "prompt": "a".repeat(105)
+        });
+        let key = |headers: &HeaderMap, request: &JsonValue| {
+            let id = ProgramIdentity::from_request(Some(headers), Some(request), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(id.program_id(), "p");
+            id.placement_hash_key().to_string()
+        };
+        let mut headers = HeaderMap::new();
+        assert_eq!(key(&headers, &request), "request_hash:159f5a1038c7a4b0");
+        request["user"] = serde_json::json!("caller");
+        assert_eq!(key(&headers, &request), "user:caller");
+        request["session_params"] = serde_json::json!({"session_id":"body"});
+        assert_eq!(key(&headers, &request), "session:body");
+        headers.insert("x-tenant-id", "tenant".parse().unwrap());
+        headers.insert("X-User-Id", "first".parse().unwrap());
+        headers.append("x-user-id", "last".parse().unwrap());
+        headers.append("x-user-id", http::HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(key(&headers, &request), "header:x-user-id:last");
+        headers.append("x-user-id", http::HeaderValue::from_static(""));
+        assert_eq!(key(&headers, &request), "header:x-tenant-id:tenant");
+        headers.insert(CODEX_SESSION_HEADER, " session ".parse().unwrap());
+        assert_eq!(key(&headers, &request), "header:session-id:session");
     }
 
     #[test]
@@ -785,6 +810,51 @@ mod tests {
             identity.request_hints().kv_retention_ttl,
             Some(Duration::from_secs_f64(4.5))
         );
+    }
+
+    #[test]
+    fn raw_http_and_grpc_capable_requests_validate_the_same_retention_hints() {
+        use crate::protocols::spec::{ChatCompletionRequest, CompletionRequest, GenerationRequest};
+        use serde_json::json;
+
+        // Parsing only requires a Duration. The effective deadline is set at completion.
+        for key in ["kv_retention_ttl", "kv_retention_ttl_seconds"] {
+            for seconds in [0.0, 0.25, 86_400.0, 1e19, 1e20] {
+                let context = json!({"program_id": "task", (key): seconds});
+                for value in [context.clone(), json!(context.to_string())] {
+                    let metadata = json!({"agentic_context": value});
+                    let raw = json!({"model":"m", "prompt":"hello", "vllm_xargs":metadata});
+                    let completion: CompletionRequest =
+                        serde_json::from_value(raw.clone()).unwrap();
+                    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+                        "model":"m", "messages":[{"role":"user", "content":"hello"}],
+                        "vllm_xargs":metadata
+                    }))
+                    .unwrap();
+                    assert!(chat.grpc_request().is_some() && completion.grpc_request().is_some());
+                    for payload in [
+                        raw,
+                        chat.extract_program_identity_payload().unwrap(),
+                        completion.extract_program_identity_payload().unwrap(),
+                    ] {
+                        let parsed = ProgramIdentity::from_request_with_enable_key(
+                            None,
+                            Some(&payload),
+                            Some("m"),
+                            ProgramSchedulingEnableKey::AgenticContext,
+                        );
+                        if seconds == 1e20 {
+                            assert!(matches!(parsed, Err(ScheduleError::InvalidIdentity(_))));
+                        } else {
+                            assert_eq!(
+                                parsed.unwrap().unwrap().request_hints().kv_retention_ttl,
+                                Some(Duration::from_secs_f64(seconds)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

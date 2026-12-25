@@ -42,6 +42,14 @@ pub(crate) enum PageWriteError {
     InvalidResidencyMode,
 }
 
+/// Non-fatal observations from applying one event, regardless of its hash count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PageWriteOutcome {
+    Applied,
+    DuplicateStore,
+    UnknownRemove,
+}
+
 /// Serializes one worker/rank across its cache groups.
 struct SourceLock {
     target: RoutableTarget,
@@ -59,9 +67,34 @@ struct SourceData {
 }
 
 /// Identity and trust generation of one source at snapshot time.
+#[derive(Clone)]
 pub(crate) struct SourceVersion {
     source: Arc<SourceLock>,
     generation: u64,
+}
+
+pub(crate) struct SourceReadGuard<'a> {
+    _read: parking_lot::RwLockReadGuard<'a, SourceData>,
+}
+
+impl SourceVersion {
+    pub(crate) fn target(&self) -> &RoutableTarget {
+        &self.source.target
+    }
+
+    /// Ordinary store/remove keeps the version current. Suspension, resume,
+    /// and retirement invalidate it.
+    pub(crate) fn is_current(&self) -> bool {
+        self.generation.is_multiple_of(2)
+            && self.source.generation.load(Ordering::Acquire) == self.generation
+    }
+
+    pub(crate) fn try_read(&self) -> Option<SourceReadGuard<'_>> {
+        Some(SourceReadGuard {
+            // Batched prompts can pin the same source while already holding its read guard.
+            _read: self.source.access.try_read_recursive()?,
+        })
+    }
 }
 
 impl SourceLock {
@@ -126,14 +159,6 @@ impl KvBlockIndexer {
                 ))
             })
             .clone()
-    }
-
-    /// Check a snapshot after dropping its locks. Ordinary store/remove is a
-    /// valid snapshot transition; suspension, resume, or retirement invalidates
-    /// the result. This does not reserve engine blocks.
-    pub(crate) fn source_version_is_current(&self, version: &SourceVersion) -> bool {
-        version.generation.is_multiple_of(2)
-            && version.source.generation.load(Ordering::Acquire) == version.generation
     }
 
     /// Hide a source while contiguous replay repairs its observations.

@@ -4,15 +4,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
-use super::lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
+use super::lifecycle::{HashFence, LayoutWorkerProvider, WorkerLifecycle};
+use super::metrics_meta::reported_prefix_hash;
 use super::probe::{layout_model, server_instance_id, worker_descriptor};
 use super::{
     discovered_block_size, event_source_label, event_sources_for_worker, metadata_source_label,
     CacheKey, KvIndexSupervisor, LiveSource, ServerInfo, SourcesProbe, WorkerDiscovery,
-    WorkerKvInfo, WorkerSubs,
+    WorkerKvInfo, WorkerSubs, NATIVE_HASH_ALGORITHM,
 };
 use crate::config::KvConnector;
 use crate::kv_index::{EventStream, SourceId};
@@ -46,6 +46,7 @@ impl KvIndexSupervisor {
             descriptor.connector = connector;
             descriptor
         });
+        let report = discovery.native_startup.as_ref();
         let assumed_plain_full = discovery.assumed_plain_full;
         let grpc = crate::backend::is_grpc_url(worker_url);
         let full_attention_http =
@@ -84,6 +85,22 @@ impl KvIndexSupervisor {
         let sources = match discovery.sources {
             Ok(s) => s,
             Err(unavailable) => {
+                // A sibling add must not cancel or accelerate an existing retry.
+                // Only a refresh can disarm it on an unsupported endpoint.
+                if self.full_attention_http && observed.is_none() && unavailable.probe.retryable() {
+                    if let Some(lifecycle) = &expected_lifecycle {
+                        let mut state = lifecycle.state.lock();
+                        // A previously verified static or gRPC source can also
+                        // fail revalidation transiently during replacement.
+                        if !state.retry_sources
+                            && state.info.is_none()
+                            && (full_attention_http || state.descriptor.is_some())
+                        {
+                            state.retry_sources = true;
+                            state.checked = None;
+                        }
+                    }
+                }
                 match unavailable.probe {
                     SourcesProbe::Unsupported => debug!(
                         "kv_index {}: engine does not expose KV event sources; no subscribers",
@@ -136,12 +153,35 @@ impl KvIndexSupervisor {
                 worker_url,
                 "no verified sha256_cbor cache contract; skipping KV subscription"
             );
-            return Ok(WorkerKvInfo {
+            let info = WorkerKvInfo {
                 instance_id,
                 block_size: Some(block_size),
-                ranks: vec![],
-                cache_key: None,
-            });
+                ..Default::default()
+            };
+            if grpc && observed.is_none() {
+                if let (Some(previous), Some(report)) = (expected_lifecycle, report) {
+                    let workers = self.installed.workers.lock();
+                    if !workers.contains_key(worker_url)
+                        && self.lifecycle_is_current(worker_url, &previous)
+                    {
+                        let mut lifecycle = WorkerLifecycle::new(
+                            Arc::new(AtomicBool::new(false)),
+                            false,
+                            descriptor,
+                        );
+                        lifecycle.admission = previous.admission;
+                        lifecycle.state.lock().hash_fence =
+                            HashFence::from_mismatch(Some(report), NATIVE_HASH_ALGORITHM, None);
+                        self.publish_registration(
+                            worker_url,
+                            Arc::new(lifecycle),
+                            &info,
+                            discovery.base_models,
+                        );
+                    }
+                }
+            }
+            return Ok(info);
         };
         // Policy intervals use this unit to translate hits back into tokens.
         // A hybrid hash boundary can lie inside the physical attention page.
@@ -167,16 +207,42 @@ impl KvIndexSupervisor {
 
         // Admit each rank on its own verified contract.
         let engine_model = layout_model(&server_info, &model_id, &capability);
-        // With unknown connector metadata, price the shorter Prefill lookup.
-        let truncates = match connector {
-            // NIXL started trimming bounded-replay layouts in vLLM 0.32.
-            Some(KvConnector::Nixl) => server_info.vllm_version.map(|version| version >= (0, 32)),
-            Some(KvConnector::Mooncake) => server_info.mooncake_truncates_compressed,
-            _ => None,
-        }
-        .unwrap_or(true);
+        // Native NIXL started trimming bounded-replay layouts in vLLM 0.32.
+        let nixl_truncates_replay = server_info
+            .vllm_version
+            .is_none_or(|version| version >= (0, 32));
+        let native_hash = expected_lifecycle
+            .as_ref()
+            .and_then(|old| old.state.lock().readmission_hash(report));
         let mut bindings = HashMap::new();
+        let publisher_rank = event_sources.first().map(|ev| ev.dp_rank);
+        let reported_ranks = event_sources.len();
+        let mut incompatible_ranks = 0;
+        let mut incompatible_hash = None;
         event_sources.retain(|source| {
+            let rank = source.dp_rank;
+            let reported = discovery
+                .engine_cache_configs
+                .as_ref()
+                .and_then(|configs| reported_prefix_hash(configs, worker_url, rank));
+            let mismatch = capability.rank_capability(rank).and_then(|contract| {
+                // Either report can veto admission, even when the other matches.
+                contract
+                    .reported_hash_mismatch(reported)
+                    .or_else(|| contract.reported_hash_mismatch(native_hash))
+            });
+            if let Some((expected, reported)) = mismatch {
+                warn!(
+                    worker_url,
+                    rank,
+                    expected,
+                    reported,
+                    "KV credit disabled for incompatible worker prefix hash algorithm"
+                );
+                incompatible_ranks += 1;
+                incompatible_hash = Some(expected);
+                return false;
+            }
             match capability
                 .bind_worker_source(source, engine_model, 1_000_000)
                 .and_then(|binding| binding.with_tail_proof_limit(server_info.vllm_version))
@@ -189,7 +255,11 @@ impl KvIndexSupervisor {
                     };
                     bindings.insert(
                         source.dp_rank,
-                        binding.with_pd_prefill(connector, truncates),
+                        binding.with_pd_prefill(
+                            connector,
+                            nixl_truncates_replay,
+                            server_info.mooncake_truncates_compressed,
+                        ),
                     );
                     true
                 }
@@ -204,13 +274,14 @@ impl KvIndexSupervisor {
                 }
             }
         });
-        if bindings.is_empty() {
+        let load_only = reported_ranks != 0 && incompatible_ranks == reported_ranks;
+        if bindings.is_empty() && !load_only {
             return Err("no KV event rank has a verified layout".into());
         }
 
         // Full-attention HTTP bindings require plain origins. Generic discovery retains
         // its backend-specific URI scope, including HTTP base paths.
-        let worker_origin = if full_attention_http {
+        let worker_origin = if full_attention_http && !load_only {
             Some(crate::kv_index::source::endpoints::canonical_worker(
                 worker_url,
             )?)
@@ -225,12 +296,9 @@ impl KvIndexSupervisor {
             (None, None) => true,
             _ => false,
         };
-        let lifecycle_unchanged = expected_lifecycle.as_ref().is_none_or(|observed| {
-            self.lifecycles
-                .lock()
-                .get(worker_url)
-                .is_some_and(|current| Arc::ptr_eq(observed, current))
-        });
+        let lifecycle_unchanged = expected_lifecycle
+            .as_ref()
+            .is_none_or(|observed| self.lifecycle_is_current(worker_url, observed));
         if !unchanged || !lifecycle_unchanged {
             return Err("KV worker was registered while discovery was pending".into());
         }
@@ -275,10 +343,65 @@ impl KvIndexSupervisor {
             }
         }
         // Publish the new registration while holding the source-owner lock.
-        let active = Arc::new(AtomicBool::new(true));
-        let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, descriptor));
+        let active = Arc::new(AtomicBool::new(!load_only));
+        let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
+        if let Some(previous) = &expected_lifecycle {
+            lifecycle.admission = previous.admission;
+        }
+        // Keep the original single publisher even if hash admission rejected it.
+        // A later metrics report can restore credit without a worker re-add.
+        lifecycle.external_rank = publisher_rank.filter(|rank| {
+            *rank != 0
+                && sources.len() == 1
+                && !grpc
+                && (self.full_attention_http || self.http_pd)
+                && !self.static_pd_sources.contains_key(worker_url)
+                && self.resolved_static_source(worker_url).is_none()
+        });
+        lifecycle.external_rank_verified = discovery
+            .engine_cache_configs
+            .as_ref()
+            .is_some_and(|configs| lifecycle.reports_external_rank(configs));
+        lifecycle.external_hash = discovery
+            .engine_cache_configs
+            .as_ref()
+            .and_then(|configs| lifecycle.external_hash_report(configs))
+            .map(str::to_owned);
+        if let Some(rank) = lifecycle.external_rank {
+            debug!(
+                worker_url,
+                rank,
+                verified = lifecycle.external_rank_verified,
+                load_only,
+                "Evaluated external DP publisher for local rank zero"
+            );
+        }
+        let lifecycle = Arc::new(lifecycle);
         if let Some(previous) = workers.remove(worker_url) {
             self.installed.retire_worker(previous);
+        }
+        if load_only {
+            if let Some(hash) = incompatible_hash {
+                lifecycle.state.lock().hash_fence =
+                    HashFence::from_mismatch(report, hash, expected_lifecycle.as_deref());
+            }
+            let info = WorkerKvInfo {
+                instance_id,
+                block_size: Some(block_size),
+                ..Default::default()
+            };
+            // Preserve model eligibility even though this registration has no cache key.
+            let mut base_models = discovery.base_models.unwrap_or_default();
+            base_models.insert(model_id);
+            base_models.extend(server_info.served_model_aliases);
+            self.publish_registration(worker_url, lifecycle, &info, Some(base_models));
+            info!(
+                worker_url,
+                incompatible_ranks,
+                recovery = "restart vLLM with --prefix-caching-hash-algo sha256_cbor, then re-add the worker or restart Router",
+                "KV registration is load-only because every rank reported an incompatible prefix hash"
+            );
+            return Ok(info);
         }
         let indexer = self.installed.acquire_identity(&key);
         let mut ranks = Vec::with_capacity(event_sources.len());
@@ -289,17 +412,14 @@ impl KvIndexSupervisor {
         let mut indexes = HashMap::default();
         for ev in event_sources {
             let rank = ev.dp_rank;
-            let lease = crate::kv_index::source::binding::SourceLease {
-                gate: Arc::new(Mutex::new(())),
-                active: active.clone(),
-            };
-            let index = Arc::new(
-                bindings
-                    .remove(&rank)
-                    .expect("admitted rank has a source binding")
-                    .with_shared_index(indexer.clone())
-                    .with_source_binding(lease.clone()),
-            );
+            let lease = crate::kv_index::source::binding::SourceLease::new(active.clone());
+            let index = bindings
+                .remove(&rank)
+                .expect("admitted rank has a source binding")
+                .with_shared_index(indexer.clone())
+                .with_source_binding(lease.clone());
+            let index = self.attach_mooncake(&key, &capability, worker_url, index);
+            let index = Arc::new(index);
             let stream = Arc::new(
                 EventStream::new(index.clone()).with_strict_recovery(self.strict_recovery),
             );
@@ -358,6 +478,7 @@ impl KvIndexSupervisor {
                 worker_origin,
                 replay_endpoints,
                 live_sources,
+                single_publisher: sources.len() == 1 && !discovery.extra_publishers,
                 ranks: ranks.clone(),
                 indexer,
                 handles,
@@ -370,15 +491,25 @@ impl KvIndexSupervisor {
             ranks,
             cache_key: Some(key),
         };
+        self.publish_registration(worker_url, lifecycle, &info, discovery.base_models);
+        self.check_block_size(worker_url, Some(block_size));
+        Ok(info)
+    }
+
+    fn publish_registration(
+        &self,
+        worker_url: &str,
+        lifecycle: Arc<WorkerLifecycle>,
+        info: &WorkerKvInfo,
+        base_models: Option<HashSet<String>>,
+    ) {
         {
             let mut state = lifecycle.state.lock();
             state.info = Some(info.clone());
-            state.base_models = discovery.base_models.unwrap_or_default();
+            state.base_models = base_models.unwrap_or_default();
         }
         self.lifecycles
             .lock()
             .insert(worker_url.to_owned(), lifecycle);
-        self.check_block_size(worker_url, Some(block_size));
-        Ok(info)
     }
 }

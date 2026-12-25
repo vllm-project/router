@@ -2,18 +2,17 @@
 
 pub(crate) mod config;
 pub use config::apply_kv_layout_file;
+pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
-pub(crate) use routing_provider::PromptKey;
-pub use routing_provider::TieredMatchProvider;
+pub use routing_provider::{MatchLookup, ObservedMatches, TieredMatchProvider};
+pub(crate) use routing_provider::{PlacementEvidence, PlacementPinError, PromptKey, RankOwner};
 #[doc(hidden)]
 pub use routing_provider::{RequestHashCache, SharedPrefixLookup};
 pub(crate) mod source;
 
 pub use source::discovery;
 pub use source::events::{subscriber, wire};
-
-pub mod capacity;
 
 /// Local observation ownership only; this is not an authenticated engine epoch.
 /// Stream generations instead fence snapshots across resets of the same owner.
@@ -27,13 +26,15 @@ pub(crate) fn next_owner_incarnation() -> u64 {
 
 pub(crate) mod layout;
 pub mod storage;
+pub(crate) use storage::SourceReadGuard;
 pub mod types;
 
 pub use discovery::{
     CacheKey, KvEventSourceEntry, KvEventSourcesResponse, KvIndexSupervisor, WorkerKvInfo,
 };
 pub use layout::{
-    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule, RankCapability,
+    AdapterCapability, CacheCapabilities, CacheGroup, GroupCapability, GroupRule,
+    MooncakePoolConfig, PoolAccess, PoolGroup, RankCapability,
 };
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;
@@ -41,9 +42,12 @@ pub use source::events::decode::decode_batch;
 pub use source::events::event_stream::{
     EventStream, EventSubscriberHandle, StreamError, StreamLease,
 };
+pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
-pub use types::{ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch};
+pub use types::{
+    KvRoutePrediction, ResidencyOwner, RoutableTarget, SourceId, StorageTier, TierMatch,
+};
 pub use wire::{AllBlocksCleared, BlockRemoved, BlockStored, KVEvent, KVEventBatch};
 
 // Out-of-band loss fence: advisory queue overflow can never leave warm state trusted.

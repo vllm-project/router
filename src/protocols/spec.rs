@@ -1005,6 +1005,9 @@ impl CompletionRequest {
 
         match &self.prompt {
             PromptInput::IntArray(_) => String::new(),
+            // A singleton batch is the same single sequence as the flat
+            // form; keep its (empty) routing text identical.
+            PromptInput::IntBatch(batch) if batch.len() == 1 => String::new(),
             prompt => prompt.extract_text_for_routing(),
         }
     }
@@ -2663,9 +2666,17 @@ pub trait GenerationRequest: Send + Sync {
     fn cache_identity(&self) -> (Option<&str>, Option<&str>) {
         (None, None)
     }
+
+    /// Body level key for header keyed session affinity policies, used only
+    /// when no session header is present (for example Anthropic
+    /// `metadata.user_id`). KV-aware and Program identity use
+    /// [`Self::affinity_identity`] instead.
+    fn session_affinity_key(&self) -> Option<&str> {
+        None
+    }
 }
 
-fn passthrough_string<'a>(
+pub(crate) fn passthrough_string<'a>(
     other: &'a serde_json::Map<String, serde_json::Value>,
     name: &str,
 ) -> Option<&'a str> {
@@ -2675,7 +2686,7 @@ fn passthrough_string<'a>(
         .filter(|value| !value.is_empty())
 }
 
-fn program_identity_payload(
+pub(crate) fn program_identity_payload(
     other: Option<&serde_json::Map<String, serde_json::Value>>,
     user: Option<&str>,
 ) -> Option<serde_json::Value> {
@@ -2789,9 +2800,15 @@ impl PromptInput {
                 format!("token_ids:{}", ids.len())
             }
             PromptInput::IntBatch(batches) => {
-                // For batches, use total token count
-                let total_tokens: usize = batches.iter().map(|b| b.len()).sum();
-                format!("token_ids_batch:{}:{}", batches.len(), total_tokens)
+                // A singleton batch dispatches the same IDs as the flat form
+                // ([1,2] vs [[1,2]]), so it must route identically.
+                if let [single] = batches.as_slice() {
+                    format!("token_ids:{}", single.len())
+                } else {
+                    // For batches, use total token count
+                    let total_tokens: usize = batches.iter().map(|b| b.len()).sum();
+                    format!("token_ids_batch:{}:{}", batches.len(), total_tokens)
+                }
             }
         }
     }

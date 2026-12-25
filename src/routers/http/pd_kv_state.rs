@@ -5,17 +5,18 @@ use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
     router_token_inputs,
 };
+use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
 use crate::core::{Worker, WorkerRegistry};
-use crate::kv_index::discovery::CONTROL_TIMEOUT;
+use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
-    kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PrefillWorkEstimate, PromptHashes,
+    kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
 };
 use axum::http::HeaderMap;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -23,24 +24,30 @@ use tokio::sync::Mutex;
 const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 type StagePool<'a> = (&'a [Arc<dyn Worker>], Option<&'a dyn KvAwareOps>);
+type DiscoveryHandles = HashMap<String, Weak<[u8]>>;
+type DiscoveredDecodes =
+    dyn Fn(&mut DiscoveryHandles) -> Result<Vec<Arc<dyn Worker>>, String> + Send + Sync;
 
-#[derive(PartialEq, Eq)]
 struct TargetRegistration {
     revision: u64,
     decode: bool,
+    discovery: Option<Weak<[u8]>>,
 }
 
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
+    prefix_preparation_timeout: Duration,
     supervisor: KvIndexSupervisor,
     registry: Option<Arc<WorkerRegistry>>,
+    discovered_decodes: OnceLock<Box<DiscoveredDecodes>>,
     prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
     // Serializes updates to the target bindings in both policies.
     targets: Mutex<HashMap<String, TargetRegistration>>,
     worker_pairs: Option<HashMap<String, HashSet<String>>>,
     allow_hybrid_layouts: bool,
+    render_images: bool,
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
@@ -59,7 +66,10 @@ impl PdKvState {
     pub(super) async fn start(
         client: reqwest::Client,
         api_key: Option<String>,
+        kv_probe_auth: WorkerAuth,
+        prefix_preparation_timeout: Duration,
         sources: HashMap<String, crate::config::types::PdKvEventSources>,
+        mooncake_endpoint: Option<String>,
         connector: KvConnector,
         pairs: HashMap<String, Vec<String>>,
         registry: Arc<WorkerRegistry>,
@@ -67,6 +77,7 @@ impl PdKvState {
         decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
         strict_recovery: bool,
         allow_hybrid_layouts: bool,
+        render_images: bool,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -76,10 +87,13 @@ impl PdKvState {
                 .collect()
         });
         state.api_key = api_key;
+        state.prefix_preparation_timeout = prefix_preparation_timeout;
         state.allow_hybrid_layouts = allow_hybrid_layouts;
+        state.render_images = render_images;
         state.nixl_decode_replay = connector == KvConnector::Nixl;
-        state.supervisor.set_api_key(state.api_key.clone());
+        state.supervisor.set_worker_auth(kv_probe_auth);
         state.supervisor.set_strict_recovery(strict_recovery);
+        state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
         state.prefill_policy = prefill_policy;
@@ -110,6 +124,12 @@ impl PdKvState {
         self.credit_gate.lock().await
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.supervisor.mooncake_endpoint()
+    }
+
     fn new_with_statics(
         client: reqwest::Client,
         static_sources: HashMap<String, crate::config::types::PdKvEventSources>,
@@ -119,13 +139,18 @@ impl PdKvState {
         Self {
             client,
             api_key: None,
+            prefix_preparation_timeout: Duration::from_millis(
+                crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
+            ),
             supervisor,
             registry: None,
+            discovered_decodes: OnceLock::new(),
             prefill_policy: None,
             decode_policy: None,
             targets: Mutex::new(HashMap::new()),
             worker_pairs: None,
             allow_hybrid_layouts: true,
+            render_images: true,
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
@@ -170,6 +195,10 @@ impl PdKvState {
         });
     }
 
+    pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
+        self.discovered_decodes.get_or_init(|| source);
+    }
+
     async fn bind_refresh(&self) {
         let Some(registry) = &self.registry else {
             return;
@@ -192,7 +221,22 @@ impl PdKvState {
             .await;
     }
 
+    pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.registry
+            .as_ref()
+            .is_none_or(|registry| registry.is_current(worker))
+    }
+
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
+        let mut discovered = HashMap::new();
+        // Discovery rebuilds workers on each refresh. The sender identifies a live registration.
+        let snapshot = self.discovered_decodes.get().map(|f| f(&mut discovered));
+        let decode = match snapshot.transpose() {
+            Ok(workers) => workers,
+            Err(error) => return tracing::warn!(%error, "Skipping invalid Decode snapshot"),
+        };
+        let workers = decode.as_deref().unwrap_or(pools[1].0);
+        let pools = [pools[0], (workers, pools[1].1)];
         let bases: HashSet<String> = pools
             .iter()
             .filter(|(_, policy)| policy.is_some())
@@ -209,6 +253,17 @@ impl PdKvState {
         } else {
             bases.clone()
         };
+        let same_registration = |url: &str, old: &TargetRegistration| {
+            let pair = old.discovery.as_ref().zip(discovered.get(url));
+            pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
+        };
+        if decode.is_some() {
+            for (url, old) in self.targets.lock().await.iter() {
+                if old.decode && !same_registration(url, old) {
+                    self.supervisor.on_worker_removed(split_worker_rank(url).0);
+                }
+            }
+        }
         let registrations = self
             .supervisor
             .refresh_workers(&bases, &plain_only, &prefill_bases)
@@ -216,17 +271,19 @@ impl PdKvState {
 
         let mut targets = self.targets.lock().await;
         // A source probe may outlive the worker it started for.
-        let is_current = |worker: &Arc<dyn Worker>| {
-            self.registry.as_ref().is_none_or(|registry| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(worker, &current))
-            })
+        let is_current = |worker: &Arc<dyn Worker>| match discovered.get(worker.url()) {
+            None => self.is_current_worker(worker),
+            Some(handle) if handle.strong_count() > 0 => true,
+            Some(_) => {
+                self.supervisor.on_worker_removed(worker.base_url());
+                false
+            }
         };
         targets.retain(|url, target| {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
                 let still_registered = match &self.registry {
+                    _ if target.decode && decode.is_some() => same_registration(url, target),
                     Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
@@ -253,17 +310,26 @@ impl PdKvState {
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
+                    discovery: discovered.get(worker.url()).cloned(),
                 };
-                if targets.get(worker.url()) == Some(&target) {
+                if targets.get(worker.url()).is_some_and(|old| {
+                    old.revision == target.revision && old.decode == target.decode
+                }) {
                     continue;
                 }
                 policy.unregister_worker(worker.url());
                 let info = registration.and_then(|registration| registration.info.as_ref());
-                let provider = info
-                    .filter(|info| info.ranks.contains(&(worker.dp_rank().unwrap_or(0) as u32)))
-                    .and_then(|_| {
-                        registration.and_then(|registration| registration.provider.clone())
-                    });
+                let local = worker.dp_rank().unwrap_or(0) as u32;
+                let provider = registration
+                    .and_then(|reg| reg.provider.as_ref())
+                    .filter(|provider| {
+                        info.is_some_and(|info| {
+                            provider
+                                .index_rank(local)
+                                .is_some_and(|rank| info.ranks.contains(&rank))
+                        })
+                    })
+                    .cloned();
                 policy.register_worker(worker.as_ref(), info, provider);
                 targets.insert(worker.url().to_owned(), target);
             }
@@ -311,7 +377,7 @@ impl PdKvState {
         }
     }
 
-    async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
+    pub async fn credit_by_base(&self, bases: &[String], request: &Value) -> HashMap<String, bool> {
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
         let _wait = self.credit_gate.lock().await;
         self.supervisor
@@ -335,7 +401,8 @@ impl PdKvState {
         defer_decode: bool,
     ) -> (
         HashMap<String, PdPrefillInput>,
-        Option<HashMap<String, u64>>,
+        Option<PdWorkPrices>,
+        Option<PdWorkPrices>,
     ) {
         let started = Instant::now();
         let bases = |workers: &[Arc<dyn Worker>]| -> Vec<String> {
@@ -355,8 +422,8 @@ impl PdKvState {
         // A deferred decision only picks a provisional worker here and re-prices at commit,
         // so rendering and pricing Decode now would be discarded - and could stall admission
         // on a slow backend for nothing.
-        // A candidate can only be priced when its base is creditable. `decode_context_from_
-        // results` needs an estimate for every candidate, so pricing with a partial set
+        // A candidate can only be priced when its base is creditable. The Decode
+        // price table needs an estimate for every candidate, so pricing a partial set
         // always falls back - after paying for the slowest render. Require the whole set.
         // Decode pricing also never renders on non-gRPC pools: only gRPC router_prompts
         // and direct token-id prompts price without a `/render` fan-out.
@@ -367,24 +434,25 @@ impl PdKvState {
         let decode_priced_here = decode_expected
             && !decode_requires_render
             && self.all_priceable(decode_workers, request, &allow_credit);
+        let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
-            self.tokenize(prefill_bases, request, route, headers, router_prompts),
+            self.tokenize(prefill_bases, request, route, auth, router_prompts),
             async {
                 if decode_priced_here {
-                    self.tokenize(decode_bases, request, route, headers, router_prompts)
+                    self.tokenize(decode_bases, request, route, auth, router_prompts)
                         .await
                 } else {
                     HashMap::new()
                 }
             },
         );
-        let mut prepared = Self::build_prefill_inputs(request, &allow_credit, prefill_results);
+        let prepared = Self::build_prefill_inputs(request, &allow_credit, prefill_results);
         let mut hashes = PromptHashes::new();
-        let prefill_work = kv_aware_ops(prefill_policy.as_ref())
-            .map(|kv| Self::prefill_work(kv, prefill_workers, &prepared, &mut hashes));
-        let decode_context = if decode_priced_here {
+        let prefill_prices = kv_aware_ops(prefill_policy.as_ref())
+            .and_then(|kv| Self::prefill_prices(kv, prefill_workers, &prepared, &mut hashes));
+        let decode_prices = if decode_priced_here {
             let kv = kv_aware_ops(decode_policy.as_ref()).expect("priced decode policy");
-            self.decode_context_from_results(
+            self.decode_prices_from_results(
                 kv,
                 decode_workers,
                 &allow_credit,
@@ -398,28 +466,19 @@ impl PdKvState {
             None
         };
 
-        // The cache borrows tokens from prepared. Release it before recording
-        // either stage's estimates.
         drop(hashes);
-        if let Some(work) = prefill_work {
-            for (base, rank, estimate) in work {
-                if let Some(input) = prepared.get_mut(&base) {
-                    input.work_by_rank.insert(rank, estimate);
-                }
-            }
-        }
         metrics::histogram!("vllm_router_pd_kv_prepare_seconds")
             .record(started.elapsed().as_secs_f64());
-        (prepared, decode_context)
+        (prepared, prefill_prices, decode_prices)
     }
 
     /// Render the request against each base, or reuse the router's own ids.
-    async fn tokenize(
+    pub(super) async fn tokenize(
         &self,
         bases: Vec<String>,
         request: &Value,
         route: &str,
-        headers: Option<&HeaderMap>,
+        (headers, api_key): (Option<&HeaderMap>, Option<&str>),
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
         match router_prompts {
@@ -431,8 +490,9 @@ impl PdKvState {
                     request,
                     route,
                     headers,
-                    self.api_key.as_deref(),
-                    Duration::from_secs(1),
+                    api_key,
+                    self.prefix_preparation_timeout,
+                    self.render_images,
                 )
                 .await
             }
@@ -453,14 +513,14 @@ impl PdKvState {
                     allow_credit.get(&base).copied().unwrap_or(false),
                 )
             });
-            let (prompts, fallback_reason, source) = match result {
-                Ok(input) => (Some(input.prompts), fallback, input.source),
-                Err(reason) => (None, Some(reason), reason),
+            let (prompts, image, fallback_reason, source) = match result {
+                Ok(input) => (Some(input.prompts), input.image, fallback, input.source),
+                Err(reason) => (None, None, Some(reason), reason),
             };
             crate::metrics::RouterMetrics::record_kv_routing_input("pd", source);
             let input = PdPrefillInput {
                 prompts,
-                work_by_rank: HashMap::new(),
+                image,
                 allow_credit: fallback_reason.is_none(),
                 fallback_reason,
             };
@@ -471,30 +531,24 @@ impl PdKvState {
         prepared
     }
 
-    fn prefill_work<'tokens>(
+    fn prefill_prices<'tokens>(
         kv: &dyn KvAwareOps,
         workers: &[Arc<dyn Worker>],
         prepared: &'tokens HashMap<String, PdPrefillInput>,
         hashes: &mut PromptHashes<'tokens>,
-    ) -> Vec<(String, Option<usize>, PrefillWorkEstimate)> {
+    ) -> Option<PdWorkPrices> {
         let inputs: Vec<_> = workers
             .iter()
             .filter_map(|worker| {
                 let input = prepared.get(worker.base_url())?;
-                Some((
-                    worker.as_ref(),
-                    input.prompts.as_deref()?,
-                    input.allow_credit,
-                ))
+                let prompts = input.prompts.as_deref()?;
+                if let ([tokens], Some(image)) = (prompts, input.image.as_ref()) {
+                    hashes.register_image(tokens, image);
+                }
+                Some((worker.as_ref(), prompts, input.allow_credit))
             })
             .collect();
-        inputs
-            .iter()
-            .zip(kv.estimate_prefill_work(&inputs, hashes))
-            .map(|((worker, _, _), estimate)| {
-                (worker.base_url().to_owned(), worker.dp_rank(), estimate)
-            })
-            .collect()
+        kv.prepare_prefill_prices(&inputs, hashes)
     }
 
     /// Pure: the Decode estimate over already-rendered prompts.
@@ -502,7 +556,7 @@ impl PdKvState {
     /// Returns `None` when any candidate is unpriced, because one credited
     /// figure beside a full-price one would compare different units across the
     /// pool.
-    fn decode_context_from_results<'tokens>(
+    fn decode_prices_from_results<'tokens>(
         &self,
         kv: &dyn KvAwareOps,
         workers: &[Arc<dyn Worker>],
@@ -512,7 +566,7 @@ impl PdKvState {
             Result<crate::backend::preprocess::HttpTokenInput, &'static str>,
         >,
         hashes: &mut PromptHashes<'tokens>,
-    ) -> Option<HashMap<String, u64>> {
+    ) -> Option<PdWorkPrices> {
         let inputs: Vec<_> = workers
             .iter()
             .filter_map(|worker| {
@@ -537,19 +591,27 @@ impl PdKvState {
             crate::metrics::RouterMetrics::record_kv_placement_lookup("decode_unpriced");
             return None;
         }
-        let work = kv.estimate_decode_work_with_transfer(&inputs, hashes, self.nixl_decode_replay);
-        let mut context = HashMap::with_capacity(work.len());
-        for ((worker, _, _), estimate) in inputs.iter().zip(work) {
-            context.insert(worker.url().to_owned(), estimate.additional_tokens?);
+        kv.prepare_decode_prices(&inputs, hashes, self.nixl_decode_replay)
+    }
+
+    pub(super) fn local_prefill_revision(&self, worker: &dyn Worker) -> Option<u64> {
+        let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
+        let base = worker.base_url();
+        let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if self.discovered_decodes.get().is_none() {
+            return Some(revision);
         }
-        Some(context)
+        let targets = self.targets.try_lock().ok()?;
+        let target = targets.get(worker.url())?;
+        let live = target.discovery.as_ref()?.strong_count() > 0;
+        (live && target.revision == revision).then_some(revision)
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.
     /// `hashes` is the caller's cache: the admission path shares it with the
     /// Prefill estimate, while the deferred commit starts a fresh one because it
     /// prices against the index as it stands at commit time.
-    pub(super) async fn prepare_decode_context(
+    pub(super) async fn prepare_decode_prices(
         &self,
         workers: &[Arc<dyn Worker>],
         policy: &Arc<dyn LoadBalancingPolicy>,
@@ -557,7 +619,7 @@ impl PdKvState {
         route: &str,
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
-    ) -> Option<HashMap<String, u64>> {
+    ) -> Option<PdWorkPrices> {
         // The only caller is the deferred commit, which prices against the index as it
         // stands now, so this owns its cache. The admission path shares one cache across both
         // stages through `prepare_stages`.
@@ -577,10 +639,11 @@ impl PdKvState {
             crate::metrics::RouterMetrics::record_kv_placement_lookup("decode_unbound");
             return None;
         }
+        let auth = (headers, self.api_key.as_deref());
         let results = self
-            .tokenize(bases, request, route, headers, router_prompts)
+            .tokenize(bases, request, route, auth, router_prompts)
             .await;
-        self.decode_context_from_results(
+        self.decode_prices_from_results(
             kv,
             workers,
             &allow_credit,
@@ -611,8 +674,8 @@ mod kv_input_tests {
         request: &Value,
         route: &str,
         headers: Option<&HeaderMap>,
-    ) -> HashMap<String, PdPrefillInput> {
-        state
+    ) -> (HashMap<String, PdPrefillInput>, Option<PdWorkPrices>) {
+        let (inputs, prices, _) = state
             .prepare_stages(
                 workers,
                 policy,
@@ -624,9 +687,63 @@ mod kv_input_tests {
                 None,
                 true,
             )
-            .await
-            .0
+            .await;
+        (inputs, prices)
     }
+
+    #[test]
+    fn prefill_prices_the_rendered_image() {
+        use crate::kv_index::request_hash::ImagePrefix;
+        use crate::kv_index::source::test_support::{
+            full_binding, warm_test_image, TEST_IMAGE_HASH,
+        };
+        use crate::kv_index::{CacheKey, RoutableTarget};
+
+        let policy = KvAwarePolicy::default();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://image-worker".into(),
+            WorkerType::Regular,
+        ));
+        let base = worker.base_url().to_owned();
+        let target = RoutableTarget {
+            instance_id: Arc::from(base.as_str()),
+            dp_rank: 0,
+        };
+        let binding = Arc::new(full_binding(target.clone(), 64));
+        binding.begin_empty(0);
+        warm_test_image(&binding);
+        policy.register_target_with_cache_identity(
+            &base,
+            target,
+            CacheKey {
+                model: Arc::from("m"),
+                block_size: 64,
+            },
+            binding,
+        );
+        let workers = [worker];
+        let prepared = HashMap::from([(
+            base,
+            PdPrefillInput {
+                prompts: Some(Arc::from([(0..129).collect()])),
+                image: ImagePrefix::new(TEST_IMAGE_HASH, 60, 8, 129),
+                allow_credit: true,
+                fallback_reason: None,
+            },
+        )]);
+        let prefill =
+            PdKvState::prefill_prices(&policy, &workers, &prepared, &mut PromptHashes::default())
+                .unwrap();
+        let validated = prefill.validate(&workers);
+        assert_eq!(
+            validated
+                .prefill_work(workers[0].url())
+                .unwrap()
+                .new_prefill_tokens,
+            1
+        );
+    }
+
     #[tokio::test]
     async fn prompt_scoring_keeps_prefill_tokens_but_disables_pd_credit() {
         let state = PdKvState::new(Client::new());
@@ -651,7 +768,7 @@ mod kv_input_tests {
             body.as_object_mut()
                 .unwrap()
                 .extend(field.as_object().unwrap().clone());
-            let result = prepare_prefill(
+            let (result, prices) = prepare_prefill(
                 &state,
                 std::slice::from_ref(&worker),
                 &policy,
@@ -664,7 +781,12 @@ mod kv_input_tests {
             assert_eq!(input.fallback_reason, Some(expected));
             assert!(!input.allow_credit);
             assert_eq!(input.prompts.as_ref().unwrap()[0].len(), 65);
-            assert_eq!(input.work_by_rank[&worker.dp_rank()].new_prefill_tokens, 65);
+            let prices = prices.unwrap();
+            let work = prices.validate(std::slice::from_ref(&worker));
+            assert_eq!(
+                work.prefill_work(worker.url()).unwrap().new_prefill_tokens,
+                65
+            );
         }
     }
 
@@ -738,10 +860,15 @@ mod kv_input_tests {
                 json!({"model":"m","input":"hello","previous_response_id":"resp_1"}),
             ),
         ] {
-            let prepared = prepare_prefill(&state, &workers, &policy, &request, route, None).await;
+            let (prepared, prices) =
+                prepare_prefill(&state, &workers, &policy, &request, route, None).await;
             let input = &prepared[&base];
             assert!(input.prompts.is_none());
-            assert!(input.work_by_rank.is_empty());
+            assert!(prices
+                .unwrap()
+                .validate(&workers)
+                .prefill_work(workers[0].url())
+                .is_none());
             assert!(input.fallback_reason.is_some());
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -809,7 +936,7 @@ mod kv_input_tests {
             state
                 .bind(&workers, kv_aware_ops(policy.as_ref()).unwrap())
                 .await;
-            let inputs = prepare_prefill(
+            let (inputs, _) = prepare_prefill(
                 &state,
                 &workers,
                 &policy,
@@ -822,7 +949,7 @@ mod kv_input_tests {
                 inputs[&base].prompts.as_deref(),
                 Some([vec![7, 8, 9]].as_slice())
             );
-            let work = kv_aware_ops(policy.as_ref())
+            let work = &kv_aware_ops(policy.as_ref())
                 .unwrap()
                 .estimate_prefill_work(
                     &[(workers[0].as_ref(), &[vec![7, 8, 9]], true)],
@@ -892,7 +1019,7 @@ mod kv_input_tests {
             }
         }
 
-        async fn replay_empty_and_publish(&self, events: &[crate::kv_index::KVEvent]) {
+        async fn replay_empty_and_publish(&self, rank: u32, events: &[crate::kv_index::KVEvent]) {
             async fn receive(socket: &zmq::Socket) -> Vec<Vec<u8>> {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -929,11 +1056,27 @@ mod kv_input_tests {
                 )
                 .unwrap();
             let payload =
-                crate::kv_index::source::test_support::event_payload(1.0, events, Some(0));
+                crate::kv_index::source::test_support::event_payload(1.0, events, Some(rank));
             self.live
                 .send_multipart([self.topic.as_bytes(), &0_i64.to_be_bytes(), &payload], 0)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn static_bypass_requires_http_and_plain_full_attention_publishers() {
+        let url = "http://decode:8000";
+        let mut source = TestPublisher::new("kv/boot").static_source("m");
+        assert!(source.supports_prefill_bypass(url));
+        assert!(!source.supports_prefill_bypass("grpc://decode:50051"));
+        let mut layout_only = source.clone();
+        layout_only.endpoints.clear();
+        layout_only.replay_endpoints = None;
+        assert!(!layout_only.supports_prefill_bypass(url));
+        source.hybrid.as_mut().unwrap().ranks[0].speculative_tokens = 1;
+        assert!(!source.supports_prefill_bypass(url));
+        source.hybrid = None;
+        assert!(!source.supports_prefill_bypass(url));
     }
 
     #[tokio::test]
@@ -943,7 +1086,7 @@ mod kv_input_tests {
         use axum::{routing::get, Json, Router};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        for static_source in [false, true] {
+        for (static_source, rank) in [(false, 0_u32), (true, 0), (false, 3)] {
             let publisher = TestPublisher::new("kv/boot");
             let (endpoint, replay_endpoint) = publisher.endpoints();
             let probes = Arc::new(AtomicUsize::new(0));
@@ -955,11 +1098,17 @@ mod kv_input_tests {
                 let info_probes = probes.clone();
                 let source_probes = probes.clone();
                 let layout_probes = probes.clone();
-                let sources = json!({"0": {
+                let sources = json!({(rank.to_string()): {
                     "publisher": "zmq", "endpoint": endpoint, "replay_endpoint": replay_endpoint,
                     "topic": publisher.topic, "enable_kv_cache_events": true
                 }});
-                let layout = publisher.layout("engine-model");
+                let mut layout = publisher.layout("engine-model");
+                layout["ranks"][0]["rank"] = json!(rank);
+                if rank != 0 {
+                    app = app.route("/metrics", get(move || async move {
+                        format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
+                    }));
+                }
                 app = app
                     .route("/server_info", get(move || {
                         let probes = info_probes.clone();
@@ -1008,13 +1157,26 @@ mod kv_input_tests {
             };
             let mut state = PdKvState::new_with_statics(reqwest::Client::new(), sources);
             state.api_key = Some("pd-test-key".to_owned());
-            state.supervisor.set_api_key(state.api_key.clone());
+            state.supervisor.set_worker_auth(
+                WorkerAuth::new(state.api_key.as_deref(), std::iter::empty(), false).unwrap(),
+            );
             let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(KvAwarePolicy::default());
             let ops = kv_aware_ops(policy.as_ref()).unwrap();
-            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(BasicWorker::new(
-                base.clone(),
-                WorkerType::Regular,
-            ))];
+            let workers: Vec<Arc<dyn Worker>> = if rank == 0 {
+                vec![Arc::new(BasicWorker::new(
+                    base.clone(),
+                    WorkerType::Regular,
+                ))]
+            } else {
+                vec![Arc::new(crate::core::DPAwareWorker::new(
+                    base.clone(),
+                    0,
+                    8,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ))]
+            };
             let tokens: Vec<u32> = (0..33).collect();
             let request = json!({"model":"m", "prompt":tokens});
             state.bind(&workers, ops).await;
@@ -1025,19 +1187,21 @@ mod kv_input_tests {
 
             let initial =
                 prepare_prefill(&state, &workers, &policy, &request, "/v1/completions", None).await;
-            assert_eq!(initial[&base].work_by_rank[&None].new_prefill_tokens, 33);
-            assert!(initial[&base].work_by_rank[&None].placement_verified);
+            let initial_prices = initial.1.unwrap();
+            let validated = initial_prices.validate(&workers);
+            let work = validated.prefill_work(workers[0].url()).unwrap();
+            assert_eq!(work.new_prefill_tokens, 33);
+            assert!(work.placement_verified);
 
             publisher
-                .replay_empty_and_publish(&[KVEvent::BlockStored(full_store(
-                    &tokens[..32],
-                    16,
-                    None,
-                ))])
+                .replay_empty_and_publish(
+                    rank,
+                    &[KVEvent::BlockStored(full_store(&tokens[..32], 16, None))],
+                )
                 .await;
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let work = ops.estimate_prefill_work(
+                    let work = &ops.estimate_prefill_work(
                         &[(workers[0].as_ref(), std::slice::from_ref(&tokens), true)],
                         &mut PromptHashes::new(),
                     )[0];
@@ -1052,8 +1216,15 @@ mod kv_input_tests {
 
             let warm =
                 prepare_prefill(&state, &workers, &policy, &request, "/v1/completions", None).await;
-            assert_eq!(warm[&base].work_by_rank[&None].new_prefill_tokens, 1);
-            assert!(warm[&base].work_by_rank[&None].placement_verified);
+            let warm_prices = warm.1.unwrap();
+            let validated = warm_prices.validate(&workers);
+            let work = validated.prefill_work(workers[0].url()).unwrap();
+            assert_eq!(work.new_prefill_tokens, 1);
+            assert!(work.placement_verified);
+            drop(validated);
+            let revision = state.local_prefill_revision(workers[0].as_ref());
+            assert!(revision.is_some(), "publisher rank {rank}");
+            assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();
         }
@@ -1131,6 +1302,7 @@ mod kv_input_tests {
                 TargetRegistration {
                     revision: 1,
                     decode: true,
+                    discovery: None,
                 },
             );
         }
@@ -1175,10 +1347,13 @@ mod kv_input_tests {
         let state = PdKvState::start(
             reqwest::Client::new(),
             None,
+            WorkerAuth::default(),
+            Duration::from_millis(crate::config::types::DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS),
             HashMap::from([
                 (p_base.clone(), prefill_publisher.static_source("m")),
                 (d_base.clone(), decode_publisher.static_source("m")),
             ]),
+            None,
             KvConnector::Nixl,
             HashMap::new(),
             registry.clone(),
@@ -1186,11 +1361,12 @@ mod kv_input_tests {
             Some(decode_policy.clone()),
             false,
             true,
+            true,
         )
         .await;
         tokio::join!(
-            prefill_publisher.replay_empty_and_publish(&[]),
-            decode_publisher.replay_empty_and_publish(&[]),
+            prefill_publisher.replay_empty_and_publish(0, &[]),
+            decode_publisher.replay_empty_and_publish(0, &[]),
         );
         let request = json!({"model":"m","prompt":[1,2,3]});
         let credit = state
@@ -1210,7 +1386,7 @@ mod kv_input_tests {
         let prompts: Arc<[Vec<u32>]> = Arc::from(vec![vec![1, 2, 3]]);
         assert!(
             state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &request,
@@ -1225,7 +1401,7 @@ mod kv_input_tests {
         // HTTP prices Decode only from free ids: a token-id prompt prices, a string falls back.
         assert!(
             state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &request,
@@ -1247,7 +1423,7 @@ mod kv_input_tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            let (_, admission) = state
+            let (_, _, admission) = state
                 .prepare_stages(
                     &prefill,
                     &prefill_policy,
@@ -1261,7 +1437,7 @@ mod kv_input_tests {
                 )
                 .await;
             let commit = state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &request,
@@ -1275,7 +1451,7 @@ mod kv_input_tests {
         }
         assert!(
             state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &json!({"model":"m","prompt":"hello"}),
@@ -1337,7 +1513,7 @@ mod kv_input_tests {
         state.bind_refresh().await;
         assert!(
             state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &request,
@@ -1353,7 +1529,7 @@ mod kv_input_tests {
         state.bind_refresh().await;
         assert!(
             state
-                .prepare_decode_context(
+                .prepare_decode_prices(
                     &decode,
                     &decode_policy,
                     &request,

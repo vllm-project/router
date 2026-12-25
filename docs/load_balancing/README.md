@@ -5,6 +5,21 @@ The vLLM Router supports multiple load balancing policies for distributing reque
 Worker URLs may be `http(s)://` or `grpc://`. Examples below use HTTP;
 the policy is the same for `grpc://host:port`.
 
+## Worker metric labels
+
+By default, registered workers use reusable numeric labels. Look up the current
+mapping in `GET /list_workers`. For example, `"worker_load_slots":{"http://a:8000":0}`
+identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
+
+- For dashboards keyed by URL, start Router with `--worker-metric-label url`.
+  Registries sharing a recorder need URL mode and distinct worker URLs.
+- After removal, slots can be reused and counters continue accumulating.
+  Exclude vacant slots from health aggregates with
+  `sum(vllm_router_worker_health == vllm_router_worker_health)` to filter out `NaN`.
+- URL mode retains the last health and breaker values. In either mode, late
+  decisions and outcomes from retired workers use `worker="unregistered"`.
+  Engine-discovered P/D workers keep URL labels.
+
 ## Available Policies
 
 | Policy | Best For | Session Affinity | Load Aware |
@@ -236,6 +251,8 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
+HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).
+
 ### Best For
 
 - Workloads with repeated prompt prefixes (system prompts, few-shot examples)
@@ -245,6 +262,13 @@ If several candidate workers have the same lowest load, the policy picks one of 
 ---
 
 ## KV Aware
+
+For colocated and P/D prefill routing, `kv_aware` uses worker KV events to
+track reusable prefixes and scores remaining prefill work alongside worker load.
+
+For colocated gRPC pools, add `--enable-prefill-progress` to workers using
+the vLLM Rust frontend. Expected minimum versions are vLLM Router 0.2.0
+and vLLM 0.37.0. Without reports, Router keeps its initial estimate.
 
 See the [KV-aware deployment guide](kv_aware.md) for worker requirements, routing modes and model recipes.
 
@@ -268,43 +292,14 @@ Multiple router replicas need ingress stickiness to preserve affinity.
 
 ## Choosing a Policy
 
-```
-                                    ┌─────────────────────┐
-                                    │  Need session       │
-                                    │  affinity?          │
-                                    └─────────┬───────────┘
-                                              │
-                              ┌───────────────┴───────────────┐
-                              │                               │
-                             Yes                              No
-                              │                               │
-                              ▼                               ▼
-                    ┌─────────────────┐             ┌─────────────────┐
-                    │  Multi-turn or  │             │  Load-sensitive │
-                    │  KV cache reuse?│             │  workload?      │
-                    └────────┬────────┘             └────────┬────────┘
-                             │                               │
-                 ┌───────────┴───────────┐       ┌───────────┴───────────┐
-                 │                       │       │                       │
-                Yes                      No     Yes                      No
-                 │                       │       │                       │
-                 ▼                       ▼       ▼                       ▼
-        ┌────────────────┐     ┌────────────────┐ ┌────────────────┐ ┌────────────────┐
-        │ consistent_hash│     │  cache_aware   │ │  power_of_two  │ │  round_robin   │
-        │                │     │                │ │                │ │  or random     │
-        └────────────────┘     └────────────────┘ └────────────────┘ └────────────────┘
-```
-
-### Quick Reference
-
-| Scenario | Recommended Policy |
-|----------|-------------------|
-| Chat applications with conversation history | `consistent_hash` |
-| Batch inference with no state | `round_robin` |
-| Variable request complexity | `power_of_two` |
-| Repeated system prompts / few-shot | `cache_aware` |
-| Repeated prefixes with worker KV events | `kv_aware` |
-| Simple testing / development | `random` |
+| Workload or routing goal | Recommended policy |
+|--------------------------|--------------------|
+| Repeated prefixes with compatible worker KV events, when both KV reuse and worker load matter | `kv_aware` |
+| Repeated prefixes (for example, a shared system prompt) without compatible worker KV events | `cache_aware` |
+| Send requests with the same session ID to the same worker | `consistent_hash` |
+| Uneven worker load, such as when request complexity varies | `power_of_two` |
+| Even request counts across workers for stateless workloads such as batch inference | `round_robin` |
+| Uniform random worker selection for simple testing or development | `random` |
 
 ---
 
@@ -322,10 +317,26 @@ vllm-router \
 ```
 
 This allows optimizing each stage independently:
-- **Prefill**: Use `consistent_hash` for cache locality
-- **Decode**: Inherits the main policy; override with `--decode-policy` (for example `round_robin`)
+- **Prefill**: Use `consistent_hash` for cache locality or
+  [`kv_aware`](#kv-aware) for event-based prefix reuse.
+- **Decode**: Inherits the main policy. Override it with `--decode-policy`
+  (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).
 
 `grpc://` prefill and decode workers must run vLLM ≥ 0.30.0. The router
 warns at startup when a worker reports an older `engine_version`, and
 `power_of_two` uses the router's local load counts for them. See
 [gRPC P/D disaggregation](../backend/grpc.md#pd-disaggregation).
+
+### Prefill progress
+
+In [gRPC P/D](kv_aware.md#grpc-pd), the router can use each worker's
+remaining prefill tokens to route new requests.
+
+**Expected minimum versions** are vLLM Router 0.2.0 and vLLM 0.37.0.
+
+1. Start the router with `--prefill-policy kv_aware`.
+2. Add `--enable-prefill-progress` to each prefill worker's `vllm serve`
+   command. With `vllm-rs serve`, put the flag after `--`.
+
+Reporting is off by default. If a worker sends no updates, the router keeps
+its initial estimate for that request. HTTP workers do not report progress.

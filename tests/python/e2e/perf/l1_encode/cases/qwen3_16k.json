@@ -1,10 +1,10 @@
 [
   {
     "test_name": "test_qwen3_16k_l1on",
-    "model": "Qwen/Qwen3-0.6B",
+    "retry": 2,
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
     "env": {
-      "host": "127.0.0.1",
-      "cuda_visible_devices": "0"
+      "host": "127.0.0.1"
     },
     "router": {
       "bin": "target/release/vllm-router",
@@ -13,17 +13,9 @@
       "l1": "on"
     },
     "worker": {
-      "http_port": 8000,
+      "backend": "mock_grpc",
       "grpc_port": 50051,
-      "cli": [
-        "--tensor-parallel-size", "1",
-        "--max-model-len", "32768",
-        "--max-num-seqs", "16",
-        "--max-num-batched-tokens", "32768",
-        "--gpu-memory-utilization", "0.90",
-        "--enable-prefix-caching",
-        "--default-chat-template-kwargs", "{\"enable_thinking\": false}"
-      ]
+      "bin": "target/release/examples/mock_vllm_rs_serve"
     },
     "bench": {
       "tokens": 16384,
@@ -31,21 +23,64 @@
       "timeout": 1800,
       "shape": "turns",
       "turns": 8,
-      "hit_rates": [0.0, 0.30, 0.99999],
       "waves": [
-        {"concurrency": 1, "requests": 2},
-        {"concurrency": 4, "requests": 8},
-        {"concurrency": 8, "requests": 16},
-        {"concurrency": 16, "requests": 32}
+        {"hit_rate": 0, "concurrency": 1, "requests": 2},
+        {"hit_rate": 0, "concurrency": 4, "requests": 8},
+        {"hit_rate": 0, "concurrency": 8, "requests": 16},
+        {"hit_rate": 0, "concurrency": 16, "requests": 32},
+        {"hit_rate": 0.3, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.3, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+          }
+        }
       ]
     }
   },
   {
     "test_name": "test_qwen3_16k_l1off",
-    "model": "Qwen/Qwen3-0.6B",
+    "baseline_metrics": {
+      "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+      "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+    },
+    "retry": 2,
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
     "env": {
-      "host": "127.0.0.1",
-      "cuda_visible_devices": "0"
+      "host": "127.0.0.1"
     },
     "router": {
       "bin": "target/release/vllm-router",
@@ -54,17 +89,9 @@
       "l1": "off"
     },
     "worker": {
-      "http_port": 8000,
+      "backend": "mock_grpc",
       "grpc_port": 50051,
-      "cli": [
-        "--tensor-parallel-size", "1",
-        "--max-model-len", "32768",
-        "--max-num-seqs", "16",
-        "--max-num-batched-tokens", "32768",
-        "--gpu-memory-utilization", "0.90",
-        "--enable-prefix-caching",
-        "--default-chat-template-kwargs", "{\"enable_thinking\": false}"
-      ]
+      "bin": "target/release/examples/mock_vllm_rs_serve"
     },
     "bench": {
       "tokens": 16384,
