@@ -1218,7 +1218,8 @@ impl PdRuntime {
 
     /// Modify request for prefill stage (limit output to 1 token)
     /// - For inference/v1/generate: patch sampling_params.max_tokens and sampling_params.min_tokens
-    /// - For /v1/responses: patch max_output_tokens and min_tokens
+    /// - For /v1/responses: patch max_output_tokens; for the standard endpoint also
+    ///   clamp min_tokens and clear stop controls
     /// - For other OpenAI endpoints (chat/completions): patch max_tokens, max_completion_tokens, min_tokens
     ///
     /// stream=false and stream_options removal are always applied at top level.
@@ -1236,9 +1237,16 @@ impl PdRuntime {
         } else if path.contains("/v1/responses") {
             // Responses API: only uses max_output_tokens (not max_tokens/max_completion_tokens)
             request["max_output_tokens"] = json!(1);
-            // Keep min_tokens within the forced one-token prefill budget,
-            // matching chat/completions prefill behavior.
-            request["min_tokens"] = json!(1);
+            if path == "/v1/responses" {
+                // Keep min_tokens within the forced one-token prefill budget and
+                // clear stop controls so the probe ends as FINISHED_LENGTH_CAPPED.
+                // min_tokens > 0 also enables vLLM's stop-token masking, which is
+                // capped at 128 stop token IDs (EOS included).
+                request["min_tokens"] = json!(1);
+                request["ignore_eos"] = json!(true);
+                request["stop"] = json!([]);
+                request["stop_token_ids"] = json!([]);
+            }
         } else {
             // OpenAI chat/completions endpoints
             request["max_tokens"] = json!(1);
@@ -7133,11 +7141,17 @@ mod tests {
             "input": "What is the capital of France?",
             "max_output_tokens": 1024,
             "min_tokens": 100,
+            "ignore_eos": false,
+            "stop": ["END"],
+            "stop_token_ids": [123],
             "stream": true
         });
         let result = PdRuntime::prepare_prefill_request(request, "/v1/responses");
         assert_eq!(result["max_output_tokens"], 1);
         assert_eq!(result["min_tokens"], 1);
+        assert_eq!(result["ignore_eos"], true);
+        assert_eq!(result["stop"], json!([]));
+        assert_eq!(result["stop_token_ids"], json!([]));
         // Responses API doesn't use max_tokens, so it should not be injected
         assert!(result.get("max_tokens").is_none());
         assert_eq!(result["stream"], false);
@@ -7154,9 +7168,133 @@ mod tests {
         // For /v1/responses, max_output_tokens should always be forced to 1
         assert_eq!(result["max_output_tokens"], 1);
         assert_eq!(result["min_tokens"], 1);
+        assert_eq!(result["ignore_eos"], true);
+        assert_eq!(result["stop"], json!([]));
+        assert_eq!(result["stop_token_ids"], json!([]));
         // Responses API doesn't use max_tokens, so it should not be injected
         assert!(result.get("max_tokens").is_none());
         assert_eq!(result["stream"], false);
+    }
+
+    #[test]
+    fn test_prefill_responses_custom_route_preserves_sampling_controls() {
+        let request = json!({
+            "model": "test",
+            "input": "Hello",
+            "max_output_tokens": 1024,
+            "min_tokens": 0,
+            "ignore_eos": false,
+            "stop": ["END"],
+            "stop_token_ids": [123],
+            "stream": true
+        });
+        let result = PdRuntime::prepare_prefill_request(request, "/v1/responses_extra");
+        assert_eq!(result["max_output_tokens"], 1);
+        assert_eq!(result["min_tokens"], 0);
+        assert_eq!(result["ignore_eos"], false);
+        assert_eq!(result["stop"], json!(["END"]));
+        assert_eq!(result["stop_token_ids"], json!([123]));
+        assert_eq!(result["stream"], false);
+    }
+
+    #[tokio::test]
+    async fn test_prefill_responses_clears_stop_controls_for_sequential_and_concurrent_pd() {
+        let stop_token_ids: Vec<usize> = (2000..2128).collect();
+        let request = json!({
+            "model": "test",
+            "input": "Hello",
+            "max_output_tokens": 1024,
+            "min_tokens": 0,
+            "ignore_eos": false,
+            "stop": ["END"],
+            "stop_token_ids": stop_token_ids,
+            "stream": false
+        });
+
+        for concurrent in [false, true] {
+            let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let p_bodies = prefill_bodies.clone();
+            let d_bodies = decode_bodies.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = p_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"kv_transfer_params": {}}))
+                    }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = d_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"id": "resp_test", "status": "completed"}))
+                    }
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let router = nixl_router().await;
+            if concurrent {
+                router.runtime.store_nixl_info(
+                    prefill.base_url(),
+                    None,
+                    json!({
+                        "transfer_mode": "push",
+                        "remote_engine_id": "prefill-engine",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 1234,
+                    }),
+                );
+            }
+            router.runtime.pd_router.worker_registry.register(prefill);
+            router.runtime.pd_router.worker_registry.register(decode);
+
+            let response = router
+                .route_transparent(None, "/v1/responses", &Method::POST, request.clone())
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "concurrent={concurrent}");
+
+            let prefill = prefill_bodies.lock().unwrap().clone();
+            let decode = decode_bodies.lock().unwrap().clone();
+            assert_eq!(prefill.len(), 1, "concurrent={concurrent}");
+            assert_eq!(decode.len(), 1, "concurrent={concurrent}");
+            let prefill = &prefill[0];
+            let decode = &decode[0];
+
+            assert_eq!(prefill["max_output_tokens"], 1);
+            assert_eq!(prefill["min_tokens"], 1);
+            assert_eq!(prefill["ignore_eos"], true);
+            assert_eq!(prefill["stop"], json!([]));
+            assert_eq!(prefill["stop_token_ids"], json!([]));
+
+            assert_eq!(decode["max_output_tokens"], 1024);
+            assert_eq!(decode["min_tokens"], 0);
+            assert_eq!(decode["ignore_eos"], false);
+            assert_eq!(decode["stop"], json!(["END"]));
+            assert_eq!(decode["stop_token_ids"], json!(stop_token_ids));
+            if concurrent {
+                assert_eq!(decode["kv_transfer_params"]["do_remote_prefill"], true);
+                assert_eq!(
+                    decode["kv_transfer_params"]["remote_engine_id"],
+                    "prefill-engine"
+                );
+            } else {
+                assert_eq!(decode["kv_transfer_params"], json!({}));
+            }
+        }
     }
 
     // --- Generate API endpoint tests (inference/v1/generate) ---
