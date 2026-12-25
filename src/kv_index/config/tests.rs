@@ -78,6 +78,43 @@ fn static_event_sources_require_model_and_reachable_endpoints() {
 }
 
 #[test]
+fn pd_sources_validation_error_does_not_echo_the_endpoint() {
+    // A rejected endpoint may carry a token in its query string, which
+    // must not land in startup diagnostics: the error identifies the
+    // entry by kind and index instead of echoing the value.
+    let mut config = RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![("http://worker:8000".to_string(), None)],
+            decode_urls: vec!["http://worker:8001".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        ..Default::default()
+    };
+    config.pd_kv_event_sources.insert(
+        "http://worker:8000".to_string(),
+        PdKvEventSources {
+            endpoints: vec!["tcp://10.0.0.1:5557?token=SECRET-TOKEN".to_string()],
+            replay_endpoints: None,
+            block_size: 16,
+            model: Some("model".to_string()),
+            hybrid: None,
+        },
+    );
+    let error = validate_pd_sources(&config).unwrap_err().to_string();
+    assert!(!error.contains("SECRET-TOKEN"), "{error}");
+    assert!(error.contains("publish endpoint #0"), "{error}");
+}
+
+#[test]
 fn generic_static_sources_keep_json_defaults_and_multirank_transports() {
     let source: StaticKvEventSources = serde_json::from_value(serde_json::json!({
         "endpoints": ["tcp://127.0.0.1:5557", "tcp://127.0.0.1:5559"],
