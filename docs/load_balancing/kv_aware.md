@@ -344,9 +344,18 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
 | `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. For a rejected store, `root_hash_mismatch` means the first block failed the inferred root check. Check the publisher and Router hash settings. Malformed blocks still report `invalid_block`. |
 | `vllm_router_kv_event_warnings_total{kind}` | Alert on duplicate non-device stores, unknown removals, capacity rejections, or stale sequences. A capacity rejection also appears in `kv_events_total` by event type. Do not add the two counts. |
+| `vllm_router_mooncake_last_batch_timestamp_seconds` | Publisher time of the last accepted Mooncake Store batch, converted from Unix milliseconds to seconds. |
+| `vllm_router_mooncake_last_batch_sequence` | Wire sequence number of that batch. Compare it with the publisher's sequence to spot a stalled subscription. |
 | `vllm_router_kv_placement_lookups_total{result}` | Inspect routing outcomes for candidate bindings, including skipped lookups. A shared miss can affect several candidates. |
 | `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
 | `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+The Mooncake gauges are process-wide. After accepting a batch with a valid
+timestamp, a subscriber writes both values before another subscriber can
+update either gauge. A scrape that spans an update can still read values
+from two batches. Activity on one subscriber can mask a stall on another.
+Rejected frames and disconnects leave the previous values in place. An idle
+publisher can also leave both values unchanged.
 
 The recovery gauge uses the same numeric source slot as the age gauge.
 A quiet source can remain `exact`. A fresh frame can arrive during repair.

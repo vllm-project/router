@@ -55,6 +55,14 @@ pub fn init_metrics() {
         "vllm_router_mooncake_last_gap_timestamp_seconds",
         "Unix time of the last Mooncake event sequence gap"
     );
+    describe_gauge!(
+        "vllm_router_mooncake_last_batch_timestamp_seconds",
+        "Publisher time of the last accepted Mooncake Store batch in Unix seconds"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_last_batch_sequence",
+        "Sequence number of the last accepted Mooncake Store batch"
+    );
     describe_counter!(
         "vllm_router_mooncake_events_total",
         "Mooncake Store event and stream errors by result"
