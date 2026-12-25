@@ -327,6 +327,7 @@ impl SessionAffinity {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn binder_count(&self) -> usize {
         self.store.lock().unwrap().binders.len()
     }
