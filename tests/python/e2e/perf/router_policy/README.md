@@ -8,8 +8,8 @@ Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params
 - **`router_params`** — policy, gRPC, penalties, balance thresholds
 - **`benchmark_params`** — `max-concurrency`, task-num, and the rest of the replay settings. pytest requires **all** replay requests to succeed and match the complete replay plan.
 
-The merged cases run eight sessions, with serial requests within each session.
-The PD cases replay 16 distinct AgentX sessions in two waves. Each wave starts
+The merged Router cases run eight sessions, with serial requests within each session.
+The disaggregated cases replay 16 distinct AgentX sessions in two waves. Each wave starts
 one long fan-out session and seven short serial sessions together. The second
 wave starts as soon as all eight sessions in the first wave finish. The `c`
 label sets the session-concurrency limit, and `max_inflight=2` caps requests
@@ -327,16 +327,27 @@ used `c6_t6` and represent a different workload.
 Nightly runs `router-gateway-comparison-e2e` on four L4 GPUs. It cold-starts
 SMG and Dynamo sequentially for each layout. Both use Qwen3-4B-Instruct-2507,
 vLLM 0.30.0, 12 GiB of GPU KV per worker and two waves of eight sessions.
-The [merged case](comparison/pd_merge.json) sends 64 requests to four
-workers. The [disaggregated case](comparison/pd_disagg.json) sends 34
+The [merged case](cases/pd_merge_gateways.json) sends 64 requests to four
+workers. The [disaggregated case](cases/pd_disagg_gateways.json) sends 34
 requests through two prefill and two decode workers using NIXL.
+
+The same pytest entry point collects the ordinary Router cases by default.
+Use `--gateway-comparison` to select only manifests with a `gateways` list.
+The list sets the cold-start order. Each manifest takes `runtime`,
+`benchmark_params` and the worker topology from its sibling `workload_from`
+case, then overrides the specified runtime, benchmark and per-worker fields.
+Router policies, thresholds and retries stay with the original case.
+
+Both gateways share the engine options, process lifecycle, NIXL setup and
+AgentInfer replay. Dynamo attaches sidecars to the usual vLLM Rust workers.
+SMG requires its own vLLM gRPC servicer and native streaming adapter.
 
 Run from the repository root in a fresh NVIDIA CI container with four GPUs.
 The installer adds gateway packages to the active environment.
 
 ```bash
 bash tests/python/e2e/perf/router_policy/comparison/install.sh
-python -m pytest -sv tests/python/e2e/perf/router_policy/test_gateway_comparison.py
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway-comparison
 ```
 
 Each gateway must finish the same plan with matching prompt hashes, token

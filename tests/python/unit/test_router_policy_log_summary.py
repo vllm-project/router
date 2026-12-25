@@ -67,6 +67,38 @@ def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies
     ]
 
 
+def test_gateway_audit_checks_tokens_after_shared_replay_validation(tmp_path):
+    result = tmp_path / "result"
+    result.mkdir()
+    rows = _write_replay_artifacts(result, {"s": ["r"]}, ["s"])
+    plan_path = result / "replay-plan.json"
+    plan = json.loads(plan_path.read_text())
+    plan["workload_fingerprint"] = "workload"
+    plan["tasks"][0]["requests"][0].update(
+        planned_input_tokens=8, planned_output_tokens=2
+    )
+    plan_path.write_text(json.dumps(plan))
+    (result / "summary.json").write_text(
+        json.dumps({"tasks": {"completed": 1, "failed": 0}})
+    )
+    (tmp_path / "prompt-hashes.jsonl").write_text(
+        json.dumps({"source_session_id": "s", "source_key": "r", "sha256": "digest"})
+    )
+    rows[0].update(input_tokens=8, output_tokens=2)
+
+    def validate():
+        return validate_replay(
+            result, rows, task_num=1, expected_inventory=(1, 1), audit_prompts=True
+        )
+
+    checks = validate()
+    assert not checks["errors"]
+    assert checks["prompt_hashes"] == [("s", "r", "digest")]
+    assert checks["workload_fingerprint"] == "workload"
+    rows[0]["output_tokens"] = 1
+    assert validate()["errors"] == ["usage differs from plan for r"]
+
+
 @pytest.mark.parametrize(
     "sampled_sources,row_count,error",
     [

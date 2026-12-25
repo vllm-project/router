@@ -1,12 +1,16 @@
 """CPU checks for the comparison's pinned workload and replay integrity."""
 
+import json
 from copy import deepcopy
 from dataclasses import replace
-import json
 
 import pytest
 
 from tests.python.e2e.perf.router_policy import case_loader
+from tests.python.e2e.perf.router_policy import (
+    test_router_policy_scenarios as scenarios,
+)
+from tests.python.e2e.perf.router_policy.comparison import runner
 from tests.python.e2e.perf.router_policy.comparison.gateways import (
     dynamo_policy,
     dynamo_workers_ready,
@@ -20,17 +24,19 @@ from tests.python.e2e.perf.router_policy.comparison.measurements import (
 from tests.python.e2e.perf.router_policy.comparison.replay_hooks import (
     DynamoReplayClient,
 )
+from tests.python.e2e.perf.router_policy.comparison.runner import KV_BYTES
+from tests.python.e2e.perf.router_policy.conftest import (
+    CASES_DIR as CASES,
+)
+from tests.python.e2e.perf.router_policy.conftest import (
+    _scenario_cells,
+)
 from tests.python.e2e.perf.router_policy.stack_launcher import (
     allocate_ports,
     cleanup,
     engine_command,
     open_cell,
 )
-from tests.python.e2e.perf.router_policy.test_gateway_comparison import (
-    CASES,
-    KV_BYTES,
-)
-
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -66,7 +72,7 @@ def test_comparison_all_gateways_use_pinned_deployment(
     monkeypatch.setattr(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
-    case = case_loader.load_router_policy_case(CASES / f"{layout}.json")
+    case = case_loader.load_router_policy_case(CASES / f"{layout}_gateways.json")
     assert case.concurrency == 8
     assert case.task_num == 16 and case.task_waves
     assert case.trace_type == "agentX"
@@ -132,7 +138,7 @@ def test_dynamo_readiness_counts_generation_instances(
     monkeypatch.setattr(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
-    case = case_loader.load_router_policy_case(CASES / f"{layout}.json")
+    case = case_loader.load_router_policy_case(CASES / f"{layout}_gateways.json")
     case = replace(case, served_model_name="/local/model/Qwen3-4B")
     run = open_cell(case, out_dir=tmp_path)
     models = {
@@ -297,7 +303,7 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
     monkeypatch.setattr(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
-    case = case_loader.load_router_policy_case(CASES / "pd_merge.json")
+    case = case_loader.load_router_policy_case(CASES / "pd_merge_gateways.json")
     case = replace(case, router={**case.router, "gateway": "dynamo"})
     run = open_cell(case, out_dir=tmp_path)
     try:
@@ -309,3 +315,65 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
     finally:
         cleanup(run)
         run.clients.close()
+
+
+def test_gateway_selection_is_opt_in():
+    ordinary = set(_scenario_cells())
+    comparisons = set(_scenario_cells(comparison=True))
+    assert comparisons == {
+        (CASES / f"pd_{layout}_gateways.json", 8) for layout in ("merge", "disagg")
+    }
+    assert ordinary and not ordinary.intersection(comparisons)
+
+
+@pytest.mark.parametrize("layout", ["pd_merge", "pd_disagg"])
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_shared_cell_prepares_one_trace_and_publishes_only_a_pair(
+    tmp_path, monkeypatch, layout, fail_first
+):
+    path = CASES / f"{layout}_gateways.json"
+    config = case_loader.load_case(path)
+    reference = case_loader.load_case(CASES / f"{layout}_cache_aware.json")
+    assert "baseline_metrics" not in config and "retry" not in config
+    assert "router_params" not in config
+    assert config["runtime"]["model"] == reference["runtime"]["model"]
+    assert config["workers"]["count"] == reference["workers"]["count"]
+    if layout == "pd_disagg":
+        assert config["runtime"] == reference["runtime"]
+        assert config["benchmark_params"] == reference["benchmark_params"]
+
+    monkeypatch.setattr(case_loader, "PERF_RUN_DIR", tmp_path / "run")
+    monkeypatch.setattr(case_loader, "PERF_RESULTS_DIR", tmp_path / "published")
+    monkeypatch.setattr(
+        case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "dummy.yaml"
+    )
+    monkeypatch.setattr(runner, "gpu_info", lambda: ([], [], 0.95))
+    monkeypatch.setattr(runner, "gateway_versions", lambda: {"smg": "1.14.0"})
+    seen = []
+
+    def measure(case, gateway, out, command, devices, validator):
+        out.mkdir()
+        seen.append((gateway, case.trace_path))
+        assert case.trace_path.is_file()
+        assert validator.func is scenarios.validate_replay
+        assert validator.keywords["audit_prompts"]
+        expected = 34 if layout == "pd_disagg" else 64
+        assert validator.keywords["expected_inventory"] == (16, expected)
+        if fail_first and len(seen) == 1:
+            raise RuntimeError("worker failed")
+        return dict(
+            stats(), ok=True, scenario=f"{layout}_{gateway}", router_policy=gateway
+        )
+
+    monkeypatch.setattr(runner, "run_arm", measure)
+    if fail_first:
+        with pytest.raises(RuntimeError, match="worker failed"):
+            scenarios._run_cell(path, 8)
+    else:
+        result = scenarios._run_cell(path, 8)
+        assert (result / "comparison.json").is_file()
+    assert [gateway for gateway, _ in seen] == config["gateways"]
+    assert len({trace for _, trace in seen}) == 1
+    assert len(list((tmp_path / "published").rglob("*.json"))) == (
+        0 if fail_first else 2
+    )

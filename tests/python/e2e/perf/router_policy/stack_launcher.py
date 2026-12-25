@@ -3,19 +3,16 @@
 Flow:
   1. Prepare the local model snapshot.
   2. Start vLLM workers (engines).
-  3. Wait until every worker passes HTTP /health.
-  4. Start vllm-router (worker URLs + routing policy for this cell).
-  5. Wait until router passes HTTP /health.
-  6. Run agentinfer replay bench against the router.
+  3. Check worker readiness and start the selected gateway.
+  4. Run AgentInfer replay against the gateway.
 
-Merged cases use the TraceLab 8-session / 28-request subset.
-Disaggregated cases replay 16 AgentX sessions in two eight-session waves.
+Merged Router cases use TraceLab. Disaggregated Router cases and both
+gateway comparisons replay 16 AgentX sessions in two eight-session waves.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
-Configuration: ``AGENTX_CASE_FILE`` points to one self-contained case JSON
-(``cases/<policy>.json`` with ``runtime``, ``workers``, ``router_params``,
-and ``benchmark_params.max-concurrency``).
+Configuration: load the scenario in AGENTX_CASE_FILE through case_loader.load_case
+to include any workload shared with a sibling case.
 """
 
 from __future__ import annotations
@@ -319,14 +316,14 @@ def engine_command(run: RouterPolicyStack, i: int):
         # vLLM 0.30 has no instance_topic option; use a fresh topic per start.
         "topic": uuid4().hex,
     }
+    if pw.get("enforce_eager"):
+        engine["enforce_eager"] = True
     if run.case.router.get("gateway") == "smg":
         from tests.python.e2e.perf.router_policy.comparison.gateways import (
             smg_worker_command,
         )
 
         return smg_worker_command(run, i, engine)
-    if pw.get("enforce_eager"):
-        engine["enforce_eager"] = True
     return vllm_rs_serve_cmd(
         run.case.vllm_rs,
         run.case.model,

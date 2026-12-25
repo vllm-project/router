@@ -388,7 +388,7 @@ def test_nightly_gateway_comparison(upload_pipeline):
     assert "image-build" in step["depends_on"]
     command = "\n".join(step["command"])
     assert command.index("comparison/install.sh") < command.index(
-        "test_gateway_comparison.py"
+        "test_router_policy_scenarios.py --gateway-comparison"
     )
     assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
     assert any("comparison-*" in path for path in step["artifact_paths"])

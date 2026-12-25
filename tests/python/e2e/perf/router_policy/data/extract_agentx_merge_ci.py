@@ -7,7 +7,10 @@ import hashlib
 import json
 from pathlib import Path
 
-from extract_agentx_ci import SOURCE_SHA256
+if __package__:
+    from .extract_agentx_ci import SOURCE_SHA256
+else:
+    from extract_agentx_ci import SOURCE_SHA256
 
 TRACE_FILE = "agentx-l4-pd-merge-c8.jsonl"
 TRACE_SHA256 = "1b594542fe1a8a183b257deef366d7bf96b11eef6c05be613fd3d0989e1a4cfd"

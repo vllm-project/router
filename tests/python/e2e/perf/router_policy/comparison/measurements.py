@@ -7,11 +7,8 @@ import math
 import re
 from pathlib import Path
 
+from tests.python.e2e.perf.baseline import improvement_percent, metric_value
 from tests.python.e2e.perf.router_policy.log_summary import PROM_LABEL, PROM_SAMPLE
-from tests.python.e2e.perf.router_policy.test_router_policy_scenarios import (
-    validate_replay,
-)
-
 
 METRICS = {
     "throughput_tok_s": "higher",
@@ -24,19 +21,10 @@ METRICS = {
 }
 
 
-def validate_comparison_replay(
-    result_dir, rows, *, task_num, expected_inventory, expected_waves
-):
-    checks = validate_replay(
-        result_dir,
-        rows,
-        task_num=task_num,
-        expected_inventory=expected_inventory,
-        expected_waves=expected_waves,
-    )
-    if checks["errors"]:
-        return checks
-    plan = json.loads((result_dir / "replay-plan.json").read_text())
+def audit_replay(
+    result_dir: Path, plan: dict, rows: list[dict], task_num: int, checks: dict
+) -> None:
+    """Add token and prompt evidence after the common replay identity checks."""
     tasks = json.loads((result_dir / "summary.json").read_text())["tasks"]
     if tasks["completed"] != task_num or tasks["failed"]:
         checks["errors"].append("incomplete replay tasks")
@@ -69,7 +57,6 @@ def validate_comparison_replay(
     checks["prompt_hashes"] = sorted(
         (session, key, digest) for (session, key), digest in observed.items()
     )
-    return checks
 
 
 def metric_delta(
@@ -197,15 +184,6 @@ def engine_capacities(root: Path) -> list[int]:
     return capacities
 
 
-def metric_value(stats: dict, key: str) -> float:
-    value = stats
-    for field in key.split("."):
-        value = value[field]
-    if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"invalid metric {key}: {value}")
-    return value
-
-
 def compare(smg: dict, dynamo: dict) -> dict[str, float]:
     for field in (
         "requests",
@@ -228,9 +206,7 @@ def compare(smg: dict, dynamo: dict) -> dict[str, float]:
     gains = {}
     for metric, direction in METRICS.items():
         before, after = metric_value(dynamo, metric), metric_value(smg, metric)
-        gains[metric] = (
-            100 * (after / before - 1)
-            if direction == "higher"
-            else 100 * (1 - after / before)
-        )
+        if not before or not after:
+            raise ValueError(f"invalid metric {metric}: {before}, {after}")
+        gains[metric] = float(improvement_percent(after, before, direction))
     return gains

@@ -131,10 +131,29 @@ def packaged_replay_agentx_yaml(trace_type: str = "tracelab") -> Path:
     )
 
 
-def load_case(case_file: Path) -> dict[str, Any]:
+def _read_case(case_file: Path) -> dict[str, Any]:
     case = json.loads(case_file.read_text(encoding="utf-8-sig"))
     if not isinstance(case, dict):
         raise ValueError(f"case root must be an object: {case_file}")
+    return case
+
+
+def load_case(case_file: Path) -> dict[str, Any]:
+    """Share the workload with a sibling case without inheriting policy or gates."""
+    case = _read_case(case_file)
+    if "workload_from" in case:
+        source = _read_case(case_file.with_name(case["workload_from"]))
+        for section in ("runtime", "benchmark_params"):
+            case[section] = {**source[section], **case.get(section, {})}
+        workers = case.get("workers", {})
+        case["workers"] = {
+            **source["workers"],
+            **workers,
+            "per_worker": {
+                **source["workers"]["per_worker"],
+                **workers.get("per_worker", {}),
+            },
+        }
     return case
 
 

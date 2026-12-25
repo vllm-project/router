@@ -67,6 +67,11 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         stats = json.loads(cal.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return []
+    return publish_result(stats)
+
+
+def publish_result(stats: dict) -> list[tuple[str, Path]]:
+    """Publish a validated cell after any cross-gateway checks have passed."""
     if not isinstance(stats, dict) or stats.get("ok") is not True:
         return []
     required = ("scenario", "router_policy", "concurrency", "task_num")
@@ -82,7 +87,7 @@ def _write_results_summary_from_calibration(out: Path) -> list[tuple[str, Path]]
         cell_run_suffix(),
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(cal.read_text(encoding="utf-8"), encoding="utf-8")
+    dest.write_text(json.dumps(stats, indent=2), encoding="utf-8")
     return [("results_json", dest)]
 
 

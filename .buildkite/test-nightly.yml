@@ -297,7 +297,7 @@ steps:
         command: |
           set -e
           bash tests/python/e2e/perf/router_policy/comparison/install.sh
-          python -m pytest -sv tests/python/e2e/perf/router_policy/test_gateway_comparison.py
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway-comparison
         artifact_paths:
           - "tests/python/e2e/run/perf/router_policy/c*-*/comparison-*/**/*"
           - "tests/python/e2e/results/perf/router_policy/**/*"

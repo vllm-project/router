@@ -29,7 +29,6 @@ def smg_worker_command(run: RouterPolicyStack, i: int, engine: dict) -> list[str
         metrics_host="127.0.0.1",
         metrics_port=run.ports["http"][i],
         served_model_name=run.case.served_model_name,
-        enforce_eager=run.case.per_worker.get("enforce_eager", False),
         **engine,
     )
 
@@ -176,6 +175,12 @@ def dynamo_router_command(run: RouterPolicyStack) -> list[str]:
         "127.0.0.1",
         "--http-port",
         str(ports["router"]),
+        *_dynamo_policy_args(policy),
+    ]
+
+
+def _dynamo_policy_args(policy: Path) -> list[str]:
+    return [
         "--router-mode",
         "kv",
         "--router-policy-config",
@@ -389,3 +394,25 @@ def verify_dynamo_program_activity(run: RouterPolicyStack) -> None:
         raise RuntimeError(
             f"Dynamo same-session admission was not observed: {evidence}"
         )
+
+
+def validate_dynamo_policy():
+    """Check both policies against the installed runtime before starting workers."""
+    import sys
+    import tempfile
+
+    from dynamo.common.configuration.groups.router_args import build_router_config
+    from dynamo.frontend.main import parse_args
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "policy.yaml"
+        for disaggregated in (False, True):
+            path.write_text(yaml.safe_dump(dynamo_policy(disaggregated)))
+            sys.argv = ["dynamo.frontend", *_dynamo_policy_args(path)]
+            config, _, _ = parse_args()
+            build_router_config(config)
+            print(f"Dynamo policy parsed, disaggregated={disaggregated}")
+
+
+if __name__ == "__main__":
+    validate_dynamo_policy()
