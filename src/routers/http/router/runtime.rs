@@ -6,7 +6,9 @@ use crate::backend::stream_output::OutputFrameConsumer;
 use crate::core::{Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
-use crate::policies::{regular::SelectedWorker, KvRequestSlot, LoadBalancingPolicy};
+use crate::policies::{
+    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy,
+};
 use crate::routers::http::producer_stream::ProducerStream;
 use crate::routers::http::response_usage::observe_unavailable;
 use axum::{body::Body, http::StatusCode, response::Response};
@@ -23,6 +25,7 @@ pub(super) struct WorkerAttempt {
     pub worker: Arc<dyn Worker>,
     pub load: RequestLoadGuard,
     pub decision_trace: Option<KvDecisionTrace>,
+    pub history: Option<HistoryObservation>,
 }
 
 pub(super) fn dispatch_span(trace: Option<&KvDecisionTrace>) -> tracing::Span {
@@ -37,7 +40,11 @@ impl WorkerAttempt {
         policy: &dyn LoadBalancingPolicy,
         program: bool,
     ) -> Self {
-        let SelectedWorker { worker, kv_receipt } = selection;
+        let SelectedWorker {
+            worker,
+            kv_receipt,
+            history,
+        } = selection;
         let (kv_receipt, decision_trace) = kv_receipt
             .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
             .unzip();
@@ -50,6 +57,7 @@ impl WorkerAttempt {
             worker,
             load,
             decision_trace,
+            history,
         }
     }
 }
@@ -300,6 +308,7 @@ mod tests {
         // An independent request must survive both releases.
         worker.increment_load();
         let request = RegularRequest {
+            history: None,
             policy: &policy,
             model_id: None,
             tokens: KvRequestTokens::Shared(Some(&[1, 2, 3])),
@@ -345,6 +354,7 @@ mod tests {
             let selection = SelectedWorker {
                 worker: worker.clone(),
                 kv_receipt: None,
+                history: None,
             };
             let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program);
             assert_eq!(attempt.load.tracks_worker(), program);
