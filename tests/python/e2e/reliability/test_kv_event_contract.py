@@ -9,7 +9,7 @@ import cbor2
 import pytest
 import requests
 
-from tests.python.e2e.acc.runtime import ResponseGate, Scenario, wait_for
+from tests.python.e2e.helpers.kv_runtime import ResponseGate, Scenario, wait_for
 from tests.python.helpers.mock_worker import KV_HASH_SEED
 
 
