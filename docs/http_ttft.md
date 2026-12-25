@@ -13,7 +13,10 @@ limit before output stops measurement. The router forwards the bytes unchanged.
 
 The observer reads plain SSE only. If a response still carries a content
 encoding such as gzip, the router preserves the encoded bytes and headers
-and skips the sample. Request `Accept-Encoding: identity` to receive plain SSE.
+and skips the sample. For regular HTTP workers, request
+`Accept-Encoding: identity`. In OpenAI mode, configure the upstream to
+return uncompressed streams. This mode does not forward the client's
+`Accept-Encoding` header.
 
 This measures when the router produces output. A single event can contain
 several tokens, and the client may receive it later.

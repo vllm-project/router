@@ -202,12 +202,13 @@ mod tests {
         }
     }
 
+    // A gzip stored block can contain literal SSE lines. They are not wire events.
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff\x018\x00\xc7\xff: ping\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n{\xd0\x07\x838\x00\x00\x00";
+
     #[tokio::test]
     async fn ttft_encoding_preserves_gzip_and_observes_identity() {
         const PLAIN: &[u8] =
             b": ping\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
-        // A gzip stored block can contain literal SSE lines. They are not wire events.
-        const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff\x018\x00\xc7\xff: ping\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n{\xd0\x07\x838\x00\x00\x00";
         for (encoding, wire) in [("gzip", GZIP), ("identity", PLAIN)] {
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let _guard = metrics::set_default_local_recorder(&recorder);
@@ -246,11 +247,18 @@ mod tests {
         use serde_json::json;
         const STREAM: &str =
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
-        let worker = Router::new().route(CHAT, post(|| async { STREAM }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
-        for echo in [true, false] {
+        for (echo, encoding, wire) in [
+            (true, "identity", STREAM.as_bytes()),
+            (false, "identity", STREAM.as_bytes()),
+            (false, "gzip", GZIP),
+        ] {
+            let worker = Router::new().route(
+                CHAT,
+                post(move || async move { ([(http::header::CONTENT_ENCODING, encoding)], wire) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
             let backend = std::sync::Arc::new(OpenAIRouter::new(url.clone(), None).await.unwrap());
             let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
             let _guard = metrics::set_default_local_recorder(&recorder);
@@ -269,18 +277,19 @@ mod tests {
                 .route_layer(axum::middleware::from_fn(observe_response));
             let req = Request::post(CHAT).body(Body::empty()).unwrap();
             let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.headers()["content-encoding"], encoding);
             assert_eq!(
                 response.into_body().collect().await.unwrap().to_bytes(),
-                STREAM
+                wire
             );
             assert_eq!(
                 recorder
                     .handle()
                     .render()
                     .contains("vllm_router_ttft_seconds_count"),
-                !echo
+                !echo && encoding == "identity"
             );
+            task.abort();
         }
-        task.abort();
     }
 }

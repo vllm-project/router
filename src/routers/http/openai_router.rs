@@ -349,15 +349,20 @@ impl super::super::RouterTrait for OpenAIRouter {
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.
-            let stream = resp.bytes_stream();
             // Bound each wait for downstream capacity, independently of stream age.
             let (forward, body_stream) = super::router::sse_forward_channel(
                 self.sse_forward_stall_timeout,
                 &self.base_url,
                 "/v1/chat/completions",
             );
+            let mut response = Response::new(Body::from_stream(body_stream));
+            for coding in resp.headers().get_all(http::header::CONTENT_ENCODING) {
+                response
+                    .headers_mut()
+                    .append(http::header::CONTENT_ENCODING, coding.clone());
+            }
             tokio::spawn(async move {
-                let mut s = stream;
+                let mut s = resp.bytes_stream();
                 while let Some(chunk) = s.next().await {
                     match chunk {
                         Ok(bytes) => {
@@ -372,7 +377,6 @@ impl super::super::RouterTrait for OpenAIRouter {
                     }
                 }
             });
-            let mut response = Response::new(Body::from_stream(body_stream));
             *response.status_mut() = status;
             response
                 .headers_mut()
