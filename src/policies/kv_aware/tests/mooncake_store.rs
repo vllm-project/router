@@ -194,16 +194,13 @@ fn store_fixture() -> (KvAwarePolicy, Vec<Arc<dyn Worker>>, Arc<StoreMatches>) {
     let source = Arc::new(StoreMatches {
         local: full_binding(target_a.clone(), 16),
         pool: full_binding(target("", 0), 16),
-        target: target_a.clone(),
+        target: target_a,
     });
-    policy.register_target_with_cache_identity(
-        workers[0].url(),
-        target_a.clone(),
-        CacheKey {
-            model: Arc::from("model"),
-            block_size: 16,
-        },
-        source.clone(),
+    policy.register_history_worker(
+        &workers[0],
+        Some(&history_worker_info("a", 16)),
+        Some(source.clone()),
+        Some(current_registration()),
     );
     let prompt = [7; 33];
     source.local.begin_empty(0);
@@ -238,6 +235,13 @@ fn a_store_miss_alone_cannot_predict_zero_cached_tokens() {
         )
         .unwrap();
         release_receipt(workers, &receipt);
+        assert_eq!(
+            store_history_plan(&policy, workers, &prompt)
+                .history
+                .credits()[0],
+            expected.map(|tokens| tokens > 0),
+            "first={first}, last={last}"
+        );
         let prompts = [prompt];
         let inputs = [(worker.as_ref(), prompts.as_slice(), true)];
         let prices = policy
@@ -328,9 +332,21 @@ fn revoked_local_miss_cannot_change_a_store_reservation() {
     release_receipt(&workers, &receipt);
 }
 
+fn store_history_plan(
+    policy: &KvAwarePolicy,
+    workers: &[Arc<dyn Worker>],
+    prompt: &[u32],
+) -> SelectionPlan {
+    let input = history_input(KvRequestTokens::Shared(Some(prompt)));
+    let identity = SelectionIdentity::default();
+    policy
+        .prepare_selection(workers, input, &identity, true, true, true)
+        .unwrap()
+}
+
 #[test]
 fn zero_weight_store_hit_is_not_a_miss() {
-    let (mut policy, workers, _) = store_fixture();
+    let (mut policy, workers, source) = store_fixture();
     policy.params.transfer_credits.external = 0.0;
     policy.params.transfer_credits.disk = 0.0;
     let mut prompt = [7; 33];
@@ -348,6 +364,18 @@ fn zero_weight_store_hit_is_not_a_miss() {
     assert_eq!(trace.receipt.credited_tokens, Some(0));
     assert_eq!(trace.receipt.outcome, KvDecisionOutcome::PrefixCost);
     release_receipt(&workers, &receipt);
+
+    // No local proof on a cold stream. Only a verified local miss establishes
+    // zero credit for history, even though Store predicts reuse in both cases.
+    let credit = |prompt: &[u32]| {
+        store_history_plan(&policy, &workers[..1], prompt)
+            .history
+            .credits()[0]
+    };
+    assert_eq!(credit(&prompt), None);
+    source.local.begin_empty(1);
+    prompt[32] = 7;
+    assert_eq!(credit(&prompt), Some(false));
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -362,39 +390,26 @@ fn check_store_revocation(mixed: bool) {
     let token_inputs = [(worker.base_url().to_owned(), Arc::from(batch.clone()))]
         .into_iter()
         .collect();
-    let input = QualifiedKvInput {
-        tokens: KvRequestTokens::PerWorker(&token_inputs),
-        eligibility: None,
-        cache_read_fallback: None,
-    };
+    let input = history_input(KvRequestTokens::PerWorker(&token_inputs));
+    let identity = SelectionIdentity::default();
     let mut plan = policy
-        .prepare_selection(&workers, input, None, None, true, true)
+        .prepare_selection(&workers, input, &identity, true, true, false)
         .unwrap();
-    // The worker and Store hits come from one index lookup for this prompt.
+    register_empty_history_worker(&policy, &workers[1], &target("b", 0), 16);
+    // One lookup for A's worker + Store hit, and one for B's tracked miss.
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let guard = metrics::set_default_local_recorder(&recorder);
-    let mut single_plan = policy
-        .prepare_selection(
-            &workers,
-            QualifiedKvInput {
-                tokens: KvRequestTokens::Shared(Some(&batch[0])),
-                eligibility: None,
-                cache_read_fallback: None,
-            },
-            None,
-            None,
-            true,
-            true,
-        )
-        .unwrap();
+    let mut single_plan = store_history_plan(&policy, &workers, &batch[0]);
     drop(guard);
     let metrics = recorder.handle().render();
     for sample in [
         r#"vllm_router_kv_index_requests_total{result="hit"} 1"#,
-        r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 1"#,
+        r#"vllm_router_kv_index_requests_total{result="miss"} 1"#,
+        r#"vllm_router_kv_index_request_duration_seconds_count{op="lookup"} 2"#,
     ] {
         assert!(metrics.lines().any(|line| line == sample), "{metrics}");
     }
+    assert_eq!(single_plan.history.credits()[0], Some(true));
     let all_workers = &workers;
     let workers = std::slice::from_ref(worker);
     let stage_inputs = [(worker.as_ref(), batch.as_slice(), true)];
@@ -486,6 +501,10 @@ fn check_store_revocation(mixed: bool) {
     source.pool.begin_empty(1);
     plan.discard_revoked_credit();
     single_plan.discard_revoked_credit();
+    // Losing A's Store proof must not shift B's tracked miss to another lookup.
+    assert!(single_plan.history.credits()[0].is_none());
+    assert_eq!(single_plan.history.credits()[1], Some(false));
+    assert!(PlacementEvidence::try_pin_require_layout(single_plan.placement_for(1)).is_ok());
     assert!(plan.lookup_available[0]);
     assert!(single_plan.lookup_available[0]);
     assert_eq!(plan.prefill_tokens[0], Some(34));
@@ -500,12 +519,7 @@ fn check_store_revocation(mixed: bool) {
             .cached_tokens(),
         Some(16)
     );
-    assert!(pin_credit(
-        plan.placement
-            .iter()
-            .filter(|proof| proof.target() == &source.target)
-    )
-    .is_some());
+    assert!(pin_credit(plan.placement_for(0)).is_some());
     assert_eq!(prefill.validate(workers).tokens()[worker.url()], 34);
     {
         let priced = observed.validate(workers);
@@ -535,7 +549,7 @@ fn check_store_revocation(mixed: bool) {
 
     warm_full(&source.local, 1, &batch[0][..16]);
     let mut plan = policy
-        .prepare_selection(all_workers, input, None, None, true, false)
+        .prepare_selection(all_workers, input, &identity, true, false, false)
         .unwrap();
     // Both sources have since reset. The new plan has live credit, but
     // neither proof from the original batch can still be used.
@@ -551,8 +565,5 @@ fn check_store_revocation(mixed: bool) {
     assert!(!plan.lookup_available[0]);
     assert!(plan.grouped[0].is_empty());
     assert_eq!(plan.prefill_tokens[0], None);
-    assert!(!plan
-        .placement
-        .iter()
-        .any(|proof| proof.target() == &source.target && proof.is_pool()));
+    assert!(!plan.placement_for(0).any(PlacementEvidence::is_pool));
 }

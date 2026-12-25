@@ -102,13 +102,40 @@ Rules enforced by the Router:
 
 ## How a turn is scheduled
 
-1. Resolve the Program identity from the request; without one the request takes the native path.
-2. Admit the turn: the Program's preferred D rank is checked against accounted capacity, the configured active-Program bound, and backend waiting-request thresholds. The turn waits in the Router queue if it does not fit.
-3. Select P: the normal prefill policy picks a P target, and it receives the same inputs on every path — the prompt or cache routing key when the policy reads the request, and the request headers when it needs them. A turn spends at most one successful selection: a warm/local attempt that then falls back to cold reuses the P it already picked instead of asking the policy again. (A policy that returns `None` — for example because no prefill is healthy — is asked again by the cold path, but that call selects nothing.) A per-target permit bounds concurrent prefill bodies; the permit is released when the P body completes, not when D finishes.
-4. Hand off P→D and finish the Program turn when the full D response is delivered. A successful completion settles usage and decides whether the Program keeps its seat (`Acting` TTL) or is released.
-5. When warm remote reuse is enabled: on completion the Router publishes a candidate describing the exact verified prefix and its source lease. A successor turn claims the candidate exclusively, re-checks the source epoch, and may read the KV instead of recomputing it.
+1. Resolve the Program identity. A request without one follows native routing.
+2. Admit the FIFO head on a compatible D rank. Check the logical count,
+   token budget and fresh backend observations. A serial successor can run
+   after the previous attempt settles.
+3. Select P once for the turn. Remote work waits for a P permit and
+   releases it after the P body ends. A local D-only attempt skips the
+   P permit. A fallback reuses the selected P worker.
+4. Hand off P→D. A completed D response can publish a verified warm prefix
+   with a single-use lease. A successor checks the source epoch again before
+   reuse. TTL retention keeps a Program seat independently of execution permits.
 
-For cold HTTP P/D requests, the Router preserves the upstream HTTP status and returns a [normalized JSON error](../pd_error_handling.md). A 429 can include `Retry-After`. Warm reads from a reused source follow a separate path. Only a 5xx or transport failure on that read triggers a single bounded cold retry. Local guard failures (for example a stream that ends before any output) remain Router 503s.
+The original registration time sets a single deadline across admission,
+P queues, local preparation and pre-output retries. This also applies
+to FIFO deployments that previously received a separate P wait budget.
+An expired deadline returns HTTP 429 before dispatching a new attempt.
+An attempt already in flight can complete its P→D handoff and response
+delivery under the transport timeouts.
+
+The worker's internal processed-request counter advances once per attached
+stage for user traffic, including Program-bound Decode. A `/health_generate`
+probe holds Prefill capacity, skips that counter, and skips the KV-aware Prefill
+admission metrics `vllm_router_pd_prefill_decisions_total`,
+`vllm_router_pd_new_prefill_tokens` and `vllm_router_pd_credited_prefix_tokens_total`,
+and the policy routing decision counter
+`vllm_router_prefix_routing_decisions_total`.
+
+For cold HTTP P/D requests, the Router preserves the upstream HTTP status
+and returns a [normalized JSON error](../pd_error_handling.md). A 429 can
+include `Retry-After`. Warm reads from a reused source follow a separate path.
+A warm read failure (5xx or transport error) or a local append failure before
+generated output can start one cold attempt if time and capacity allow.
+No path retries after publishing output. Dropping the response releases the
+attempt. Local guard failures, such as a stream ending before any output,
+remain Router 503s.
 
 ## Configuration reference
 
@@ -122,7 +149,7 @@ For cold HTTP P/D requests, the Router preserves the upstream HTTP status and re
 | `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware` |
 | `global_queue` | `false` | one Router-wide Program queue instead of per-rank queues |
 | `resume_order` | `mru` | `mru` or `fcfs` |
-| `queue_timeout_seconds` | `600` | per-turn Router queue bound; exceeding it returns HTTP 429 |
+| `queue_timeout_seconds` | `600` | one absolute queue deadline from registration through admission and P permit acquisition (including a retry). Expiry returns HTTP 429. Work already executing and response streaming keep their own timeouts |
 | `force_resume_timeout_seconds` | `300` | relaxes growth reserve for a starved Program; capacity/count gates still apply |
 | `paused_retention_ttl_seconds` | `1800` | how long a paused Program keeps its record |
 | `decode_buffer_tokens` | `100` | per-request output reserve added to context accounting |
@@ -250,7 +277,7 @@ Do **not** enable the automatic TTL when the interactive tail matters more than 
 | `warm_local_cache_hit` dominates, no benefit | P cache already covers the prefix | expected; warm reuse has little to save in this regime |
 | `capability_cold_fallback` / 503s | engine capability probe timing out under load | keep `capability_cache_seconds > 0` (default 15 s); the cache is fenced by registry revision and epoch |
 | `candidate_rejected_prefix` grows | successor prompt does not start with the previous prompt | check that the framework sends the conversation prefix unchanged; rewrites/new branches are rejected by design |
-| 429 admission timeouts | Programs wait longer than `queue_timeout_seconds` for a seat | raise the timeout, lower `max_acting_ttl_seconds`, or raise `max_active_programs_per_target` |
+| 429 queue timeouts | Admission, preparation or P waiting consumed the shared budget | Locate the slow stage before tuning its capacity, retention TTL or the total queue budget |
 | Request p99 regresses | seat retention or affinity queueing | lower `max_acting_ttl_seconds`, disable `automatic_ttl`, or reduce affinity pressure |
 | Client receives a backend 4xx/429 | cold HTTP P/D preserves the status and [normalizes the error body](../pd_error_handling.md) | fix the request or back off using `Retry-After`; check `warm_read_cold_retry` to confirm read failures are still retried |
 | `PD response envelope too large` | non-streaming completion exceeded `max_response_bytes` | raise it (bounded) or stream the response |
