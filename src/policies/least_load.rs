@@ -12,7 +12,6 @@
 
 use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use std::sync::Arc;
 
 /// Place a request on the healthy worker with the smallest in-flight load.
@@ -49,9 +48,7 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         loads: &[(usize, usize)],
     ) -> Option<usize> {
         let idx = least_by_load(loads)?;
-        let worker = workers[idx].url();
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
+        workers[idx].record_processed_policy_decision(self.name());
         Some(idx)
     }
 

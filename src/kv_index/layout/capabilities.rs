@@ -14,6 +14,39 @@ pub struct CacheCapabilities {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adapters: Vec<AdapterCapability>,
     pub ranks: Vec<RankCapability>,
+    /// Operator-supplied Store bindings. Workers report their own Store access
+    /// through `RankCapability::mooncake_store`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mooncake_pools: Vec<MooncakePoolConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MooncakePoolConfig {
+    /// None selects the base chain; LoRA names require an explicit declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub access: PoolAccess,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolAccess {
+    pub data_master: String,
+    pub backend_id: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub allow_mixed_media: bool,
+    pub groups: Vec<PoolGroup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolGroup {
+    pub group_idx: u32,
+    pub chunk_tokens: u32,
+    /// The full key prefix through the delimiter before the SHA-256 hash.
+    pub object_prefixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -25,9 +58,34 @@ pub struct AdapterCapability {
     pub path: String,
 }
 
+// An older or incompatible Store extension must not disable local KV reuse.
+fn reported_mooncake_store<'de, D>(deserializer: D) -> Result<Option<PoolAccess>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| match serde_json::from_value(value) {
+        Ok(access) => Some(access),
+        Err(error) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                tracing::warn!(%error, "ignoring incompatible ranks[].mooncake_store report");
+            });
+            None
+        }
+    }))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RankCapability {
     pub rank: u32,
+    /// Store lookup contract reported by the worker's connector.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reported_mooncake_store"
+    )]
+    pub mooncake_store: Option<PoolAccess>,
     /// Number of group declarations in this layout, including listed groups
     /// that do not publish cache events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,6 +233,16 @@ pub(crate) struct VerifiedLayout {
 }
 
 impl CacheCapabilities {
+    /// Worker-local event bindings are independent of Store access.
+    pub(in crate::kv_index) fn local_layout(&self) -> Self {
+        let mut local = self.clone();
+        local.mooncake_pools.clear();
+        for rank in &mut local.ranks {
+            rank.mooncake_store = None;
+        }
+        local
+    }
+
     pub(crate) fn is_plain_full_attention(&self) -> bool {
         !self.ranks.is_empty()
             && self

@@ -4,7 +4,7 @@ pub use crate::kv_index::config::{PdKvEventSources, StaticKvEventSources};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use crate::program_scheduling::{
+use crate::program_core::{
     CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
     ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
@@ -20,6 +20,13 @@ pub enum SessionAffinityMode {
 
 fn default_session_affinity_ttl_secs() -> u64 {
     7200
+}
+
+/// Default maximum wait for downstream SSE queue capacity.
+pub const DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS: u64 = 120;
+
+fn default_sse_forward_stall_timeout_secs() -> u64 {
+    DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
 }
 
 /// Main router configuration
@@ -40,11 +47,22 @@ pub struct RouterConfig {
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
+    /// Operator-selected publisher for Mooncake Store residency events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mooncake_store_events: Option<String>,
     /// Worker connection mode
     #[serde(default)]
     pub connection_mode: ConnectionMode,
     /// Policy configuration
     pub policy: PolicyConfig,
+    /// Optional separate policy for prefill workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_policy: Option<PolicyConfig>,
+    /// Optional separate policy for decode workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_policy: Option<PolicyConfig>,
     /// Server host address
     pub host: String,
     /// Server port
@@ -53,6 +71,9 @@ pub struct RouterConfig {
     pub max_payload_size: usize,
     /// Request timeout in seconds
     pub request_timeout_secs: u64,
+    /// Maximum time a single HTTP SSE frame may wait for downstream queue capacity.
+    #[serde(default = "default_sse_forward_stall_timeout_secs")]
+    pub sse_forward_stall_timeout_secs: u64,
     /// Worker startup timeout in seconds
     pub worker_startup_timeout_secs: u64,
     /// Worker health check interval in seconds
@@ -62,6 +83,9 @@ pub struct RouterConfig {
     pub intra_node_data_parallel_size: usize,
     /// The api key used for the authorization with the worker
     pub api_key: Option<String>,
+    /// Allow the configured worker key to be sent over plaintext gRPC.
+    #[serde(default)]
+    pub allow_plaintext_grpc_worker_auth: bool,
     /// API key validation URLs (if set, incoming requests must validate against them)
     #[serde(default)]
     pub api_key_validation_urls: Vec<String>,
@@ -100,6 +124,10 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
+    /// Use bounded prefix history to break eligible Regular kv_aware ties.
+    /// This heuristic is separate from worker-reported KV events and session affinity.
+    #[serde(default)]
+    pub kv_aware_completion_history: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -330,7 +358,7 @@ pub struct PdProgramSchedulingConfig {
     /// Use measured residency probability in TTL keep/drop.
     pub feedback: bool,
     /// Offline-calibrated PD cost table (optional).
-    pub calibration: Option<crate::program_scheduling::pd_cost::PdCalibration>,
+    pub calibration: Option<crate::program_core::pd_cost::PdCalibration>,
 }
 
 impl Default for PdProgramSchedulingConfig {
@@ -1380,6 +1408,17 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How registry-backed workers identify themselves in Prometheus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMetricLabel {
+    #[default]
+    #[value(name = "slot")]
+    Slot,
+    #[value(name = "url")]
+    Url,
+}
+
 /// Metrics configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -1387,6 +1426,9 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
+    #[serde(default)]
+    pub worker_metric_label: WorkerMetricLabel,
 }
 
 impl Default for MetricsConfig {
@@ -1394,6 +1436,7 @@ impl Default for MetricsConfig {
         Self {
             port: 29000,
             host: "127.0.0.1".to_string(),
+            worker_metric_label: WorkerMetricLabel::default(),
         }
     }
 }
@@ -1450,15 +1493,20 @@ impl Default for RouterConfig {
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
             request_timeout_secs: 1800,    // 30 minutes
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: None,
             metrics: None,
@@ -1475,6 +1523,7 @@ impl Default for RouterConfig {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1494,6 +1543,29 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// Configuration-only gates. An enabled flag does not qualify a request or registration.
+    pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
+        if !matches!(self.mode, RoutingMode::Regular { .. }) {
+            return Err("not_regular");
+        }
+        if self.enable_igw {
+            return Err("inference_gateway");
+        }
+        if self.program_scheduling.is_some() {
+            return Err("program_scheduling");
+        }
+        if self.intra_node_data_parallel_size != 1 {
+            return Err("multi_rank");
+        }
+        match &self.policy {
+            PolicyConfig::KvAware {
+                router_temperature, ..
+            } if *router_temperature == 0.0 => Ok(()),
+            PolicyConfig::KvAware { .. } => Err("nonzero_router_temperature"),
+            _ => Err("not_kv_aware"),
+        }
+    }
+
     /// Create a new configuration with mode and policy
     pub fn new(mode: RoutingMode, policy: PolicyConfig) -> Self {
         Self {
@@ -1654,6 +1726,46 @@ mod tests {
         assert!(config.metrics.is_none());
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
+        assert!(!config.kv_aware_completion_history);
+    }
+
+    #[test]
+    fn test_completion_history_serde_opt_in() {
+        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("kv_aware_completion_history");
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!omitted.kv_aware_completion_history);
+        value["kv_aware_completion_history"] = serde_json::json!(true);
+        let enabled: RouterConfig = serde_json::from_value(value).unwrap();
+        assert!(enabled.kv_aware_completion_history);
+        assert_eq!(
+            serde_json::to_value(enabled).unwrap()["kv_aware_completion_history"],
+            true
+        );
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_defaults_off_for_legacy_config() {
+        let mut config = RouterConfig::default();
+        assert!(!config.allow_plaintext_grpc_worker_auth);
+        config.allow_plaintext_grpc_worker_auth = true;
+        let mut json = serde_json::to_value(config).unwrap();
+        assert!(
+            serde_json::from_value::<RouterConfig>(json.clone())
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("allow_plaintext_grpc_worker_auth");
+        assert!(
+            !serde_json::from_value::<RouterConfig>(json)
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
     }
 
     #[test]
@@ -1926,7 +2038,7 @@ mod tests {
                 .batch_step_seconds_per_request,
             0.6
         );
-        let scheduler = crate::program_scheduling::ProgramSchedulerConfig::from(&config);
+        let scheduler = crate::program_core::ProgramSchedulerConfig::from(&config);
         assert_eq!(scheduler.progress_ttl.prefill, config.prefill_cost_model);
         assert_eq!(
             scheduler.progress_ttl.decode,
@@ -2212,6 +2324,9 @@ mod tests {
 
         assert_eq!(config.port, 29000);
         assert_eq!(config.host, "127.0.0.1");
+        let legacy: MetricsConfig =
+            serde_json::from_str(r#"{"host":"127.0.0.1","port":29000}"#).unwrap();
+        assert_eq!(legacy.worker_metric_label, WorkerMetricLabel::Slot);
     }
 
     #[test]
@@ -2219,6 +2334,7 @@ mod tests {
         let config = MetricsConfig {
             port: 9090,
             host: "0.0.0.0".to_string(),
+            ..Default::default()
         };
 
         assert_eq!(config.port, 9090);
@@ -2374,17 +2490,22 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3000,
             max_payload_size: 1048576,
             request_timeout_secs: 120,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2394,6 +2515,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9090,
                 host: "0.0.0.0".to_string(),
+                ..Default::default()
             }),
             log_dir: Some("/var/log/vllm".to_string()),
             log_level: Some("info".to_string()),
@@ -2405,6 +2527,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2447,6 +2570,7 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
                 balance_abs_threshold: 5,
@@ -2454,14 +2578,18 @@ mod tests {
                 eviction_interval_secs: 600,
                 max_tree_size: 10000,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536870912,
             request_timeout_secs: 300,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2482,6 +2610,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2521,15 +2650,20 @@ mod tests {
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,
+            prefill_policy: None,
+            decode_policy: None,
             host: "::1".to_string(), // IPv6
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
             request_timeout_secs: 900,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2544,6 +2678,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9999,
                 host: "::".to_string(), // IPv6 any
+                ..Default::default()
             }),
             log_dir: Some("/opt/logs/vllm".to_string()),
             log_level: Some("trace".to_string()),
@@ -2555,6 +2690,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

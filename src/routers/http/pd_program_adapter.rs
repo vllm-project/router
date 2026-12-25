@@ -1,15 +1,16 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
-use super::program_adapter::ProgramCompletion;
+use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
-use crate::program_scheduling::{
-    max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramIdentity,
-    ProgramScheduler, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
+use crate::program_core::{
+    max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramDispatch,
+    ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
     VllmMetricsObservationProvider,
 };
+use crate::routers::program::ProgramScheduler;
 use crate::server::AppContext;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::{
@@ -35,16 +36,59 @@ use tracing::warn;
 #[derive(Debug)]
 pub(super) struct PdProgramRuntime {
     pub scheduler: Arc<ProgramScheduler>,
-    pub warm_remote: Option<Arc<PdWarmRemoteRuntime>>,
-    pub worker_registry: Arc<WorkerRegistry>,
-    pub discovery: bool,
+    pub execution: PdProgramExecution,
     estimator: Arc<MomentumTokenEstimator>,
-    prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
-    prefill_limit: usize,
-    queue_timeout: Duration,
     observer: tokio::task::AbortHandle,
     kv_observer: Option<tokio::task::AbortHandle>,
     prefill_observer: Option<tokio::task::AbortHandle>,
+}
+
+/// Capabilities carried across the dispatch boundary. A transport can check
+/// an attempt and wait for a worker, but cannot enqueue or complete a turn.
+#[derive(Debug)]
+pub(super) struct PdProgramExecution {
+    pub observations: PdObservations,
+    pub warm_remote: Option<Arc<PdWarmRemoteRuntime>>,
+    pub worker_registry: Arc<WorkerRegistry>,
+    pub discovery: bool,
+    prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    prefill_limit: usize,
+    queue_timeout: Duration,
+}
+
+/// Response bodies outlive the request handler and need fresh measurements
+/// and attempt checks without access to the scheduling write API.
+#[derive(Debug, Clone)]
+pub(super) struct PdObservations(Arc<ProgramScheduler>);
+
+impl PdObservations {
+    pub fn dispatch_is_current(&self, dispatch: &ProgramDispatch) -> bool {
+        self.0.dispatch_is_current(dispatch)
+    }
+
+    pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
+        self.0.pd_rank_load(target)
+    }
+
+    pub fn pd_prefill_load(&self, target: &str) -> Option<usize> {
+        self.0.pd_prefill_load(target)
+    }
+
+    pub fn pd_prefill_kv_usage(&self, target: &str) -> Option<f64> {
+        self.0.pd_prefill_kv_usage(target)
+    }
+
+    pub fn pd_ttl_factors(&self, target: &str) -> (Vec<f64>, usize, f64) {
+        self.0.pd_ttl_factors(target)
+    }
+
+    pub fn pd_fitted_ttl(&self, target: &str, tokens: usize) -> Option<Duration> {
+        self.0.pd_fitted_ttl(target, tokens)
+    }
+
+    pub fn pd_explicit_ttl_enabled(&self) -> bool {
+        self.0.pd_explicit_ttl_enabled()
+    }
 }
 
 impl PdProgramRuntime {
@@ -235,14 +279,17 @@ impl PdProgramRuntime {
         })
         .abort_handle();
         Ok(Some(Self {
+            execution: PdProgramExecution {
+                observations: PdObservations(scheduler.clone()),
+                warm_remote,
+                worker_registry: ctx.worker_registry.clone(),
+                discovery,
+                prefill_gates,
+                prefill_limit: config.pd.max_prefill_requests_per_target,
+                queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
+            },
             scheduler,
-            warm_remote,
-            worker_registry: ctx.worker_registry.clone(),
-            discovery,
             estimator: Arc::new(MomentumTokenEstimator::default()),
-            prefill_gates,
-            prefill_limit: config.pd.max_prefill_requests_per_target,
-            queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             observer,
             kv_observer,
             prefill_observer,
@@ -283,13 +330,13 @@ impl PdProgramRuntime {
             self.estimator
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
-        let default_output = self.scheduler.config.progress_ttl.decode_buffer_tokens;
+        let default_output = self.scheduler.decode_buffer_tokens();
         reserve_output_budget(&mut identity, request, path, default_output);
         let dispatch = self
             .scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(tokens),
+                crate::program_core::ContextTokens::estimated(tokens),
                 targets,
                 None,
             )
@@ -301,22 +348,61 @@ impl PdProgramRuntime {
             calibration,
         )))
     }
+}
+
+impl PdProgramExecution {
+    /// Admission and P consume the same budget, including a pre-output retry.
+    pub fn queue_deadline(&self, dispatch: &ProgramDispatch) -> tokio::time::Instant {
+        let arrival = dispatch.request_arrived_at();
+        arrival
+            .checked_add(self.queue_timeout)
+            .unwrap_or(arrival)
+            .into()
+    }
+
+    /// Some paths reuse a permit or run only D. Check the same deadline
+    /// after asynchronous preparation, before starting work or a fresh attempt.
+    pub fn check_queue_budget(&self, dispatch: &ProgramDispatch) -> Result<(), ScheduleError> {
+        check_queue_deadline(self.queue_deadline(dispatch))
+    }
 
     pub async fn reserve_prefill(
         &self,
         worker_id: &str,
+        dispatch: &ProgramDispatch,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
+        self.check_queue_budget(dispatch)?;
+        let deadline = self.queue_deadline(dispatch);
         let gate = self
             .prefill_gates
             .lock()
             .entry(worker_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        tokio::time::timeout(self.queue_timeout, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
+        within_queue_deadline(deadline, gate.acquire_owned())
+            .await?
             .map_err(|_| ScheduleError::NoTargets)
     }
+}
+
+pub(super) async fn within_queue_deadline<T>(
+    deadline: tokio::time::Instant,
+    prepare: impl std::future::Future<Output = T>,
+) -> Result<T, ScheduleError> {
+    check_queue_deadline(deadline)?;
+    let prepared = tokio::time::timeout_at(deadline, prepare)
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?;
+    // A future can be ready on the same poll as the deadline.
+    check_queue_deadline(deadline)?;
+    Ok(prepared)
+}
+
+pub(super) fn check_queue_deadline(deadline: tokio::time::Instant) -> Result<(), ScheduleError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ScheduleError::QueueTimeout);
+    }
+    Ok(())
 }
 
 async fn refresh_kv_workers(
@@ -486,35 +572,10 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    services
-        .get_decode_instances()
-        .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone()))
-                    .collect()
-            }
-        })
-        .collect()
-}
-
-pub(super) fn discovered_decode_instance_by_id(
-    services: &ServiceRegistry,
-    configured_dp: usize,
-    target_id: &str,
-) -> Option<(String, String)> {
     decode_instance_entries(services, configured_dp)
         .into_iter()
-        .find(|(url, _, _)| discovered_target(url).id == target_id)
-        .map(|(url, zmq, _)| (url, zmq))
+        .map(|(address, zmq, _)| (address, zmq))
+        .collect()
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -536,8 +597,14 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode)),
-        None => Arc::new(BasicWorker::new(url, WorkerType::Decode).with_dp_size(size)),
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
+        None => Arc::new(
+            BasicWorker::new(url, WorkerType::Decode)
+                .with_dp_size(size)
+                .with_discovery_metrics(),
+        ),
     })
 }
 
@@ -547,24 +614,29 @@ fn decode_instance_entries(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String, usize)> {
-    services
-        .get_decode_instances()
-        .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq, size)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size))
-                    .collect()
+    let mut entries = Vec::new();
+    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
+        let size = decode_instance_size(reported_dp, configured_dp);
+        let ranks = match dp_utils::expand_dp_ranks(&address, size) {
+            Ok(ranks) => ranks,
+            Err(error) => {
+                warn!(%error, "Ignoring Decode registration with an invalid DP rank");
+                continue;
             }
-        })
-        .collect()
+        };
+        // A pinned registration and an unranked single engine keep their original IDs.
+        if ranks.len() == 1 {
+            entries.push((address, zmq, size));
+        } else {
+            entries.extend(
+                ranks
+                    .into_iter()
+                    .flatten()
+                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size)),
+            );
+        }
+    }
+    entries
 }
 
 fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
@@ -650,39 +722,31 @@ pub(super) fn error_response(error: ScheduleError) -> Response {
 
 /// Transparently pass every byte; completion follows the entire D body, not P
 /// completion, headers, or the first output. Dropping it settles failure once.
+/// `route` picks the stream's terminal event: `[DONE]`, or `message_stop` for
+/// `/v1/messages`.
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn track_response(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
 ) -> Response {
-    track_response_inner(response, completion, streaming, None)
+    track_response_inner(response, completion, streaming, route, None)
 }
 
-pub(super) fn track_warm_remote_response(
+pub(super) fn track_response_inner(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
-    warm_remote: PdResponseContext,
+    route: &str,
+    warm_remote: Option<Box<PdResponseContext>>,
 ) -> Response {
-    track_response_inner(response, completion, streaming, Some(warm_remote))
-}
-
-/// Forward an upstream error response untouched. The Program turn is still
-/// settled as failed when the body completes; no candidate is published.
-pub(super) fn track_forwarded_response(
-    response: Response,
-    completion: ProgramCompletion,
-    streaming: bool,
-) -> Response {
-    track_response_inner(response, completion, streaming, None)
-}
-
-fn track_response_inner(
-    response: Response,
-    completion: ProgramCompletion,
-    streaming: bool,
-    warm_remote: Option<PdResponseContext>,
-) -> Response {
+    let stream_end = if streaming {
+        StreamEnd::for_http_route(route)
+    } else {
+        StreamEnd::Eof
+    };
     let success_status = response.status().is_success();
     let buffer_limit = warm_remote
         .as_ref()
@@ -697,6 +761,7 @@ fn track_response_inner(
             warm_remote,
             completion,
             streaming,
+            stream_end,
             success_status,
             terminal: false,
             failed: false,
@@ -709,10 +774,13 @@ fn track_response_inner(
 }
 
 struct PdTrackedBody {
-    warm_remote: Option<PdResponseContext>,
+    warm_remote: Option<Box<PdResponseContext>>,
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, axum::Error>> + Send>>,
     completion: ProgramCompletion,
     streaming: bool,
+    /// Terminal event the completion requires: `message_stop` for an
+    /// Anthropic stream, `[DONE]` for OpenAI routes.
+    stream_end: StreamEnd,
     success_status: bool,
     terminal: bool,
     failed: bool,
@@ -819,13 +887,20 @@ impl Stream for PdTrackedBody {
                         }
                     }
                 }
-                let success =
-                    self.success_status && !self.failed && (!self.streaming || self.terminal);
+                // An Anthropic stream has no `[DONE]`. Its `message_stop` is
+                // checked by the completion's SSE observer below, which frames
+                // events as a client does (blank line, CR/LF/CRLF endings).
+                let terminal =
+                    self.terminal || matches!(self.stream_end, StreamEnd::AnthropicMessageStop);
+                let success = self.success_status && !self.failed && (!self.streaming || terminal);
                 let completion = self.completion.clone();
                 if let Some(mut warm_remote) = self.warm_remote.take() {
                     warm_remote.finish(success, &completion);
                 }
-                self.completion.finish(success);
+                // The completion's own SSE observer checks the terminal event
+                // with full SSE framing (a `message_stop` needs its blank line).
+                let stream_end = self.stream_end;
+                self.completion.finish_http_stream(success, stream_end);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -837,7 +912,7 @@ impl Stream for PdTrackedBody {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramSchedulerConfig;
+    use crate::program_core::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -863,10 +938,16 @@ mod tests {
         assert!(!before_admission
             .iter()
             .any(|(url, _)| discovered_target(url).id == selected_id));
-        assert_eq!(
-            discovered_decode_instance_by_id(&services, 1, &selected_id),
-            Some(("new-d:8000".into(), "new-zmq".into()))
-        );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        assert_eq!(worker.url(), selected_id);
+        worker.increment_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://new-d:8000"} 1"#));
     }
 
     #[tokio::test]
@@ -1044,6 +1125,35 @@ mod tests {
         assert_eq!(decode_instance_size(None, 0), 1);
     }
 
+    #[tokio::test]
+    async fn prefill_inherits_arrival_and_rejects_a_late_ready_permit() {
+        let (scheduler, turn) = completion().await;
+        let gate = Arc::new(Semaphore::new(1));
+        let runtime = PdProgramExecution {
+            observations: PdObservations(scheduler),
+            warm_remote: None,
+            worker_registry: Arc::new(WorkerRegistry::new()),
+            discovery: false,
+            prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            prefill_limit: 1,
+            queue_timeout: Duration::from_millis(40),
+        };
+        let held = gate.clone().acquire_owned().await.unwrap();
+        let mut pending = Box::pin(runtime.reserve_prefill("P", turn.dispatch()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        // Do not poll until *both* the deadline and the permit are ready.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        assert!(matches!(pending.await, Err(ScheduleError::QueueTimeout)));
+        // A retry with the original registration gets no new time, even at an idle P.
+        assert!(matches!(
+            runtime.reserve_prefill("P", turn.dispatch()).await,
+            Err(ScheduleError::QueueTimeout)
+        ));
+        assert_eq!(gate.available_permits(), 1);
+        turn.finish(false);
+    }
+
     async fn completion() -> (Arc<ProgramScheduler>, ProgramCompletion) {
         let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
         let request = json!({"vllm_xargs":{"agentic_context":{
@@ -1102,7 +1212,7 @@ mod tests {
                     .map(|s| Ok::<_, std::io::Error>(Bytes::from(s))),
             )))
             .unwrap();
-        let response = track_response(response, completion, true);
+        let response = track_response(response, completion, true, "/v1/chat/completions");
         assert_eq!(
             scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
             1
@@ -1146,6 +1256,7 @@ mod tests {
                 ))),
                 completion,
                 true,
+                "/v1/chat/completions",
             );
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -1161,13 +1272,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_stream_settles_on_message_stop() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (body, route, expected_state) in [
+            // `/v1/messages` never sends `[DONE]`: `message_stop` ends it.
+            (format!("{start}{stop}"), "/v1/messages", "active"),
+            // A bare CR is a line ending too.
+            (
+                format!("{start}{stop}").replace('\n', "\r"),
+                "/v1/messages",
+                "active",
+            ),
+            // Truncated before `message_stop`.
+            (start.to_string(), "/v1/messages", "paused"),
+            // `[DONE]` is not Anthropic's terminal event.
+            (format!("{start}data: [DONE]\n\n"), "/v1/messages", "paused"),
+            // Other routes still need `[DONE]`.
+            (format!("{start}{stop}"), "/v1/chat/completions", "paused"),
+        ] {
+            let (scheduler, completion) = completion().await;
+            let response = track_response(Response::new(Body::from(body)), completion, true, route);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let program = &scheduler.diagnostics().ranks[0].programs[0];
+            assert_eq!(program.state, expected_state, "{route}");
+            assert_eq!(program.in_flight_requests, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn partial_sse_eof_and_error_events_are_failures() {
         for data in [
             "data: {\"choices\":[]}\n\n",
             "data: {\"error\":\"backend failed\"}\n\ndata: [DONE]\n\n",
         ] {
             let (scheduler, completion) = completion().await;
-            let response = track_response(Response::new(Body::from(data)), completion, true);
+            let response = track_response(
+                Response::new(Body::from(data)),
+                completion,
+                true,
+                "/v1/chat/completions",
+            );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -1187,6 +1334,7 @@ mod tests {
             Response::new(Body::from("data: [DONE]\n\n")),
             completion,
             true,
+            "/v1/chat/completions",
         );
         drop(response);
         // The final completion owner is a clone held here: release it to trigger Drop.
@@ -1212,6 +1360,7 @@ mod tests {
                     .unwrap(),
                 completion,
                 false,
+                "/v1/chat/completions",
             );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

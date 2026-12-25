@@ -23,6 +23,24 @@ the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
 ## Run
 
+### Worker startup ports
+
+The suite leases worker API, KV-event, handshake, NIXL side-channel and Router
+ports outside the system's ephemeral range. File locks stay held through stack
+teardown, including the model-loading period after TCP reservations are released.
+Functional tests use the same allocator. Cooperating processes must share the
+lease directory; `KV_AWARE_PORT_LEASE_DIR` selects an override.
+
+An early nonzero worker exit with an address-in-use diagnostic can restart the
+worker batch with fresh ports, at most three launches within the original startup
+deadline. Other failures and live-process timeouts fail immediately. HTTP health
+must belong to the launched process or its children. Failed attempt logs use an
+`.attempt-1` or `.attempt-2` suffix; `ports.json`, current command files and replay
+configuration describe the final attempt. This uses existing vLLM arguments and
+does not require a worker version upgrade. Unrelated explicit binders can still
+race with a released TCP reservation; the file locks coordinate participating
+test processes, and bounded retry handles observed bind failures.
+
 ```bash
 export MODEL=Qwen/Qwen3-4B-Instruct-2507   # or local model dir
 # optional if pytest’s python is not the CI image venv:
@@ -119,6 +137,17 @@ cells have separate output files.
 | `pd_merge_kv_aware_affinity` | `kv_aware_aff` | `pd_merged` |
 | `pd_disagg_cache_aware` | `cache_aware` | `pd_disaggregated` |
 | `pd_disagg_kv_aware` | `kv_aware` | `pd_disaggregated` |
+| `pd_disagg_kv_aware_bypass` | `kv_aware_bypass` | `pd_disaggregated` |
+
+Compare `pd_disagg_kv_aware_bypass` with `pd_disagg_kv_aware` on the same
+AgentX replay. Both use `--policy kv_aware` with affinity off. The bypass case
+adds `--pd-bypass-policy short_suffix --pd-bypass-d-max-tokens 4096`.
+The default 2,048-token limit would reject both follow-ups, which extend
+their priming prompts by 2,880 and 2,624 tokens. This case raises the limit
+to 4,096 so both can qualify. The selected Decode must still be idle and
+have a verified prefix. Inspect `router_policy_checks.bypass` in
+`calibration.json` for accepted and skipped counts. A replay with only
+skips cannot demonstrate a bypass speedup. No speedup threshold is set.
 
 Result JSON includes `scenario`, `topology`, and `router_policy`. The existing
 `arm` field also identifies the routing policy for historical consumers.
@@ -245,8 +274,8 @@ use four co-located GPUs per job.
 - `router-policy-perf-e2e` selects `pd_merge and c8` and runs the three merged
   scenarios on `l4_4`.
 - `router-policy-pd-disagg-perf-e2e` selects `pd_disagg and c8` and runs
-  `cache_aware` and `kv_aware` sequentially in one `l4_4` job.
-  The two scenarios share a 180-minute timeout and artifact upload. The
+  `cache_aware`, `kv_aware` and `kv_aware_bypass` sequentially in one `l4_4` job.
+  The three scenarios share a 180-minute timeout and artifact upload. The
   timeout remains a budget; total runtime needs measurement on the actual
   four-L4 lane. Failures in either router policy job fail the Buildkite build.
 
@@ -260,7 +289,7 @@ case uses CPU offload.
 
 The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
-28 requests). The two PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
+28 requests). The three PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
 source sessions, 34 source requests) with `trace_type=agentX`, `/v1/completions`,
 and `gap_scale=0.002`. They pin `sample_seed=4773` and use `task_waves=true`
 to run consecutive groups of eight from the replay plan. AgentInfer's
@@ -278,7 +307,7 @@ Pinned PD cases always use the verified local trace. Downloads replace the
 cell's trace atomically, and failures stop the cell before GPU processes start.
 Local pytest runs use the same setup.
 
-Run the two PD scenarios with four CUDA GPUs that can hold the model,
+Run the three PD scenarios with four CUDA GPUs that can hold the model,
 12 GiB of KV cache per GPU, and runtime overhead (for example, four L4s).
 
 ```bash
