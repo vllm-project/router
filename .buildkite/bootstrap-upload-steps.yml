@@ -173,6 +173,6 @@ steps:
         build.pull_request.labels includes "nightly-test"
       )
     command: |
-      python3 .buildkite/scripts/upload_pipeline.py --upload .buildkite/test-nightly.yml
+      python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-nightly.yml
     agents:
       queue: "medium_cpu_queue_premerge"

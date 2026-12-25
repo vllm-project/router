@@ -17,6 +17,18 @@ H100_JOB = "kv-aware-hybrid-smoke"
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+@pytest.fixture(autouse=True)
+def clear_build_flags(monkeypatch):
+    for key in (
+        "NIGHTLY",
+        "BUILDKITE_SOURCE",
+        "ROCM_ONLY",
+        "RUN_ROCM_XGMI",
+        "RUN_ROCM_RDMA",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def upload_pipeline(monkeypatch):
     path = ROOT / ".buildkite/scripts/upload_pipeline.py"
@@ -65,7 +77,9 @@ def upload_test_steps(monkeypatch, upload_pipeline):
 
         assert upload_pipeline.main(args) == 0
         (uploaded,) = uploads
-        steps = list(_leaf_steps(yaml.safe_load(uploaded)["steps"]))
+        pipeline = yaml.safe_load(uploaded)
+        assert "shared_source_file_dependencies" not in pipeline
+        steps = list(_leaf_steps(pipeline["steps"]))
         assert all("source_file_dependencies" not in step for step in steps)
         return path, steps
 
@@ -188,12 +202,80 @@ def test_ready_upload_filters_l4_jobs(
     assert selected_l4_jobs == expected_l4_jobs
 
 
+POLICY_JOBS = {
+    "router-policy-perf-e2e",
+    "router-policy-pd-disagg-perf-e2e",
+}
+PERF_JOBS = POLICY_JOBS | {"grpc-perf-e2e"}
+PD_JOBS = {
+    "pd-disagg-test",
+    "grpc-pd-disagg-test",
+    "pd-disagg-moriio-test",
+    "pd-disagg-moriio-rdma-test",
+}
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (None, PERF_JOBS | PD_JOBS),
+        (["src/main.rs"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS),
+        (["tests/python/unit/test_example.py"], set()),
+        (["tests/python/e2e/perf/baseline.py"], PERF_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/cases/pd_disagg_cache_aware.json"],
+            POLICY_JOBS,
+        ),
+        (["tests/python/e2e/perf/grpc/conftest.py"], {"grpc-perf-e2e"}),
+        (["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"], PD_JOBS),
+        (
+            ["tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh"],
+            {"pd-disagg-moriio-rdma-test"},
+        ),
+    ],
+)
+def test_nightly_pr_upload(changes, expected, upload_test_steps):
+    _, steps = upload_test_steps("upload-nightly-pipeline", changes)
+    assert {step["key"] for step in steps if "key" in step} == expected | {
+        "l1-encode-perf-e2e"
+    }
+    assert len(steps) == len(expected) + 4  # CPU jobs keep their existing conditions.
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("BUILDKITE_SOURCE", "schedule"),
+        ("NIGHTLY", "1"),
+        ("ROCM_ONLY", "1"),
+        ("RUN_ROCM_XGMI", "1"),
+        ("RUN_ROCM_RDMA", "1"),
+    ],
+)
+def test_full_nightly_upload(variable, value, monkeypatch, upload_pipeline, capsys):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(
+        upload_pipeline.subprocess,
+        "check_output",
+        lambda *a, **kw: pytest.fail("unexpected git diff"),
+    )
+    path = ROOT / ".buildkite/test-nightly.yml"
+    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
+    assert capsys.readouterr().out == upload_pipeline.render(path)
+
+
 @pytest.mark.parametrize(
     "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
 )
 def test_source_file_dependency_paths_exist(name):
     pipeline = ROOT / ".buildkite" / name
     source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+    for dependency in source.get("shared_source_file_dependencies", []):
+        path = ROOT / dependency
+        assert path.is_dir() if dependency.endswith("/") else path.is_file()
     for step in _leaf_steps(source["steps"]):
         for dependency in step.get("source_file_dependencies", []):
             path = ROOT / dependency

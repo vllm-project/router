@@ -49,7 +49,7 @@ to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
 remain enabled.
 `test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
 
-The ready uploader can omit PR jobs with `source_file_dependencies`
+The ready and nightly uploaders can omit PR jobs with `source_file_dependencies`
 when no changed path matches. Entries are exact file paths or directory prefixes
 ending in `/`. The single-H100 hybrid KV-aware smoke matches the KV index,
 routing policies, worker and backend code, Router configuration and entry points,
@@ -65,6 +65,15 @@ Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
 `pytest.ini`, standalone Rust integration tests, or Python unit tests skip the
 H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
 unresolved PR diff keep all jobs eligible.
+
+On a `nightly-test` PR, changes matching `shared_source_file_dependencies`
+(including Router source, build inputs and the nightly pipeline itself) keep
+all GPU jobs eligible. Otherwise each P/D job matches its own scripts and
+helpers. Each GPU performance job matches its suite and shared performance helpers.
+For example, changing only a `router_policy/cases/` JSON selects the router
+policy GPU jobs. CPU jobs keep their existing conditions.
+Setting `ROCM_ONLY=1`, `RUN_ROCM_XGMI=1` or
+`RUN_ROCM_RDMA=1` bypasses nightly path filtering. Job-level conditions still apply.
 
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
