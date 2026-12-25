@@ -249,6 +249,13 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
     assert await engine_layout.collect_rank_reports(client) == dict(enumerate(reports))
     assert all(r["mooncake_store"] == report["mooncake_store"] for r in reports)
 
+    # Group 2 uses the Store chunk size even when the DB also exposes block_size.
+    store.token_dbs[worker_group_ids.index(2)] = SimpleNamespace(
+        chunk_size=64, block_size=32
+    )
+    both_sizes = engine_layout._engine_rank_capabilities(engine, publisher)
+    assert both_sizes["mooncake_store"]["groups"][1]["chunk_tokens"] == 64
+
     connector.connector_scheduler.enable_lookup = False
     assert "mooncake_store" not in engine_layout._engine_rank_capabilities(
         engine, publisher
