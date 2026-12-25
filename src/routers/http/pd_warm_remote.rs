@@ -120,6 +120,7 @@ impl PdWarmRemoteRuntime {
             | "candidate_rejected"
             | "source_epoch_rejected"
             | "expired_before_read"
+            | "warm_skipped_local"
             | "warm_skipped_pressure"
             | "warm_skipped_capability"
             | "calibrated_cold_preferred"
@@ -804,16 +805,14 @@ pub(super) async fn execute(
     let warm_pressure_ok = p_kv_usage
         .is_none_or(|usage| usage >= warm_remote.config.warm_min_p_kv_usage)
         && p_running.is_none_or(|running| running <= warm_remote.config.warm_max_p_running);
-    let mut route = if !warm_remote.config.warm_remote || candidate.is_none() {
-        PdPath::ColdRemote
+    let (mut route, mut skipped) = if !warm_remote.config.warm_remote || candidate.is_none() {
+        (PdPath::ColdRemote, None)
     } else if !warm_pressure_ok {
-        warm_remote.count("warm_skipped_pressure");
-        PdPath::ColdRemote
+        (PdPath::ColdRemote, Some("warm_skipped_pressure"))
     } else if !pe.bidirectional || !pe.fail_on_load_error {
-        warm_remote.count("warm_skipped_capability");
-        PdPath::ColdRemote
+        (PdPath::ColdRemote, Some("warm_skipped_capability"))
     } else {
-        PdPath::WarmRemote
+        (PdPath::WarmRemote, None)
     };
     let mut predicted = None;
     let mut local_permit = None;
@@ -844,7 +843,7 @@ pub(super) async fn execute(
                     if warm + table.min_route_gain_seconds >= cold {
                         route = PdPath::ColdRemote;
                         predicted = Some(cold);
-                        warm_remote.count("calibrated_cold_preferred");
+                        skipped = Some("calibrated_cold_preferred");
                     }
                 }
             }
@@ -888,6 +887,13 @@ pub(super) async fn execute(
                 }
             }
         }
+    }
+    // LocalAppend can supersede either remote path. Count only the final bypass.
+    if route == PdPath::LocalAppend && warm_remote.config.warm_remote {
+        skipped = Some("warm_skipped_local");
+    }
+    if let Some(reason) = skipped {
+        warm_remote.count(reason);
     }
     let event_revision = warm_remote.revision_for(d);
     let started = Instant::now();

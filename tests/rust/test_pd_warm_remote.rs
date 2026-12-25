@@ -897,13 +897,31 @@ async fn completed_sse_publishes_but_partial_sse_never_publishes() {
 
 #[tokio::test]
 async fn calibrated_local_bypasses_p_and_actual_miss_rejection_retries_remote() {
-    for (rejected, streaming) in [(false, false), (true, false), (true, true)] {
+    for (rejected, streaming, disabled) in [
+        (false, false, None),
+        (false, false, Some("bidirectional")),
+        (true, false, None),
+        (true, true, None),
+    ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let p = engine(true, false, false).await;
         let d = engine(false, false, false).await;
+        *p.state.disabled_capability.lock().unwrap() = disabled;
         let r = router_with_local(&p, &d, true).await;
         assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
         d.state.fail_local.store(rejected, Ordering::SeqCst);
         assert_eq!(call(&r, next_prompt(), streaming).await.0, StatusCode::OK);
+        // The first lookup misses, then LocalAppend bypasses one claimed candidate.
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+            "{scrape}"
+        );
+        assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
+        assert_eq!(warm_counters(&r).await["warm_skipped_local"], 1);
         assert_eq!(
             p.state.calls.lock().unwrap().len(),
             if rejected { 2 } else { 1 }
