@@ -148,9 +148,6 @@ impl VerifiedPair<'_> {
         {
             PdPath::WarmRemote
         } else {
-            if cfg.warm_remote && candidate.is_some() && !pressure_ok {
-                remote.count("warm_skipped_pressure");
-            }
             PdPath::ColdRemote
         };
         let mut plan = Plan {
@@ -164,6 +161,18 @@ impl VerifiedPair<'_> {
             self.compare_costs(&mut plan, prompt.len(), running, local_coverage);
         }
         self.runtime.check_queue_budget(dispatch)?;
+        // Local append can supersede either remote path. Count only the final bypass.
+        if cfg.warm_remote && plan.candidate.is_some() {
+            match plan.route {
+                PdPath::LocalAppend => remote.count("warm_skipped_local"),
+                PdPath::ColdRemote if !pressure_ok => remote.count("warm_skipped_pressure"),
+                PdPath::ColdRemote if route == PdPath::ColdRemote => {
+                    remote.count("warm_skipped_capability");
+                }
+                PdPath::ColdRemote => remote.count("calibrated_cold_preferred"),
+                _ => {}
+            }
+        }
         Ok(plan)
     }
 
@@ -206,7 +215,6 @@ impl VerifiedPair<'_> {
                 if warm + table.min_route_gain_seconds >= cold {
                     plan.route = PdPath::ColdRemote;
                     plan.predicted = Some(cold);
-                    self.remote.count("calibrated_cold_preferred");
                 }
             }
         }
@@ -349,18 +357,10 @@ impl VerifiedPair<'_> {
             return Err("P response instance epoch mismatch".to_string().into());
         }
         if route == PdPath::WarmRemote {
-            if let Some(feedback) = value.pointer("/kv_transfer_params/pd_feedback") {
-                let external = feedback
-                    .get("external_cached_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                if external > 0 {
-                    self.remote.count("warm_external_read");
-                    self.remote.read_outcome_in_profile(true, &self.de.profile);
-                } else {
-                    self.remote.count("warm_local_cache_hit");
-                }
-            }
+            self.remote.record_warm_feedback(
+                value.pointer("/kv_transfer_params/pd_feedback"),
+                &self.de.profile,
+            );
         }
         let mut params = value["kv_transfer_params"].clone();
         params["do_remote_prefill"] = json!(true);

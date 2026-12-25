@@ -246,6 +246,7 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    disabled_capability: Arc<Mutex<Option<&'static str>>>,
     fail_capability: Arc<AtomicBool>,
     pause_next_call: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
@@ -282,6 +283,7 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        disabled_capability: Arc::default(),
         fail_capability: Arc::new(AtomicBool::new(false)),
         pause_next_call: Arc::new(Mutex::new(None)),
     };
@@ -303,7 +305,11 @@ async fn engine_with_cold_metadata(
             if s.fail_capability.load(Ordering::SeqCst) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "capability unavailable").into_response();
             }
-            Json(json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false})).into_response()
+            let mut capabilities = json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false});
+            if let Some(key) = *s.disabled_capability.lock().unwrap() {
+                capabilities[key] = json!(false);
+            }
+            Json(capabilities).into_response()
         }))
         .route("/v1/completions",post(generate)).with_state(state.clone());
     let app = if cold_metadata {
@@ -566,6 +572,8 @@ fn next_prompt() -> Vec<u32> {
 }
 #[tokio::test]
 async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let p = engine(true, false, false).await;
     let d = engine(false, false, false).await;
     let r = router(&p, &d).await;
@@ -593,6 +601,15 @@ async fn exact_two_turns_take_engine_metadata_once_and_reject_rewrite() {
     assert!(p.state.calls.lock().unwrap()[2]
         .pointer("/kv_transfer_params/remote_request_id")
         .is_none());
+    let scrape = recorder.handle().render();
+    // The initial lookup and rejected rewrite miss. Only the second turn reads remote KV.
+    for expected in [
+        r#"vllm_router_warm_remote_total{result="miss"} 2"#,
+        r#"vllm_router_warm_remote_total{result="hit"} 1"#,
+    ] {
+        assert!(scrape.lines().any(|line| line == expected), "{scrape}");
+    }
+    assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="invalidated"}"#));
 }
 #[tokio::test]
 async fn capability_probe_is_cached_across_turns() {
@@ -610,6 +627,48 @@ async fn capability_probe_is_cached_across_turns() {
         probes_after_first
     );
 }
+async fn warm_counters(r: &VllmPDRouter) -> Value {
+    let response = r.get_worker_loads().await;
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    value
+        .pointer("/program_scheduling/warm_remote/counters")
+        .expect("warm-remote diagnostics")
+        .clone()
+}
+
+#[tokio::test]
+async fn unsupported_prefill_skips_one_warm_read_per_candidate() {
+    for capability in ["bidirectional", "fail_on_load_error"] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        *p.state.disabled_capability.lock().unwrap() = Some(capability);
+        let r = router(&p, &d).await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
+        assert!(p.state.calls.lock().unwrap()[1]
+            .pointer("/kv_transfer_params/remote_request_id")
+            .is_none());
+
+        // One initial lookup miss and one claimed candidate skipped at prefill.
+        let counters = warm_counters(&r).await;
+        assert_eq!(counters["candidate_claimed"], 1);
+        assert_eq!(counters["warm_skipped_capability"], 1);
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+            "{capability}: {scrape}"
+        );
+        assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
+    }
+}
+
 #[tokio::test]
 async fn warm_gate_respects_prefill_running_ceiling() {
     let p = engine(true, false, false).await;
@@ -837,14 +896,7 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
     .await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
     assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
-    let response = r.get_worker_loads().await;
-    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .unwrap();
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    let counters = value
-        .pointer("/program_scheduling/warm_remote/counters")
-        .expect("warm-remote diagnostics");
+    let counters = warm_counters(&r).await;
     assert!(counters.get("candidate_published").is_none());
     assert!(counters.get("candidate_claimed").is_none());
 }
@@ -898,6 +950,8 @@ fn assert_warm_rejection_metrics(rendered: &str) {
 
 #[tokio::test]
 async fn warm_read_failure_retries_cold_without_reusing_source() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let p = engine(true, true, false).await;
     let d = engine(false, false, false).await;
     let r = router(&p, &d).await;
@@ -916,6 +970,15 @@ async fn warm_read_failure_retries_cold_without_reusing_source() {
     assert!(c
         .iter()
         .all(|call| call.get("min_tokens") == Some(&json!(1))));
+    let scrape = recorder.handle().render();
+    // One initial miss and one failed warm read. Its cold retry is not a third lookup.
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+        "{scrape}"
+    );
+    assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
 }
 #[tokio::test]
 async fn restart_at_same_url_invalidates_candidate() {
@@ -949,13 +1012,31 @@ async fn completed_sse_publishes_but_partial_sse_never_publishes() {
 
 #[tokio::test]
 async fn calibrated_local_bypasses_p_and_actual_miss_rejection_retries_remote() {
-    for (rejected, streaming) in [(false, false), (true, false), (true, true)] {
+    for (rejected, streaming, disabled) in [
+        (false, false, None),
+        (false, false, Some("bidirectional")),
+        (true, false, None),
+        (true, true, None),
+    ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let p = engine(true, false, false).await;
         let d = engine(false, false, false).await;
+        *p.state.disabled_capability.lock().unwrap() = disabled;
         let r = router_with_local(&p, &d, true).await;
         assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
         d.state.fail_local.store(rejected, Ordering::SeqCst);
         assert_eq!(call(&r, next_prompt(), streaming).await.0, StatusCode::OK);
+        // The first lookup misses, then LocalAppend bypasses one claimed candidate.
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_warm_remote_total{result="miss"} 2"#),
+            "{scrape}"
+        );
+        assert!(!scrape.contains(r#"vllm_router_warm_remote_total{result="hit"}"#));
+        assert_eq!(warm_counters(&r).await["warm_skipped_local"], 1);
         assert_eq!(
             p.state.calls.lock().unwrap().len(),
             if rejected { 2 } else { 1 }

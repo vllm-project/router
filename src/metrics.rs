@@ -359,6 +359,10 @@ pub fn init_metrics() {
 
     // PD-specific metrics
     describe_counter!(
+        "vllm_router_warm_remote_total",
+        "Program P/D remote KV reuse events by result"
+    );
+    describe_counter!(
         "vllm_router_pd_requests_total",
         "Total PD requests by route"
     );

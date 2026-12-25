@@ -88,6 +88,7 @@ pub(super) struct PdWarmRemoteRuntime {
     loss_epoch: std::sync::atomic::AtomicU64,
     event_tracking: std::sync::atomic::AtomicBool,
 }
+
 impl PdWarmRemoteRuntime {
     pub fn new(config: PdProgramSchedulingConfig) -> Self {
         Self {
@@ -111,10 +112,55 @@ impl PdWarmRemoteRuntime {
             self.invalidate_all();
         }
     }
-    fn count(&self, key: &'static str) {
-        let mut s = self.state.lock();
-        *s.counters.entry(key).or_default() += 1;
+
+    fn record_counter(&self, state: &mut WarmRemoteState, key: &'static str) {
+        *state.counters.entry(key).or_default() += 1;
+        if !self.config.warm_remote {
+            return;
+        }
+        // A rejection has both a reason and an aggregate diagnostic. Count only the aggregate.
+        let result = match key {
+            "warm_external_read" => "hit",
+            "candidate_miss"
+            | "candidate_rejected"
+            | "source_epoch_rejected"
+            | "expired_before_read"
+            | "warm_skipped_local"
+            | "warm_skipped_pressure"
+            | "warm_skipped_capability"
+            | "calibrated_cold_preferred"
+            | "warm_local_cache_hit"
+            | "warm_read_cold_retry" => "miss",
+            "candidate_invalidated" => "invalidated",
+            _ => return,
+        };
+        metrics::counter!("vllm_router_warm_remote_total", "result" => result).increment(1);
     }
+
+    fn count(&self, key: &'static str) {
+        self.record_counter(&mut self.state.lock(), key);
+    }
+
+    fn record_warm_feedback(&self, feedback: Option<&Value>, profile: &str) {
+        let Some(f) = feedback else {
+            return;
+        };
+        // Keep the existing diagnostic semantics. Missing feedback is unobserved,
+        // while present feedback without a positive token count is a miss.
+        let external = f
+            .get("external_cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.count(if external > 0 {
+            "warm_external_read"
+        } else {
+            "warm_local_cache_hit"
+        });
+        if external > 0 {
+            self.read_outcome_in_profile(true, profile);
+        }
+    }
+
     pub fn diagnostics(&self) -> Value {
         let s = self.state.lock();
         json!({"protocol_revision":self.config.protocol_revision,"warm_enabled":self.config.warm_remote,"local_enabled":self.config.local_append,"automatic_ttl":self.config.automatic_ttl,"candidate_count":s.candidates.len(),"counters":s.counters,"feedback":s.feedback,"calibration_revision":self.config.calibration.as_ref().map(|c|&c.revision)})
@@ -166,17 +212,29 @@ impl PdWarmRemoteRuntime {
             .entry((base.to_string(), rank))
             .or_default();
         *revision = revision.wrapping_add(1);
+        let now = Instant::now();
+        let mut removed_live_source = false;
         s.candidates.retain(|_, c| {
-            c.source.base_url != base || rank.is_some_and(|r| c.source.dp_rank.unwrap_or(0) != r)
+            let matches = c.source.base_url == base
+                && rank.is_none_or(|r| c.source.dp_rank.unwrap_or(0) == r);
+            removed_live_source |= matches && c.expires > now;
+            !matches
         });
-        *s.counters.entry("source_invalidated").or_default() += 1;
+        if removed_live_source {
+            self.record_counter(&mut s, "candidate_invalidated");
+        }
+        self.record_counter(&mut s, "source_invalidated");
     }
     pub fn invalidate_all(&self) {
         let mut s = self.state.lock();
         s.invalidation_revision = s.invalidation_revision.wrapping_add(1);
+        let now = Instant::now();
+        if s.candidates.values().any(|c| c.expires > now) {
+            self.record_counter(&mut s, "candidate_invalidated");
+        }
         s.candidates.clear();
         s.identities.clear();
-        *s.counters.entry("event_loss").or_default() += 1;
+        self.record_counter(&mut s, "event_loss");
     }
     fn revision_for(&self, target: &ProgramTarget) -> (u64, u64, u64) {
         let state = self.state.lock();
@@ -194,8 +252,21 @@ impl PdWarmRemoteRuntime {
     }
     pub fn retain_sources(&self, targets: &[ProgramTarget]) {
         let mut s = self.state.lock();
-        s.candidates
-            .retain(|_, c| c.expires > Instant::now() && targets.contains(&c.source));
+        let now = Instant::now();
+        let mut removed_live_source = false;
+        s.candidates.retain(|_, c| {
+            if c.expires <= now {
+                return false;
+            }
+            let retain = targets.contains(&c.source);
+            removed_live_source |= !retain;
+            retain
+        });
+        // Both the sweep and KV events remove candidates under this lock.
+        // Only the path that actually removes candidate state records it.
+        if removed_live_source {
+            self.record_counter(&mut s, "candidate_invalidated");
+        }
         s.source_revisions.retain(|(base, rank), _| {
             targets
                 .iter()
@@ -216,7 +287,10 @@ impl PdWarmRemoteRuntime {
     ) -> Option<Candidate> {
         self.refresh_loss();
         let mut s = self.state.lock();
-        let c = s.candidates.remove(dispatch.program())?;
+        let Some(c) = s.candidates.remove(dispatch.program()) else {
+            self.record_counter(&mut s, "candidate_miss");
+            return None;
+        };
         let expiry_ok = c.expires
             > Instant::now()
                 + Duration::from_secs_f64(
@@ -240,11 +314,11 @@ impl PdWarmRemoteRuntime {
             } else {
                 "candidate_rejected_placement"
             };
-            *s.counters.entry(reason).or_default() += 1;
-            *s.counters.entry("candidate_rejected").or_default() += 1;
+            self.record_counter(&mut s, reason);
+            self.record_counter(&mut s, "candidate_rejected");
             return None;
         }
-        *s.counters.entry("candidate_claimed").or_default() += 1;
+        self.record_counter(&mut s, "candidate_claimed");
         Some(c)
     }
     fn read_outcome(&self, success: bool) {
@@ -1266,6 +1340,114 @@ mod tests {
         );
         (runtime, next)
     }
+
+    #[test]
+    fn source_sweep_and_kv_event_count_the_same_removal_once() {
+        for event_first in [true, false] {
+            let (mut runtime, _) = runtime_with_candidate();
+            runtime.config.warm_remote = true;
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            if event_first {
+                runtime.invalidate_target("http://d", Some(0));
+            }
+            runtime.retain_sources(&[]);
+            runtime.invalidate_target("http://d", Some(0));
+            runtime.invalidate_all();
+            assert!(runtime.state.lock().candidates.is_empty());
+            let scrape = recorder.handle().render();
+            assert!(
+                scrape
+                    .lines()
+                    .any(|line| line == r#"vllm_router_warm_remote_total{result="invalidated"} 1"#),
+                "{scrape}"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_candidates_never_count_as_invalidations() {
+        for event_first in [true, false] {
+            for all in [true, false] {
+                let (mut runtime, dispatch) = runtime_with_candidate();
+                runtime.config.warm_remote = true;
+                runtime
+                    .state
+                    .lock()
+                    .candidates
+                    .get_mut(dispatch.program())
+                    .unwrap()
+                    .expires = Instant::now();
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                if !event_first {
+                    runtime.retain_sources(&[]);
+                }
+                if all {
+                    runtime.invalidate_all();
+                } else {
+                    runtime.invalidate_target("http://d", Some(0));
+                }
+                assert!(runtime.state.lock().candidates.is_empty());
+                runtime.retain_sources(&[]);
+                assert!(
+                    !recorder
+                        .handle()
+                        .render()
+                        .contains("vllm_router_warm_remote_total"),
+                    "all={all}, event_first={event_first}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn local_only_claims_do_not_emit_remote_metrics() {
+        let (mut runtime, dispatch) = runtime_with_candidate();
+        runtime.config.warm_remote = false;
+        runtime.config.local_append = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            assert!(runtime.claim(&dispatch, &[9], [7; 32]).is_none());
+            assert!(runtime.claim(&dispatch, &[9], [7; 32]).is_none());
+        });
+        assert_eq!(runtime.state.lock().counters["candidate_rejected"], 1);
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("vllm_router_warm_remote_total"));
+    }
+
+    #[test]
+    fn absent_feedback_is_unobserved_and_only_positive_external_tokens_hit() {
+        let (mut runtime, _) = runtime_with_candidate();
+        runtime.config.warm_remote = true;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        runtime.record_warm_feedback(None, "p");
+        assert!(!recorder
+            .handle()
+            .render()
+            .contains("vllm_router_warm_remote_total"));
+        for feedback in [
+            Value::Null,
+            json!({"external_cached_tokens": "3"}),
+            json!({"local_cached_tokens": 4}),
+            json!({"external_cached_tokens": 0}),
+            json!({"external_cached_tokens": 3}),
+        ] {
+            runtime.record_warm_feedback(Some(&feedback), "p");
+        }
+        let scrape = recorder.handle().render();
+        for expected in [
+            r#"vllm_router_warm_remote_total{result="miss"} 4"#,
+            r#"vllm_router_warm_remote_total{result="hit"} 1"#,
+        ] {
+            assert!(scrape.lines().any(|line| line == expected), "{scrape}");
+        }
+    }
+
     #[test]
     fn lease_is_single_use_and_prefix_must_be_exact() {
         let (r, d) = runtime_with_candidate();

@@ -228,6 +228,18 @@ Counters worth watching first:
 | `expired_before_read`, `warm_read_cold_retry` | lease expired between claim and read / one bounded cold retry after a failed read |
 | `capability_cache_hit` | Router reused a cached engine identity |
 
+With `pd.warm_remote` enabled, the Router exposes `vllm_router_warm_remote_total{result}` on its Prometheus endpoint. Use `sum by (result) (rate(vllm_router_warm_remote_total[5m]))` to track the event rates.
+
+| Result | What increments the counter |
+| --- | --- |
+| `hit` | The prefill worker reports reading tokens from remote KV. |
+| `miss` | A candidate is missing, rejected or skipped, a warm read falls back to a cold retry, or the worker reports no remote tokens. |
+| `invalidated` | A source change or loss of KV events removes one or more unexpired candidates. Expired entries do not count, even before the next cleanup. |
+
+A claimed candidate contributes one miss if the router selects local append, even if the local attempt later needs a cold retry. In `/get_loads`, `warm_skipped_local` takes precedence over a provisional cold choice. Otherwise, `warm_skipped_pressure`, `warm_skipped_capability` or `calibrated_cold_preferred` identifies the reason for skipping the warm read.
+
+If the worker omits `pd_feedback`, the router records no read result. If the field is present, only a positive integer in `external_cached_tokens` counts as a hit. Null feedback and missing or invalid counts are misses.
+
 Router Prometheus metrics expose the native `vllm_router_processed_requests_total` split per worker, which is the quickest way to confirm Program affinity: native round-robin stays near-even, while Program scheduling skews by Program count.
 
 ## When to use it
