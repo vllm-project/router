@@ -14,3 +14,8 @@
 
 # Rust gRPC backend
 /src/backend/ @herotai214
+
+# Kubernetes production deployments and service discovery
+/scripts/k8s/ @xuxiongchen
+/src/service_discovery.rs @xuxiongchen
+/src/service_discovery/ @xuxiongchen
