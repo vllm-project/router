@@ -243,18 +243,9 @@ impl VerifiedPair<'_> {
 
     fn registrations_live(&self, local: bool) -> bool {
         let registry = &self.runtime.worker_registry;
-        if registry.revision() != self.revision {
-            return false;
-        }
-        if local {
-            current_warm_worker(registry, self.input.decode_worker)
-        } else {
-            current_warm_pair(
-                registry,
-                self.input.prefill_worker,
-                self.input.decode_worker,
-            )
-        }
+        registry.revision() == self.revision
+            && current_warm_worker(registry, self.input.decode_worker)
+            && (local || current_warm_worker(registry, self.input.prefill_worker))
     }
 
     /// Verify before the first charge and before either kind of retry.
@@ -451,7 +442,7 @@ impl WarmRequest<'_> {
         }
         let registry = &runtime.worker_registry;
         let topology_revision = registry.revision();
-        if !current_warm_pair(registry, self.prefill_worker, self.decode_worker) {
+        if !can_plan_warm_turn(registry, self.prefill_worker, self.decode_worker) {
             return WarmOutcome::Handled(Err(
                 "PD registration changed before warm execution".into()
             ));

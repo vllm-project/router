@@ -664,12 +664,14 @@ fn current_warm_worker(registry: &crate::core::WorkerRegistry, worker: &Arc<dyn 
     registry.is_current(worker) && worker.is_available()
 }
 
-fn current_warm_pair(
+// Planning needs the selected registrations and a live D. LocalAppend
+// can still run if P's breaker opened after selection.
+fn can_plan_warm_turn(
     registry: &crate::core::WorkerRegistry,
     p: &Arc<dyn Worker>,
     d: &Arc<dyn Worker>,
 ) -> bool {
-    current_warm_worker(registry, p) && current_warm_worker(registry, d)
+    registry.is_current(p) && current_warm_worker(registry, d)
 }
 
 mod turn;
@@ -1107,33 +1109,52 @@ impl PdResponseContext {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
     use crate::program_core::ProgramRequestHints;
+
+    fn prefill_worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ))
+    }
+
+    fn decode_worker() -> Arc<dyn Worker> {
+        Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode))
+    }
+
     #[test]
-    fn warm_queue_rejects_same_address_replacements() {
-        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+    fn warm_entry_allows_prefill_breaker_to_open_after_selection() {
         let registry = WorkerRegistry::new();
-        let prefill = || {
-            Arc::new(BasicWorker::new(
-                "http://p".into(),
-                WorkerType::Prefill {
-                    bootstrap_port: None,
-                },
-            )) as Arc<dyn Worker>
-        };
-        let decode =
-            || Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode)) as Arc<dyn Worker>;
-        let (p, d) = (prefill(), decode());
+        let (p, d) = (prefill_worker(), decode_worker());
         registry.register(p.clone());
         registry.register(d.clone());
-        assert!(current_warm_pair(&registry, &p, &d));
+        let revision = registry.revision();
+        p.circuit_breaker().force_open();
+        assert!(!p.is_available());
+        assert_eq!(registry.revision(), revision);
+        assert!(can_plan_warm_turn(&registry, &p, &d));
+        d.circuit_breaker().force_open();
+        assert!(!can_plan_warm_turn(&registry, &p, &d));
+    }
+
+    #[test]
+    fn warm_queue_rejects_same_address_replacements() {
+        let registry = WorkerRegistry::new();
+        let (p, d) = (prefill_worker(), decode_worker());
+        registry.register(p.clone());
+        registry.register(d.clone());
+        assert!(can_plan_warm_turn(&registry, &p, &d));
         registry.remove_by_url(d.url()).unwrap();
-        let next_d = decode();
+        let next_d = decode_worker();
         registry.register(next_d.clone());
-        assert!(!current_warm_pair(&registry, &p, &d));
-        assert!(current_warm_pair(&registry, &p, &next_d));
+        assert!(!can_plan_warm_turn(&registry, &p, &d));
+        assert!(can_plan_warm_turn(&registry, &p, &next_d));
         registry.remove_by_url(p.url()).unwrap();
-        registry.register(prefill());
-        assert!(!current_warm_pair(&registry, &p, &next_d));
+        registry.register(prefill_worker());
+        assert!(!can_plan_warm_turn(&registry, &p, &next_d));
     }
 
     fn dispatch(attempt: u64, epoch: u64, generation: u64) -> ProgramDispatch {

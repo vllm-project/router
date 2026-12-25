@@ -55,7 +55,7 @@ impl PdRuntime {
                 if let Some((index, prefill_trace)) =
                     self.select_program_prefill_index(&prefill_workers, &request, path, headers)
                 {
-                    let started = Instant::now();
+                    let mut metrics = RequestMetrics::new(path);
                     let outcome = pd_warm_remote::WarmRequest {
                         client: &self.pd_router.client,
                         request: &request,
@@ -73,21 +73,27 @@ impl PdRuntime {
                         &self.pd_router.pd_load,
                     )
                     .await;
-                    if let WarmOutcome::Rejected(error) = outcome {
-                        completion.finish(false);
-                        return pd_program_adapter::error_response(error);
-                    }
-                    if let WarmOutcome::Handled(result) = outcome {
-                        RouterMetrics::record_pd_request(path);
-                        RouterMetrics::record_pd_request_duration(path, started.elapsed());
+                    // Only a declined turn is counted by the cold path. A rejection
+                    // can happen even after a warm read has reached Prefill.
+                    let result = match outcome {
+                        WarmOutcome::Declined => None,
+                        WarmOutcome::Rejected(error) => {
+                            Some(Err(pd_program_adapter::error_response(error)))
+                        }
+                        WarmOutcome::Handled(result) => Some(result.map_err(|error| {
+                            (StatusCode::SERVICE_UNAVAILABLE, error).into_response()
+                        })),
+                    };
+                    if let Some(result) = result {
+                        metrics.record();
                         return match result {
                             Ok((response, context)) => finish::program_response(
                                 response, completion, streaming, path, context,
                             ),
-                            Err(error) => {
+                            Err(response) => {
                                 RouterMetrics::record_pd_error("program_warm_remote");
                                 completion.finish(false);
-                                (StatusCode::SERVICE_UNAVAILABLE, error).into_response()
+                                response
                             }
                         };
                     }

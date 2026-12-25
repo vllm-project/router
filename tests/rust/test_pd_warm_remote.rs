@@ -855,6 +855,9 @@ async fn retired_prefill_worker_cannot_receive_a_warm_read_retry() {
     let d = engine(false, false, false).await;
     let r = router(&p, &d).await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    // Record only the successor, which reaches P before the rejection.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let blocked = Arc::new(tokio::sync::Barrier::new(2));
     *p.state.pause_next_call.lock().unwrap() = Some(blocked.clone());
     let mut next = Box::pin(call(&r, next_prompt(), false));
@@ -877,6 +880,20 @@ async fn retired_prefill_worker_cannot_receive_a_warm_read_retry() {
     assert_eq!(d.state.calls.lock().unwrap().len(), 1);
     assert_eq!(retired.load(), 0);
     assert_eq!(r.worker_registry().get_decode_workers()[0].load(), 0);
+    assert_warm_rejection_metrics(&recorder.handle().render());
+}
+
+fn assert_warm_rejection_metrics(rendered: &str) {
+    for expected in [
+        r#"vllm_router_pd_requests_total{route="/v1/completions"} 1"#,
+        r#"vllm_router_pd_request_duration_seconds_count{route="/v1/completions"} 1"#,
+        r#"vllm_router_pd_errors_total{error_type="program_warm_remote"} 1"#,
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected}\n{rendered}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1056,6 +1073,8 @@ async fn delayed_local_probe_cannot_start_decode_after_queue_timeout() {
     let d = engine(false, false, false).await;
     let router = router_with_short_queue(&p, &d, true).await;
     assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     *d.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
     // Measure from the start of the turn. The queue deadline must win over
@@ -1078,6 +1097,7 @@ async fn delayed_local_probe_cannot_start_decode_after_queue_timeout() {
         response = &mut next => response,
     };
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_warm_rejection_metrics(&recorder.handle().render());
     assert_eq!(p.state.calls.lock().unwrap().len(), 1);
     assert_eq!(d.state.calls.lock().unwrap().len(), 2);
     // The original turn released the sole D registration and its Program.
@@ -1159,12 +1179,19 @@ async fn cold_fallback_consumes_one_prefill_selection_per_turn() {
     let p1 = engine(true, false, false).await;
     let d = engine(false, false, false).await;
     let r = router_with_prefills(&[&p0, &p1], &d, PolicyConfig::RoundRobin, false, json!({})).await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     for _ in 0..2 {
         let body = completion_body("task", &[1, 2, 3], false, false);
         assert_eq!(send_completion(&r, None, body).await.0, StatusCode::OK);
     }
     let first = p0.state.calls.lock().unwrap().len();
     let second = p1.state.calls.lock().unwrap().len();
+    let rendered = recorder.handle().render();
+    assert!(rendered
+        .lines()
+        .any(|line| line == r#"vllm_router_pd_requests_total{route="/v1/completions"} 2"#));
+    assert!(!rendered.contains("program_warm_remote"));
     assert_eq!(
         (first, second),
         (1, 1),
