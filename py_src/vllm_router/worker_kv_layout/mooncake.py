@@ -26,7 +26,15 @@ def _configured_identity() -> tuple[str, str] | None:
         or os.getenv("MC_MS_AUTO_DISC", "0") != "0"
     ):
         return None
-    from vllm.distributed.mooncake_store import MooncakeStoreConfig
+    try:
+        from vllm.distributed.mooncake_store import MooncakeStoreConfig
+    except ModuleNotFoundError as exc:
+        if exc.name != "vllm.distributed.mooncake_store":
+            raise
+        # vLLM 0.30 keeps the configuration in the connector worker.
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
+            MooncakeStoreConfig,
+        )
 
     config = MooncakeStoreConfig.load_from_config()
     master = config.master_server_address
@@ -88,7 +96,7 @@ def _worker_lookup_layout(
         # The connector has already expanded TP, PP and context-parallel shards.
         layout = [
             (
-                db.chunk_size,
+                db.chunk_size if hasattr(db, "chunk_size") else db.block_size,
                 [f"{prefix}@" for prefix in prefixes],
                 group.kv_cache_spec.prefix_cacheable,
             )

@@ -113,9 +113,23 @@ def runtime_engine(monkeypatch):
     "connector_order", ["standalone", "store-first", "store-second", "duplicate"]
 )
 @pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize(
+    "config_module, size_attr",
+    [
+        pytest.param(
+            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker",
+            "block_size",
+            id="vllm-0.30",
+        ),
+        pytest.param(
+            "vllm.distributed.mooncake_store", "block_size", id="vllm-0.31-0.33"
+        ),
+        pytest.param("vllm.distributed.mooncake_store", "chunk_size", id="vllm-0.34"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_engine_reports_the_active_mooncake_lookup_keys(
-    runtime_engine, monkeypatch, connector_order, compact
+    runtime_engine, monkeypatch, connector_order, compact, config_module, size_attr
 ):
     class MooncakeStoreConnector(SimpleNamespace):
         pass
@@ -137,7 +151,10 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
         lookup_server=object(),
         _capacity_only=False,
         store=SimpleNamespace(batch_get_into_multi_buffers=Mock()),
-        token_dbs=[SimpleNamespace(chunk_size=32) for _ in worker_group_ids],
+        token_dbs=[
+            SimpleNamespace(**{size_attr: 32 if i == 0 else 64})
+            for i in worker_group_ids
+        ],
         _lookup_key_prefixes=[prefixes[i] for i in worker_group_ids],
         _kv_cache_groups=[groups[i] for i in worker_group_ids],
         coord=SimpleNamespace(enable_partial_hash_hits=True),
@@ -164,9 +181,20 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
         "vllm.distributed.kv_transfer",
         SimpleNamespace(get_kv_transfer_group=lambda: engine.scheduler.connector),
     )
-    identity = ("store.example:50051", "tenant-a")
-    monkeypatch.setattr(mooncake, "_store_identity", identity)
-    monkeypatch.setattr(mooncake, "_configured_identity", lambda: identity)
+    monkeypatch.setenv("MOONCAKE_CONFIG_PATH", "store.json")
+    monkeypatch.setenv("MC_MS_AUTO_DISC", "0")
+    config = SimpleNamespace(
+        master_server_address="store.example:50051", tenant_id="tenant-a"
+    )
+    config_class = SimpleNamespace(load_from_config=lambda: config)
+    monkeypatch.setitem(sys.modules, "vllm.distributed.mooncake_store", None)
+    monkeypatch.setitem(
+        sys.modules,
+        config_module,
+        SimpleNamespace(MooncakeStoreConfig=config_class),
+    )
+    monkeypatch.setattr(mooncake, "_store_identity", None)
+    mooncake.capture_store_identity()
     publisher = engine.scheduler.get_kv_event_publisher_config()
 
     report = engine_layout._engine_rank_capabilities(engine, publisher)
@@ -187,7 +215,7 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
             },
             {
                 "group_idx": 2,
-                "chunk_tokens": 32,
+                "chunk_tokens": 64,
                 "object_prefixes": ["release@model@state@"],
             },
         ],
