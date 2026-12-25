@@ -56,6 +56,8 @@ class Router:
             policies. Default: False
         api_key: API key for authorization with workers. Required when using data parallel routing (intra_node_data_parallel_size > 1).
             Default: None
+        allow_plaintext_grpc_worker_auth: Allow the worker API key on configured plaintext
+            gRPC transports. Default: False
         log_dir: Directory to store log files. If None, logs are only output to console. Default: None
         log_level: Logging level. Options: 'debug', 'info', 'warning', 'error', 'critical'.
         service_discovery: Enable Kubernetes service discovery. When enabled, the router will
@@ -70,14 +72,15 @@ class Router:
             for prefill servers (PD mode only). Default: {}
         decode_selector: Dictionary mapping of label keys to values for Kubernetes pod selection
             for decode servers (PD mode only). Default: {}
-        prometheus_port: Port to expose Prometheus metrics. Default: None
-        prometheus_host: Host address to bind the Prometheus metrics server. Default: None
+        prometheus_port: Prometheus port. None uses 29000. The port must be positive.
+        prometheus_host: Prometheus bind address. None uses 127.0.0.1.
+        worker_metric_label: Label registered workers by "slot" (default) or "url".
         vllm_pd_disaggregation: Enable vLLM PD (Prefill-Decode) disaggregated mode. Default: False
         prefill_urls: List of (url, bootstrap_port) tuples for prefill servers (PD mode only)
         decode_urls: List of URLs for decode servers (PD mode only)
-        prefill_policy: Specific load balancing policy for prefill nodes (PD mode only).
+        prefill_policy: Prefill policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
-        decode_policy: Specific load balancing policy for decode nodes (PD mode only).
+        decode_policy: Decode policy for the PD router, including IGW mode.
             If not specified, uses the main policy. Default: None
         router_temperature: Softmax temperature for kv_aware. Default: 0.0
         kv_penalty_host: Host-tier transfer credit for kv_aware. Default: 0.8
@@ -85,6 +88,8 @@ class Router:
         kv_penalty_disk: Disk-tier transfer credit for kv_aware. Default: 0.3
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
+        kv_aware_completion_history: Use bounded prefix history to break eligible
+            Regular kv_aware ties. Default: False
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
             served it, in front of a stateless policy. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is
@@ -99,7 +104,11 @@ class Router:
             Example: ['x-my-request-id', 'x-custom-trace-id']. Default: None
         bootstrap_port_annotation: Kubernetes annotation name for bootstrap port (PD mode).
             Default: 'vllm.ai/bootstrap-port'
-        request_timeout_secs: Request timeout in seconds. Default: 600
+        request_timeout_secs: Request timeout in seconds. Default: 1800
+        listen_backlog: listen(2) backlog of the client-facing socket; the kernel caps it
+            at net.core.somaxconn. Default: 128
+        sse_forward_stall_timeout_secs: Maximum wait in seconds for downstream SSE
+            queue capacity in the Rust router. Default: 120
         pd_decode_commit_wait_ms: Additional retry budget in milliseconds after an empty
             deferred Decode commitment. Zero disables waiting. Default: 0
         pd_held_kv_mode: Explicit KV ownership after completed Prefill: unknown,
@@ -114,6 +123,7 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
+        worker_canary_interval_secs: Idle worker generation probe interval. Default: 0 (disabled)
         enable_program_scheduling: Enable Program-level scheduling with verified exact counts and estimation fallback. Default: False
         program_scheduling_config_json: Optional JSON object overriding Program-level scheduling defaults.
             Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}

@@ -18,7 +18,7 @@ use crate::kv_index::types::SourceRecoveryReason as Reason;
 use crate::kv_index::{IngestionSignal, KVEvent, KVEventBatch, SourceBinding, SourceError};
 use crate::metrics::RouterMetrics;
 
-use super::apply::PreparedEvent;
+use super::apply::{PreparedBatch, PreparedEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamLease(pub(crate) u64);
@@ -70,6 +70,8 @@ impl EventStream {
                 self.index.with_stream_batch(|state, tx| {
                     let lease = StreamLease(state.begin_lease());
                     self.index.reset_stream(state, tx, Some(0), false);
+                    state.observed_only = false;
+                    state.recovery_reason = Reason::Registered;
                     lease
                 })
             })
@@ -87,6 +89,8 @@ impl EventStream {
                 crate::kv_index::record_signal_loss();
             }
             self.index.reset_stream(state, tx, Some(0), false);
+            state.observed_only = false;
+            state.recovery_reason = reason;
             self.record_recovery(reason);
             Ok(())
         })
@@ -99,6 +103,7 @@ impl EventStream {
     ) -> Result<(), StreamError> {
         self.with_state(lease, |state, tx| {
             if state.phase == Phase::Replaying {
+                state.recovery_reason = reason;
                 return Ok(());
             }
             if state.phase != Phase::Live {
@@ -107,6 +112,7 @@ impl EventStream {
             tx.suspend_source(&self.index.target.instance_id, self.index.target.dp_rank);
             state.hide();
             state.phase = Phase::Replaying;
+            state.recovery_reason = reason;
             self.record_recovery(reason);
             Ok(())
         })
@@ -132,7 +138,7 @@ impl EventStream {
         batch: Option<&KVEventBatch>,
     ) -> Result<bool, StreamError> {
         self.with_prepared_batch(lease, batch, |state, tx, prepared| {
-            self.apply_prepared_batch(state, tx, seq, batch, prepared)?;
+            self.apply_prepared_batch(state, tx, seq, prepared)?;
             let cleared = batch.is_some_and(batch_contains_clear);
             if state.visible() {
                 if cleared {
@@ -156,7 +162,7 @@ impl EventStream {
                 return Err(StreamError::InvalidState);
             }
             self.index.reset_stream(state, tx, Some(seq), false);
-            self.apply_prepared_batch(state, tx, seq, Some(batch), prepared)
+            self.apply_prepared_batch(state, tx, seq, prepared)
         })
     }
 
@@ -174,10 +180,11 @@ impl EventStream {
                 return Err(StreamError::InvalidState);
             }
             self.index.reset_stream(state, tx, Some(seq), false);
-            self.apply_prepared_batch(state, tx, seq, Some(batch), prepared)?;
+            self.apply_prepared_batch(state, tx, seq, prepared)?;
             self.index
                 .publish_stream(state, tx, seq + 1)
                 .map_err(StreamError::Index)?;
+            state.observed_only = !cleared && seq != 0;
             if state.visible() {
                 self.record_recovery(if cleared {
                     Reason::ClearBarrier
@@ -203,15 +210,13 @@ impl EventStream {
         operation: impl FnOnce(
             &mut StreamState,
             &mut IndexBatch<'_>,
-            Result<Vec<PreparedEvent<'a>>, SourceError>,
+            Option<(&'a KVEventBatch, PreparedBatch<'a>)>,
         ) -> Result<R, StreamError>,
     ) -> Result<R, StreamError> {
-        let prepared = batch
-            .map(|batch| self.index.prepare_batch(batch))
-            .unwrap_or(Err(SourceError::InvalidBatch));
+        let prepared = batch.map(|batch| (batch, self.index.prepare_batch(batch)));
         let planned = prepared
-            .as_deref()
-            .ok()
+            .as_ref()
+            .and_then(|(_, events)| events.as_deref().ok())
             .and_then(|events| PreparedEvent::page_changes(events, self.index.max_entries));
         self.with_state_for_pages(lease, planned, |state, tx| operation(state, tx, prepared))
     }
@@ -221,11 +226,10 @@ impl EventStream {
         state: &mut StreamState,
         tx: &mut IndexBatch<'_>,
         seq: u64,
-        batch: Option<&KVEventBatch>,
-        prepared: Result<Vec<PreparedEvent<'_>>, SourceError>,
+        prepared: Option<(&KVEventBatch, PreparedBatch<'_>)>,
     ) -> Result<(), StreamError> {
-        let result = match batch {
-            Some(batch) => self.index.apply_prepared(state, tx, seq, batch, prepared),
+        let result = match prepared {
+            Some((batch, prepared)) => self.index.apply_prepared(state, tx, seq, batch, prepared),
             None => SourceBinding::fail(state, tx, &self.index.owner, SourceError::InvalidBatch),
         };
         if let Err(error) = result {
@@ -234,6 +238,7 @@ impl EventStream {
             // from a live system.
             match error {
                 SourceError::IntBlockHashes => {
+                    state.hash_rejected = true;
                     // The engine's default event encoding, so the fix belongs to
                     // the engine invocation and the operator has to be told once.
                     if !state.rejection_reported {
@@ -247,6 +252,7 @@ impl EventStream {
                     }
                 }
                 SourceError::RootHashMismatch => {
+                    state.hash_rejected = true;
                     if !state.rejection_reported {
                         state.rejection_reported = true;
                         tracing::warn!(
@@ -359,6 +365,25 @@ impl EventStream {
                 .index
                 .stream_lease_is_active(&self.index.owner, lease.0)
     }
+
+    /// Sample the current lease without creating an index entry for a retired source.
+    pub(super) fn metric_state(&self, lease: StreamLease) -> Option<&'static str> {
+        let index = &self.index;
+        index
+            .with_active_binding(|| {
+                index
+                    .index
+                    .with_source_snapshot(&index.target, |snapshot| {
+                        let state = snapshot.stream(&index.owner)?;
+                        if state.lease_id != lease.0 || state.phase == Phase::Retired {
+                            return None;
+                        }
+                        Some(state.recovery_label())
+                    })
+                    .flatten()
+            })
+            .flatten()
+    }
 }
 
 /// Owns a live subscription. Dropping it stops the task and retires its view.
@@ -444,6 +469,51 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn rejected_live_batch_does_not_credit_its_valid_prefix() {
+        use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let index = Arc::new(full_binding(
+            RoutableTarget {
+                instance_id: Arc::from("worker"),
+                dp_rank: 0,
+            },
+            16,
+        ));
+        let stream = EventStream::new(index.clone());
+        let lease = stream.begin_replay().unwrap();
+        let tokens: Vec<_> = (0..17).collect();
+        let store = full_store(&tokens[..16], 16, None);
+        let good = event_payload(1.0, &[KVEvent::BlockStored(store.clone())], Some(0));
+        stream.apply_payload(lease, 0, &good).unwrap();
+        stream.finish_replay(lease, 1).unwrap();
+        assert_eq!(index.reusable_tokens(&tokens, usize::MAX), 16);
+
+        let mut invalid = store.clone();
+        invalid.group_idx = Some(99);
+        let bad = event_payload(
+            2.0,
+            &[KVEvent::BlockStored(store), KVEvent::BlockStored(invalid)],
+            Some(0),
+        );
+        assert_eq!(
+            stream.apply_payload(lease, 1, &bad),
+            Err(StreamError::Index(SourceError::InvalidBatch))
+        );
+        assert_eq!(index.reusable_tokens(&tokens, usize::MAX), 0);
+
+        // Only the replayed store was admitted. The live batch failed as a unit.
+        let text = recorder.handle().render();
+        for expected in [
+            r#"vllm_router_kv_events_total{event_type="stored",status="ok"} 1"#,
+            r#"vllm_router_kv_events_total{event_type="stored",status="unsupported_group"} 1"#,
+        ] {
+            assert!(text.lines().any(|line| line == expected), "{text}");
+        }
     }
 
     #[tokio::test]

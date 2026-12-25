@@ -20,23 +20,26 @@ use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
 mod lifecycle;
+mod mooncake;
+pub(super) use mooncake::StoreIndexPin;
 mod observer;
 mod probe;
 mod reconcile;
 mod registration;
 
-pub(crate) use lifecycle::CONTROL_TIMEOUT;
 use lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
+pub(crate) use lifecycle::{WorkerRegistration, CONTROL_TIMEOUT};
 use metrics_meta::EngineCacheConfigs;
+use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use probe::worker_serves_base_model;
 use probe::{
-    base_model_names, fetch_kv_event_sources, fetch_native_sources, grpc_model_id, layout_model,
-    query_model_list, query_worker_metadata_and_models, served_model, server_instance_id,
-    server_model_id,
+    base_model_names, fetch_kv_event_sources, fetch_native_sources, fetch_source_report,
+    grpc_model_id, layout_model, query_model_list, query_worker_metadata_and_models, served_model,
+    server_instance_id, server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
 pub(crate) use probe::{inferred_lora_name, served_model_labels};
@@ -165,6 +168,8 @@ pub struct WorkerKvInfo {
 pub(crate) struct WorkerDiscovery {
     pub(crate) server_info: Result<ServerInfo, String>,
     pub(crate) sources: Result<KvEventSourcesResponse, SourcesUnavailable>,
+    // Static declarations and live-only streams can leave reported ranks unsubscribed.
+    extra_publishers: bool,
     /// gRPC has a separate GetModelInfo RPC; preserve its failure instead of
     /// silently turning the worker URL into a cache identity.
     model_id: Result<Option<String>, String>,
@@ -213,6 +218,8 @@ struct WorkerSubs {
     worker_origin: Option<String>,
     replay_endpoints: Vec<String>,
     live_sources: Vec<LiveSource>,
+    // Unlike ranks, this describes the endpoint before subscriber admission.
+    single_publisher: bool,
     ranks: Vec<u32>,
     indexer: Arc<KvBlockIndexer>,
     provider: Arc<LayoutWorkerProvider>,
@@ -236,7 +243,7 @@ struct InstalledWorkers {
 /// Discovers workers and keeps one shared index per cache identity.
 pub struct KvIndexSupervisor {
     client: reqwest::Client,
-    api_key: Option<String>,
+    worker_auth: crate::backend::WorkerAuth,
     full_attention_http: bool,
     http_pd: bool,
     pd_connector: Option<KvConnector>,
@@ -246,6 +253,8 @@ pub struct KvIndexSupervisor {
     /// Static KV event sources per prefill URL. A verified static layout can
     /// still use the optional HTTP metrics probe for hash admission.
     static_pd_sources: HashMap<String, crate::config::types::PdKvEventSources>,
+    /// Operator-configured Store publishers, shared across compatible workers.
+    mooncake: Option<Arc<MooncakeRegistry>>,
     /// Shared across every subscriber — one I/O thread pool, not one per task.
     ctx: Arc<zmq::Context>,
     installed: Arc<InstalledWorkers>,
@@ -268,6 +277,32 @@ impl std::fmt::Debug for KvIndexSupervisor {
 }
 
 impl KvIndexSupervisor {
+    pub(crate) fn set_mooncake_endpoint(&mut self, endpoint: Option<String>) {
+        if endpoint.is_none()
+            && self.static_sources.values().any(|source| {
+                source
+                    .hybrid
+                    .as_ref()
+                    .is_some_and(|layout| !layout.mooncake_pools.is_empty())
+            })
+        {
+            warn!("mooncake_pools require --mooncake-store-events to receive Store events");
+        }
+        self.mooncake = endpoint.map(|endpoint| {
+            Arc::new(MooncakeRegistry::new(
+                endpoint,
+                self.ctx.clone(),
+                &self.static_sources,
+            ))
+        });
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn mooncake_endpoint(&self) -> Option<&str> {
+        self.mooncake.as_ref().map(|store| store.endpoint.as_str())
+    }
+
     /// Observe event continuity without decoding cache identities.
     pub(crate) fn new_observer(client: reqwest::Client) -> (Self, mpsc::Receiver<IngestionSignal>) {
         let (mut supervisor, signals) = Self::indexed(client);
@@ -279,13 +314,14 @@ impl KvIndexSupervisor {
         let (signal_tx, signal_rx) = mpsc::channel::<IngestionSignal>(256);
         let supervisor = KvIndexSupervisor {
             client,
-            api_key: None,
+            worker_auth: Default::default(),
             full_attention_http: false,
             http_pd: false,
             pd_connector: None,
             strict_recovery: false,
             static_sources: HashMap::new(),
             static_pd_sources: HashMap::new(),
+            mooncake: None,
             ctx: Arc::new(zmq::Context::new()),
             installed: Arc::new(InstalledWorkers::default()),
             signal_tx,
@@ -341,8 +377,8 @@ impl KvIndexSupervisor {
             .collect()
     }
 
-    pub(crate) fn set_api_key(&mut self, api_key: Option<String>) {
-        self.api_key = api_key;
+    pub(crate) fn set_worker_auth(&mut self, worker_auth: crate::backend::WorkerAuth) {
+        self.worker_auth = worker_auth;
     }
 
     pub(crate) fn set_pd_connector(&mut self, connector: KvConnector) {
@@ -362,6 +398,24 @@ impl KvIndexSupervisor {
         }
         self.static_sources = static_sources;
         self
+    }
+
+    pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
+        if self
+            .static_pd_sources
+            .get(base)
+            .is_some_and(|source| !source.supports_prefill_bypass(base))
+        {
+            return None;
+        }
+        let lifecycles = self.lifecycles.lock();
+        let lifecycle = lifecycles.get(base)?;
+        let rank = lifecycle.index_rank(rank)?;
+        let state = lifecycle.state.lock();
+        (state.descriptor.is_some()
+            && lifecycle.trusted_at(&state, std::time::Instant::now)
+            && state.info.as_ref()?.ranks.contains(&rank))
+        .then_some(state.revision)
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations
@@ -442,34 +496,74 @@ impl KvIndexSupervisor {
     /// Query both endpoints for `worker_url`, spawn one subscriber per rank into
     /// this worker's identity's indexer. A missing source route is a soft skip.
     pub async fn on_worker_added(&self, worker_url: &str) -> Result<WorkerKvInfo, String> {
+        if let Some(observers) = &self.observers {
+            return self.observe_worker(worker_url, observers).await;
+        }
         self.on_worker_added_with_models(worker_url)
             .await
             .map(|(info, _)| info)
     }
 
-    pub(crate) async fn on_worker_added_with_models(
-        &self,
-        worker_url: &str,
-    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
-        if let Some(observers) = &self.observers {
-            return self
-                .observe_worker(worker_url, observers)
-                .await
-                .map(|info| (info, None));
+    /// Only a cancelled managed probe needs a retry without an actual
+    /// failure report. An unsupported endpoint has no reason to retry.
+    pub(crate) fn retry_cancelled_probe(&self, url: &str) {
+        let lifecycle = self.lifecycle_for_worker(url);
+        let mut state = lifecycle.state.lock();
+        if state.info.is_none() {
+            state.retry_sources = true;
         }
-        // Check the observed owner again after discovery before changing its bindings.
+    }
+
+    /// Capture the indexed worker's owner at admission, not when the HTTP
+    /// future is first polled. Replacement can happen between the two.
+    pub(crate) fn on_worker_added_with_models<'a>(
+        &'a self,
+        worker_url: &'a str,
+    ) -> impl std::future::Future<Output = Result<(WorkerKvInfo, Option<HashSet<String>>), String>> + 'a
+    {
         let (observed, lifecycle) = {
             let workers = self.installed.workers.lock();
             let owner = workers.get(worker_url).map(|worker| worker.active.clone());
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
+        self.discover_and_install(worker_url, observed, lifecycle)
+    }
+
+    async fn discover_and_install(
+        &self,
+        worker_url: &str,
+        observed: Option<Arc<AtomicBool>>,
+        lifecycle: Arc<WorkerLifecycle>,
+    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
         let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            // A previously usable layout may be temporarily unavailable.
+            // Keep its constraints and allow revalidation, but do not poll
+            // workers that advertise no source or lack the extension.
+            if state.info.is_none()
+                && state.descriptor.is_some()
+                && discovery.hybrid.is_none()
+                && discovery
+                    .sources
+                    .as_ref()
+                    .is_ok_and(|s| s.values().any(events_enabled))
+            {
+                state.retry_sources = true;
+            }
+            state.hash_fence.is_active()
+        };
         let report = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
+        if fenced {
+            let state = lifecycle.state.lock();
+            if state.info.is_none() && state.readmission_hash(report.as_ref()).is_none() {
+                return Err("replacement has no verified new instance and prefix hash".into());
+            }
+        }
         discovery.native_startup = report.clone();
         let hashes = observed
             .as_ref()
@@ -505,6 +599,7 @@ impl KvIndexSupervisor {
         worker_url: &str,
         prefill_connector: Option<KvConnector>,
     ) -> WorkerDiscovery {
+        let api_key = self.worker_auth.key_for(worker_url);
         let static_source = if self.http_pd {
             self.static_pd_sources
                 .get(worker_url)
@@ -517,14 +612,16 @@ impl KvIndexSupervisor {
         };
         let mut discovery = match static_source {
             Some(discovery) if layout_only(&discovery) => {
-                self.discover_declared_layout(worker_url, discovery).await
+                self.discover_declared_layout(worker_url, api_key.as_deref(), discovery)
+                    .await
             }
             Some(mut discovery) => {
                 if discovery.sources.is_err() {
                     return discovery;
                 }
-                if let Err((probe, reason)) =
-                    self.verify_static_source(worker_url, &discovery).await
+                if let Err((probe, reason)) = self
+                    .verify_static_source(worker_url, api_key.as_deref(), &mut discovery)
+                    .await
                 {
                     discovery.sources = Err(SourcesUnavailable {
                         probe,
@@ -547,7 +644,7 @@ impl KvIndexSupervisor {
                     &self.client,
                     worker_url,
                     self.http_pd || self.full_attention_http,
-                    self.api_key.as_deref(),
+                    api_key.as_deref(),
                     verify_grpc_instance,
                 )
                 .await;
@@ -557,12 +654,14 @@ impl KvIndexSupervisor {
                         .lock()
                         .get(worker_url)
                         .is_some_and(|lifecycle| {
-                            lifecycle
-                                .state
-                                .lock()
-                                .descriptor
-                                .as_ref()
-                                .is_some_and(probe::WorkerDescriptor::has_nonplain_layout)
+                            lifecycle.requires_explicit_layout(
+                                worker_url,
+                                discovery
+                                    .server_info
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|info| info.instance_id.as_deref()),
+                            )
                         })
                 {
                     // Do not assume a plain layout for a previously observed hybrid worker.
@@ -597,7 +696,7 @@ impl KvIndexSupervisor {
             {
                 info.vllm_version = tokio::time::timeout(
                     lifecycle::OPTIONAL_METADATA_BUDGET,
-                    probe::query_vllm_version(&self.client, base, self.api_key.as_deref()),
+                    probe::query_vllm_version(&self.client, base, api_key.as_deref()),
                 )
                 .await
                 .ok()
@@ -629,7 +728,7 @@ impl KvIndexSupervisor {
                 };
             if let Ok(Ok((runtime, _))) = tokio::time::timeout(
                 metadata_timeout,
-                probe::query_server_info_json(&self.client, base, self.api_key.as_deref()),
+                probe::query_server_info_json(&self.client, base, api_key.as_deref()),
             )
             .await
             {
@@ -642,13 +741,13 @@ impl KvIndexSupervisor {
     async fn discover_declared_layout(
         &self,
         worker_url: &str,
+        api_key: Option<&str>,
         mut discovery: WorkerDiscovery,
     ) -> WorkerDiscovery {
         let (base, _) = split_worker_rank(worker_url);
-        let api_key = self.api_key.as_deref();
         let grpc = crate::backend::is_grpc_url(base);
         let (sources, (model, base_models)) =
-            tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
+            tokio::join!(fetch_source_report(&self.client, base, api_key), async {
                 if let Some(model) = discovery
                     .model_id
                     .as_ref()
@@ -659,7 +758,12 @@ impl KvIndexSupervisor {
                     (Some(model.clone()), None)
                 } else if grpc {
                     let model = grpc_model_id(
-                        crate::backend::control::get_grpc_model_info(base, CONTROL_TIMEOUT).await,
+                        crate::backend::control::get_grpc_model_info_with_auth(
+                            base,
+                            api_key,
+                            CONTROL_TIMEOUT,
+                        )
+                        .await,
                     )
                     .ok()
                     .flatten();
@@ -676,10 +780,15 @@ impl KvIndexSupervisor {
                 }
             },);
         discovery.base_models = base_models;
-        let Ok(sources) = sources else {
-            discovery.sources = sources;
-            return discovery;
+        let report = match sources {
+            Ok(report) => report,
+            Err(error) => {
+                discovery.sources = Err(error);
+                return discovery;
+            }
         };
+        discovery.extra_publishers = report.has_extra_publishers();
+        let sources = report.entries;
         if sources.is_empty() {
             return failed_hybrid_discovery(
                 SourcesProbe::Failed,
@@ -770,19 +879,13 @@ impl KvIndexSupervisor {
     async fn verify_static_source(
         &self,
         worker_url: &str,
-        discovery: &WorkerDiscovery,
+        api_key: Option<&str>,
+        discovery: &mut WorkerDiscovery,
     ) -> Result<(), (SourcesProbe, &'static str)> {
         if discovery.hybrid.is_none() {
             return Ok(());
         }
-        match static_hybrid_sources_match(
-            &self.client,
-            worker_url,
-            self.api_key.as_deref(),
-            discovery,
-            None,
-        )
-        .await
+        match static_hybrid_sources_match(&self.client, worker_url, api_key, discovery, None).await
         {
             StaticHybridMatch::Differs
             | StaticHybridMatch::Unavailable(SourcesProbe::StaticMismatch) => Err((
@@ -798,6 +901,10 @@ impl KvIndexSupervisor {
                 Ok(())
             }
             StaticHybridMatch::Matches => Ok(()),
+            StaticHybridMatch::ExtraPublishers { .. } => {
+                discovery.extra_publishers = true;
+                Ok(())
+            }
         }
     }
 
@@ -866,6 +973,7 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
             detail: error.clone(),
         }),
         model_id: Err(error),
+        extra_publishers: false,
         base_models: None,
         hybrid: None,
         assumed_plain_full: false,
@@ -888,13 +996,16 @@ async fn discover_worker(
     verify_grpc_instance: bool,
 ) -> WorkerDiscovery {
     if crate::backend::is_grpc_url(worker_url) {
-        use crate::backend::control::{get_grpc_model_info, get_grpc_server_info};
+        use crate::backend::control::{
+            get_grpc_model_info_with_auth, get_grpc_server_info_with_auth,
+        };
 
         // Explicit discovery has a per-RPC timeout. Background refresh caps the whole
         // probe at CONTROL_TIMEOUT and retries on the next refresh if that budget expires.
         let timeout = Duration::from_secs(10);
+        let get_server_info = || get_grpc_server_info_with_auth(worker_url, api_key, timeout);
         let metadata = async {
-            let server = get_grpc_server_info(worker_url, timeout);
+            let server = get_server_info();
             let sources = fetch_native_sources(client, worker_url, api_key, timeout);
             if verify_grpc_instance {
                 (server.await, sources.await)
@@ -902,8 +1013,14 @@ async fn discover_worker(
                 tokio::join!(server, sources)
             }
         };
-        let ((server, (sources, layout)), model) =
-            tokio::join!(metadata, get_grpc_model_info(worker_url, timeout));
+        let ((server, (sources, layout)), model) = tokio::join!(
+            metadata,
+            get_grpc_model_info_with_auth(worker_url, api_key, timeout),
+        );
+        let extra_publishers = sources
+            .as_ref()
+            .is_ok_and(probe::SourceReport::has_extra_publishers);
+        let sources = sources.map(|report| report.entries);
         let report = server
             .as_ref()
             .ok()
@@ -927,7 +1044,26 @@ async fn discover_worker(
                     hash: Some(rank.hash_algorithm.clone()),
                 })
             });
+        // The layout plugin reports the served name, while GetModelInfo also
+        // exposes the checkpoint identity used as the index key.
+        let served_model_aliases: Vec<_> = model
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|model| {
+                std::iter::once(&model.served_model_name).chain(&model.served_model_aliases)
+            })
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .collect();
         let model_id = grpc_model_id(model);
+        let base_models = model_id
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|id| id.iter().cloned())
+            .chain(served_model_aliases.iter().cloned())
+            .collect();
         let server_info = server.map(|server| ServerInfo {
             model_id: model_id.as_ref().ok().and_then(Clone::clone),
             instance_id: (!server.instance_id.is_empty()).then_some(server.instance_id),
@@ -936,22 +1072,18 @@ async fn discover_worker(
                 .effective_attention_block_size
                 .and_then(|size| u32::try_from(size).ok()),
             vllm_version: probe::parse_vllm_version(&server.engine_version),
+            served_model_aliases,
             ..Default::default()
         });
-        let base_models = model_id
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flat_map(|id| id.iter().cloned())
-            .collect();
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
+        discovery.extra_publishers = extra_publishers;
         discovery.native_startup = report;
         if verify_grpc_instance && discovery.hybrid.is_some() {
             // Bracket the layout RPC with instance IDs across a same-address restart.
             if let Some(report) = &discovery.native_startup {
-                let instance = get_grpc_server_info(worker_url, timeout).await;
+                let instance = get_server_info().await;
                 if !instance.is_ok_and(|server| server.instance_id == report.instance_id) {
                     discovery.native_startup = None;
                     discovery.hybrid = None;
@@ -967,6 +1099,7 @@ async fn discover_worker(
                     .to_string(),
             ),
             sources: fetch_kv_event_sources(client, worker_url, api_key).await,
+            extra_publishers: false,
             model_id: Ok(Some(worker_url.to_string())),
             base_models: None,
             hybrid: None,
@@ -1015,6 +1148,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
                 ),
             }),
             model_id: Ok(Some(model)),
+            extra_publishers: false,
             base_models: None,
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
@@ -1058,6 +1192,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
     WorkerDiscovery {
         server_info: Ok(server_info),
         sources: Ok(sources),
+        extra_publishers: false,
         model_id: Ok(Some(model)),
         base_models: None,
         hybrid: config.hybrid.clone(),
@@ -1120,7 +1255,13 @@ async fn discover_full_attention_http_worker(
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
         .map_err(Clone::clone);
-    let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
+    let mut discovery = native_worker_discovery(
+        worker_url,
+        server_info,
+        sources.map(|report| report.entries),
+        model_id,
+        layout,
+    );
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;
@@ -1188,6 +1329,7 @@ fn native_worker_discovery(
     WorkerDiscovery {
         server_info,
         sources,
+        extra_publishers: false,
         model_id,
         base_models: None,
         hybrid,
@@ -1278,6 +1420,7 @@ fn synthesize_plain_full_layout(
     ranks.sort_unstable_by_key(|rank| rank.rank);
     Some(CacheCapabilities {
         schema_version: 1,
+        mooncake_pools: Vec::new(),
         adapters: Vec::new(),
         ranks,
     })
@@ -1291,6 +1434,7 @@ pub(in crate::kv_index) fn plain_full_rank(
 ) -> RankCapability {
     RankCapability {
         rank,
+        mooncake_store: None,
         declared_groups: Some(1),
         model,
         weight_version: "default".into(),

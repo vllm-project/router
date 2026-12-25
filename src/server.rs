@@ -7,6 +7,7 @@ use crate::{
     middleware::{self, QueuedRequest, TokenBucket},
     policies::PolicyRegistry,
     protocols::{
+        anthropic::{anthropic_error_body, MessagesRequest},
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
             InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
@@ -15,7 +16,7 @@ use crate::{
     },
     routers::{
         router_manager::{RouterId, RouterManager},
-        RouterFactory, RouterTrait,
+        RouterFactory, RouterTrait, WorkerResponse,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
 };
@@ -39,7 +40,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     signal, spawn,
     sync::RwLock,
 };
@@ -75,10 +76,21 @@ impl AppContext {
                 source.validate(worker).map_err(|error| error.to_string())?;
             }
         }
+        if router_config.kv_aware_completion_history {
+            if let Err(reason) = router_config.regular_history_support() {
+                warn!(reason, "Completion history disabled");
+            }
+        }
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
@@ -417,6 +429,98 @@ async fn v1_embeddings(
         .await
 }
 
+/// Max size of a router generated error body rewritten for `/v1/messages`.
+/// Router errors are short; worker responses never reach the rewrite.
+const MESSAGES_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Message text of a router generated error body. Some router errors are
+/// already json (`{"error": {"message": ...}}` or `{"message": ...}`); use
+/// their message instead of nesting the json text. Plain text is used as is.
+fn router_error_message(bytes: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let message = value
+            .pointer("/error/message")
+            .or_else(|| value.get("message"))
+            .or_else(|| value.get("error"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(message) = message {
+            return message.to_string();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Rewrite router generated errors on `/v1/messages` into the anthropic
+/// error shape. Worker responses carry [`WorkerResponse`] and pass through
+/// unchanged whatever their content type, as do successful responses.
+async fn anthropic_error_response(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success() || response.extensions().get::<WorkerResponse>().is_some() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let message = match axum::body::to_bytes(body, MESSAGES_ERROR_BODY_LIMIT).await {
+        Ok(bytes) if !bytes.is_empty() => router_error_message(&bytes),
+        _ => status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string(),
+    };
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    let mut out = Json(anthropic_error_body(status.as_u16(), &message)).into_response();
+    *out.status_mut() = status;
+    for (name, value) in parts.headers.iter() {
+        if name != http::header::CONTENT_TYPE {
+            out.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    body: Result<Json<MessagesRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => {
+            // Size limits keep their own status; every other body problem
+            // is an invalid request. `anthropic_error_middleware` shapes it.
+            let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, rejection.body_text()).into_response();
+        }
+    };
+    state
+        .router
+        .route_messages(Some(&headers), &body, None)
+        .await
+}
+
+/// Sits outside the body limit layer: rewrites router generated errors on
+/// `/v1/messages` (including invalid bodies, body limit, concurrency limit
+/// and wasm rejects) into the Anthropic error shape. A trailing slash counts
+/// as the same path. Other routes pass through untouched.
+async fn anthropic_error_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_messages = req.uri().path().trim_end_matches('/') == "/v1/messages";
+    let response = next.run(req).await;
+    if is_messages {
+        anthropic_error_response(response).await
+    } else {
+        response
+    }
+}
+
 async fn v1_responses_get(
     State(state): State<Arc<AppState>>,
     Path(response_id): Path<String>,
@@ -519,14 +623,12 @@ async fn authorize_request(
 
     let mut validated = false;
     for url in validation_urls {
-        match state
+        let request = state
             .context
             .client
             .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        match crate::otel_http::send_request(request).await {
             Ok(response) if response.status() == StatusCode::OK => {
                 validated = true;
                 break;
@@ -574,8 +676,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -819,6 +922,37 @@ async fn delete_worker(
 /// backend already closed races and surfaces as sporadic transport-error 502s.
 pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 
+/// Default `listen(2)` backlog of the client-facing listener. The kernel caps it
+/// at `net.core.somaxconn`.
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -835,6 +969,10 @@ pub struct ServerConfig {
     /// Idle timeout in seconds for pooled backend connections. A value of 0
     /// disables connection reuse entirely.
     pub pool_idle_timeout_secs: u64,
+    /// `listen(2)` backlog of the client-facing listener: how many completed
+    /// connections may wait to be accepted. The kernel caps it at
+    /// `net.core.somaxconn`.
+    pub listen_backlog: u32,
     pub request_id_headers: Option<Vec<String>>,
     pub trace_config: Option<TraceConfig>,
 }
@@ -907,6 +1045,7 @@ pub fn build_app_with_wasm_middleware(
         .route("/v1/rerank", post(v1_rerank))
         .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
+        .route("/v1/messages", post(v1_messages))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
             "/v1/responses/{response_id}/cancel",
@@ -976,7 +1115,10 @@ pub fn build_app_with_wasm_middleware(
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
-        ));
+        ))
+        // Wraps the body limit so oversized `/v1/messages` requests still get
+        // the Anthropic error shape. Other paths pass through untouched.
+        .layer(axum::middleware::from_fn(anthropic_error_middleware));
 
     let base_app = if enable_request_tracing {
         base_app.layer(middleware::create_logging_layer())
@@ -990,7 +1132,28 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_prefill_bypass(config, canary_interval, Default::default()).await
+}
+
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1029,6 +1192,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1111,17 +1275,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager
@@ -1148,6 +1302,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 None,
             )
         };
+    if let Some(feature) = prefill_bypass {
+        feature.install(router.as_ref())?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context
@@ -1157,6 +1314,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         "Started health checker for workers with {}s interval",
         config.router_config.health_check.check_interval_secs
     );
+
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
 
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
@@ -1281,14 +1452,15 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = bind_listener(&addr).await?;
+    let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
@@ -1298,12 +1470,50 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 /// connections.
 async fn bind_listener(
     addr: &str,
+    backlog: u32,
 ) -> std::io::Result<impl Listener<Io = TcpStream, Addr = SocketAddr>> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = bind_tcp_listener(addr, backlog).await?;
     Ok(listener.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY on incoming connection: {err}");
         }
+    }))
+}
+
+/// Create, bind and listen on one address. Every step is a per-address failure,
+/// so the caller can fall through to the next resolved address.
+fn bind_socket(sock_addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    let socket = if sock_addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(sock_addr)?;
+    socket.listen(backlog)
+}
+
+/// Like `TcpListener::bind`, but with an explicit `listen(2)` backlog.
+///
+/// A client that opens many connections at once (for example a benchmark
+/// phase that starts every session together) can overflow a small accept
+/// queue while the router is busy; the kernel then drops or resets the
+/// excess connections. Each resolved address is tried in turn, as
+/// `TcpListener::bind` does.
+async fn bind_tcp_listener(addr: &str, backlog: u32) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for sock_addr in tokio::net::lookup_host(addr).await? {
+        match bind_socket(sock_addr, backlog) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any socket address",
+        )
     }))
 }
 
@@ -1618,12 +1828,64 @@ mod tests {
 
     #[tokio::test]
     async fn test_bind_listener_sets_tcp_nodelay_on_accepted_connections() {
-        let mut listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let mut listener = bind_listener("127.0.0.1:0", DEFAULT_LISTEN_BACKLOG)
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
 
         let _client = TcpStream::connect(addr).await.unwrap();
         let (accepted, _) = listener.accept().await;
 
         assert!(accepted.nodelay().unwrap());
+    }
+
+    /// Number of connections out of `attempts` that complete the handshake while
+    /// nobody calls `accept`.
+    async fn connections_queued(backlog: u32, attempts: usize) -> usize {
+        let listener = bind_tcp_listener("127.0.0.1:0", backlog).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tasks: Vec<_> = (0..attempts)
+            .map(|_| {
+                spawn(async move {
+                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                })
+            })
+            .collect();
+        let mut queued = 0;
+        let mut keep = Vec::new();
+        for task in tasks {
+            if let Some(stream) = task.await.unwrap() {
+                queued += 1;
+                keep.push(stream);
+            }
+        }
+        drop(listener);
+        queued
+    }
+
+    #[tokio::test]
+    async fn test_listen_backlog_bounds_unaccepted_connections() {
+        // The kernel counts one extra connection beyond the backlog, and the
+        // first SYN retransmit comes after 1 s, so an overflowing client stays
+        // short of `attempts` within the 400 ms window.
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|max| max < 256)
+        {
+            eprintln!("skipping: net.core.somaxconn is below 256");
+            return;
+        }
+        let small = connections_queued(8, 64).await;
+        assert!(
+            (8..64).contains(&small),
+            "backlog 8 queued {small} of 64 connections"
+        );
+        let large = connections_queued(256, 64).await;
+        assert_eq!(large, 64, "backlog 256 queued {large} of 64 connections");
     }
 }

@@ -43,6 +43,22 @@ impl Default for PrometheusConfig {
 }
 
 pub fn init_metrics() {
+    describe_gauge!(
+        "vllm_router_mooncake_pools",
+        "Mooncake Store pools with observed object coverage"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_chunks",
+        "Tracked Mooncake Store chunks"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_last_gap_timestamp_seconds",
+        "Unix time of the last Mooncake event sequence gap"
+    );
+    describe_counter!(
+        "vllm_router_mooncake_events_total",
+        "Mooncake Store event and stream errors by result"
+    );
     describe_counter!(
         "vllm_router_pd_held_kv_total",
         "Abandoned completed Prefill hold outcomes: released, unsupported, failed, or not_held"
@@ -77,6 +93,11 @@ pub fn init_metrics() {
         "Total number of requests that exhausted retries by route"
     );
 
+    describe_counter!(
+        "vllm_router_sse_forward_stops_total",
+        "Downstream SSE forwarding stops by route and reason (client_gone/stall_timeout)"
+    );
+
     // Circuit breaker metrics
     describe_gauge!(
         "vllm_router_cb_state",
@@ -91,6 +112,14 @@ pub fn init_metrics() {
         "Total number of circuit breaker outcomes by worker and outcome type (success/failure)"
     );
 
+    describe_counter!(
+        "vllm_router_worker_canary_total",
+        "One-token generation checks of idle HTTP workers by result"
+    );
+    describe_gauge!(
+        "vllm_router_worker_idle_seconds",
+        "Longest Router-observed idle duration among workers eligible for generation checks, in seconds"
+    );
     // Worker metrics
     describe_gauge!(
         "vllm_router_active_workers",
@@ -100,13 +129,24 @@ pub fn init_metrics() {
         "vllm_router_worker_health",
         "Worker health status (1=healthy, 0=unhealthy)"
     );
-    describe_gauge!("vllm_router_worker_load", "Current load on each worker");
+    describe_gauge!(
+        "vllm_router_worker_load",
+        "Current worker load; registered slots are listed by /list_workers"
+    );
+    describe_counter!(
+        "vllm_router_unbound_worker_events_total",
+        "Policy decisions and breaker outcomes from workers without a registry or discovery binding"
+    );
     describe_counter!(
         "vllm_router_processed_requests_total",
         "Total requests processed by each worker"
     );
 
     // Policy metrics
+    describe_counter!(
+        "vllm_router_history_decisions_total",
+        "Advisory history eligibility and refinement reasons, separate from routing decisions"
+    );
     describe_counter!(
         "vllm_router_kv_routing_inputs_total",
         "KV-aware token preparation by transport and result"
@@ -115,6 +155,28 @@ pub fn init_metrics() {
         "vllm_router_kv_placement_lookups_total",
         "KV-aware placement lookups and reasons for skipping them"
     );
+    describe_counter!(
+        "vllm_router_kv_events_total",
+        "Indexed KV events by event type and admission outcome"
+    );
+    describe_counter!(
+        "vllm_router_kv_batch_rejections_total",
+        "KV batches rejected before event admission by reason"
+    );
+    describe_counter!(
+        "vllm_router_kv_index_requests_total",
+        "Completed index lookups by result, counting a shared miss once"
+    );
+    describe_histogram!(
+        "vllm_router_kv_index_request_duration_seconds",
+        "Time spent on completed placement lookups or shared prefix probes that require per-rank lookups, in seconds"
+    );
+    describe_counter!(
+        "vllm_router_kv_event_warnings_total",
+        "KV event ingestion warnings by bounded kind"
+    );
+    describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since Router read the last matching live KV frame, or since the subscriber started; NaN for inactive slots");
+    describe_gauge!("vllm_router_kv_source_state", "Sampled recovery state of an indexed worker/rank subscription; 1 for its current state, 0 for inactive states and retired slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -361,6 +423,10 @@ pub fn init_metrics() {
         "Uncached prompt tokens estimated at Prefill admission"
     );
 
+    describe_counter!(
+        "vllm_router_pd_phase_errors_total",
+        "Returned P/D failures by phase and fixed error category"
+    );
     // Service discovery metrics
     describe_counter!(
         "vllm_router_discovery_updates_total",
@@ -683,9 +749,48 @@ fn kv_placement_lookup_counter(result: &'static str) -> metrics::Counter {
 
 pub struct RouterMetrics;
 
+// Transparent proxy paths can contain request-specific IDs. Only publish the
+// inference route names used by the regular and P/D routers.
+fn metric_route(path: &str) -> &'static str {
+    const ROUTES: &[&str] = &[
+        "/generate",
+        "/inference/v1/generate",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/responses",
+        "/rerank",
+        "/v1/rerank",
+    ];
+    ROUTES
+        .iter()
+        .copied()
+        .find(|&route| route == path)
+        .unwrap_or("unmatched")
+}
+
 pub struct TokenizerMetrics;
 
+// Transparent routing passes through raw paths. Keep this metric's label set
+// fixed even when a fallback request uses an arbitrary path.
+fn sse_forward_route_label(route: &str) -> &'static str {
+    match route {
+        "/generate" => "/generate",
+        "/inference/v1/generate" => "/inference/v1/generate",
+        "/v1/chat/completions" => "/v1/chat/completions",
+        "/v1/completions" => "/v1/completions",
+        "/v1/responses" => "/v1/responses",
+        _ => "other",
+    }
+}
+
 impl RouterMetrics {
+    /// Fixed history phases and reasons; neither a routing-stage denominator nor APC hits.
+    pub(crate) fn record_history_decision(phase: &'static str, reason: &'static str) {
+        counter!("vllm_router_history_decisions_total", "phase" => phase, "reason" => reason)
+            .increment(1);
+    }
+
     /// Separates real prefix decisions, explicit binding, and load fallback.
     pub fn record_prefix_routing_decision(
         policy: &'static str,
@@ -699,6 +804,32 @@ impl RouterMetrics {
 
     pub fn record_kv_placement_lookup(result: &'static str) {
         kv_placement_lookup_counter(result).increment(1);
+    }
+
+    /// Record one executed index lookup. Request-local memo hits reuse its result.
+    /// A shared probe that settles a miss counts once, regardless of rank count.
+    pub(crate) fn record_kv_index_lookup(hit: bool, duration: Duration) {
+        let result = if hit { "hit" } else { "miss" };
+        counter!("vllm_router_kv_index_requests_total", "result" => result).increment(1);
+        Self::record_kv_index_duration("lookup", duration);
+    }
+
+    pub(crate) fn record_kv_index_duration(op: &'static str, duration: Duration) {
+        histogram!("vllm_router_kv_index_request_duration_seconds", "op" => op)
+            .record(duration.as_secs_f64());
+    }
+
+    pub(crate) fn record_kv_event_warning(kind: &'static str, count: u64) {
+        counter!("vllm_router_kv_event_warnings_total", "kind" => kind).increment(count);
+    }
+
+    pub(crate) fn record_kv_batch_rejection(reason: &'static str) {
+        counter!("vllm_router_kv_batch_rejections_total", "reason" => reason).increment(1);
+    }
+
+    pub(crate) fn record_kv_events(event_type: &'static str, status: &'static str, count: u64) {
+        counter!("vllm_router_kv_events_total", "event_type" => event_type, "status" => status)
+            .increment(count);
     }
 
     pub(crate) fn record_kv_source_recovery(strict: bool, reason: &'static str) {
@@ -758,29 +889,37 @@ impl RouterMetrics {
     // Request metrics
     pub fn record_request(route: &str) {
         counter!("vllm_router_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
 
     pub fn record_request_error(route: &str, error_type: &str) {
         counter!("vllm_router_request_errors_total",
-            "route" => route.to_string(),
+            "route" => metric_route(route),
             "error_type" => error_type.to_string()
+        )
+        .increment(1);
+    }
+
+    pub(crate) fn record_sse_forward_stop(route: &str, reason: &'static str) {
+        counter!("vllm_router_sse_forward_stops_total",
+            "route" => sse_forward_route_label(route),
+            "reason" => reason
         )
         .increment(1);
     }
 
     pub fn record_retry(route: &str) {
         counter!("vllm_router_retries_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -794,7 +933,7 @@ impl RouterMetrics {
 
     pub fn record_retries_exhausted(route: &str) {
         counter!("vllm_router_retries_exhausted_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
@@ -811,12 +950,19 @@ impl RouterMetrics {
         .set(if healthy { 1.0 } else { 0.0 });
     }
 
-    /// Build the gauge key for a worker once, then reuse it on every load
-    /// transition of that worker.
-    pub fn worker_load_key(worker_url: &str) -> metrics::Key {
+    pub(crate) fn clear_worker_status(label: &str) {
+        let worker = label.to_owned();
+        gauge!("vllm_router_worker_health", "worker" => worker.clone()).set(f64::NAN);
+        gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
+    }
+
+    /// Build a reusable gauge key from the literal `worker` label.
+    /// Pass the current decimal slot in slot mode or the worker URL in URL mode.
+    /// This helper does not look up slots in a registry.
+    pub fn worker_load_key(label: &str) -> metrics::Key {
         metrics::Key::from_parts(
             "vllm_router_worker_load",
-            vec![metrics::Label::new("worker", worker_url.to_string())],
+            vec![metrics::Label::new("worker", label.to_owned())],
         )
     }
 
@@ -829,18 +975,24 @@ impl RouterMetrics {
         });
     }
 
-    pub fn set_worker_load(worker_url: &str, load: usize) {
-        Self::set_worker_load_by_key(&Self::worker_load_key(worker_url), load);
+    /// Publish load using the literal `worker` label (see [`Self::worker_load_key`]).
+    pub fn set_worker_load(label: &str, load: usize) {
+        Self::set_worker_load_by_key(&Self::worker_load_key(label), load);
     }
 
-    pub fn record_processed_request(worker_url: &str) {
+    pub(crate) fn record_unbound_worker_event() {
+        counter!("vllm_router_unbound_worker_events_total").increment(1);
+    }
+
+    /// Count a request using the literal `worker` label (see [`Self::worker_load_key`]).
+    pub fn record_processed_request(label: &str) {
         counter!("vllm_router_processed_requests_total",
-            "worker" => worker_url.to_string()
+            "worker" => label.to_owned()
         )
         .increment(1);
     }
 
-    // Policy metrics
+    /// Count a decision using the literal `worker` label (see [`Self::worker_load_key`]).
     pub fn record_policy_decision(policy: &str, worker: &str) {
         counter!("vllm_router_policy_decisions_total",
             "policy" => policy.to_string(),
@@ -1312,14 +1464,14 @@ impl RouterMetrics {
     // PD-specific metrics
     pub fn record_pd_request(route: &str) {
         counter!("vllm_router_pd_requests_total",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .increment(1);
     }
 
     pub fn record_pd_request_duration(route: &str, duration: Duration) {
         histogram!("vllm_router_pd_request_duration_seconds",
-            "route" => route.to_string()
+            "route" => metric_route(route)
         )
         .record(duration.as_secs_f64());
     }
@@ -1620,6 +1772,61 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn metric_route_matches_only_exact_builtin_paths() {
+        for path in [
+            "/generate",
+            "/inference/v1/generate",
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/rerank",
+            "/v1/rerank",
+        ] {
+            assert_eq!(metric_route(path), path);
+        }
+        assert_eq!(metric_route("/v1/completions/123"), "unmatched");
+    }
+
+    #[test]
+    fn transparent_route_labels_do_not_grow_with_custom_paths() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            for path in ["/jobs/first", "/jobs/second", "/v1/completions"] {
+                RouterMetrics::record_request(path);
+                RouterMetrics::record_request_error(path, "backend_error");
+                RouterMetrics::record_request_duration(path, Duration::ZERO);
+                RouterMetrics::record_retry(path);
+                RouterMetrics::record_retries_exhausted(path);
+                RouterMetrics::record_pd_request(path);
+                RouterMetrics::record_pd_request_duration(path, Duration::ZERO);
+            }
+        });
+        let scrape = recorder.handle().render();
+        assert!(!scrape.contains("/jobs/"), "{scrape}");
+        for family in [
+            "vllm_router_requests_total",
+            "vllm_router_request_errors_total",
+            "vllm_router_request_duration_seconds_count",
+            "vllm_router_retries_total",
+            "vllm_router_retries_exhausted_total",
+            "vllm_router_pd_requests_total",
+            "vllm_router_pd_request_duration_seconds_count",
+        ] {
+            for (route, count) in [("unmatched", 2), ("/v1/completions", 1)] {
+                assert!(
+                    scrape
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{family}{{"))
+                            && line.contains(&format!("route=\"{route}\""))
+                            && line.ends_with(&format!(" {count}"))),
+                    "{family}: {scrape}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn publishes_routing_metric_descriptions_and_buckets() {
         let recorder = set_program_scheduling_buckets(PrometheusBuilder::new()).build_recorder();
         metrics::with_local_recorder(&recorder, || {
@@ -1638,6 +1845,17 @@ mod tests {
             rendered.contains("vllm_router_pd_new_prefill_tokens_bucket"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn sse_forward_route_labels_are_bounded() {
+        assert_eq!(
+            sse_forward_route_label("/v1/chat/completions"),
+            "/v1/chat/completions"
+        );
+        assert_eq!(sse_forward_route_label("/v1/responses"), "/v1/responses");
+        assert_eq!(sse_forward_route_label("/custom/route"), "other");
+        assert_eq!(sse_forward_route_label("/another/custom/route"), "other");
     }
 
     // ============= PrometheusConfig Tests =============

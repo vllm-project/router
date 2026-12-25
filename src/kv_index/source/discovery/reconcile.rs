@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::lifecycle::{SourceAction, WorkerLifecycle, WorkerRegistration, CONTROL_TIMEOUT};
-use super::probe::{fetch_kv_event_sources, fetch_native_sources, worker_serves_base_model};
+use super::probe::{fetch_native_sources, fetch_source_report, worker_serves_base_model};
 use super::{
     events_enabled, resolve_endpoint, split_worker_rank, worker_host, KvEventSourceEntry,
     KvIndexSupervisor, SourcesProbe, WorkerDiscovery,
@@ -78,12 +78,12 @@ impl KvIndexSupervisor {
         targets.all(|(base, rank)| {
             lifecycles.get(base).is_some_and(|lifecycle| {
                 lifecycle.active.load(Ordering::Acquire)
-                    && lifecycle
-                        .state
-                        .lock()
-                        .info
-                        .as_ref()
-                        .is_some_and(|info| info.cache_key.is_some() && info.ranks.contains(&rank))
+                    && lifecycle.state.lock().info.as_ref().is_some_and(|info| {
+                        info.cache_key.is_some()
+                            && lifecycle
+                                .index_rank(rank)
+                                .is_some_and(|index| info.ranks.contains(&index))
+                    })
             })
         })
     }
@@ -116,25 +116,29 @@ impl KvIndexSupervisor {
             .lock()
             .iter()
             .map(|(url, lifecycle)| {
-                let state = lifecycle.state.lock();
-                let provider = state
-                    .info
-                    .as_ref()
-                    .and_then(|_| workers.get(url))
-                    .filter(|worker| Arc::ptr_eq(&worker.active, &lifecycle.active))
-                    .map(|worker| {
-                        worker.provider.clone() as Arc<dyn crate::policies::TieredMatchProvider>
-                    });
                 (
                     url.clone(),
-                    WorkerRegistration {
-                        revision: state.revision,
-                        info: state.info.clone(),
-                        provider,
-                    },
+                    WorkerRegistration::snapshot(lifecycle, workers.get(url)),
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn worker_registration_for_worker(
+        &self,
+        worker_url: &str,
+    ) -> Option<WorkerRegistration> {
+        let workers = self.installed.workers.lock();
+        self.lifecycles
+            .lock()
+            .get(worker_url)
+            .map(|lifecycle| WorkerRegistration::snapshot(lifecycle, workers.get(worker_url)))
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn force_refresh_for_test(&self, url: &str) {
+        self.lifecycle_for_worker(url).state.lock().checked = None;
     }
 
     /// Reconcile one pool outside its request path, sharing registration and trust.
@@ -186,8 +190,8 @@ impl KvIndexSupervisor {
         self.worker_registrations()
     }
 
-    /// Ordinary serving re-probes automatically discovered layouts whose
-    /// monitor revoked trust.
+    /// Ordinary serving rechecks external rank ownership even for trusted
+    /// layouts: engine metrics can change without a publisher change.
     pub(crate) async fn refresh_discovered_workers(&self) -> HashMap<String, WorkerRegistration> {
         let _refresh = self.refresh_lock.lock().await;
         let refresh = {
@@ -196,7 +200,11 @@ impl KvIndexSupervisor {
                 .lock()
                 .iter()
                 .filter(|(base, lifecycle)| {
-                    if lifecycle.state.lock().hash_fence.is_active() {
+                    let needs_probe = {
+                        let state = lifecycle.state.lock();
+                        state.retry_sources || state.hash_fence.is_active()
+                    };
+                    if lifecycle.external_rank.is_some() || needs_probe {
                         return lifecycle.refresh_due();
                     }
                     lifecycle.layout_rebind_due()
@@ -265,6 +273,9 @@ impl KvIndexSupervisor {
             if !self.lifecycle_is_current(&base, &lifecycle) {
                 continue;
             }
+            // A fenced registration may have published metadata but no
+            // subscriber. Its changes still need to reach the policy.
+            let had_registration = owner.is_some() || lifecycle.state.lock().info.is_some();
             match lifecycle.observe_descriptor(probe.as_mut()) {
                 SourceAction::Keep => {}
                 SourceAction::Rebuild => {
@@ -281,7 +292,11 @@ impl KvIndexSupervisor {
                     if !installation.is_ok_and(|info| info.cache_key.is_some()) {
                         self.installed.retire_if_current(&base, &lifecycle);
                     }
-                    changed.insert(base);
+                    // A load-only retry that installed nothing must preserve
+                    // the original load slot and active session generation.
+                    if had_registration || !self.lifecycle_is_current(&base, &lifecycle) {
+                        changed.insert(base);
+                    }
                 }
                 SourceAction::Stop => {
                     self.installed.retire_if_current(&base, &lifecycle);
@@ -301,11 +316,25 @@ impl KvIndexSupervisor {
 pub(super) enum StaticHybridMatch {
     /// The engine advertises exactly the declared sources.
     Matches,
+    /// Dispatch can reach more ranks, independently of layout freshness.
+    ExtraPublishers { layout_verified: bool },
     /// The engine advertises different sources than the layout declares.
     Differs,
     /// The engine has no control endpoint to ask (stock vLLM serves none over
     /// HTTP, and the extension may be off), or it is unreachable.
     Unavailable(SourcesProbe),
+}
+
+impl StaticHybridMatch {
+    fn matched(expected: usize, observed: usize) -> Self {
+        if observed > expected {
+            Self::ExtraPublishers {
+                layout_verified: true,
+            }
+        } else {
+            Self::Matches
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -328,33 +357,51 @@ pub(super) async fn native_sources_match(
     api_key: Option<&str>,
     expected: Option<&CacheCapabilities>,
     bound: &BoundSources,
-) -> StaticHybridMatch {
+) -> (StaticHybridMatch, Option<CacheCapabilities>) {
     let timeout = Duration::from_secs(2);
     let observed = tokio::time::timeout(
         timeout,
         fetch_native_sources(client, worker, api_key, timeout),
     )
     .await;
-    let Ok((Ok(sources), Ok(layout))) = observed else {
-        return StaticHybridMatch::Unavailable(SourcesProbe::Failed);
+    let Ok((Ok(sources), layout)) = observed else {
+        return (StaticHybridMatch::Unavailable(SourcesProbe::Failed), None);
+    };
+    let Ok(layout) = layout else {
+        // A failed layout probe cannot renew trust, but a successful source
+        // report can still disprove the unique publisher needed for history.
+        let outcome = if sources.rank_count > bound.len() {
+            StaticHybridMatch::ExtraPublishers {
+                layout_verified: false,
+            }
+        } else {
+            StaticHybridMatch::Unavailable(SourcesProbe::Failed)
+        };
+        return (outcome, None);
     };
     let Some(host) = worker_host(worker) else {
-        return StaticHybridMatch::Differs;
+        return (StaticHybridMatch::Differs, None);
     };
-    if layout.as_ref() == expected && bound_sources_match(&host, bound, &sources) {
-        StaticHybridMatch::Matches
+    if layout
+        .as_ref()
+        .map(CacheCapabilities::local_layout)
+        .as_ref()
+        == expected
+        && bound_sources_match(&host, bound, &sources.entries)
+    {
+        (
+            StaticHybridMatch::matched(bound.len(), sources.rank_count),
+            layout,
+        )
     } else {
-        StaticHybridMatch::Differs
+        (StaticHybridMatch::Differs, None)
     }
 }
 
 /// Whether a probe result keeps the provider alive. A transient failure is not
 /// a contradiction: the worker stays routable and only its credit expires.
 pub(super) fn probe_keeps_trust(outcome: &StaticHybridMatch) -> bool {
-    matches!(
-        outcome,
-        StaticHybridMatch::Matches | StaticHybridMatch::Unavailable(_)
-    )
+    !matches!(outcome, StaticHybridMatch::Differs)
 }
 
 /// Whether a probe result may extend the freshness window. A confirming probe
@@ -365,7 +412,11 @@ pub(super) fn probe_keeps_trust(outcome: &StaticHybridMatch) -> bool {
 pub(super) fn probe_renews_trust(outcome: &StaticHybridMatch) -> bool {
     matches!(
         outcome,
-        StaticHybridMatch::Matches | StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)
+        StaticHybridMatch::Matches
+            | StaticHybridMatch::ExtraPublishers {
+                layout_verified: true
+            }
+            | StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)
     )
 }
 
@@ -382,7 +433,7 @@ pub(super) async fn static_hybrid_sources_match(
     // Revalidate with the same probe (gRPC or HTTP) discovery used.
     let observed = match tokio::time::timeout(
         Duration::from_secs(2),
-        fetch_kv_event_sources(client, http_url, api_key),
+        fetch_source_report(client, http_url, api_key),
     )
     .await
     {
@@ -394,8 +445,8 @@ pub(super) async fn static_hybrid_sources_match(
         return StaticHybridMatch::Differs;
     };
     if let Some(bound) = bound {
-        return if bound_sources_match(&host, bound, &observed) {
-            StaticHybridMatch::Matches
+        return if bound_sources_match(&host, bound, &observed.entries) {
+            StaticHybridMatch::matched(bound.len(), observed.rank_count)
         } else {
             StaticHybridMatch::Differs
         };
@@ -407,7 +458,7 @@ pub(super) async fn static_hybrid_sources_match(
     // A rank-pinned declaration only compares the rank it supplies.
     let matches = !expected.is_empty()
         && expected.iter().all(|(rank, expected)| {
-            observed.get(rank).is_some_and(|actual| {
+            observed.entries.get(rank).is_some_and(|actual| {
                 source_matches(
                     &host,
                     actual,
@@ -418,7 +469,7 @@ pub(super) async fn static_hybrid_sources_match(
             })
         });
     if matches {
-        StaticHybridMatch::Matches
+        StaticHybridMatch::matched(expected.len(), observed.rank_count)
     } else {
         StaticHybridMatch::Differs
     }

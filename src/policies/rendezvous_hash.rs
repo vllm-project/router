@@ -11,12 +11,10 @@ use std::sync::Arc;
 use tracing::info;
 
 use super::get_healthy_worker_indices;
-use super::hash_key;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
-use crate::policies::ConsistentHashPolicy;
+use crate::routing_key;
 
 /// Rendezvous hashing (Highest Random Weight) policy
 ///
@@ -52,14 +50,14 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
             return None;
         }
 
-        let hash_key = hash_key::extract_hash_key(request_text, headers);
+        let hash_key = routing_key::extract_hash_key(request_text, headers);
 
         // Score each healthy worker and pick the highest
         let selected_idx = healthy_indices
             .iter()
             .max_by_key(|&&idx| {
                 let score_key = format!("{}:{}", hash_key, workers[idx].url());
-                ConsistentHashPolicy::fbi_hash(&score_key)
+                routing_key::fbi_hash(&score_key)
             })
             .copied()
             .unwrap();
@@ -71,8 +69,7 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
         );
 
         workers[selected_idx].increment_processed();
-        RouterMetrics::record_processed_request(worker_url);
-        RouterMetrics::record_policy_decision(self.name(), worker_url);
+        workers[selected_idx].record_processed_policy_decision(self.name());
 
         Some(selected_idx)
     }
