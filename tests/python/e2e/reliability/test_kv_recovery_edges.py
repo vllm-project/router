@@ -8,9 +8,9 @@ from uuid import uuid4
 import pytest
 import requests
 
-from tests.python.e2e.acc.kv_events import empty_batch
-from tests.python.e2e.acc.request_pause import RequestPause
-from tests.python.e2e.acc.runtime import ResponseGate, Scenario, wait_for
+from tests.python.e2e.helpers.kv_events import empty_batch
+from tests.python.e2e.helpers.kv_runtime import ResponseGate, Scenario, wait_for
+from tests.python.e2e.reliability.request_pause import RequestPause
 
 
 pytestmark = [pytest.mark.cpu]

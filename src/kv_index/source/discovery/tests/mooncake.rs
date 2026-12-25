@@ -559,19 +559,18 @@ fn mooncake_pool_can_use_a_trusted_rank_with_a_cold_local_stream() {
         16,
     );
     assert_eq!(rank.control.generation(), 0);
-    assert_eq!(
-        lifecycle.read_rank(&rank, None, Instant::now, || Some(42)),
-        None
-    );
+    assert!(lifecycle
+        .read_rank(&rank, None, Instant::now, RankRead::Local, || Some(42))
+        .is_none());
     assert_eq!(
         lifecycle
-            .read_rank_inner(&rank, None, Instant::now, true, || Some(42))
+            .read_rank(&rank, None, Instant::now, RankRead::WithPool, || Some(42))
             .map(|(hit, _)| hit),
         Some(42)
     );
     lifecycle.state.lock().trusted = false;
     assert!(lifecycle
-        .read_rank_inner(&rank, None, Instant::now, true, || Some(42))
+        .read_rank(&rank, None, Instant::now, RankRead::WithPool, || Some(42))
         .is_none());
 }
 
@@ -695,11 +694,11 @@ async fn mooncake_pool_proof_expires_with_the_worker_layout() {
     );
     let mut old_cache = cache();
     let (hits, grant) = lifecycle
-        .read_rank_inner(
+        .read_rank(
             rank,
             None,
             || past,
-            true,
+            RankRead::WithPool,
             || Some(rank.pool_matches(&tokens, 16, None, &mut old_cache)),
         )
         .unwrap();

@@ -2,7 +2,7 @@
 use super::completion_output::CompletionOutputObserver;
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use std::{cell::Cell, time::Instant};
+use std::{cell::Cell, ops::ControlFlow, time::Instant};
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -43,7 +43,7 @@ pub(crate) async fn observe_response(request: Request, next: Next) -> Response {
                     body,
                     route,
                     started,
-                    output: CompletionOutputObserver::for_ttft(route),
+                    output: CompletionOutputObserver::new(false),
                 })
             })
         })
@@ -57,6 +57,77 @@ struct FirstOutput {
     output: CompletionOutputObserver,
 }
 
+impl CompletionOutputObserver {
+    fn observe_ttft(&mut self, route: &str, chunk: Option<&[u8]>) -> bool {
+        self.observe_with(chunk, |event, data| {
+            let terminal = |kind: &str| {
+                matches!(
+                    kind,
+                    "error"
+                        | "abort"
+                        | "response.failed"
+                        | "response.cancelled"
+                        | "response.incomplete"
+                        | "response.completed"
+                )
+            };
+            if event
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .is_some_and(terminal)
+                || data.trim_ascii() == b"[DONE]"
+            {
+                return ControlFlow::Break(false);
+            }
+            if data.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+                return ControlFlow::Break(false);
+            };
+            let kind = value["type"].as_str().unwrap_or_default();
+            if terminal(kind) || super::response_usage::is_failed_response(&value) {
+                return ControlFlow::Break(false);
+            }
+            let text = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.is_empty());
+            let generated = if route == "/v1/responses" {
+                matches!(
+                    kind,
+                    "response.output_text.delta"
+                        | "response.refusal.delta"
+                        | "response.reasoning_text.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.function_call_arguments.delta"
+                ) && text(&value["delta"])
+            } else {
+                let choices = value["choices"].as_array().map_or(&[][..], Vec::as_slice);
+                if choices.iter().any(|c| c["finish_reason"] == "error") {
+                    return ControlFlow::Break(false);
+                }
+                choices.iter().any(|choice| {
+                    if route == "/v1/completions" {
+                        return text(&choice["text"]);
+                    }
+                    let delta = &choice["delta"];
+                    ["content", "reasoning_content", "reasoning", "refusal"]
+                        .iter()
+                        .any(|key| text(&delta[*key]))
+                        || text(&delta["function_call"]["arguments"])
+                        || delta["tool_calls"].as_array().is_some_and(|calls| {
+                            calls
+                                .iter()
+                                .any(|call| text(&call["function"]["arguments"]))
+                        })
+                })
+            };
+            if generated {
+                ControlFlow::Break(true)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+}
+
 impl HttpBody for FirstOutput {
     type Data = bytes::Bytes;
     type Error = axum::Error;
@@ -65,14 +136,20 @@ impl HttpBody for FirstOutput {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(ref f))) = frame {
-            if f.data_ref().is_some_and(|data| self.output.observe(data)) {
-                metrics::histogram!(
-                    "vllm_router_ttft_seconds",
-                    "route" => self.route, "stream" => "true"
-                )
-                .record(self.started.elapsed().as_secs_f64());
-            }
+        let route = self.route;
+        let output = match &frame {
+            Poll::Ready(Some(Ok(f))) => f
+                .data_ref()
+                .is_some_and(|data| self.output.observe_ttft(route, Some(data))),
+            Poll::Ready(None) => self.output.observe_ttft(route, None),
+            _ => false,
+        };
+        if output {
+            metrics::histogram!(
+                "vllm_router_ttft_seconds",
+                "route" => self.route, "stream" => "true"
+            )
+            .record(self.started.elapsed().as_secs_f64());
         }
         frame
     }
@@ -117,14 +194,30 @@ mod tests {
         ] {
             let frame = format!("data: {output}\r\n\r\n");
             for split in 0..=frame.len() {
-                let mut observer = CompletionOutputObserver::for_ttft(route);
-                assert!(
-                    !observer.observe(format!(": comment\r\ndata: {metadata}\r\n\r\n").as_bytes())
-                );
+                let mut observer = CompletionOutputObserver::new(false);
+                assert!(!observer.observe_ttft(
+                    route,
+                    Some(format!(": comment\r\ndata: {metadata}\r\n\r\n").as_bytes())
+                ));
                 let (a, b) = frame.as_bytes().split_at(split);
-                assert_ne!(observer.observe(a), observer.observe(b));
-                assert!(!observer.observe(frame.as_bytes()));
+                assert_ne!(
+                    observer.observe_ttft(route, Some(a)),
+                    observer.observe_ttft(route, Some(b))
+                );
+                assert!(!observer.observe_ttft(route, Some(frame.as_bytes())));
             }
+        }
+    }
+
+    #[test]
+    fn ttft_resolves_a_cr_at_the_limit_only_on_clean_eof() {
+        let mut frame = b"data: {\"choices\":[{\"text\":\"ok\"}]}".to_vec();
+        frame.resize(1024 * 1024 - 2, b' ');
+        frame.extend_from_slice(b"\r\r");
+        for (tail, expected) in [(None, true), (Some(b"\n".as_slice()), false)] {
+            let mut observer = CompletionOutputObserver::new(false);
+            assert!(!observer.observe_ttft("/v1/completions", Some(&frame)));
+            assert_eq!(observer.observe_ttft("/v1/completions", tail), expected);
         }
     }
 
@@ -135,12 +228,12 @@ mod tests {
                 "event: error\n{reset}\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n"
             );
             for size in [frame.len(), 1] {
-                let mut observer = CompletionOutputObserver::for_ttft(CHAT);
+                let mut observer = CompletionOutputObserver::new(false);
                 assert!(
                     frame
                         .as_bytes()
                         .chunks(size)
-                        .any(|part| observer.observe(part)),
+                        .any(|part| observer.observe_ttft(CHAT, Some(part))),
                     "{reset}"
                 );
             }
@@ -152,15 +245,20 @@ mod tests {
         for end in [
             "data: [DONE]",
             "event: error",
+            "event: abort",
+            "data: {\"choices\":[{\"finish_reason\":\"error\"}]}",
             "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}",
             "data: invalid",
         ] {
-            let mut observer = CompletionOutputObserver::for_ttft(CHAT);
-            assert!(!observer.observe(
-                format!(
+            let mut observer = CompletionOutputObserver::new(false);
+            assert!(!observer.observe_ttft(
+                CHAT,
+                Some(
+                    format!(
                     "{end}\n\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"late\"}}}}]}}\n\n"
                 )
-                .as_bytes()
+                    .as_bytes()
+                )
             ));
         }
     }
