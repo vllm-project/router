@@ -213,6 +213,15 @@ impl PolicyRegistry {
 
         // 2. Use default policy
         debug!("Using default policy for model {}", model_id);
+        self.default_policy_for_new_model()
+    }
+
+    /// Models share the default instance, except for round-robin. Its position
+    /// belongs to one model's workers; sharing it makes interleaved models skip workers.
+    fn default_policy_for_new_model(&self) -> Arc<dyn LoadBalancingPolicy> {
+        if self.default_policy.as_any().is::<RoundRobinPolicy>() {
+            return Arc::new(RoundRobinPolicy::new());
+        }
         Arc::clone(&self.default_policy)
     }
 
@@ -232,7 +241,7 @@ impl PolicyRegistry {
             "rendezvous_hash" => Arc::new(RendezvousHashPolicy::new()),
             _ => {
                 warn!("Unknown policy type '{}', using default", policy_type);
-                Arc::clone(&self.default_policy)
+                self.default_policy_for_new_model()
             }
         }
     }
