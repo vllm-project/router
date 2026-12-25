@@ -10,9 +10,9 @@ env entry of the same name, so the secret stays under the alias until the job
 shell runs.
 
 With ``--filter-pr-changes``, omit steps whose ``source_file_dependencies``
-match no changed files. A dependency is a file path or a directory ending in
-``/``. A step may include lists of paths via YAML aliases.
-Steps without dependencies and builds without a verified diff run.
+match no changed files. Use exact paths, directories ending in ``/``, or a
+filename glob within one directory. Steps without dependencies and builds
+without a verified diff run.
 
 Usage:
   python3 .buildkite/scripts/upload_pipeline.py .buildkite/test-ready.yml
@@ -26,6 +26,7 @@ import copy
 import os
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -112,20 +113,15 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
-def _dependency_paths(dependencies: Any, label: str) -> list[str]:
-    """Allow one level of YAML list aliases alongside job-specific paths."""
-    error = f"source_file_dependencies must be a non-empty list of paths in {label}"
-    if not isinstance(dependencies, list) or not dependencies:
-        raise SystemExit(error)
-    paths = []
-    for item in dependencies:
-        group = item if isinstance(item, list) else [item]
-        if not group or any(
-            not isinstance(path, str) or not path.strip() for path in group
-        ):
-            raise SystemExit(error)
-        paths.extend(group)
-    return paths
+def _matches_dependency(path: str, dependency: str) -> bool:
+    if dependency.endswith("/"):
+        return path.startswith(dependency)
+    if "*" not in dependency:
+        return path == dependency
+    # Keep shared helpers such as perf/*.py separate from individual suites.
+    directory, _, name = path.rpartition("/")
+    parent, _, pattern = dependency.rpartition("/")
+    return directory == parent and fnmatchcase(name, pattern)
 
 
 def expand_steps(
@@ -140,12 +136,18 @@ def expand_steps(
             continue
         step = dict(step)
         if "source_file_dependencies" in step:
-            dependencies = _dependency_paths(
-                step.pop("source_file_dependencies"), f"step {_step_label(step)!r}"
-            )
+            dependencies = step.pop("source_file_dependencies")
+            if (
+                not isinstance(dependencies, list)
+                or not dependencies
+                or any(not isinstance(path, str) or not path.strip() for path in dependencies)
+            ):
+                raise SystemExit(
+                    f"source_file_dependencies must be a non-empty list of paths "
+                    f"in step {_step_label(step)!r}"
+                )
             if changed_files is not None and not any(
-                path == dependency
-                or (dependency.endswith("/") and path.startswith(dependency))
+                _matches_dependency(path, dependency)
                 for path in changed_files
                 for dependency in dependencies
             ):

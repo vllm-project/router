@@ -221,6 +221,13 @@ PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
         (["tests/python/unit/test_example.py"], set()),
         (["wit/router-middleware.wit"], set()),
         (["src/policies/random.rs"], set()),
+        (["src/logging.rs"], set()),
+        (["tests/python/e2e/perf/l1_encode/test_l1_encode.py"], set()),
+        ([".buildkite/ci_mirror_hardwares.yml"], PERF_JOBS | PD_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/cases/pd_merge_new.json"],
+            {"router-policy-perf-e2e"},
+        ),
         (["src/policies/consistent_hash.rs"], MORI_JOBS),
         (["src/policies/power_of_two.rs"], POWER_OF_TWO_JOBS),
         (["src/policies/kv_aware.rs"], POLICY_JOBS),
@@ -319,26 +326,22 @@ def test_full_nightly_upload(variable, value, monkeypatch, upload_pipeline, caps
 @pytest.mark.parametrize(
     "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
 )
-def test_source_file_dependency_paths_exist(name, upload_pipeline):
+def test_source_file_dependency_paths_exist(name):
     pipeline = ROOT / ".buildkite" / name
     source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
     for step in _leaf_steps(source["steps"]):
-        if "source_file_dependencies" not in step:
-            continue
-        paths = upload_pipeline._dependency_paths(
-            step["source_file_dependencies"], name
-        )
-        if name == "test-nightly.yml":
-            assert not {"src/", "wit/"} & set(paths)
-        for dependency in paths:
+        for dependency in step.get("source_file_dependencies", []):
+            if name == "test-nightly.yml":
+                assert dependency not in {"src/", "wit/"}
             path = ROOT / dependency
+            if "*" in dependency:
+                assert any(p.is_file() for p in path.parent.glob(path.name)), dependency
+                continue
             exists = path.is_dir() if dependency.endswith("/") else path.is_file()
             assert exists, f"{name}: {step.get('key')} lists missing {dependency}"
 
 
-@pytest.mark.parametrize(
-    "dependencies", [None, [], [""], ["  "], "src/", [123], [[]], [[""]], [[["src/"]]]]
-)
+@pytest.mark.parametrize("dependencies", [None, [], [""], ["  "], "src/", [123]])
 def test_render_rejects_invalid_source_file_dependencies(
     dependencies, tmp_path, upload_pipeline
 ):

@@ -173,78 +173,18 @@ steps:
       - label: ":test_tube: Function · HTTP P/D Disaggregation (4 GPUs) Test"
         key: "pd-disagg-test"
         source_file_dependencies:
-          # Reuse only the inputs each job needs. All seven run the Rust binary.
-          - &router_runtime
-            - Cargo.toml
-            - Cargo.lock
-            - .cargo/
-            - .buildkite/test-nightly.yml
-            - .buildkite/bootstrap-upload-steps.yml
-            - .buildkite/ci_apt_packages.conf
-            - .buildkite/scripts/install_packages.sh
-            - .buildkite/scripts/upload_pipeline.py
-            - .buildkite/scripts/changed_files.py
-            - .buildkite/hooks/
-            - src/main.rs
-            - src/lib.rs
-            - src/server.rs
-            - src/config/
-            - src/core/
-            - src/protocols/
-            - src/routes/
-            - src/handler.rs
-            - src/types.rs
-            - src/admission/
-            - src/middleware.rs
-            - src/middleware/
-            - src/request_identity.rs
-            - src/logging.rs
-            - src/logger.rs
-            - src/metrics.rs
-            - src/otel_http.rs
-            - src/otel_trace.rs
-            - src/utils/
-            - src/backend/mod.rs
-            - src/backend/detect.rs
-            - src/backend/auth.rs
-            - src/backend/health.rs
-            - src/backend/frontend.rs
-            - src/backend/preprocess.rs
-            - src/policies/mod.rs
-            - src/policies/factory.rs
-            - src/policies/registry.rs
-            - src/routers/mod.rs
-            - src/routers/factory.rs
-            - src/routers/router_manager.rs
-            - src/routers/header_utils.rs
-            - src/routers/http/mod.rs
-            - src/routers/http/completion_route.rs
-            - src/routers/http/completion_output.rs
-            - src/routers/http/dp_utils.rs
-            - src/routers/http/logprobs_merge.rs
-            - src/routers/http/response_usage.rs
-            - src/routers/http/sse.rs
-            - src/routers/http/usage_merge.rs
-            - src/routers/http/usage_stream.rs
-          - &cuda_image
-            - docker/Dockerfile.ci
-            - .buildkite/ci_mirror_hardwares.yml
-            - .buildkite/scripts/build-ci-image.sh
-          - &pd_router
-            - src/routers/http/vllm_pd_router.rs
-            - src/routers/http/vllm_pd_router/
-            - src/routers/http/vllm_service_discovery.rs
-            - src/routers/http/pd_router.rs
-            - src/routers/http/pd_kv_state.rs
-            - src/routers/http/pd_profiling.rs
-            - src/routers/http/pd_program_adapter.rs
-            - src/routers/http/pd_request_error.rs
-            - src/routers/http/pd_types.rs
-            - src/routers/http/pd_warm_remote.rs
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_mirror_hardwares.yml
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
           - src/policies/power_of_two.rs
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
-          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
           - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
         # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
         # as satisfied, so this job must use the same condition.
         if: build.env("ROCM_ONLY") != "1"
@@ -265,34 +205,18 @@ steps:
       - label: ":test_tube: Function · gRPC P/D Disaggregation (4 GPUs) Test"
         key: "grpc-pd-disagg-test"
         source_file_dependencies:
-          - *router_runtime
-          - *cuda_image
-          - *pd_router
-          - &grpc_backend
-            - src/routers/http/producer_stream.rs
-            - src/backend/grpc.rs
-            - src/backend/control.rs
-            - src/backend/completion.rs
-            - src/backend/convert.rs
-            - src/backend/encode_cache.rs
-            - src/backend/l1_encode_cache/
-            - src/backend/openai.rs
-            - src/backend/outcome.rs
-            - src/backend/token_count.rs
-            - src/backend/tokenizer_determinism.rs
-            - src/backend/vllm_frontend.rs
-            - src/tokenizer/
-            - src/token_estimator.rs
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_mirror_hardwares.yml
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
           - src/policies/power_of_two.rs
-          - &pytest_inputs
-            - pytest.ini
-            - pyproject.toml
-            - conftest.py
-            - tests/python/conftest.py
-            - tests/python/helpers/
-          - tests/python/integration/conftest.py
-          - tests/python/integration/test_grpc_pd_disagg.py
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
+          - src/backend/
+          - tests/python/integration/test_grpc_pd_disagg.py
           - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
           - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
         if: build.env("ROCM_ONLY") != "1"
@@ -317,29 +241,20 @@ steps:
       - label: ":bar_chart: Perf · gRPC Prefix KV Test"
         key: "grpc-perf-e2e"
         source_file_dependencies:
-          - *router_runtime
-          - *cuda_image
-          - *grpc_backend
-          - *pytest_inputs
-          - &perf_harness
-            - tests/python/e2e/perf/baseline.py
-            - tests/python/e2e/perf/binaries.py
-            - tests/python/e2e/perf/conftest.py
-            - tests/python/e2e/perf/path.py
-            - tests/python/e2e/perf/result_metadata.py
-            - tests/python/e2e/perf/waves.py
-          - &cache_policy
-            - src/policies/cache_aware.rs
-            - src/tree.rs
-            - src/kv_index/source/discovery.rs
-            - src/kv_index/source/discovery/
-          - &regular_router
-            - src/routers/http/router.rs
-            - src/routers/http/router/
-            - src/routers/http/program_adapter.rs
-            - src/policies/regular.rs
-            - src/routing_key/
-            - src/session_affinity.rs
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_mirror_hardwares.yml
+          - src/backend/
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - tests/python/helpers/process.py
+          - tests/python/helpers/perf_job_retry.py
+          - tests/python/e2e/perf/*.py
+          - src/routers/http/router.rs
+          - src/routers/http/router/
+          - src/policies/regular.rs
+          - src/tokenizer/
           - benches/backend/bench_prefix_kvhit.py
           - tests/python/e2e/perf/grpc/
         retry: *perf_job_retry
@@ -380,27 +295,26 @@ steps:
       - label: ":bar_chart: Perf · PD Merge Router Policy (c8) Test"
         key: "router-policy-perf-e2e"
         source_file_dependencies:
-          - *router_runtime
-          - *cuda_image
-          - *grpc_backend
-          - *pytest_inputs
-          - *perf_harness
-          - *cache_policy
-          - *regular_router
-          - &policy_suite
-            - src/policies/kv_aware.rs
-            - src/policies/kv_aware/
-            - src/kv_index/
-            - src/kv_decision.rs
-            - tests/python/e2e/perf/router_policy/case_loader.py
-            - tests/python/e2e/perf/router_policy/conftest.py
-            - tests/python/e2e/perf/router_policy/log_summary.py
-            - tests/python/e2e/perf/router_policy/stack_launcher.py
-            - tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_mirror_hardwares.yml
+          - src/backend/
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - tests/python/helpers/process.py
+          - tests/python/helpers/perf_job_retry.py
+          - tests/python/e2e/perf/*.py
+          - src/policies/kv_aware.rs
+          - src/policies/kv_aware/
+          - src/kv_index/
+          - tests/python/e2e/perf/router_policy/*.py
+          - src/routers/http/router.rs
+          - src/routers/http/router/
+          - src/policies/regular.rs
+          - src/session_affinity.rs
+          - tests/python/e2e/perf/router_policy/cases/pd_merge_*.json
           - tests/python/e2e/perf/router_policy/data/tracelab-ci-uniform-28.jsonl
-          - tests/python/e2e/perf/router_policy/cases/pd_merge_cache_aware.json
-          - tests/python/e2e/perf/router_policy/cases/pd_merge_kv_aware.json
-          - tests/python/e2e/perf/router_policy/cases/pd_merge_kv_aware_affinity.json
         retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 90
@@ -420,17 +334,26 @@ steps:
       - label: ":bar_chart: Perf · PD Disaggregated Router Policy (c8) Test"
         key: "router-policy-pd-disagg-perf-e2e"
         source_file_dependencies:
-          - *router_runtime
-          - *cuda_image
-          - *grpc_backend
-          - *pytest_inputs
-          - *perf_harness
-          - *cache_policy
-          - *pd_router
-          - *policy_suite
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_mirror_hardwares.yml
+          - src/backend/
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - tests/python/helpers/process.py
+          - tests/python/helpers/perf_job_retry.py
+          - tests/python/e2e/perf/*.py
+          - src/policies/kv_aware.rs
+          - src/policies/kv_aware/
+          - src/kv_index/
+          - tests/python/e2e/perf/router_policy/*.py
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - tests/python/e2e/perf/router_policy/cases/pd_disagg_*.json
           - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl
-          - tests/python/e2e/perf/router_policy/cases/pd_disagg_cache_aware.json
-          - tests/python/e2e/perf/router_policy/cases/pd_disagg_kv_aware.json
         retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 180
@@ -462,14 +385,19 @@ steps:
       - label: "ROCm MoRI XGMI (read_mode={{matrix.read_mode}}, 2 GPUs)"
         key: "pd-disagg-moriio-test"
         source_file_dependencies:
-          - *router_runtime
-          - *pd_router
-          - &mori
-            - src/policies/consistent_hash.rs
-            - src/routing_key/
-            - .buildkite/requirements/lm-eval.txt
-            - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
-            - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/vllm_service_discovery.rs
+          - src/policies/consistent_hash.rs
+          - src/routing_key/
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/requirements/lm-eval.txt
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
           - tests/python/e2e/pd_disagg_vllm/run_moriio_accuracy_test.sh
         depends_on: "upload-nightly-pipeline"
         if: |
@@ -518,12 +446,22 @@ steps:
       - label: ":large_purple_circle: ROCm MoRI RDMA P/D (read_mode={{matrix.read_mode}}, 2 nodes)"
         key: "pd-disagg-moriio-rdma-test"
         source_file_dependencies:
-          - *router_runtime
-          - *pd_router
-          - *mori
-          - tests/python/e2e/pd_disagg_vllm/pd_lifecycle.py
-          - tests/python/helpers/completion_validation.py
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/vllm_service_discovery.rs
+          - src/policies/consistent_hash.rs
+          - src/routing_key/
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/requirements/lm-eval.txt
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
           - .buildkite/requirements/pd-lifecycle.txt
+          - tests/python/helpers/completion_validation.py
+          - tests/python/e2e/pd_disagg_vllm/pd_lifecycle.py
           - tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh
         if: |
           (build.source == "schedule" && build.env("NIGHTLY") == "1") ||
