@@ -280,7 +280,8 @@ def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> 
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
-    if baseline_config.metrics:
+    # Keep discovery state and replay files isolated when a run suffix is reused.
+    if gateway or baseline_config.metrics:
         out.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(

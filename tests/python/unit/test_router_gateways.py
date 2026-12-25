@@ -302,6 +302,7 @@ def test_gateway_cases_share_workload_and_run_independently(
     monkeypatch.setattr(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
+    monkeypatch.setenv("AGENTX_RUN_SUFFIX", "fixed")
     seen = []
 
     def measure(case, *, replay_validator, out_dir, run_suffix, baseline):
@@ -311,14 +312,17 @@ def test_gateway_cases_share_workload_and_run_independently(
             34 if layout == "pd_disagg" else 64,
         )
         assert replay_validator.keywords["validate_usage"]
-        assert case.scenario in out_dir.name
+        assert case.scenario in out_dir.parent.name
+        if case.router["gateway"] == "dynamo":
+            (out_dir / "dynamo-discovery").mkdir(parents=True)
         assert case.trace_path.is_file()
         seen.append(case)
         return out_dir
 
     monkeypatch.setattr(scenarios, "run_router_policy_cell", measure)
+    outputs = {}
     for gateway in ("smg", "dynamo"):
-        scenarios._run_cell(path, 8, gateway)
+        outputs[gateway] = scenarios._run_cell(path, 8, gateway)
         assert seen[-1].router["gateway"] == gateway
     assert len(seen) == 2
     smg, dynamo = seen
@@ -333,3 +337,6 @@ def test_gateway_cases_share_workload_and_run_independently(
         )
         == dynamo
     )
+    first = outputs["dynamo"]
+    second = scenarios._run_cell(path, 8, "dynamo")
+    assert first.parent == second.parent and first != second
