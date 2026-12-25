@@ -228,6 +228,7 @@ PD_JOBS = {
             POLICY_JOBS,
         ),
         (["tests/python/e2e/perf/grpc/conftest.py"], {"grpc-perf-e2e"}),
+        (["benches/backend/bench_prefix_kvhit.py"], {"grpc-perf-e2e"}),
         (["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"], PD_JOBS),
         (
             ["tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh"],

@@ -248,6 +248,7 @@ steps:
       - label: ":bar_chart: Perf · gRPC Prefix KV Test"
         key: "grpc-perf-e2e"
         source_file_dependencies:
+          - benches/backend/bench_prefix_kvhit.py
           - tests/python/e2e/perf/grpc/
           - tests/python/e2e/perf/baseline.py
           - tests/python/e2e/perf/binaries.py
