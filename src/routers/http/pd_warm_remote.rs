@@ -1030,6 +1030,7 @@ pub(super) async fn execute(
             Some(Ok((response, None)))
         }
         Err(error) if route == PdPath::LocalAppend => {
+            super::cancellation::phase(super::cancellation::Phase::Routing);
             drop(local_permit);
             dispatch = match completion.restart_pd_attempt() {
                 Some(d) => d,

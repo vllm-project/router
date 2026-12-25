@@ -241,6 +241,8 @@ struct StateData {
     partial: bool,
     fail_local: Arc<AtomicBool>,
     capability_probes: Arc<AtomicU64>,
+    stall_probe: Arc<AtomicU64>,
+    probe_started: Arc<tokio::sync::Notify>,
     reject_status: Arc<AtomicU64>,
     large_text: Arc<AtomicUsize>,
     metrics_kv_milli: Arc<AtomicU64>,
@@ -275,6 +277,8 @@ async fn engine_with_cold_metadata(
         partial,
         fail_local: Arc::new(AtomicBool::new(false)),
         capability_probes: Arc::new(AtomicU64::new(0)),
+        stall_probe: Arc::default(),
+        probe_started: Arc::default(),
         reject_status: Arc::new(AtomicU64::new(0)),
         large_text: Arc::new(AtomicUsize::new(0)),
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
@@ -290,7 +294,11 @@ async fn engine_with_cold_metadata(
             format!("vllm:kv_cache_usage_perc{{engine=\"0\"}} {kv}\nvllm:num_requests_running{{engine=\"0\"}} {running}\nvllm:num_requests_waiting{{engine=\"0\"}} 0\n")
         }))
         .route("/pd_capabilities",get(|State(s):State<StateData>,headers:HeaderMap|async move{
-            s.capability_probes.fetch_add(1,Ordering::SeqCst);
+            let probe = s.capability_probes.fetch_add(1,Ordering::SeqCst) + 1;
+            if probe == s.stall_probe.load(Ordering::SeqCst) {
+                s.probe_started.notify_one();
+                std::future::pending::<()>().await;
+            }
             if s.auth_gate.load(Ordering::SeqCst)
                 && headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some("Bearer op-key")
             {
@@ -420,6 +428,46 @@ async fn router_with_prefills(
     let table = ctx.policy_registry.kv_affinity_table();
     let select = PolicyFactory::create_from_config(&policy, Some(&table));
     router_with_selection(&ctx, select, prefill_urls, d).await
+}
+
+async fn epoch_probe_request(
+    p: &Engine,
+    d: &Engine,
+    local_retry: bool,
+) -> (Router, axum::extract::Request) {
+    use vllm_router_rs::server::{build_app, AppState};
+
+    let policy = PolicyConfig::RoundRobin;
+    let (cfg, urls) = warm_router_config(
+        &[p],
+        d,
+        &policy,
+        local_retry,
+        json!({"capability_cache_seconds": 0.0}),
+    );
+    let context = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+    let select = PolicyFactory::create_from_config(&policy, None);
+    let router = router_with_selection(&context, select, urls, d).await;
+    let prompt = if local_retry {
+        assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        d.state.fail_local.store(true, Ordering::SeqCst);
+        next_prompt()
+    } else {
+        vec![1, 2, 3]
+    };
+    let state = Arc::new(AppState {
+        router: Arc::new(router),
+        context,
+        concurrency_queue_tx: None,
+        router_manager: None,
+    });
+    let app = build_app(state, 1024 * 1024, vec![], vec![], true);
+    let body = completion_body("task", &prompt, true, false);
+    let request = axum::http::Request::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    (app, request)
 }
 
 /// Same router, but with a test-supplied prefill policy: the only way to assert
@@ -779,6 +827,35 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
         .expect("warm-remote diagnostics");
     assert!(counters.get("candidate_published").is_none());
     assert!(counters.get("candidate_claimed").is_none());
+}
+
+#[tokio::test]
+async fn local_cold_retry_epoch_probe_disconnect_is_routing() {
+    use tower::ServiceExt;
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let (app, request) = epoch_probe_request(&p, &d, true).await;
+    // The retry rechecks P after initial selection and a rejected local Decode.
+    p.state.stall_probe.store(
+        p.state.capability_probes.load(Ordering::SeqCst) + 2,
+        Ordering::SeqCst,
+    );
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    tokio::select! {
+        result = app.oneshot(request) => panic!("request ended before probe: {result:?}"),
+        _ = p.state.probe_started.notified() => {}
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("P retry probe did not start"),
+    }
+    assert!(d.state.calls.lock().unwrap().iter().any(|r| r
+        .pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+        .is_some()));
+    let metrics = recorder.handle().render();
+    assert!(
+        metrics.contains(r#"vllm_router_requests_cancelled_total{stage="routing"} 1"#),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"vllm_router_requests_cancelled_total{stage="decode"}"#));
 }
 
 #[tokio::test]

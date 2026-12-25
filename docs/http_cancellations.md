@@ -8,7 +8,7 @@ same signal. Each request increments at most one series.
 | Stage | The router was waiting for |
 | --- | --- |
 | `queued` | Admission or Program capacity |
-| `routing` | Request preparation or worker selection |
+| `routing` | Request preparation, worker selection or epoch checks, including on a cold retry |
 | `prefill` | The Prefill worker, including parallel dispatch while Prefill is outstanding |
 | `decode` | A regular worker or the Decode worker |
 | `streaming` | Delivery of an event stream |
