@@ -22,16 +22,16 @@ pytestmark = [
             "full-full-same", "full-block", False, id="full-full-same-full-block"
         ),
         pytest.param(
-            "full-full-same",
-            "full-block",
-            True,
-            id="full-full-same-automatic-discovery",
-        ),
-        pytest.param(
             "hybrid-hybrid-same",
             "incomplete-block",
             False,
             id="hybrid-hybrid-same-incomplete-block",
+        ),
+        pytest.param(
+            "hybrid-hybrid-same",
+            "incomplete-block",
+            True,
+            id="hybrid-hybrid-same-automatic-discovery",
         ),
     ],
     indirect=["real_store_pair"],
@@ -55,7 +55,7 @@ def test_real_store_restore(real_store_pair, length_class, automatic):
             pair.checkpoint_loss_and_rebuild(0, 1, tokens, baseline)
     finally:
         if automatic:
-            # The configured case shares these module-scoped full-attention workers.
+            # The configured case shares these module-scoped workers.
             pair.start_router()
 
 
