@@ -49,7 +49,8 @@ reject this option.
 The sampler uses the existing HTTP client and registered worker credentials.
 It reads `/metrics` every 5 seconds with CLI defaults, with a 2-second deadline
 covering headers and body, a 4 MiB decoded-body limit and at most eight concurrent
-scrapes. Each response must contain exactly one nonnegative integer
+scrapes. Each sample is used as soon as its scrape completes, so slow workers do
+not delay other workers' samples. Each response must contain exactly one nonnegative integer
 `vllm:num_requests_running` and one `vllm:num_requests_waiting` series with the
 same labels. Multiple engines or ambiguous series fall back to local accounting.
 All `@rank` workers retain local accounting; aggregate counts are never copied

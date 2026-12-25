@@ -108,7 +108,8 @@ pub(super) async fn monitor(
         .expect("validated power_of_two policy");
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
+    let mut samples: HashMap<String, SchedulerGaugeLoad> = HashMap::new();
+    'rounds: loop {
         tokio::select! {
             _ = tx.closed() => break,
             _ = interval.tick() => {}
@@ -121,20 +122,25 @@ pub(super) async fn monitor(
                 worker.dp_rank().is_none() && !crate::backend::is_grpc_url(worker.url())
             })
             .collect::<Vec<_>>();
+        samples.retain(|url, _| workers.iter().any(|worker| worker.url() == url));
+        policy.update_scheduler_gauges(samples.clone());
         let scrapes = workers
             .into_iter()
             .map(|worker| sample_worker(client.clone(), worker))
             .collect::<Vec<_>>();
-        let results = tokio::select! {
-            _ = tx.closed() => break,
-            results = stream::iter(scrapes).buffer_unordered(SCRAPE_CONCURRENCY).collect::<Vec<_>>() => results,
-        };
-        let mut samples = HashMap::new();
-        let mut loads = HashMap::new();
-        for (worker, observed_at, result) in results {
+        let mut results = stream::iter(scrapes).buffer_unordered(SCRAPE_CONCURRENCY);
+        // Publish each result as it arrives so slow workers in later scrape
+        // batches cannot age earlier samples past the freshness limit.
+        loop {
+            let (worker, observed_at, result) = tokio::select! {
+                _ = tx.closed() => break 'rounds,
+                next = results.next() => match next {
+                    Some(next) => next,
+                    None => break,
+                },
+            };
             match result {
                 Ok(load) => {
-                    loads.insert(worker.url().to_string(), load);
                     samples.insert(
                         worker.url().to_string(),
                         SchedulerGaugeLoad {
@@ -144,14 +150,21 @@ pub(super) async fn monitor(
                         },
                     );
                 }
-                Err(error) => tracing::warn!(
-                    worker_url = worker.url(),
-                    %error,
-                    "Scheduler-gauge scrape failed; using local in-flight load"
-                ),
+                Err(error) => {
+                    samples.remove(worker.url());
+                    tracing::warn!(
+                        worker_url = worker.url(),
+                        %error,
+                        "Scheduler-gauge scrape failed; using local in-flight load"
+                    );
+                }
             }
+            policy.update_scheduler_gauges(samples.clone());
         }
-        policy.update_scheduler_gauges(samples);
+        let loads = samples
+            .iter()
+            .map(|(url, sample)| (url.clone(), sample.load))
+            .collect();
         if tx.send(loads).is_err() {
             break;
         }
@@ -317,5 +330,65 @@ mod tests {
             .unwrap()
             .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduler_gauges_publish_each_sample_before_slow_scrapes_finish() {
+        async fn serve(
+            delay: Duration,
+            body: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let app = axum::Router::new().route(
+                "/metrics",
+                get(move || async move {
+                    tokio::time::sleep(delay).await;
+                    body
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            (
+                url,
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
+            )
+        }
+        let (busy_url, busy_server) = serve(
+            Duration::ZERO,
+            "vllm:num_requests_running 6\nvllm:num_requests_waiting 0\n",
+        )
+        .await;
+        let (slow_url, slow_server) = serve(Duration::from_millis(1500), VALID).await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let busy: Arc<dyn Worker> = Arc::new(BasicWorker::new(busy_url, WorkerType::Regular));
+        registry.register(busy.clone());
+        registry.register(Arc::new(BasicWorker::new(slow_url, WorkerType::Regular)));
+        // Unregistered, so it only has router-local load.
+        let local: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
+        for _ in 0..3 {
+            local.increment_load();
+        }
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let (tx, rx) = watch::channel(HashMap::new());
+        let task = tokio::spawn(monitor(
+            registry,
+            policy.clone(),
+            reqwest::Client::new(),
+            Duration::from_secs(60),
+            tx,
+        ));
+        let workers = [busy, local];
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while policy.select_worker(&workers, None) != Some(1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("busy sample must be used before the slow scrape finishes");
+        assert!(!rx.has_changed().unwrap(), "the round is still in progress");
+        drop(rx);
+        task.await.unwrap();
+        busy_server.abort();
+        slow_server.abort();
     }
 }

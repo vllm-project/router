@@ -11,7 +11,7 @@ use tracing::info;
 
 pub(crate) const SCHEDULER_GAUGE_MAX_AGE: Duration = Duration::from_secs(10);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SchedulerGaugeLoad {
     pub worker: Weak<dyn Worker>,
     pub load: isize,
