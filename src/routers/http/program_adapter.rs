@@ -123,14 +123,24 @@ impl ProgramCompletion {
     }
 
     pub(super) fn finish(&self, success: bool) {
-        self.inner.finish(success, StreamEnd::Eof);
+        self.finish_http_stream(success, StreamEnd::Eof);
     }
 
     pub(super) fn finish_http_stream(&self, transport_success: bool, stream_end: StreamEnd) {
-        self.inner.finish(transport_success, stream_end);
+        self.finish_http_stream_with(transport_success, stream_end, |_| {});
     }
 
-    /// Terminal Engine outcome channel for the gRPC producer.
+    pub(super) fn finish_http_stream_with(
+        &self,
+        transport_success: bool,
+        stream_end: StreamEnd,
+        before_settle: impl FnOnce(bool),
+    ) {
+        self.inner
+            .finish(transport_success, stream_end, before_settle);
+    }
+
+    /// Terminal Engine outcome shared by the gRPC producer and P/D observer.
     pub(super) fn engine_observer(&self) -> Arc<EngineOutcomeObserver> {
         self.inner.observer.clone()
     }
@@ -289,7 +299,7 @@ fn is_message_stop(data: &[u8]) -> bool {
         .is_ok_and(|value| value.get("type").and_then(Value::as_str) == Some("message_stop"))
 }
 
-fn sse_data(line: &[u8]) -> Option<&[u8]> {
+pub(super) fn sse_data(line: &[u8]) -> Option<&[u8]> {
     Some(line.strip_prefix(b"data:")?.trim_ascii())
 }
 
@@ -303,7 +313,7 @@ fn sse_event_name(line: &[u8]) -> Option<&[u8]> {
     Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
-fn is_error_frame(value: &Value) -> bool {
+pub(super) fn is_error_frame(value: &Value) -> bool {
     value.get("error").is_some_and(|error| !error.is_null())
         || value.get("object").and_then(Value::as_str) == Some("error")
 }
@@ -335,7 +345,7 @@ fn is_usage_sse_line(line: &[u8]) -> bool {
 }
 
 impl ProgramCompletionInner {
-    fn finish(&self, mut success: bool, stream_end: StreamEnd) {
+    fn finish(&self, mut success: bool, stream_end: StreamEnd, before_settle: impl FnOnce(bool)) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -375,6 +385,8 @@ impl ProgramCompletionInner {
         if wire_error || !saw_end {
             success = false;
         }
+        // Publish P/D KV and set its TTL while this dispatch is still current.
+        before_settle(success);
         let decode_seconds = self.first_stream_output_at.get().map(|first_output| {
             Instant::now()
                 .saturating_duration_since(*first_output)
@@ -408,7 +420,7 @@ impl ProgramCompletionInner {
 
 impl Drop for ProgramCompletionInner {
     fn drop(&mut self) {
-        self.finish(false, StreamEnd::Eof);
+        self.finish(false, StreamEnd::Eof, |_| {});
     }
 }
 

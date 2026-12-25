@@ -97,8 +97,8 @@ async fn program_prefill_dispatch_parents() {
     let _shutdown = Shutdown;
     for (local, retry) in [(false, false), (false, true), (true, false), (true, true)] {
         exporter.reset();
-        let p = engine_with_cold_metadata(true, !local && retry, false, true).await;
-        let d = engine_with_cold_metadata(false, false, false, true).await;
+        let p = engine_with_options(true, !local && retry, DONE, true).await;
+        let d = engine_with_options(false, false, DONE, true).await;
         let policy = Arc::new(ObservedKvPrefill {
             inner: Default::default(),
             calls: AtomicUsize::new(0),
@@ -238,7 +238,7 @@ struct StateData {
     calls: Arc<Mutex<Vec<Value>>>,
     epoch: Arc<AtomicU64>,
     fail_warm: bool,
-    partial: bool,
+    sse_tail: Arc<str>,
     fail_local: Arc<AtomicBool>,
     capability_probes: Arc<AtomicU64>,
     reject_status: Arc<AtomicU64>,
@@ -259,14 +259,16 @@ impl Drop for Engine {
         self.task.abort();
     }
 }
+const DONE: &str = "data: [DONE]\n\n";
+
 async fn engine(p: bool, fail_warm: bool, partial: bool) -> Engine {
-    engine_with_cold_metadata(p, fail_warm, partial, false).await
+    engine_with_options(p, fail_warm, if partial { "" } else { DONE }, false).await
 }
 
-async fn engine_with_cold_metadata(
+async fn engine_with_options(
     p: bool,
     fail_warm: bool,
-    partial: bool,
+    sse_tail: impl Into<Arc<str>>,
     cold_metadata: bool,
 ) -> Engine {
     let state = StateData {
@@ -274,7 +276,7 @@ async fn engine_with_cold_metadata(
         calls: Arc::new(Mutex::new(vec![])),
         epoch: Arc::new(AtomicU64::new(1)),
         fail_warm,
-        partial,
+        sse_tail: sse_tail.into(),
         fail_local: Arc::new(AtomicBool::new(false)),
         capability_probes: Arc::new(AtomicU64::new(0)),
         reject_status: Arc::new(AtomicU64::new(0)),
@@ -394,11 +396,8 @@ async fn generate(
         let later = json!({"choices":[{"index":0,"text":"one","prompt_token_ids":null,"token_ids":[43,44,45]}],"kv_transfer_params":null});
         let final_usage = json!({"choices":[],"usage":value["usage"],"kv_transfer_params":kvt});
         let data = format!(
-            "data: {}\n\ndata: {}\n\ndata: {}\n\n{}",
-            first,
-            later,
-            final_usage,
-            if s.partial { "" } else { "data: [DONE]\n\n" }
+            "data: {first}\n\ndata: {later}\n\ndata: {final_usage}\n\n{}",
+            s.sse_tail
         );
         return ([("content-type", "text/event-stream")], data).into_response();
     }
@@ -929,6 +928,84 @@ async fn restart_at_same_url_invalidates_candidate() {
         .pointer("/kv_transfer_params/remote_request_id")
         .is_none());
 }
+#[tokio::test]
+async fn oversized_chunked_error_followed_by_done_fails_the_program_turn() {
+    let p = engine(true, false, false).await;
+    let tail = format!(
+        "data: {}\n\n{DONE}",
+        json!({"error": "x".repeat(2 * 1024 * 1024)})
+    );
+    let d = engine_with_options(false, false, tail, false).await;
+    let r = router(&p, &d).await;
+    let (status, body) = call(&r, vec![1, 2, 3], true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.len() > 2 * 1024 * 1024 && body.ends_with(DONE.as_bytes()));
+    let loads = r.get_worker_loads().await;
+    let bytes = axum::body::to_bytes(loads.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let loads: Value = serde_json::from_slice(&bytes).unwrap();
+    let pd = &loads["program_scheduling"];
+    assert_eq!(
+        pd["scheduler"]["ranks"][0]["programs"][0]["state"],
+        "paused"
+    );
+    assert_eq!(pd["warm_remote"]["candidate_count"], 0);
+}
+
+#[tokio::test]
+async fn fixed_length_turn_finishes_without_an_eof_poll() {
+    use futures_util::StreamExt;
+
+    for (stream, tail, reusable) in [
+        (false, "", true),
+        (true, DONE, true),
+        (true, "", false),
+        (
+            true,
+            "data: {\"object\":\"error\"}\n\ndata: [DONE]\n\n",
+            false,
+        ),
+        (
+            true,
+            "data: {\"error\":\ndata: {\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+            false,
+        ),
+    ] {
+        let p = engine(true, false, false).await;
+        let d = engine_with_options(false, false, tail, false).await;
+        let r = router(&p, &d).await;
+        let body = completion_body("task", &[1, 2, 3], true, stream);
+        let request = serde_json::from_value(body).unwrap();
+        let response = r.route_completion(None, &request, Some("test")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let length: usize = response.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(length > 0);
+        // Hyper can stop polling after the declared number of bytes.
+        let mut chunks = response.into_body().into_data_stream();
+        let mut received = 0;
+        while received < length {
+            received += chunks.next().await.unwrap().unwrap().len();
+        }
+        assert_eq!(received, length);
+        drop(chunks);
+
+        assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
+        let calls = p.state.calls.lock().unwrap();
+        assert_eq!(
+            calls[1]
+                .pointer("/kv_transfer_params/remote_request_id")
+                .is_some(),
+            reusable,
+            "stream={stream}, tail={tail:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn completed_sse_publishes_but_partial_sse_never_publishes() {
     for partial in [false, true] {
