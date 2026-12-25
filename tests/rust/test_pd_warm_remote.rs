@@ -248,6 +248,8 @@ struct StateData {
     metrics_kv_milli: Arc<AtomicU64>,
     metrics_running: Arc<AtomicU64>,
     auth_gate: Arc<AtomicBool>,
+    fail_capability: Arc<AtomicBool>,
+    pause_next_call: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
 struct Engine {
     url: String,
@@ -284,6 +286,8 @@ async fn engine_with_cold_metadata(
         metrics_kv_milli: Arc::new(AtomicU64::new(0)),
         metrics_running: Arc::new(AtomicU64::new(0)),
         auth_gate: Arc::new(AtomicBool::new(false)),
+        fail_capability: Arc::new(AtomicBool::new(false)),
+        pause_next_call: Arc::new(Mutex::new(None)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -303,6 +307,9 @@ async fn engine_with_cold_metadata(
                 && headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some("Bearer op-key")
             {
                 return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+            if s.fail_capability.load(Ordering::SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, "capability unavailable").into_response();
             }
             Json(json!({"protocol_revision":"vllm-0.28.0-pd-feedback-v1","instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"profile":"test-profile","dp_rank":0,"bidirectional":true,"fail_on_load_error":true,"read_margin_millis":5000,"local_miss_guard":true,"local_prefix_probe":true,"store":false})).into_response()
         }))
@@ -336,6 +343,11 @@ async fn generate(
     Json(r): Json<Value>,
 ) -> axum::response::Response {
     s.calls.lock().unwrap().push(r.clone());
+    let pause = s.pause_next_call.lock().unwrap().take();
+    if let Some(barrier) = pause {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     if r.pointer("/kv_transfer_params/pd_probe_only") == Some(&json!(true)) {
         return Json(json!({"choices":[],"usage":{"prompt_tokens":r["prompt"].as_array().unwrap().len(),"completion_tokens":0},"kv_transfer_params":{"pd_probe":true,"pd_instance_epoch":s.epoch.load(Ordering::SeqCst).to_string(),"pd_feedback":{"local_cached_tokens":6}}})).into_response();
     }
@@ -772,6 +784,62 @@ async fn warm_prefill_client_error_is_forwarded_without_cold_retry() {
 }
 
 #[tokio::test]
+async fn forwarded_prefill_error_owns_capacity_until_eof_or_body_drop() {
+    use std::time::Duration;
+
+    for cancel in [false, true] {
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let r =
+            router_with_warm_remote(&p, &d, false, json!({"max_prefill_requests_per_target": 1}))
+                .await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        p.state.reject_status.store(429, Ordering::SeqCst);
+        let req =
+            serde_json::from_value(completion_body("task", &next_prompt(), true, false)).unwrap();
+        let error = r.route_completion(None, &req, Some("test")).await;
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.headers()[header::RETRY_AFTER], "7");
+        let prefill = &r.worker_registry().get_prefill_workers()[0];
+        assert_eq!(prefill.load(), 1, "the forwarded P body is still unread");
+        assert_eq!(r.worker_registry().get_decode_workers()[0].load(), 0);
+
+        p.state.reject_status.store(0, Ordering::SeqCst);
+        let mut next = Box::pin(send_completion(
+            &r,
+            None,
+            completion_body("other", &[7, 8], true, false),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(75), &mut next)
+            .await
+            .is_err());
+        assert_eq!(
+            p.state.calls.lock().unwrap().len(),
+            2,
+            "the P slot is occupied"
+        );
+        if cancel {
+            drop(error);
+        } else {
+            let body = axum::body::to_bytes(error.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"error":{"message":"upstream rejected","code":429}})
+            );
+        }
+        assert_eq!(prefill.load(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap()
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(p.state.calls.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
 async fn replayed_successor_without_generated_tokens_still_reads_warm() {
     // Trace replay rebuilds the next prompt from history: it starts with the
     // previous prompt but does not contain this turn's live output tokens.
@@ -861,6 +929,53 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
 }
 
 #[tokio::test]
+async fn retired_prefill_worker_cannot_receive_a_warm_read_retry() {
+    let p = engine(true, true, false).await;
+    let d = engine(false, false, false).await;
+    let r = router(&p, &d).await;
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    // Record only the successor, which reaches P before the rejection.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let blocked = Arc::new(tokio::sync::Barrier::new(2));
+    *p.state.pause_next_call.lock().unwrap() = Some(blocked.clone());
+    let mut next = Box::pin(call(&r, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the warm read"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(3), blocked.wait()) => { started.unwrap(); }
+    }
+    assert!(p.state.calls.lock().unwrap()[1]
+        .pointer("/kv_transfer_params/remote_request_id")
+        .is_some());
+    let retired = r.worker_registry().remove_by_url(&p.url).unwrap();
+    blocked.wait().await;
+    let result = next.await;
+    assert_eq!(
+        p.state.calls.lock().unwrap().len(),
+        2,
+        "a failed read cannot authorize new work on a retired P"
+    );
+    assert_eq!(result.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(d.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(retired.load(), 0);
+    assert_eq!(r.worker_registry().get_decode_workers()[0].load(), 0);
+    assert_warm_rejection_metrics(&recorder.handle().render());
+}
+
+fn assert_warm_rejection_metrics(rendered: &str) {
+    for expected in [
+        r#"vllm_router_pd_requests_total{route="/v1/completions"} 1"#,
+        r#"vllm_router_pd_request_duration_seconds_count{route="/v1/completions"} 1"#,
+        r#"vllm_router_pd_errors_total{error_type="program_warm_remote"} 1"#,
+    ] {
+        assert!(
+            rendered.lines().any(|line| line == expected),
+            "missing {expected}\n{rendered}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn warm_read_failure_retries_cold_without_reusing_source() {
     let p = engine(true, true, false).await;
     let d = engine(false, false, false).await;
@@ -940,6 +1055,199 @@ async fn calibrated_local_bypasses_p_and_actual_miss_rejection_retries_remote() 
     }
 }
 
+#[tokio::test]
+async fn local_append_checks_prefill_availability_only_for_remote_fallback() {
+    use std::time::Duration;
+
+    for (reject_local, notify_availability_change) in [(false, false), (false, true), (true, false)]
+    {
+        let p = engine(true, false, false).await;
+        let d = engine(false, false, false).await;
+        let r = router_with_local(&p, &d, true).await;
+        assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+        d.state.fail_local.store(reject_local, Ordering::SeqCst);
+
+        let blocked = Arc::new(tokio::sync::Barrier::new(2));
+        *d.state.pause_next_call.lock().unwrap() = Some(blocked.clone());
+        let mut turn = Box::pin(call(&r, next_prompt(), false));
+        tokio::select! {
+            _ = &mut turn => panic!("the successor must reach the local prefix probe"),
+            arrived = tokio::time::timeout(Duration::from_secs(3), blocked.wait()) => {
+                arrived.unwrap();
+            }
+        }
+        assert_eq!(
+            d.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]["pd_probe_only"],
+            true
+        );
+
+        let registry = r.worker_registry();
+        let prefill = registry.get_by_url(&p.url).unwrap();
+        prefill.circuit_breaker().force_open();
+        assert!(!prefill.is_available());
+        if notify_availability_change {
+            registry.notify_worker_state_change();
+        }
+        blocked.wait().await;
+
+        let (status, _) = tokio::time::timeout(Duration::from_secs(3), turn)
+            .await
+            .unwrap();
+        let expected = if reject_local || notify_availability_change {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected);
+        assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+        let calls = d.state.calls.lock().unwrap();
+        if notify_availability_change {
+            assert_eq!(
+                calls.len(),
+                2,
+                "the registry revision fences local dispatch"
+            );
+        } else {
+            assert_eq!(calls.len(), 3, "Decode must receive the local append");
+            assert!(calls[2]
+                .pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                .is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_append_falls_back_when_prefill_capability_is_unavailable() {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let router =
+        router_with_warm_remote(&p, &d, true, json!({"capability_cache_seconds": 0})).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    p.state.fail_capability.store(true, Ordering::SeqCst);
+    assert_eq!(call(&router, next_prompt(), false).await.0, StatusCode::OK);
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    let calls = d.state.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["kv_transfer_params"]["do_remote_prefill"], true);
+}
+
+async fn router_with_short_queue(p: &Engine, d: &Engine, local: bool) -> VllmPDRouter {
+    let policy = PolicyConfig::RoundRobin;
+    let (mut cfg, urls) = warm_router_config(&[p], d, &policy, local, json!({}));
+    cfg.program_scheduling
+        .as_mut()
+        .unwrap()
+        .queue_timeout_seconds = 1.5;
+    let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+    let select =
+        PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
+    router_with_selection(&ctx, select, urls, d).await
+}
+
+#[tokio::test]
+async fn delayed_local_probe_cannot_start_decode_after_queue_timeout() {
+    use std::time::Duration;
+
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let router = router_with_short_queue(&p, &d, true).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *d.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
+    // Measure from the start of the turn. The queue deadline must win over
+    // the still-blocked probe's independent two-second transport timeout.
+    let probe_response_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+    let mut next = Box::pin(call(&router, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the local probe"),
+        arrived = tokio::time::timeout(Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
+    }
+    assert_eq!(
+        d.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]["pd_probe_only"],
+        true
+    );
+    let (status, _) = tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(probe_response_deadline) => {
+            panic!("queue expiry must cancel the still-blocked probe");
+        }
+        response = &mut next => response,
+    };
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_warm_rejection_metrics(&recorder.handle().render());
+    assert_eq!(p.state.calls.lock().unwrap().len(), 1);
+    assert_eq!(d.state.calls.lock().unwrap().len(), 2);
+    // The original turn released the sole D registration and its Program.
+    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
+}
+
+async fn late_warm_prefill(backend_status: StatusCode, expected_status: StatusCode) {
+    use std::time::Duration;
+
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let router = router_with_short_queue(&p, &d, false).await;
+    assert_eq!(call(&router, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *p.state.pause_next_call.lock().unwrap() = Some(barrier.clone());
+    let mut next = Box::pin(call(&router, next_prompt(), false));
+    tokio::select! {
+        _ = &mut next => panic!("second turn must reach the warm Prefill read"),
+        arrived = tokio::time::timeout(Duration::from_secs(3), barrier.wait()) => { arrived.unwrap(); }
+    }
+    assert!(
+        p.state.calls.lock().unwrap().last().unwrap()["kv_transfer_params"]
+            .get("remote_request_id")
+            .is_some()
+    );
+    if !backend_status.is_success() {
+        p.state
+            .reject_status
+            .store(u64::from(backend_status.as_u16()), Ordering::SeqCst);
+    }
+    // Prefill started within budget. Its result arrives after the queue deadline.
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    barrier.wait().await;
+    let (status, body) = next.await;
+    assert_eq!(status, expected_status);
+    if expected_status == StatusCode::UNPROCESSABLE_ENTITY {
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["message"], "upstream rejected");
+    }
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        d.state.calls.lock().unwrap().len(),
+        1 + usize::from(expected_status.is_success())
+    );
+    p.state.reject_status.store(0, Ordering::SeqCst);
+    assert_eq!(call(&router, vec![7, 8, 9], false).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn delayed_warm_failure_cannot_retry_cold_after_queue_timeout() {
+    late_warm_prefill(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn delayed_warm_success_still_hands_off_to_decode_after_queue_timeout() {
+    late_warm_prefill(StatusCode::OK, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn delayed_warm_client_error_preserves_upstream_status_after_queue_timeout() {
+    late_warm_prefill(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+}
+
 /// Issue #499: a turn that falls back to the cold path must consume exactly one
 /// prefill selection. Before the fix the warm-remote probe asked the policy
 /// first and the cold path asked again, so with `round_robin` and two prefills
@@ -950,12 +1258,19 @@ async fn cold_fallback_consumes_one_prefill_selection_per_turn() {
     let p1 = engine(true, false, false).await;
     let d = engine(false, false, false).await;
     let r = router_with_prefills(&[&p0, &p1], &d, PolicyConfig::RoundRobin, false, json!({})).await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     for _ in 0..2 {
         let body = completion_body("task", &[1, 2, 3], false, false);
         assert_eq!(send_completion(&r, None, body).await.0, StatusCode::OK);
     }
     let first = p0.state.calls.lock().unwrap().len();
     let second = p1.state.calls.lock().unwrap().len();
+    let rendered = recorder.handle().render();
+    assert!(rendered
+        .lines()
+        .any(|line| line == r#"vllm_router_pd_requests_total{route="/v1/completions"} 2"#));
+    assert!(!rendered.contains("program_warm_remote"));
     assert_eq!(
         (first, second),
         (1, 1),

@@ -2,8 +2,9 @@
 //! lifetimes stay with the caller, including across retries.
 use super::{
     cache_aware_policy, get_healthy_worker_indices, kv_aware_ops, select_with_kv_observation,
-    AffinityKey, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection, QualifiedKvInput,
-    RequestHeaders,
+    select_with_kv_observation_and_history, AffinityKey, CompletionHistoryRequest,
+    HistoryObservation, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection,
+    QualifiedKvInput, RequestHeaders, SelectionIdentity,
 };
 use crate::core::Worker;
 use crate::session_affinity::{AffinityOutcome, SessionAffinity, SessionCounts};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 pub(crate) struct SelectedWorker {
     pub worker: Arc<dyn Worker>,
     pub kv_receipt: Option<ObservedKvSelection>,
+    pub history: Option<HistoryObservation>,
 }
 
 /// The transparent proxy can defer building the cache key until a plain pick.
@@ -24,6 +26,7 @@ pub(crate) enum LegacyText {
 
 pub(crate) struct RegularRequest<'a> {
     pub policy: &'a dyn LoadBalancingPolicy,
+    pub history: Option<&'a CompletionHistoryRequest>,
     pub model_id: Option<&'a str>,
     pub tokens: KvRequestTokens<'a>,
     pub lora_name: Option<&'a str>,
@@ -33,33 +36,33 @@ pub(crate) struct RegularRequest<'a> {
 }
 
 impl RegularRequest<'_> {
-    fn observe(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        eligibility: Option<&[bool]>,
-        excluded: &[String],
-    ) -> Option<ObservedKvSelection> {
-        select_with_kv_observation(
-            self.policy,
-            workers,
-            QualifiedKvInput {
-                tokens: self.tokens,
-                eligibility,
-                cache_read_fallback: self.cache_read_fallback,
-            },
-            self.lora_name,
-            self.cache_salt,
-            self.affinity_key,
-            excluded,
-        )
+    fn input<'a>(&'a self, eligibility: Option<&'a [bool]>) -> QualifiedKvInput<'a> {
+        QualifiedKvInput {
+            tokens: self.tokens,
+            eligibility,
+            cache_read_fallback: self.cache_read_fallback,
+        }
     }
 
     /// Program admission already chose the target. A missing KV receipt is
     /// not a reason to consult a pin or route to a different worker.
     pub fn bound(&self, worker: Arc<dyn Worker>, eligibility: Option<&[bool]>) -> SelectedWorker {
-        let kv_receipt = kv_aware_ops(self.policy)
-            .and_then(|_| self.observe(std::slice::from_ref(&worker), eligibility, &[]));
-        SelectedWorker { worker, kv_receipt }
+        let kv_receipt = kv_aware_ops(self.policy).and_then(|_| {
+            select_with_kv_observation(
+                self.policy,
+                std::slice::from_ref(&worker),
+                self.input(eligibility),
+                self.lora_name,
+                self.cache_salt,
+                self.affinity_key,
+                &[],
+            )
+        });
+        SelectedWorker {
+            worker,
+            kv_receipt,
+            history: None,
+        }
     }
 
     pub fn select<'a>(
@@ -105,10 +108,22 @@ impl RegularRequest<'_> {
             index
         } else if kv_aware_ops(self.policy).is_some() {
             // A retry exclusion must not rewrite a still-valid binding.
-            let receipt = self.observe(available, eligibility, excluded)?;
+            let (receipt, prediction, history, trace) = select_with_kv_observation_and_history(
+                self.policy,
+                available,
+                self.input(eligibility),
+                SelectionIdentity {
+                    lora_name: self.lora_name,
+                    cache_salt: self.cache_salt,
+                    affinity_key: self.affinity_key,
+                },
+                excluded,
+                self.history,
+            )?;
             return Some(SelectedWorker {
-                worker: available.get(receipt.0.worker_index)?.clone(),
-                kv_receipt: Some(receipt),
+                worker: available.get(receipt.worker_index)?.clone(),
+                kv_receipt: Some((receipt, prediction, trace)),
+                history,
             });
         } else {
             self.pick(available, || {
@@ -122,6 +137,7 @@ impl RegularRequest<'_> {
         Some(SelectedWorker {
             worker: available.get(index)?.clone(),
             kv_receipt: None,
+            history: None,
         })
     }
 
@@ -233,6 +249,7 @@ mod tests {
             })
             .collect();
         let request = RegularRequest {
+            history: None,
             policy: &TextPolicy,
             model_id: None,
             tokens: KvRequestTokens::Shared(None),
@@ -278,6 +295,7 @@ mod tests {
         let affinity = SessionAffinity::hard(60);
         let policy = RoundRobinPolicy::new();
         let request = RegularRequest {
+            history: None,
             policy: &policy,
             model_id: None,
             tokens: KvRequestTokens::Shared(None),
