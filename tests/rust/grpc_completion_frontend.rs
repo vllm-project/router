@@ -1914,6 +1914,76 @@ async fn grpc_completion_echo_with_visible_bos_stays_aligned() {
 }
 
 #[tokio::test]
+async fn grpc_completion_echo_with_nfkc_expansion_stays_aligned() {
+    use axum::body::to_bytes;
+    use common::mock_vllm_rs::{FrameLogprobs, MockVllmRs};
+    use vllm_router_rs::config::{PolicyConfig, RouterConfig};
+    use vllm_router_rs::routers::http::router::Router;
+
+    let state = MockVllmRs {
+        frames: Some(vec![(String::new(), vec![98])]), // "b"
+        frame_logprobs: Some(vec![FrameLogprobs {
+            logprobs: vec![-0.5],
+            ranks: vec![1],
+            candidates: vec![],
+        }]),
+        emit_prompt_logprobs: true,
+        ..Default::default()
+    };
+    let model = fixture::model_fixture();
+    // Use the byte-level BPE without the fixture's BOS insertion or any merges.
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/tokenizer/byte_level_bpe.json")).unwrap();
+    tokenizer["normalizer"] = json!({"type": "NFKC"});
+    tokenizer["model"]["merges"] = json!([]);
+    std::fs::write(model.path().join("tokenizer.json"), tokenizer.to_string()).unwrap();
+
+    let worker = common::mock_vllm_rs::MockVllmRsServer::spawn_with_state(state).await;
+    let config = RouterConfig {
+        policy: PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+        disable_circuit_breaker: true,
+        ..Default::default()
+    };
+    let context = common::create_test_context(config);
+    let router = Router::new(vec![worker.grpc_url.clone()], &context)
+        .await
+        .unwrap();
+
+    for (with_logprobs, text) in [(true, "ffib"), (false, "ﬃb")] {
+        let mut payload = json!({
+            "model": model.path().to_str().unwrap(),
+            "prompt": "ﬃ",
+            "echo": true,
+            "max_tokens": 1,
+        });
+        if with_logprobs {
+            payload["logprobs"] = json!(1);
+        }
+        let request: CompletionRequest = serde_json::from_value(payload).unwrap();
+        let response = router
+            .route_typed_request(None, &request, "/v1/completions", None)
+            .await;
+        assert!(response.status().is_success());
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let choice = &json["choices"][0];
+        assert_eq!(choice["text"], text);
+        if with_logprobs {
+            let logprobs = &choice["logprobs"];
+            assert_eq!(logprobs["tokens"], json!(["f", "f", "i", "b"]));
+            assert_eq!(logprobs["text_offset"], json!([0, 1, 2, 3]));
+            assert!(logprobs["token_logprobs"].as_array().unwrap()[0].is_null());
+        }
+    }
+}
+
+#[tokio::test]
 async fn grpc_completion_echo_with_truncated_text_prompt_stays_aligned() {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::{FrameLogprobs, MockVllmRs};
