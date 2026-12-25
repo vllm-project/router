@@ -73,8 +73,6 @@ class RouterArgs:
     vllm_discovery_address: Optional[str] = None
     # KV connector for PD disaggregation.
     kv_connector: str = "nixl"
-    pd_decode_commit_wait_ms: int = 0
-    pd_held_kv_mode: str = "unknown"
     # Explicit Program-level scheduling switch and optional JSON overrides.
     enable_program_scheduling: bool = False
     program_scheduling_config_json: Optional[str] = None
@@ -132,6 +130,8 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    pd_decode_commit_wait_ms: int = 0
+    pd_held_kv_mode: str = "unknown"
 
     @staticmethod
     def add_cli_args(
