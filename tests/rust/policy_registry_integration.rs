@@ -9,6 +9,7 @@ use vllm_router_rs::core::WorkerRegistry;
 use vllm_router_rs::policies::PolicyRegistry;
 use vllm_router_rs::protocols::worker_spec::WorkerConfigRequest;
 use vllm_router_rs::routers::router_manager::RouterManager;
+use vllm_router_rs::routers::WorkerManagement;
 
 fn manager_fixture() -> (Arc<RouterManager>, Arc<WorkerRegistry>, Arc<PolicyRegistry>) {
     let config = RouterConfig {
@@ -39,6 +40,55 @@ fn worker_config(model: &str) -> WorkerConfigRequest {
     }
 }
 
+// A downstream caller and implementation using only the original trait API.
+fn remove_synchronously(router: &dyn WorkerManagement, url: &str) {
+    router.remove_worker(url)
+}
+
+#[test]
+fn downstream_worker_management_remains_synchronous() {
+    struct ExternalRouter(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl WorkerManagement for ExternalRouter {
+        async fn add_worker(&self, url: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(url.to_owned())
+        }
+
+        fn remove_worker(&self, url: &str) {
+            self.0.lock().unwrap().retain(|worker| worker != url);
+        }
+
+        fn get_worker_urls(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let url = "http://worker:8000";
+    let other = "http://other:8000";
+    let router = ExternalRouter(std::sync::Mutex::new(vec![url.into(), other.into()]));
+    remove_synchronously(&router, url);
+    assert_eq!(router.get_worker_urls(), vec![other]);
+    assert!(!router.remove_worker_checked(url));
+    assert!(router.remove_worker_checked(other));
+    assert!(router.get_worker_urls().is_empty());
+}
+
+#[tokio::test]
+async fn downstream_removal_updates_the_manager_before_returning() {
+    let (manager, workers, policies) = manager_fixture();
+    let request = worker_config("model");
+    let url = request.url.clone();
+    manager.add_worker(request).await.unwrap();
+    assert!(workers.get_by_url(&url).is_some());
+
+    remove_synchronously(manager.as_ref(), &url);
+    assert!(workers.get_by_url(&url).is_none());
+    assert!(policies.get_worker_counts().is_empty());
+    assert!(!manager.remove_worker_checked(&url));
+}
+
 #[tokio::test]
 async fn test_policy_registry_with_router_manager() {
     // An explicit model bypasses server-info discovery, so no backend is needed.
@@ -62,7 +112,6 @@ async fn test_policy_registry_with_router_manager() {
     assert!(Arc::ptr_eq(&policy, &policies.get_policy("model").unwrap()));
     manager
         .remove_worker_from_registry("http://worker:8000")
-        .await
         .unwrap();
     assert!(workers.get_all().is_empty());
     assert!(policies.get_worker_counts().is_empty());
@@ -93,7 +142,6 @@ async fn test_model_replacement_moves_policy_count() {
     );
     manager
         .remove_worker_from_registry("http://worker:8000")
-        .await
         .unwrap();
     assert!(policies.get_worker_counts().is_empty());
     assert!(policies.get_all_mappings().is_empty());
@@ -196,14 +244,10 @@ async fn igw_replacement_cleans_previous_consumer_affinity_without_changing_coun
             }
             let current = workers.get_by_url("http://worker:8000").unwrap();
             assert_eq!(current.model_id(), new_model);
-            manager
-                .remove_worker_from_registry(current.url())
-                .await
-                .unwrap();
+            manager.remove_worker_from_registry(current.url()).unwrap();
             if keep_old_model {
                 manager
                     .remove_worker_from_registry("http://survivor:8000")
-                    .await
                     .unwrap();
             }
             assert!(policies.get_worker_counts().is_empty());
@@ -225,9 +269,7 @@ async fn test_concurrent_management_add_remove_keeps_policy_count_consistent() {
                     "model-b"
                 };
                 manager.add_worker(worker_config(model)).await.unwrap();
-                let _ = manager
-                    .remove_worker_from_registry("http://worker:8000")
-                    .await;
+                let _ = manager.remove_worker_from_registry("http://worker:8000");
                 tokio::task::yield_now().await;
             }
         }));
@@ -246,7 +288,6 @@ async fn test_concurrent_management_add_remove_keeps_policy_count_consistent() {
     );
     manager
         .remove_worker_from_registry("http://worker:8000")
-        .await
         .unwrap();
     assert!(workers.get_all().is_empty());
     assert!(policies.get_all_mappings().is_empty());
@@ -369,10 +410,7 @@ async fn igw_kv_affinity_survives_load_changes_and_rebinds_after_registration() 
     first.increment_load();
     assert_eq!(select().url(), first.url());
 
-    manager
-        .remove_worker_from_registry(first.url())
-        .await
-        .unwrap();
+    manager.remove_worker_from_registry(first.url()).unwrap();
     manager
         .add_worker(worker_config(first.url()))
         .await

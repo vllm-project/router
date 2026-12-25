@@ -446,7 +446,7 @@ impl RouterManager {
     }
 
     /// Remove an exact registration or the P/D ranks of a bare worker URL.
-    pub async fn remove_worker_from_registry(
+    pub fn remove_worker_from_registry(
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
@@ -492,7 +492,7 @@ impl RouterManager {
                 WorkerType::Prefill { .. } | WorkerType::Decode
             ) {
                 if let Some(router) = &pd {
-                    router.retire_pd_worker(worker).await;
+                    router.retire_pd_worker(worker);
                 }
             }
             info!(
@@ -714,8 +714,12 @@ impl WorkerManagement for RouterManager {
     }
 
     /// Remove a worker from the registry
-    async fn remove_worker(&self, worker_url: &str) -> bool {
-        self.remove_worker_from_registry(worker_url).await.is_ok()
+    fn remove_worker(&self, worker_url: &str) {
+        let _ = self.remove_worker_from_registry(worker_url);
+    }
+
+    fn remove_worker_checked(&self, worker_url: &str) -> bool {
+        self.remove_worker_from_registry(worker_url).is_ok()
     }
 
     /// Get all worker URLs from the registry

@@ -70,8 +70,9 @@ pub(super) struct PdKvState {
     // Serializes discovery and remembers the worker incarnations it ran for,
     // independently of the policy targets (which removal can detach mid-probe).
     source_owners: Mutex<SourceOwners>,
-    // Serializes updates to the target bindings in both policies.
-    targets: Mutex<HashMap<String, TargetRegistration>>,
+    // Only in-memory updates run under this lock. Discovery awaits outside it
+    // so synchronous removal never needs a runtime or waits for a probe.
+    targets: parking_lot::Mutex<HashMap<String, TargetRegistration>>,
     worker_pairs: Option<HashMap<String, HashSet<String>>>,
     allow_hybrid_layouts: bool,
     render_images: bool,
@@ -81,7 +82,7 @@ pub(super) struct PdKvState {
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     detach_gate: Option<Arc<DetachGate>>,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
-    source_retirement_gate: Option<Arc<PauseGate>>,
+    before_binding_gate: Option<Arc<PauseGate>>,
 }
 
 impl std::fmt::Debug for PdKvState {
@@ -209,8 +210,8 @@ impl PdKvState {
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) async fn has_target_for_test(&self, url: &str) -> bool {
-        self.targets.lock().await.contains_key(url)
+    pub(super) fn has_target_for_test(&self, url: &str) -> bool {
+        self.targets.lock().contains_key(url)
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -243,7 +244,7 @@ impl PdKvState {
             prefill_policy: None,
             decode_policy: None,
             source_owners: Mutex::new(HashMap::new()),
-            targets: Mutex::new(HashMap::new()),
+            targets: parking_lot::Mutex::new(HashMap::new()),
             worker_pairs: None,
             allow_hybrid_layouts: true,
             render_images: true,
@@ -253,7 +254,7 @@ impl PdKvState {
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             detach_gate: None,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            source_retirement_gate: None,
+            before_binding_gate: None,
         }
     }
 
@@ -396,7 +397,7 @@ impl PdKvState {
             pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
         };
         if decode.is_some() {
-            for (url, old) in self.targets.lock().await.iter() {
+            for (url, old) in self.targets.lock().iter() {
                 if old.decode && !same_registration(url, old) {
                     self.supervisor.on_worker_removed(split_worker_rank(url).0);
                 }
@@ -430,7 +431,12 @@ impl PdKvState {
             )
             .await;
 
-        let mut targets = self.targets.lock().await;
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        if let Some(gate) = &self.before_binding_gate {
+            gate.paused.notify_one();
+            gate.resume.notified().await;
+        }
+        let mut targets = self.targets.lock();
         // Checking ownership and writing the URL-keyed policy binding must be
         // atomic with registry replacement. Source discovery stays outside the lock.
         let mut apply = || {
@@ -546,12 +552,12 @@ impl PdKvState {
         )
     }
 
-    pub(super) async fn unregister_worker(
+    pub(super) fn unregister_worker(
         &self,
         removed: &Arc<dyn Worker>,
         policy: Option<&dyn KvAwareOps>,
     ) {
-        let mut targets = self.targets.lock().await;
+        let mut targets = self.targets.lock();
         let url = removed.url();
         // A refresh that acquired the lock first may have bound a replacement.
         if targets
@@ -562,11 +568,6 @@ impl PdKvState {
                 policy.unregister_worker(url);
             }
             targets.remove(url);
-        }
-        #[cfg(all(test, feature = "cpu", feature = "ready"))]
-        if let Some(gate) = &self.source_retirement_gate {
-            gate.paused.notify_one();
-            gate.resume.notified().await;
         }
 
         let base = removed.base_url();
@@ -812,7 +813,7 @@ impl PdKvState {
         if self.discovered_decodes.get().is_none() {
             return Some(revision);
         }
-        let targets = self.targets.try_lock().ok()?;
+        let targets = self.targets.try_lock()?;
         let target = targets.get(worker.url())?;
         let live = target.discovery.as_ref()?.strong_count() > 0;
         (live && target.revision == revision).then_some(revision)
@@ -1511,7 +1512,7 @@ pub(super) mod kv_input_tests {
                 .additional_tokens
             };
             assert!(decode_work(old.as_ref()).is_some());
-            let old_revision = state.targets.lock().await[old.url()].revision;
+            let old_revision = state.targets.lock()[old.url()].revision;
 
             let removal = {
                 let router = router.clone();
@@ -1534,7 +1535,7 @@ pub(super) mod kv_input_tests {
             state.bind_refresh().await;
             assert!(decode_work(replacement.as_ref()).is_some());
             let revision = {
-                let targets = state.targets.lock().await;
+                let targets = state.targets.lock();
                 let target = &targets[replacement.url()];
                 assert!(target.is_owned_by(&replacement));
                 assert_ne!(target.revision, old_revision);
@@ -1548,10 +1549,7 @@ pub(super) mod kv_input_tests {
                 "old removal detached the replacement (DP-expanded={dp_expanded}, replacement before detach={before_detach})"
             );
             state.bind_refresh().await;
-            assert_eq!(
-                state.targets.lock().await[replacement.url()].revision,
-                revision,
-            );
+            assert_eq!(state.targets.lock()[replacement.url()].revision, revision);
             assert!(decode_work(replacement.as_ref()).is_some());
             assert_eq!(
                 router.policy_registry.get_worker_counts(),
@@ -1575,7 +1573,6 @@ pub(super) mod kv_input_tests {
         );
         state.registry = Some(registry.clone());
         state.decode_policy = Some(policy.clone());
-        state.source_retirement_gate = Some(gate.clone());
         let worker =
             || -> Arc<dyn Worker> { Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)) };
         registry.register(worker());
@@ -1584,36 +1581,28 @@ pub(super) mod kv_input_tests {
         assert!(old.provider.is_some());
 
         let removed = registry.remove_by_url(&url).unwrap();
-        let mut removal = std::pin::pin!(state.unregister_worker(&removed, Some(policy.as_ref())));
-        assert!(futures::poll!(&mut removal).is_pending());
-        gate.paused.notified().await;
         let replacement = worker();
         registry.register(replacement.clone());
 
-        // Let discovery publish while removal still holds `targets`, so the
-        // replacement cannot rely on having a target owner to protect its source.
+        // Pause after discovery publishes the replacement source but before
+        // the target binding can identify its new owner.
+        state.before_binding_gate = Some(gate.clone());
         let mut refresh = std::pin::pin!(state.bind_refresh());
-        let fresh = tokio::time::timeout(CONTROL_TIMEOUT, async {
-            loop {
-                assert!(futures::poll!(&mut refresh).is_pending());
-                if let Some(source) = state.supervisor.worker_registration(&url) {
-                    if source.revision != old.revision && source.provider.is_some() {
-                        break source;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("replacement source was not discovered");
-
-        gate.resume.notify_one();
-        removal.await;
+        tokio::select! {
+            () = gate.paused.notified() => {},
+            () = &mut refresh => panic!("refresh completed before target binding"),
+            _ = tokio::time::sleep(CONTROL_TIMEOUT) => panic!("replacement source was not discovered"),
+        }
+        let fresh = state.supervisor.worker_registration(&url).unwrap();
+        assert_ne!(fresh.revision, old.revision);
+        assert!(fresh.provider.is_some());
+        state.unregister_worker(&removed, Some(policy.as_ref()));
         let current = state.supervisor.worker_registration(&url).unwrap();
         assert_eq!(current.revision, fresh.revision);
         assert!(current.provider.is_some());
+        gate.resume.notify_one();
         refresh.await;
-        let targets = state.targets.lock().await;
+        let targets = state.targets.lock();
         assert!(targets[replacement.url()].is_owned_by(&replacement));
         assert_eq!(targets[replacement.url()].revision, fresh.revision);
         server.abort();
@@ -1648,16 +1637,16 @@ pub(super) mod kv_input_tests {
                     max_tree_size: 1024,
                 },
             ));
-            // The selected role's KV policy is what makes removal yield; its
-            // independent model policy still tracks cache-aware affinity.
+            // The role uses KV while the model tracks cache-aware affinity.
             let kv = Arc::new(KvAwarePolicy::default());
             if prefill {
                 router.policy_registry.set_prefill_policy(kv);
             } else {
                 router.policy_registry.set_decode_policy(kv);
             }
-            let state = Arc::new(PdKvState::new(router.client.clone()));
-            router.kv_state = Some(state.clone());
+            let (state, paused, resume) =
+                PdKvState::pause_before_detach_for_test(router.client.clone());
+            router.kv_state = Some(state);
             let add = || async {
                 if prefill {
                     router.add_prefill_server(url.clone(), None).await
@@ -1675,7 +1664,6 @@ pub(super) mod kv_input_tests {
                 cache.commit_placement("adapter", "retired prefix", worker.url());
             }
 
-            let targets = state.targets.lock().await;
             let mut removal = std::pin::pin!(async {
                 if prefill {
                     router.remove_prefill_server(&url).await
@@ -1733,8 +1721,16 @@ pub(super) mod kv_input_tests {
             let retired_match = match_rate("retired prefix");
             cache.commit_placement("adapter", "fresh prefix", replacement.url());
 
-            drop(targets);
-            removal.await.unwrap();
+            // Release each removed rank, including the second DP rank.
+            loop {
+                tokio::select! {
+                    () = paused.notified() => resume.notify_one(),
+                    result = &mut removal => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
             assert_eq!(
                 match_rate("fresh prefix"),
                 1.0,
@@ -1769,8 +1765,12 @@ pub(super) mod kv_input_tests {
             .set_decode_policy(Arc::new(KvAwarePolicy::default()));
         let mut state = PdKvState::new(router.client.clone());
         state.registry = Some(router.worker_registry.clone());
-        let state = Arc::new(state);
-        router.kv_state = Some(state.clone());
+        let gate = Arc::new(DetachGate {
+            before_detach: true,
+            gate: PauseGate::default(),
+        });
+        state.detach_gate = Some(gate.clone());
+        router.kv_state = Some(Arc::new(state));
 
         let worker = |rank| -> Arc<dyn Worker> {
             Arc::new(DPAwareWorker::new(url.into(), rank, 2, WorkerType::Decode))
@@ -1785,7 +1785,6 @@ pub(super) mod kv_input_tests {
 
         // Prevent the first retirement from finishing KV cleanup so the second
         // rank is still in the registry but has already been snapshotted.
-        let targets = state.targets.lock().await;
         let mut removal = std::pin::pin!(router.remove_decode_server(url));
         assert!(futures::poll!(&mut removal).is_pending());
         let live = router.worker_registry.get_all();
@@ -1797,7 +1796,7 @@ pub(super) mod kv_input_tests {
             .worker_registry
             .register_with_previous(replacement.clone());
         assert!(Arc::ptr_eq(&registration.previous.unwrap(), later_rank));
-        drop(targets);
+        gate.gate.resume.notify_one();
 
         let result = removal.await.unwrap();
         let remaining = router.worker_registry.get_all();
@@ -1870,13 +1869,13 @@ pub(super) mod kv_input_tests {
         }));
         state.bind_refresh().await;
         assert!(state.has_source_for_test(&base));
-        let revision = state.targets.lock().await[&base].revision;
+        let revision = state.targets.lock()[&base].revision;
         state.bind_refresh().await;
-        assert_eq!(state.targets.lock().await[&base].revision, revision);
+        assert_eq!(state.targets.lock()[&base].revision, revision);
         drop(sender);
         state.bind_refresh().await;
         assert!(!state.has_source_for_test(&base));
-        assert!(!state.has_target_for_test(&base).await);
+        assert!(!state.has_target_for_test(&base));
         server.abort();
     }
 
@@ -1909,11 +1908,11 @@ pub(super) mod kv_input_tests {
             )
             .await;
             assert!(state.has_source_for_test(&base));
-            assert!(state.has_target_for_test(&base).await);
+            assert!(state.has_target_for_test(&base));
             let snapshot = registry.get_decode_workers();
 
             // Registry mutation wins after the snapshot but before source reconciliation.
-            // Async detach has not run yet.
+            // KV detach has not run yet.
             registry.remove_by_url(&base).unwrap();
             let replacement = replace.then(|| {
                 let new = worker();
@@ -1927,17 +1926,11 @@ pub(super) mod kv_input_tests {
                 )
                 .await;
             assert!(!state.has_source_for_test(&base));
-            assert!(!state.has_target_for_test(&base).await);
+            assert!(!state.has_target_for_test(&base));
             if let Some(new) = replacement {
                 state.bind_refresh().await;
                 assert!(state.has_source_for_test(&base));
-                assert!(state
-                    .targets
-                    .lock()
-                    .await
-                    .get(&base)
-                    .unwrap()
-                    .is_owned_by(&new));
+                assert!(state.targets.lock().get(&base).unwrap().is_owned_by(&new));
             }
         }
         server.abort();
@@ -1981,18 +1974,23 @@ pub(super) mod kv_input_tests {
             .await
             .expect("source probe did not start");
         let removed = registry.remove_by_url(&url).unwrap();
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            state.unregister_worker(&removed, Some(policy.as_ref())),
-        )
-        .await
-        .expect("worker removal must finish while the source probe is blocked");
+        let detach = {
+            let state = state.clone();
+            let policy = policy.clone();
+            tokio::task::spawn_blocking(move || {
+                state.unregister_worker(&removed, Some(policy.as_ref()));
+            })
+        };
+        tokio::time::timeout(Duration::from_millis(500), detach)
+            .await
+            .expect("worker removal must finish while the source probe is blocked")
+            .unwrap();
         if replace {
             let worker: Arc<dyn Worker> =
                 Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
             registry.register(worker.clone());
             policy.register_worker(worker.as_ref(), None, None);
-            state.targets.lock().await.insert(
+            state.targets.lock().insert(
                 url.clone(),
                 TargetRegistration {
                     revision: 1,
@@ -2008,7 +2006,6 @@ pub(super) mod kv_input_tests {
             state
                 .targets
                 .lock()
-                .await
                 .get(&url)
                 .map(|binding| binding.revision),
             replace.then_some(1),
@@ -2120,13 +2117,13 @@ pub(super) mod kv_input_tests {
             !policy.target_registered(&url),
             "the stale refresh reinstalled a binding"
         );
-        assert!(!state.targets.lock().await.contains_key(&url));
+        assert!(!state.targets.lock().contains_key(&url));
         assert_eq!(prefill_work(replacement.as_ref()), 17);
 
         release.notify_one();
         state.bind_refresh().await;
         assert!(policy.target_registered(&url));
-        assert!(state.targets.lock().await[&url].is_owned_by(&replacement));
+        assert!(state.targets.lock()[&url].is_owned_by(&replacement));
         server.abort();
     }
 
@@ -2251,7 +2248,7 @@ pub(super) mod kv_input_tests {
         let new_source = state.supervisor.worker_registration(&url).unwrap();
         assert!(new_source.provider.is_some());
         assert_ne!(new_source.revision, old_source.revision);
-        assert!(state.targets.lock().await[&url].is_owned_by(&replacement));
+        assert!(state.targets.lock()[&url].is_owned_by(&replacement));
         assert_eq!(
             prefill_work(replacement.as_ref()),
             17,
@@ -2469,7 +2466,7 @@ pub(super) mod kv_input_tests {
         state.bind_refresh().await;
         // A stale refresh snapshot must not revive the removed worker.
         registry.remove_by_url(removed.url());
-        state.unregister_worker(&removed, Some(decode_kv)).await;
+        state.unregister_worker(&removed, Some(decode_kv));
         state.bind_refresh().await;
         assert!(
             state

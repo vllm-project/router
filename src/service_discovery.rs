@@ -780,16 +780,16 @@ async fn remove_worker_from_router(
                     }
                 }
                 Some(PodType::Regular) | None => {
-                    router.remove_worker(url).await;
+                    router.remove_worker(url);
                 }
             }
         } else {
             // PD mode but not a VllmPDRouter, use generic removal
-            router.remove_worker(url).await;
+            router.remove_worker(url);
         }
     } else {
         // Regular mode removal
-        router.remove_worker(url).await;
+        router.remove_worker(url);
     }
 }
 
@@ -3061,7 +3061,7 @@ mod tests {
                 uid: Some("uid-111".to_string()),
             },
         );
-        router.remove_worker(&old_url).await; // ensure router state clean
+        router.remove_worker(&old_url); // ensure router state clean
 
         // 2. Replacement pod arrives at 127.0.0.1:mock_port with new UID
         let replacement_pod = PodInfo {

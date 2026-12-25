@@ -4543,18 +4543,28 @@ impl WorkerManagement for VllmPDRouter {
         self.pd_router.add_worker(worker_url).await
     }
 
-    async fn remove_worker(&self, worker_url: &str) -> bool {
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_checked(worker_url);
+    }
+
+    fn remove_worker_checked(&self, worker_url: &str) -> bool {
         let removed = self.pd_router.remove_worker_registrations(worker_url);
         self.invalidate_worker_removal(worker_url, &removed);
         for worker in &removed {
-            self.retire_pd_worker(worker).await;
+            self.retire_pd_worker(worker);
             info!("Removed worker: {}", worker.url());
         }
         !removed.is_empty()
     }
 
-    async fn retire_pd_worker(&self, worker: &Arc<dyn Worker>) {
-        self.pd_router.finish_pd_worker_removal(worker).await;
+    fn retire_pd_worker(&self, worker: &Arc<dyn Worker>) {
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        tests::BEFORE_KV_DETACH.with(|slot| {
+            if let Some(callback) = slot.take() {
+                callback();
+            }
+        });
+        self.pd_router.retire_pd_worker(worker);
     }
 
     fn invalidate_worker_removal(&self, _url: &str, removed: &[Arc<dyn Worker>]) {
@@ -4633,6 +4643,8 @@ mod tests {
         // Runs before eviction takes the cache lock, so a test can register a
         // same-address replacement and publish its identity during cleanup.
         pub(super) static BEFORE_NIXL_EVICTION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_KV_DETACH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -4736,16 +4748,8 @@ mod tests {
     #[tokio::test]
     async fn generic_pd_removal_invalidates_before_kv_detach() {
         let base = "grpc://127.0.0.1:50051";
-        let mut router = test_vllm_pd_router().await;
-        router
-            .policy_registry
-            .set_prefill_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
-        let (state, paused, resume) =
-            super::super::pd_kv_state::PdKvState::pause_before_detach_for_test(
-                router.http_client.clone(),
-            );
-        router.pd_router.kv_state = Some(state);
-        let worker = || -> Arc<dyn Worker> {
+        let router = Arc::new(test_vllm_pd_router().await);
+        let worker = move || -> Arc<dyn Worker> {
             Arc::new(DPAwareWorker::new(
                 base.into(),
                 0,
@@ -4760,21 +4764,22 @@ mod tests {
         for rank in [0, 1] {
             router.store_nixl_info(base, Some(rank), IgwNixlFixture::identity(rank), None);
         }
-        let mut removal = std::pin::pin!(router.remove_worker(base));
-        assert!(futures::poll!(&mut removal).is_pending());
-        paused.notified().await;
-        assert!(!router.grpc_frontend.has_test_channel(base));
-        assert!(
-            router.get_nixl_info(base, None).is_none(),
-            "bare deletion must also clear orphan discovery ranks"
-        );
-
-        router.worker_registry().register(worker());
-        router.grpc_frontend.seed_test_channel(base);
         let identity = IgwNixlFixture::identity(2);
-        router.store_nixl_info(base, Some(0), identity.clone(), None);
-        resume.notify_one();
-        assert!(removal.await);
+        BEFORE_KV_DETACH.with(|slot| {
+            let router = router.clone();
+            let identity = identity.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(!router.grpc_frontend.has_test_channel(base));
+                assert!(
+                    router.get_nixl_info(base, None).is_none(),
+                    "bare deletion must also clear orphan discovery ranks"
+                );
+                router.worker_registry().register(worker());
+                router.grpc_frontend.seed_test_channel(base);
+                router.store_nixl_info(base, Some(0), identity, None);
+            }));
+        });
+        assert!(router.remove_worker_checked(base));
         assert_eq!(router.get_nixl_info(base, Some(0)), Some(identity));
         assert!(router.grpc_frontend.has_test_channel(base));
     }
@@ -5385,10 +5390,10 @@ mod tests {
                 };
                 let rank = format!("{base}@1");
                 assert!(kv.has_source_for_test(&base));
-                assert!(kv.has_target_for_test(&rank).await);
+                assert!(kv.has_target_for_test(&rank));
                 assert_eq!(remove(&rank).await.unwrap().status(), StatusCode::OK);
                 assert!(context.worker_registry.get_by_url(&rank).is_none());
-                assert!(!kv.has_target_for_test(&rank).await);
+                assert!(!kv.has_target_for_test(&rank));
                 assert!(kv.has_source_for_test(&base));
 
                 let not_found = if managed {
@@ -5431,7 +5436,7 @@ mod tests {
                 assert_eq!(remove(&base).await.unwrap().status(), StatusCode::OK);
                 assert!(context.worker_registry.get_all().is_empty());
                 assert!(context.policy_registry.get_worker_counts().is_empty());
-                assert!(!kv.has_target_for_test(&format!("{base}@2")).await);
+                assert!(!kv.has_target_for_test(&format!("{base}@2")));
                 assert!(!kv.has_source_for_test(&base));
                 assert!(pd.get_nixl_info(&base, None).is_none());
                 assert_eq!(remove(&base).await.unwrap().status(), not_found);
@@ -5682,7 +5687,7 @@ mod tests {
             }));
         });
 
-        assert!(router.remove_worker(url).await);
+        router.remove_worker(url);
 
         assert_eq!(
             router.get_nixl_info(url, None),

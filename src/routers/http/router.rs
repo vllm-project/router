@@ -3767,8 +3767,8 @@ impl Router {
             })
     }
 
-    pub fn remove_worker(&self, worker_url: &str) -> bool {
-        self.remove_worker_with_rank_hook(worker_url, || {})
+    pub fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_checked(worker_url);
     }
 
     fn remove_worker_with_rank_hook(
@@ -3905,8 +3905,12 @@ impl WorkerManagement for Router {
         Router::add_worker(self, worker_url).await
     }
 
-    async fn remove_worker(&self, worker_url: &str) -> bool {
+    fn remove_worker(&self, worker_url: &str) {
         Router::remove_worker(self, worker_url)
+    }
+
+    fn remove_worker_checked(&self, worker_url: &str) -> bool {
+        self.remove_worker_with_rank_hook(worker_url, || {})
     }
 
     fn invalidate_worker_state(&self, worker: &dyn Worker) {
@@ -5423,7 +5427,6 @@ mod tests {
         router.frontend.seed_test_channel(base);
         manager
             .remove_worker_from_registry(&format!("{base}@0"))
-            .await
             .unwrap();
         assert!(router.frontend.has_test_channel(base));
         // A P/D registration uses a separate channel even at the same URI.
@@ -5436,7 +5439,6 @@ mod tests {
             )));
         manager
             .remove_worker_from_registry(&format!("{base}@1"))
-            .await
             .unwrap();
         assert!(!router.frontend.has_test_channel(base));
         assert!(ctx
@@ -5461,7 +5463,7 @@ mod tests {
             assert_eq!(worker.dp_size(), Some(2));
             assert_eq!(worker.model_id(), "m");
         }
-        manager.remove_worker_from_registry(base).await.unwrap();
+        manager.remove_worker_from_registry(base).unwrap();
         assert!(ctx.worker_registry.get_all().is_empty());
     }
 
@@ -5582,7 +5584,7 @@ mod tests {
             }
             publisher.send(topic, 2, &payload);
             wait_for_kv(|| !lookup().is_empty()).await;
-            manager.remove_worker_from_registry(&worker).await.unwrap();
+            manager.remove_worker_from_registry(&worker).unwrap();
             assert!(supervisor.match_provider_for_worker(&worker).is_none());
             assert!(lookup().is_empty());
             assert!(router.available_workers(Some("future-model")).is_empty());
@@ -5600,7 +5602,7 @@ mod tests {
                 request.worker_type = Some(role.into());
                 manager.add_worker(request).await.unwrap();
                 assert!(supervisor.worker_registration(&worker).is_none());
-                manager.remove_worker_from_registry(&worker).await.unwrap();
+                manager.remove_worker_from_registry(&worker).unwrap();
             }
         }
         supervisor.shutdown();
@@ -5753,7 +5755,7 @@ mod tests {
                     assert!(router.pending_kv.contains(&current));
                     drop(delayed);
                     assert!(router.pending_kv.contains(&current));
-                    manager.remove_worker_from_registry(&url).await.unwrap();
+                    manager.remove_worker_from_registry(&url).unwrap();
                     assert!(!router.pending_kv.contains(&current));
                     resume.notify_one();
                     server.abort();
@@ -5788,7 +5790,7 @@ mod tests {
                 );
             } else if matches!(interleaving, Remove) {
                 let old = old.unwrap();
-                manager.remove_worker_from_registry(&url).await.unwrap();
+                manager.remove_worker_from_registry(&url).unwrap();
                 resume.notify_one();
                 delayed.await.unwrap();
                 assert!(router.worker_registry.get_by_url(&url).is_none());

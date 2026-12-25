@@ -685,7 +685,7 @@ async fn remove_worker(
         return response;
     }
 
-    match remove_registered_worker(&state, &url).await {
+    match remove_registered_worker(&state, &url) {
         Ok(_) => (
             StatusCode::OK,
             format!("Successfully removed worker: {url}"),
@@ -902,22 +902,21 @@ async fn delete_worker(
         return response;
     }
 
-    match remove_registered_worker(&state, &url).await {
+    match remove_registered_worker(&state, &url) {
         Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err((status, error)) => (status, Json(error)).into_response(),
     }
 }
 
-async fn remove_registered_worker(
+fn remove_registered_worker(
     state: &AppState,
     url: &str,
 ) -> Result<WorkerApiResponse, (StatusCode, WorkerErrorResponse)> {
     if let Some(router_manager) = &state.router_manager {
         router_manager
             .remove_worker_from_registry(url)
-            .await
             .map_err(|error| (StatusCode::BAD_REQUEST, error))
-    } else if state.router.remove_worker(url).await {
+    } else if state.router.remove_worker_checked(url) {
         Ok(WorkerApiResponse {
             success: true,
             message: format!("Worker {url} removed successfully"),

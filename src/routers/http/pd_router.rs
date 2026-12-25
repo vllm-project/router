@@ -1242,23 +1242,26 @@ impl PdRouterBase {
             })
     }
 
-    pub(super) async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
+    pub(super) fn retire_pd_worker(&self, removed: &Arc<dyn Worker>) {
         let policy = match removed.worker_type() {
             WorkerType::Decode => self.policy_registry.get_decode_policy(),
             WorkerType::Prefill { .. } => self.policy_registry.get_prefill_policy(),
             _ => return,
         };
         if let Some(state) = &self.kv_state {
-            let kv = kv_aware_ops(policy.as_ref());
-            #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            if kv.is_some() {
-                state.pause_removal_for_test(true).await;
-            }
-            state.unregister_worker(removed, kv).await;
-            #[cfg(all(test, feature = "cpu", feature = "ready"))]
-            if kv.is_some() {
-                state.pause_removal_for_test(false).await;
-            }
+            state.unregister_worker(removed, kv_aware_ops(policy.as_ref()));
+        }
+    }
+
+    async fn finish_pd_worker_removal(&self, removed: &Arc<dyn Worker>) {
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        if let Some(state) = &self.kv_state {
+            state.pause_removal_for_test(true).await;
+        }
+        self.retire_pd_worker(removed);
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        if let Some(state) = &self.kv_state {
+            state.pause_removal_for_test(false).await;
         }
     }
 
@@ -1629,13 +1632,12 @@ impl PdRouterBase {
             })
     }
 
-    pub async fn remove_worker(&self, worker_url: &str) -> Vec<Arc<dyn Worker>> {
+    pub fn remove_worker(&self, worker_url: &str) {
         let removed = self.remove_worker_registrations(worker_url);
         for worker in &removed {
-            self.finish_pd_worker_removal(worker).await;
+            self.retire_pd_worker(worker);
             info!("Removed worker: {}", worker.url());
         }
-        removed
     }
 
     pub fn get_worker_urls(&self) -> Vec<String> {

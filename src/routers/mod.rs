@@ -43,14 +43,25 @@ pub trait WorkerManagement: Send + Sync {
     /// Add a worker to the router
     async fn add_worker(&self, worker_url: &str) -> Result<String, String>;
 
-    /// Remove a worker from the router; return whether any registration was removed.
-    async fn remove_worker(&self, worker_url: &str) -> bool;
+    /// Remove a worker synchronously, including when called through a trait object.
+    fn remove_worker(&self, worker_url: &str);
+
+    /// Remove a worker and report whether any registration was removed.
+    /// The default compares exact-URL snapshots for legacy implementations.
+    /// Override this for atomic results under concurrent updates or to handle
+    /// a base URL that represents multiple data-parallel ranks.
+    fn remove_worker_checked(&self, worker_url: &str) -> bool {
+        let registered = || self.get_worker_urls().iter().any(|url| url == worker_url);
+        let was_registered = registered();
+        self.remove_worker(worker_url);
+        was_registered && !registered()
+    }
 
     /// Invalidate router-local state for an object removed or replaced by a
     /// shared registry owner. Must not mutate registry membership or counts.
     fn invalidate_worker_state(&self, _worker: &dyn crate::core::Worker) {}
 
-    /// Invalidate a completed generic removal before awaiting worker retirement.
+    /// Invalidate a completed generic removal before retiring its KV state.
     fn invalidate_worker_removal(
         &self,
         _url: &str,
@@ -62,7 +73,7 @@ pub trait WorkerManagement: Send + Sync {
     }
 
     /// Retire P/D KV state after the shared registry owner has removed a worker.
-    async fn retire_pd_worker(&self, _worker: &std::sync::Arc<dyn crate::core::Worker>) {}
+    fn retire_pd_worker(&self, _worker: &std::sync::Arc<dyn crate::core::Worker>) {}
 
     /// Get all worker URLs
     fn get_worker_urls(&self) -> Vec<String>;
@@ -296,9 +307,7 @@ mod tests {
         async fn add_worker(&self, _: &str) -> Result<String, String> {
             Ok(String::new())
         }
-        async fn remove_worker(&self, _: &str) -> bool {
-            false
-        }
+        fn remove_worker(&self, _: &str) {}
         fn get_worker_urls(&self) -> Vec<String> {
             self.worker_urls.clone()
         }

@@ -91,8 +91,10 @@ impl super::super::WorkerManagement for OpenAIRouter {
         Err("Cannot add workers to OpenAI router".to_string())
     }
 
-    async fn remove_worker(&self, _worker_url: &str) -> bool {
-        // OpenAI upstreams cannot be removed at runtime.
+    // OpenAI upstreams cannot be removed at runtime.
+    fn remove_worker(&self, _worker_url: &str) {}
+
+    fn remove_worker_checked(&self, _worker_url: &str) -> bool {
         false
     }
 
