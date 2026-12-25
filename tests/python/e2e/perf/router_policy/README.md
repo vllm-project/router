@@ -23,6 +23,24 @@ the parent environment, as it does for `perf/grpc` and `perf/l1_encode`.
 
 ## Run
 
+### Worker startup ports
+
+The suite leases worker API, KV-event, handshake, NIXL side-channel and Router
+ports outside the system's ephemeral range. File locks stay held through stack
+teardown, including the model-loading period after TCP reservations are released.
+Functional tests use the same allocator. Cooperating processes must share the
+lease directory; `KV_AWARE_PORT_LEASE_DIR` selects an override.
+
+An early nonzero worker exit with an address-in-use diagnostic can restart the
+worker batch with fresh ports, at most three launches within the original startup
+deadline. Other failures and live-process timeouts fail immediately. HTTP health
+must belong to the launched process or its children. Failed attempt logs use an
+`.attempt-1` or `.attempt-2` suffix; `ports.json`, current command files and replay
+configuration describe the final attempt. This uses existing vLLM arguments and
+does not require a worker version upgrade. Unrelated explicit binders can still
+race with a released TCP reservation; the file locks coordinate participating
+test processes, and bounded retry handles observed bind failures.
+
 ```bash
 export MODEL=Qwen/Qwen3-4B-Instruct-2507   # or local model dir
 # optional if pytest’s python is not the CI image venv:

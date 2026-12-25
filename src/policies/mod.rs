@@ -16,6 +16,7 @@ mod least_load;
 mod power_of_two;
 mod random;
 mod registry;
+pub(crate) mod regular;
 mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
@@ -39,7 +40,9 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput,
+    register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
     ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
