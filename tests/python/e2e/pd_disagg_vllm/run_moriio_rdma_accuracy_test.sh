@@ -41,12 +41,33 @@ EVAL_PIP_CACHE_VOLUME=${EVAL_PIP_CACHE_VOLUME:-"vllm-router-rocm-pip-cache"}
 PREFILL_PORT=${PREFILL_PORT:-8100}
 DECODE_PORT=${DECODE_PORT:-8200}
 ROUTER_PORT=${ROUTER_PORT:-8300}
+ROUTER_METRICS_PORT=${ROUTER_METRICS_PORT:-29000}
 PROXY_PING_PORT=${PROXY_PING_PORT:-36367}
 PREFILL_HANDSHAKE_PORT=${PREFILL_HANDSHAKE_PORT:-6301}
 DECODE_HANDSHAKE_PORT=${DECODE_HANDSHAKE_PORT:-7301}
 PREFILL_NOTIFY_PORT=${PREFILL_NOTIFY_PORT:-61005}
 DECODE_NOTIFY_PORT=${DECODE_NOTIFY_PORT:-62005}
+P_GPU_COUNT=1
+D_GPU_COUNT=1
+P_DOCKER_ARGS=(--network host --ipc host --privileged --shm-size 256g
+  --ulimit memlock=-1 -e HIP_VISIBLE_DEVICES=0 -e MORI_DEVICE_NIC=mlx5
+  -e GLOO_SOCKET_IFNAME=eth2)
+D_DOCKER_ARGS=("${P_DOCKER_ARGS[@]}")
+EVAL_DOCKER_ARGS=()
+PREFILL_CONTAINER="vllm-router-mori-rdma-prefill"
+DECODE_CONTAINER="vllm-router-mori-rdma-decode"
+EVAL_CONTAINER="vllm-router-mori-rdma-eval"
+if [[ -n ${AMD_CI_JOB_LEASE:-} ]]; then
+  # The host hook grants both nodes before this script starts. This adapter
+  # validates both live holders and supplies scoped devices, NICs and ports.
+  lease_environment=$(python3 /usr/local/lib/amd-ci/shared/rdma_environment.py)
+  eval "${lease_environment}"
+fi
 LOG_DIR=${LOG_DIR:-"${REPO_ROOT}/target/ci-logs/moriio-rdma-${MORIIO_READ_MODE}"}
+
+if [[ -n ${AMD_CI_JOB_LEASE:-} ]]; then
+  LOG_DIR="${LOG_DIR}-${PREFILL_CONTAINER}"
+fi
 
 # A failure before the probe must not publish a previous invocation's report.
 # Clear it even when this invocation disables the probe or fails validation.
@@ -59,9 +80,6 @@ for stale_report in \
   fi
 done
 
-PREFILL_CONTAINER="vllm-router-mori-rdma-prefill"
-DECODE_CONTAINER="vllm-router-mori-rdma-decode"
-EVAL_CONTAINER="vllm-router-mori-rdma-eval"
 
 evidence_mode=ro
 case "${RUN_PD_LIFECYCLE}" in
@@ -221,6 +239,7 @@ worker_run docker rm -f "${DECODE_CONTAINER}" >/dev/null 2>&1 || true
 
 "${ROUTER_BIN}" \
   --port "${ROUTER_PORT}" \
+  --prometheus-port "${ROUTER_METRICS_PORT}" \
   --policy consistent_hash \
   --prefill-policy consistent_hash \
   --decode-policy consistent_hash \
@@ -247,21 +266,13 @@ DECODE_KV_CONFIG=$(printf '{"kv_connector":"MoRIIOConnector","kv_role":"kv_consu
 
 COMMON_DOCKER_ARGS=(
   run -d
-  --network host
-  --ipc host
-  --privileged
   --init
-  --shm-size 256g
-  --ulimit memlock=-1
   --ulimit stack=67108864
   -e HF_HOME=/root/.cache/huggingface
-  -e HIP_VISIBLE_DEVICES=0
-  -e MORI_DEVICE_NIC=mlx5
   # MoRI otherwise auto-creates an XGMI backend and may prefer it when remote
   # node identity is ambiguous. This lane must prove RDMA, so make the backend
   # selection exclusive and deterministic.
   -e MORI_DISABLE_AUTO_XGMI=1
-  -e GLOO_SOCKET_IFNAME=eth2
   # The upstream image defaults this to 1 for older firmware. Retaining scratch
   # allocations indefinitely can exhaust runtime resources under concurrent decode.
   -e HSA_NO_SCRATCH_RECLAIM="${HSA_NO_SCRATCH_RECLAIM}"
@@ -285,7 +296,7 @@ if [[ "${ENABLE_CHUNKED_PREFILL}" == "true" ]]; then
   CHUNKED_PREFILL_ARGS=(--enable-chunked-prefill)
 fi
 
-docker "${COMMON_DOCKER_ARGS[@]}" \
+docker "${COMMON_DOCKER_ARGS[@]}" "${P_DOCKER_ARGS[@]}" \
   --name "${PREFILL_CONTAINER}" \
   --hostname vllm-router-rocm-node-a \
   -v "${HF_CACHE_DIR}:/root/.cache/huggingface" \
@@ -293,7 +304,7 @@ docker "${COMMON_DOCKER_ARGS[@]}" \
   serve "${MODEL_NAMES}" \
   --host 0.0.0.0 \
   --port "${PREFILL_PORT}" \
-  --tensor-parallel-size 1 \
+  --tensor-parallel-size "${P_GPU_COUNT}" \
   --block-size 16 \
   --attention-backend "${ATTENTION_BACKEND}" \
   "${PREFIX_CACHING_ARGS[@]}" \
@@ -302,7 +313,7 @@ docker "${COMMON_DOCKER_ARGS[@]}" \
   --enforce-eager \
   --kv-transfer-config "${PREFILL_KV_CONFIG}" >/dev/null
 
-worker_run docker "${COMMON_DOCKER_ARGS[@]}" \
+worker_run docker "${COMMON_DOCKER_ARGS[@]}" "${D_DOCKER_ARGS[@]}" \
   --name "${DECODE_CONTAINER}" \
   --hostname vllm-router-rocm-node-b \
   -v "${WORKER_HF_CACHE_DIR}:/root/.cache/huggingface" \
@@ -310,7 +321,7 @@ worker_run docker "${COMMON_DOCKER_ARGS[@]}" \
   serve "${MODEL_NAMES}" \
   --host 0.0.0.0 \
   --port "${DECODE_PORT}" \
-  --tensor-parallel-size 1 \
+  --tensor-parallel-size "${D_GPU_COUNT}" \
   --block-size 16 \
   --attention-backend "${ATTENTION_BACKEND}" \
   "${PREFIX_CACHING_ARGS[@]}" \
@@ -381,7 +392,7 @@ python3 tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py "\${args[@]}"
 EOF
 )
 
-docker run --rm \
+docker run --rm "${EVAL_DOCKER_ARGS[@]}" \
   --name "${EVAL_CONTAINER}" \
   --network host \
   -v "${REPO_ROOT}:/workdir" \

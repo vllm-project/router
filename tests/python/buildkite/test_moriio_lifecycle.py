@@ -1,6 +1,7 @@
 """The read workaround must not change the write or non-probe legs."""
 
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import yaml
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / ".buildkite/scripts"))
+from upload_pipeline import render  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -29,9 +32,7 @@ def test_pipeline_settings_and_cleanup(
     bash = os.environ.get("TEST_BASH") or shutil.which("bash")
     if not bash:
         pytest.skip("bash is required to execute the pipeline command")
-    pipeline = yaml.safe_load(
-        (ROOT / ".buildkite/test-nightly.yml").read_text(encoding="utf-8")
-    )
+    pipeline = yaml.safe_load(render(ROOT / ".buildkite/test-nightly.yml"))
     step = next(
         step
         for group in pipeline["steps"]
