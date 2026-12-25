@@ -31,6 +31,9 @@ use vllm_router_rs::config::{
 use vllm_router_rs::core::WorkerFactory;
 use vllm_router_rs::routers::http::router::Router;
 
+#[path = "grpc_vs_http_e2e/history.rs"]
+mod history;
+
 fn test_config(worker_urls: Vec<String>) -> RouterConfig {
     RouterConfig {
         epd: None,
@@ -38,15 +41,21 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         pd_kv_event_sources: Default::default(),
         pd_worker_pairs: Default::default(),
         kv_event_strict_recovery: false,
+        mooncake_store_events: None,
         policy: PolicyConfig::RoundRobin,
+        prefill_policy: None,
+        decode_policy: None,
         host: "127.0.0.1".to_string(),
         port: 3002,
         max_payload_size: 16 * 1024 * 1024,
         request_timeout_secs: 30,
+        sse_forward_stall_timeout_secs:
+            vllm_router_rs::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
         worker_startup_timeout_secs: 5,
         worker_startup_check_interval_secs: 1,
         intra_node_data_parallel_size: 1,
         api_key: None,
+        allow_plaintext_grpc_worker_auth: false,
         api_key_validation_urls: vec![],
         discovery: None,
         metrics: None,
@@ -66,6 +75,10 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         disable_retries: true,
         disable_circuit_breaker: true,
         kv_aware_session_affinity_ttl_secs: None,
+        kv_aware_completion_history: false,
+        session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
+        session_affinity_ttl_secs: 7200,
+        prefix_preparation_timeout_ms: 1000,
         health_check: vllm_router_rs::config::HealthCheckConfig::default(),
         enable_igw: false,
         connection_mode: ConnectionMode::Http,

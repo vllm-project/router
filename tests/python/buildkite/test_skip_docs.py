@@ -8,13 +8,19 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / ".buildkite" / "scripts"))
+import changed_files  # noqa: E402
 import skip_docs  # noqa: E402
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    "path", [".buildkite/pipeline.yml", "tests/python/buildkite/test_skip_docs.py"]
+    "path",
+    [
+        ".buildkite/pipeline.yml",
+        ".github/workflows/pre-commit.yml",
+        "tests/python/buildkite/test_skip_docs.py",
+    ],
 )
 def test_ci_and_test_changes_are_not_docs(path):
     assert not skip_docs.is_doc(path)
@@ -41,8 +47,8 @@ def test_raw_diff_paths_preserved(paths, expected, monkeypatch):
             [sys.executable, "-c", f"import os; os.write(1, {output!r})"], **kwargs
         )
 
-    monkeypatch.setattr(skip_docs.subprocess, "check_output", git_output)
-    assert skip_docs.git_raw("diff") == paths
+    monkeypatch.setattr(changed_files.subprocess, "check_output", git_output)
+    assert changed_files.git_raw("diff") == paths
     assert (
         skip_docs.docs_only_change(
             {
@@ -80,7 +86,7 @@ class TestDocsOnlyChanges:
             "BUILDKITE_PULL_REQUEST": "12",
             "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "main",
         }
-        monkeypatch.setattr(skip_docs, "ROOT", self.root)
+        monkeypatch.setattr(changed_files, "ROOT", self.root)
 
     def git(self, *args):
         return subprocess.check_output(
@@ -104,6 +110,20 @@ class TestDocsOnlyChanges:
         self.commit()
         assert skip_docs.docs_only_change(self.env)
 
+    def test_codeowners_with_ready_label(self):
+        env = {**self.env, "BUILDKITE_PULL_REQUEST_LABELS": "ready"}
+        self.write(".github/CODEOWNERS", "* @owner\n")
+        self.commit()
+        assert skip_docs.docs_only_change(env)
+
+        self.write("README.md", "updated\n")
+        self.commit()
+        assert skip_docs.docs_only_change(env)
+
+        self.write("src/main.rs", 'fn main() { println!("hi"); }\n')
+        self.commit()
+        assert not skip_docs.docs_only_change(env)
+
     def test_mixed_change(self):
         self.write("README.md", "updated\n")
         self.write("src/main.rs", 'fn main() { println!("hi"); }\n')
@@ -113,7 +133,10 @@ class TestDocsOnlyChanges:
     def test_code_renamed_into_docs(self):
         self.git("mv", "src/main.rs", "example.md")
         self.commit()
-        assert not skip_docs.docs_only_change(self.env)
+        assert set(changed_files.resolve_changed_files(self.env) or ()) == {
+            "example.md",
+            "src/main.rs",
+        }
 
     def test_empty_diff(self):
         assert not skip_docs.docs_only_change(self.env)
@@ -126,7 +149,7 @@ class TestDocsOnlyChanges:
 
     def test_unknown_base(self):
         self.env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"] = "missing"
-        assert not skip_docs.docs_only_change(self.env)
+        assert changed_files.resolve_changed_files(self.env) is None
 
     def main_env(self, **overrides):
         return {

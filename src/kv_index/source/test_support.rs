@@ -1,7 +1,57 @@
 //! Shared event fixtures; callers set model and residency-specific fields.
 
+use std::sync::Arc;
+
+use super::events::mooncake_store::PoolSource;
 use super::events::wire::{BlockRemoved, BlockStored, ExternalBlockHash, KVEvent, KVEventBatch};
-use crate::kv_index::{CacheGroup, GroupRule, RoutableTarget, SourceBinding};
+use crate::kv_index::storage::source_transaction::StreamPhase;
+use crate::kv_index::RankOwner;
+use crate::kv_index::{
+    CacheGroup, GroupRule, PoolAccess, PoolGroup, RoutableTarget, SourceBinding,
+};
+
+/// A live single-rank owner for fixtures with no supervisor lifecycle.
+pub(crate) fn current_registration() -> Arc<dyn RankOwner> {
+    struct Current;
+
+    impl RankOwner for Current {
+        fn current(&self, rank: u32) -> bool {
+            rank == 0
+        }
+    }
+
+    Arc::new(Current)
+}
+
+impl SourceBinding {
+    pub(in crate::kv_index) fn with_pool_access(mut self, source: Arc<PoolSource>) -> Self {
+        assert!(self.accepts_pool(&source.access));
+        self.pool_access
+            .get_or_insert_with(Default::default)
+            .get_mut()
+            .push(source);
+        self
+    }
+}
+
+pub(in crate::kv_index) fn full_attention_pool(
+    master: &str,
+    tenant: &str,
+    group_idx: u32,
+    chunk_tokens: u32,
+) -> PoolAccess {
+    PoolAccess {
+        data_master: master.into(),
+        backend_id: master.into(),
+        tenant_id: tenant.into(),
+        allow_mixed_media: false,
+        groups: vec![PoolGroup {
+            group_idx,
+            chunk_tokens,
+            object_prefixes: vec!["model@".into()],
+        }],
+    }
+}
 
 pub(crate) fn full_binding(target: RoutableTarget, block_size: u32) -> SourceBinding {
     SourceBinding::new(
@@ -16,6 +66,32 @@ pub(crate) fn full_binding(target: RoutableTarget, block_size: u32) -> SourceBin
         10_000,
     )
     .unwrap()
+}
+
+/// Continuous replay needs no cache reset, but must retire the old snapshot.
+pub(crate) fn replay_same_stream(binding: &SourceBinding) {
+    let generation = binding.control.generation();
+    assert_ne!(generation, 0);
+    let source_version = || {
+        binding
+            .index
+            .with_source_snapshot(&binding.target, |view| view.source_version())
+            .unwrap()
+    };
+    let version = source_version();
+    assert!(version.is_current());
+
+    let next_seq = binding.with_stream_batch(|state, tx| {
+        assert!(state.visible() && state.phase == StreamPhase::Live);
+        tx.suspend_source(&binding.target.instance_id, binding.target.dp_rank);
+        state.hide();
+        state.phase = StreamPhase::Replaying;
+        state.next_seq.unwrap()
+    });
+    binding.finish_replay(next_seq).unwrap();
+    assert_eq!(binding.control.generation(), generation);
+    assert!(!version.is_current());
+    assert!(source_version().is_current());
 }
 
 pub(crate) fn full_binding_with_adapter(

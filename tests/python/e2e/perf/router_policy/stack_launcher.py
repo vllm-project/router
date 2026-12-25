@@ -1,14 +1,15 @@
 """Launch workers, the router, and replay for one router_policy cell.
 
 Flow:
-  1. Start vLLM workers (engines).
-  2. Wait until every worker passes HTTP /health.
-  3. Start vllm-router (worker URLs + routing policy for this cell).
-  4. Wait until router passes HTTP /health.
-  5. Run agentinfer replay bench against the router.
+  1. Prepare the local model snapshot.
+  2. Start vLLM workers (engines).
+  3. Wait until every worker passes HTTP /health.
+  4. Start vllm-router (worker URLs + routing policy for this cell).
+  5. Wait until router passes HTTP /health.
+  6. Run agentinfer replay bench against the router.
 
-Merged cases use the TraceLab 8-session / 28-request subset; disaggregated
-cases use the context-capped AgentX 6-session / 36-request subset.
+Merged cases use the TraceLab 8-session / 28-request subset.
+Disaggregated cases replay 16 AgentX sessions in two eight-session waves.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
@@ -27,6 +28,7 @@ import socket
 import subprocess
 import time
 from dataclasses import dataclass, field, replace
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -34,11 +36,11 @@ from uuid import uuid4
 import httpx
 import yaml
 
+from tests.python.e2e.perf.baseline import BaselineAttempt
 from tests.python.e2e.perf.router_policy.case_loader import (
     RouterPolicyCase,
     cell_run_suffix,
-    load_router_policy_case,
-    prepare_trace,
+    prepare_model,
 )
 from tests.python.e2e.perf.binaries import preflight_router_bin
 from tests.python.e2e.perf.router_policy.log_summary import (
@@ -46,7 +48,10 @@ from tests.python.e2e.perf.router_policy.log_summary import (
     print_failure_diagnostics,
     write_calibration,
 )
+from tests.python.helpers.ports import reserve_available_ports
 from tests.python.helpers.process import (
+    WorkerStartupError,
+    is_address_in_use,
     RunningProc,
     launch_process,
     launch_router,
@@ -79,7 +84,9 @@ class RouterPolicyStack:
     replay_stream: RunningProc | None = None
     port_holders: list[socket.socket | None] = field(default_factory=list)
     kv_port_holders: list[socket.socket | None] = field(default_factory=list)
+    handshake_port_holders: list[socket.socket | None] = field(default_factory=list)
     nixl_port_holders: list[socket.socket | None] = field(default_factory=list)
+    port_leases: ExitStack = field(default_factory=ExitStack)
     did_cleanup: bool = False
 
 
@@ -110,6 +117,7 @@ def open_cell(case: RouterPolicyCase, *, out_dir: Path | None) -> RouterPolicySt
         "VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES": "0",
         "RUST_LOG": os.environ.get("RUST_LOG", "info"),
         "AGENTX_TASK_STAGGER": str(case.task_stagger),
+        "AGENTX_TASK_WAVES": str(int(case.task_waves)),
     }
     if py_prefix:
         env["PATH"] = os.pathsep.join(
@@ -179,34 +187,15 @@ def cleanup(run: RouterPolicyStack) -> None:
     run.stack.clear()
     release_all_port_holders(run.port_holders)
     release_all_port_holders(run.kv_port_holders)
+    release_all_port_holders(run.handshake_port_holders)
     release_all_port_holders(run.nixl_port_holders)
+    run.port_leases.close()
 
 
 def interrupted(*_):
     if _active is not None:
         cleanup(_active)
     raise SystemExit(130)
-
-
-# Outside the usual ephemeral range, so vLLM's own bind(0) calls during
-# model load do not take the KV event ports after we close the holders.
-_KV_PORT_FIRST = 25100
-_KV_PORT_LAST = 25299
-
-
-def _reserve_kv_port(holders: list[socket.socket | None]) -> int:
-    """Bind one free port in ``25100-25299`` and keep the socket in ``holders``."""
-
-    for port in range(_KV_PORT_FIRST, _KV_PORT_LAST + 1):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError:
-            sock.close()
-            continue
-        holders.append(sock)
-        return port
-    raise RuntimeError(f"no free KV event port in {_KV_PORT_FIRST}-{_KV_PORT_LAST}")
 
 
 def _release_kv_port_holders(run: RouterPolicyStack, worker: int) -> None:
@@ -223,42 +212,50 @@ def _release_kv_port_holders(run: RouterPolicyStack, worker: int) -> None:
         holders[index] = None
 
 
-def allocate_ports(run: RouterPolicyStack) -> None:
-    """Reserve HTTP, gRPC, router, and KV event ports.
-
-    This vLLM build echoes ``kv_events_config`` unchanged. ``tcp://*:0``
-    therefore comes back from ``GetKvEventSources`` as port 0, which the
-    router rejects. PUB and replay use a free port in 25100-25299 instead.
-    Those sockets stay held until the matching worker process is started.
-    """
-
-    release_all_port_holders(run.port_holders)
-    release_all_port_holders(run.kv_port_holders)
-    release_all_port_holders(run.nixl_port_holders)
-    holders: list[socket.socket | None] = []
-    kv_holders: list[socket.socket | None] = []
+def allocate_ports(run: RouterPolicyStack, *, exclude: set[int] | None = None) -> None:
+    """Lease non-ephemeral ports through teardown; hold sockets until launch."""
+    for holders in (
+        run.port_holders,
+        run.kv_port_holders,
+        run.handshake_port_holders,
+        run.nixl_port_holders,
+    ):
+        release_all_port_holders(holders)
+    run.port_leases.close()
     n = run.case.worker_count
+    holders, kv_holders, handshake_holders, nixl_holders = [], [], [], []
+    count = 5 * n + 2 + (n if run.case.prefill_count else 0)
+    with ExitStack() as reservations:
+        leased = iter(
+            reservations.enter_context(
+                reserve_available_ports(count, exclude=exclude or set())
+            )
+        )
 
-    def reserve() -> int:
-        return reserve_port(holders)
+        def reserve(target) -> int:
+            port = reserve_port(target, port=next(leased))
+            reservations.callback(target[-1].close)
+            return port
 
-    alloc: dict[str, Any] = {
-        name: [reserve() for _ in range(n)] for name in ["http", "grpc"]
-    }
-    alloc["router"] = reserve()
-    alloc["metrics"] = reserve()
-    if run.case.prefill_count:
-        alloc["nixl_side"] = [reserve_port(run.nixl_port_holders) for _ in range(n)]
-    kv_pub: list[int] = []
-    kv_replay: list[int] = []
-    for _ in range(n):
-        kv_pub.append(_reserve_kv_port(kv_holders))
-        kv_replay.append(_reserve_kv_port(kv_holders))
-    alloc["kv_pub"] = kv_pub
-    alloc["kv_replay"] = kv_replay
+        alloc: dict[str, Any] = {
+            name: [reserve(holders) for _ in range(n)] for name in ("http", "grpc")
+        }
+        alloc["router"] = reserve(holders)
+        alloc["metrics"] = reserve(holders)
+        if run.case.prefill_count:
+            alloc["nixl_side"] = [reserve(nixl_holders) for _ in range(n)]
+        alloc["kv_pub"], alloc["kv_replay"] = [], []
+        for _ in range(n):
+            alloc["kv_pub"].append(reserve(kv_holders))
+            alloc["kv_replay"].append(reserve(kv_holders))
+        alloc["handshake"] = [reserve(handshake_holders) for _ in range(n)]
+        run.port_leases.enter_context(reservations.pop_all())
     run.port_holders = holders
     run.kv_port_holders = kv_holders
-    run.ports = alloc
+    run.handshake_port_holders = handshake_holders
+    run.nixl_port_holders = nixl_holders
+    run.ports.clear()
+    run.ports.update(alloc)
 
 
 def engine_command(run: RouterPolicyStack, i: int):
@@ -315,6 +312,7 @@ def engine_command(run: RouterPolicyStack, i: int):
         host="127.0.0.1",
         port=ports["http"][i],
         grpc_port=ports["grpc"][i],
+        handshake_port=ports["handshake"][i],
         language_model_only=True,
         enable_prompt_tokens_details=True,
         reasoning_parser="none",
@@ -325,61 +323,113 @@ def engine_command(run: RouterPolicyStack, i: int):
 
 
 def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
-    """Launch all workers before waiting for health, sharing one startup deadline."""
-    case, ports = run.case, run.ports
+    """Retry early bind exits at most twice, within the original group deadline."""
     deadline = time.monotonic() + timeout
-    workers = []
+    excluded: set[int] = set()
     try:
-        for i in range(case.worker_count):
-            release_worker_port_holders(run.port_holders, i, case.worker_count)
-            _release_kv_port_holders(run, i)
-            worker_env = run.env | {"CUDA_VISIBLE_DEVICES": run.gpus[i]}
-            if case.prefill_count:
-                run.nixl_port_holders[i].close()
-                run.nixl_port_holders[i] = None
-                worker_env.update(
-                    VLLM_NIXL_SIDE_CHANNEL_HOST="127.0.0.1",
-                    VLLM_NIXL_SIDE_CHANNEL_PORT=str(ports["nixl_side"][i]),
-                    UCX_TLS=os.environ.get("UCX_TLS", "all"),
-                )
-            worker_cmd = engine_command(run, i)
-            worker_log = run.out / f"engine{i}.log"
-            Path(str(worker_log) + ".command.json").write_text(
-                json.dumps(worker_cmd, indent=2), encoding="utf-8"
+        for attempt in range(3):
+            (run.out / "ports.json").write_text(
+                json.dumps(run.ports, indent=2), encoding="utf-8"
             )
-            worker = launch_worker(
-                worker_cmd,
-                label=f"engine{i}",
-                env=worker_env,
-                log_prefix="router_policy",
-                log_path=worker_log,
-            )
-            run.stack.append(worker)
-            workers.append(worker)
-        wait_workers_ready(
-            [
-                (
-                    f"http://127.0.0.1:{ports['http'][i]}/health",
-                    worker.proc,
-                    worker.label,
+            try:
+                _start_workers_once(run, deadline=deadline)
+                return
+            except WorkerStartupError as error:
+                failed = next(
+                    (worker for worker in run.stack if worker.proc is error.process),
+                    None,
                 )
-                for i, worker in enumerate(workers)
-            ],
-            max(0, deadline - time.monotonic()),
-            prefix="router_policy",
-        )
-    except Exception:
+                output = error.output
+                if failed is not None:
+                    failed.stop()
+                    with failed.lock:
+                        output += "".join(failed.lines)
+                if (
+                    not error.before_ready
+                    or error.process.returncode == 0
+                    or not is_address_in_use(output)
+                    or attempt == 2
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                print(f"WORKER_PORT_RETRY {attempt + 1}/2: {error}", flush=True)
+                excluded.update(
+                    port
+                    for value in run.ports.values()
+                    for port in (value if isinstance(value, list) else [value])
+                )
+                cleanup(run)
+                if time.monotonic() >= deadline:
+                    raise
+                (run.out / "ports.json").replace(
+                    run.out / f"ports.json.attempt-{attempt + 1}"
+                )
+                for path in run.out.glob("engine*.log*"):
+                    if path.name.endswith((".log", ".command.json")):
+                        path.replace(
+                            path.with_name(f"{path.name}.attempt-{attempt + 1}")
+                        )
+                run.did_cleanup = False
+                allocate_ports(run, exclude=excluded)
+    except BaseException:
         cleanup(run)
         raise
+
+
+def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
+    case, ports = run.case, run.ports
+    workers = []
+    for i in range(case.worker_count):
+        release_worker_port_holders(run.port_holders, i, case.worker_count)
+        _release_kv_port_holders(run, i)
+        worker_env = run.env | {"CUDA_VISIBLE_DEVICES": run.gpus[i]}
+        if case.prefill_count:
+            run.nixl_port_holders[i].close()
+            run.nixl_port_holders[i] = None
+            worker_env.update(
+                VLLM_NIXL_SIDE_CHANNEL_HOST="127.0.0.1",
+                VLLM_NIXL_SIDE_CHANNEL_PORT=str(ports["nixl_side"][i]),
+                UCX_TLS=os.environ.get("UCX_TLS", "all"),
+            )
+        worker_cmd = engine_command(run, i)
+        worker_log = run.out / f"engine{i}.log"
+        Path(str(worker_log) + ".command.json").write_text(
+            json.dumps(worker_cmd, indent=2), encoding="utf-8"
+        )
+        run.handshake_port_holders[i].close()
+        run.handshake_port_holders[i] = None
+        worker = launch_worker(
+            worker_cmd,
+            label=f"engine{i}",
+            env=worker_env,
+            log_prefix="router_policy",
+            log_path=worker_log,
+        )
+        run.stack.append(worker)
+        workers.append(worker)
+    wait_workers_ready(
+        [
+            (
+                f"http://127.0.0.1:{ports['http'][i]}/health",
+                worker.proc,
+                worker.label,
+            )
+            for i, worker in enumerate(workers)
+        ],
+        max(0, deadline - time.monotonic()),
+        prefix="router_policy",
+        verify_ownership=True,
+    )
 
 
 def router_command(run: RouterPolicyStack):
     rp = run.case.router
     ports = run.ports
     policy = str(rp.get("policy", run.case.policy))
-    # kv_aware_aff is this suite's label for kv_aware plus the affinity TTL flag.
-    # Every other JSON policy is passed through unchanged.
-    router_policy = "kv_aware" if policy == "kv_aware_aff" else policy
+    # Keep distinct result series for variants of the same Router policy.
+    router_policy = (
+        "kv_aware" if policy in {"kv_aware_aff", "kv_aware_bypass"} else policy
+    )
     scheme = str(rp.get("protocol", "grpc"))
     url_key = "grpc" if scheme == "grpc" else "http"
     ttl = rp.get("kv_aware_session_affinity_ttl_secs")
@@ -396,6 +446,8 @@ def router_command(run: RouterPolicyStack):
         prometheus_host="127.0.0.1",
         prometheus_port=ports["metrics"],
         policy=router_policy,
+        pd_bypass_policy=rp.get("pd_bypass_policy"),
+        pd_bypass_d_max_tokens=rp.get("pd_bypass_d_max_tokens"),
         worker_startup_check_interval=1,
         router_temperature=rp.get("router_temperature", 0),
         kv_penalty_host=rp.get("kv_penalty_host", 0.8),
@@ -443,7 +495,7 @@ def runtime_config(run: RouterPolicyStack):
         "trace_same_agent_gap_offset_seconds": 0.0,
         "interval_mode": "trace",
         "max_inflight_requests": case.max_inflight,
-        "sample_seed": 0,
+        "sample_seed": case.sample_seed,
         "request_timeout_seconds": 3600,
     }
     if case.trace_type == "tracelab":
@@ -629,35 +681,27 @@ def snapshot(run: RouterPolicyStack, dest: Path, *, strict: bool = True) -> list
 
 
 def run_router_policy_cell(
-    case_file: Path,
+    case: RouterPolicyCase,
     *,
     replay_validator: ReplayValidator,
-    concurrency: int | None = None,
     out_dir: Path | None = None,
     run_suffix: str | None = None,
+    baseline: BaselineAttempt | None = None,
 ) -> Path:
-    """Start workers, router, and AgentX replay for one case JSON."""
+    """Start workers, router, and AgentX replay for one prepared case."""
 
     global _active
-    case_path = case_file.resolve()
-    os.environ["AGENTX_CASE_FILE"] = str(case_path)
+    os.environ["AGENTX_CASE_FILE"] = str(case.path.resolve())
     if run_suffix is None:
         run_suffix = cell_run_suffix()
     os.environ["AGENTX_RUN_SUFFIX"] = run_suffix
-    case = load_router_policy_case(case_path, concurrency=concurrency)
-    trace_dir = (
-        out_dir
-        if out_dir is not None
-        else case.perf_work_root / f"{case.id}-{run_suffix}"
-    )
+    model = str(prepare_model(case.model))
+    print(f"[router_policy] Using local model snapshot {model}", flush=True)
+    # P/D KV discovery matches the replay model against the worker's model ID.
     case = replace(
         case,
-        trace_path=prepare_trace(
-            case.trace_path,
-            out_dir=trace_dir,
-            trace_type=case.trace_type,
-            expected_sha256=case.trace_sha256,
-        ),
+        model=model,
+        served_model_name=model if case.prefill_count else case.served_model_name,
     )
     run = open_cell(case, out_dir=out_dir)
     _active = run
@@ -665,7 +709,7 @@ def run_router_policy_cell(
     try:
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[signum] = signal.signal(signum, interrupted)
-        _run_cell(run, replay_validator=replay_validator)
+        _run_cell(run, replay_validator=replay_validator, baseline=baseline)
     finally:
         _active = None
         for signum, handler in previous_handlers.items():
@@ -673,7 +717,12 @@ def run_router_policy_cell(
     return run.out
 
 
-def _run_cell(run: RouterPolicyStack, *, replay_validator: ReplayValidator) -> None:
+def _run_cell(
+    run: RouterPolicyStack,
+    *,
+    replay_validator: ReplayValidator,
+    baseline: BaselineAttempt | None,
+) -> None:
     case = run.case
     settle = float(os.environ.get("AGENTX_PORT_SETTLE_SEC", "2"))
     if settle > 0:
@@ -705,7 +754,19 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
-if _delay > 0:
+if os.environ.get("AGENTX_TASK_WAVES") == "1":
+    async def execute(self):
+        width = self.config.experiment.max_concurrency
+        tasks = self.plan.tasks
+        results = []
+        for start in range(0, len(tasks), width):
+            wave = tasks[start : start + width]
+            results.extend(await asyncio.gather(*(self._execute_task(task) for task in wave)))
+        return tuple(results)
+
+    ReplayExecutor.execute = execute
+    print("Replay uses session waves", flush=True)
+elif _delay > 0:
     async def execute(self):
         semaphore = asyncio.Semaphore(self.config.experiment.max_concurrency)
 
@@ -722,13 +783,14 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
 """
     )
     config = runtime_config(run)
-    (run.out / "ports.json").write_text(json.dumps(ports, indent=2))
-
+    configured_ports = ports.copy()
     started = time.monotonic()
     try:
         try:
             preflight_router_bin(case.router_bin)
             start_workers(run)
+            if ports != configured_ports:
+                config = runtime_config(run)
             _require_resolved_kv_events(run)
             print(f"ENGINES_READY {time.monotonic() - started:.0f}s", flush=True)
             release_router_port_holders(run.port_holders, case.worker_count)
@@ -862,6 +924,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
             wall_seconds=time.monotonic() - started,
             stalled=stalled,
             snapshot_errors=snapshot_errors,
+            baseline=baseline,
         )
     finally:
         cleanup(run)

@@ -27,13 +27,50 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from tests.python.helpers.ports import owns_listener
+
 logger = logging.getLogger(__name__)
+
+
+class WorkerStartupError(RuntimeError):
+    """A worker exited while its startup group was being checked."""
+
+    def __init__(
+        self,
+        label: str,
+        process: subprocess.Popen,
+        *,
+        output: str = "",
+        before_ready: bool = True,
+    ):
+        super().__init__(
+            f"{label} exited early (code={process.returncode}); see its log above"
+        )
+        self.process = process
+        self.output = output
+        self.before_ready = before_ready
+
+
+def is_address_in_use(message: str) -> bool:
+    text = message.lower()
+    return any(
+        marker in text
+        for marker in (
+            "address already in use",
+            "eaddrinuse",
+            "errno 98",
+            "os error 98",
+            "error 10048",
+            "only one usage of each socket address",
+        )
+    )
 
 
 def _progress(prefix: str, msg: str) -> None:
@@ -42,7 +79,11 @@ def _progress(prefix: str, msg: str) -> None:
 
 def _http_ok(url: str) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        open_url = urllib.request.urlopen
+        if urlparse(url).hostname in ("127.0.0.1", "localhost", "::1"):
+            # Readiness probes for local children must not use runner proxies.
+            open_url = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        with open_url(url, timeout=5) as resp:
             return 200 <= resp.status < 300
     except (urllib.error.URLError, TimeoutError, OSError):
         return False
@@ -66,6 +107,8 @@ def _popen(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         start_new_session=start_new_session,
     )
@@ -74,7 +117,7 @@ def _popen(
 def _pipe(
     proc: subprocess.Popen,
     label: str,
-    sink: list[str] | None,
+    sink: list[str] | deque[str] | None,
     lock: threading.Lock,
     log_fp=None,
 ) -> threading.Thread:
@@ -104,9 +147,16 @@ def wait_http(
     *,
     prefix: str,
     interval: float = 2.0,
+    verify_ownership: bool = False,
 ) -> None:
     """Wait for an HTTP endpoint while its process is running."""
-    wait_workers_ready([(url, proc, label)], timeout, prefix=prefix, interval=interval)
+    wait_workers_ready(
+        [(url, proc, label)],
+        timeout,
+        prefix=prefix,
+        interval=interval,
+        verify_ownership=verify_ownership,
+    )
 
 
 def wait_workers_ready(
@@ -115,6 +165,7 @@ def wait_workers_ready(
     *,
     prefix: str,
     interval: float = 2.0,
+    verify_ownership: bool = False,
 ) -> None:
     """Wait for already-started ``(health_url, process, label)`` workers together.
 
@@ -126,15 +177,25 @@ def wait_workers_ready(
     started = time.monotonic()
     last_log = started
     while pending and time.monotonic() - started < timeout:
-        for _, proc, label in workers:
+        for index, (_, proc, label) in enumerate(workers):
             if proc.poll() is not None:
-                raise RuntimeError(
-                    f"{label} exited early (code={proc.returncode}); see its log above"
+                raise WorkerStartupError(
+                    label,
+                    proc,
+                    before_ready=index in pending,
                 )
         waiting = []
         for index in pending:
-            url, _, label = workers[index]
-            if _http_ok(url):
+            url, proc, label = workers[index]
+            parsed = urlparse(url)
+            if _http_ok(url) and (
+                not verify_ownership
+                or owns_listener(
+                    proc,
+                    parsed.hostname or "127.0.0.1",
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                )
+            ):
                 _progress(
                     prefix,
                     f"{label} ready at {url} ({time.monotonic() - started:.0f}s)",
@@ -258,7 +319,7 @@ class RunningProc:
     thread: threading.Thread
     label: str
     log_prefix: str = "perf"
-    lines: list[str] = field(default_factory=list)
+    lines: list[str] | deque[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     log_fp: object | None = None
 
@@ -278,7 +339,12 @@ class RunningProc:
             self.log_fp = None
 
 
-def reserve_port(holders: list[socket.socket | None], host: str = "127.0.0.1") -> int:
+def reserve_port(
+    holders: list[socket.socket | None],
+    host: str = "127.0.0.1",
+    *,
+    port: int = 0,
+) -> int:
     """Bind ``host:0``, keep the socket in ``holders``, and return the port.
 
     Holder order for a multi-worker cell is HTTP ports, then gRPC ports, then
@@ -287,7 +353,11 @@ def reserve_port(holders: list[socket.socket | None], host: str = "127.0.0.1") -
     """
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind((host, 0))
+    try:
+        sock.bind((host, port))
+    except BaseException:
+        sock.close()
+        raise
     port = int(sock.getsockname()[1])
     holders.append(sock)
     return port
@@ -536,16 +606,28 @@ def launch_worker(
     stream to stderr.
     """
     log_fp = _open_log(log_path)
-    proc = _popen(cmd, env, prefix=log_prefix)
-    thread = _pipe(proc, label, None, threading.Lock(), log_fp)
+    try:
+        proc = _popen(cmd, env, prefix=log_prefix)
+    except BaseException:
+        if log_fp is not None:
+            log_fp.close()
+        raise
+    lines: deque[str] = deque(maxlen=200)
+    lock = threading.Lock()
+    thread = _pipe(proc, label, lines, lock, log_fp)
     try:
         if ready_url:
             wait_http(ready_url, timeout, proc, label, prefix=log_prefix)
         elif sleep_s > 0:
             time.sleep(sleep_s)
         if proc.poll() is not None:
-            raise RuntimeError(
-                f"{label} exited early (code={proc.returncode}); see its log above"
+            thread.join(timeout=5)
+            with lock:
+                output = "".join(lines)
+            raise WorkerStartupError(
+                label,
+                proc,
+                output=output,
             )
     except Exception:
         _stop_proc(proc, thread, 120.0, label, prefix=log_prefix)
@@ -558,6 +640,8 @@ def launch_worker(
         label=label,
         log_prefix=log_prefix,
         log_fp=log_fp,
+        lines=lines,
+        lock=lock,
     )
 
 

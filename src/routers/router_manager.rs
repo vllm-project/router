@@ -7,6 +7,7 @@
 use crate::config::RouterConfig;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -23,6 +24,7 @@ use axum::{
     extract::Request,
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use dashmap::DashMap;
 use std::sync::Arc;
@@ -62,7 +64,6 @@ pub struct RouterManager {
     client: reqwest::Client,
 
     /// Configuration
-    #[allow(dead_code)] // May be used in future enhancements
     config: RouterConfig,
 }
 
@@ -196,6 +197,15 @@ impl RouterManager {
         &self,
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
+        // This entry point builds BasicWorker, which never expands HTTP ranks.
+        if !matches!(config.worker_type.as_deref(), Some("prefill" | "decode")) {
+            crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
+                WorkerErrorResponse {
+                    error,
+                    code: "INVALID_WORKER_URL".into(),
+                }
+            })?;
+        }
         // Build labels from configuration
         let mut labels = config.labels.clone();
 
@@ -259,43 +269,37 @@ impl RouterManager {
                 labels.clone(),
                 CircuitBreakerConfig::default(),
             ),
-            _ => WorkerFactory::create_regular_with_labels(
+            // IGW registers one endpoint per group. Keep its size so canaries
+            // skip unpinned multi-rank workers.
+            _ => WorkerFactory::create_regular_with_labels_and_dp_size(
                 config.url.clone(),
                 labels.clone(),
                 CircuitBreakerConfig::default(),
+                self.config.intra_node_data_parallel_size,
             ),
         };
 
-        // Register worker
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
-
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-        if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
+        let policy_hint = labels.get("policy").map(String::as_str);
+        let regular = if worker_arc.worker_type() == WorkerType::Regular {
+            self.routers
                 .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                let info = router.discover_kv_worker(worker_arc.base_url()).await;
-                if self
-                    .worker_registry
-                    .get_by_url(worker_arc.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, &worker_arc))
-                {
-                    router.register_kv_target(
-                        worker_arc.as_ref(),
-                        info.as_ref().map(|(info, _)| info),
-                    );
-                }
-            } else {
+                .map(|router| router.clone())
+        } else {
+            None
+        };
+        let (worker_id, policy) = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router
+                .register_managed_worker(&worker_arc, policy_hint)
+                .await
+        } else {
+            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+            if worker_arc.worker_type() == WorkerType::Regular {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
                 }
@@ -306,6 +310,13 @@ impl RouterManager {
                     }
                 }
             }
+            (worker_id, policy)
+        };
+
+        // Stateful policies (cache_aware) need init_workers() to build the
+        // model's tree; without it every request takes the random fallback.
+        if policy.requires_initialization() {
+            policy.init_workers(&self.worker_registry.get_by_model_fast(&model_id));
         }
 
         // Log which type of router would handle this worker (for debugging)
@@ -342,27 +353,28 @@ impl RouterManager {
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let removed = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.remove_registered_worker(url)
+        } else {
+            self.worker_registry.remove_by_url(url).inspect(|worker| {
+                if worker.worker_type() == WorkerType::Regular {
                     crate::routers::router::Router::unregister_kv_target(
                         &self.policy_registry,
                         worker.as_ref(),
                     );
                 }
-            }
-            self.policy_registry.on_worker_removed(worker.model_id());
+                self.policy_registry.on_worker_removed(worker.model_id());
+            })
+        };
+        if let Some(worker) = removed {
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -425,6 +437,7 @@ impl RouterManager {
     /// Query model identity through OpenAI `/v1/models` or the gRPC control API.
     async fn query_model_id(&self, url: &str) -> Result<String, String> {
         if crate::backend::is_grpc_url(url) {
+            // IGW registration accepts caller-supplied URLs. Keep the shared worker key private.
             let info = crate::backend::get_grpc_model_info(url, Duration::from_secs(10)).await?;
             let model_id = if info.served_model_name.is_empty() {
                 info.model_id
@@ -437,10 +450,7 @@ impl RouterManager {
         }
 
         let models_url = format!("{}/v1/models", url.trim_end_matches('/'));
-        let response = self
-            .client
-            .get(&models_url)
-            .send()
+        let response = crate::otel_http::send_request(self.client.get(&models_url))
             .await
             .map_err(|error| format!("request to {models_url} failed: {error}"))?;
         if !response.status().is_success() {
@@ -598,6 +608,10 @@ impl WorkerManagement for RouterManager {
     fn get_worker_urls(&self) -> Vec<String> {
         self.worker_registry.get_all_urls()
     }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
+    }
 }
 
 #[async_trait]
@@ -642,21 +656,26 @@ impl RouterTrait for RouterManager {
 
     /// Get available models - query from worker registry
     async fn get_models(&self, _req: Request<Body>) -> Response {
-        // Get models from worker registry
         let models = self.worker_registry.get_models();
 
-        if models.is_empty() {
-            (StatusCode::SERVICE_UNAVAILABLE, "No models available").into_response()
-        } else {
-            (
-                StatusCode::OK,
+        let data: Vec<serde_json::Value> = models
+            .into_iter()
+            .map(|model_id| {
                 serde_json::json!({
-                    "models": models
+                    "id": model_id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "vllm",
                 })
-                .to_string(),
-            )
-                .into_response()
-        }
+            })
+            .collect();
+
+        let body = serde_json::json!({
+            "object": "list",
+            "data": data,
+        });
+
+        (StatusCode::OK, Json(body)).into_response()
     }
 
     /// Get model information
@@ -897,6 +916,27 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    /// Route anthropic messages request
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let model_id = body.model.as_str();
+        let router = self.select_router_for_request(headers, Some(model_id));
+
+        if let Some(router) = router {
+            router.route_messages(headers, body, Some(model_id)).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Model '{}' not found or no router available", model_id),
+            )
+                .into_response()
+        }
+    }
+
     /// Route rerank request
     async fn route_rerank(
         &self,
@@ -1018,6 +1058,8 @@ impl std::fmt::Debug for RouterManager {
 mod tests {
     use super::*;
     use crate::config::PolicyConfig;
+    use crate::core::BasicWorker;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
@@ -1056,6 +1098,12 @@ mod tests {
                 registry.clone(),
                 policies,
             );
+            let pinned = format!("{url}@0");
+            assert!(WorkerManagement::add_worker(&manager, &pinned)
+                .await
+                .unwrap_err()
+                .contains("without @rank"));
+            assert!(registry.get_by_url(&pinned).is_none());
             let labels = hint.map_or_else(Default::default, |value| {
                 [("policy".to_string(), value.to_string())]
                     .into_iter()
@@ -1081,5 +1129,62 @@ mod tests {
             );
         }
         server.abort();
+    }
+
+    fn manager_with_models(models: &[&str]) -> RouterManager {
+        let registry = Arc::new(WorkerRegistry::new());
+        for model in models {
+            registry.register(Arc::new(
+                BasicWorker::new(format!("http://{model}:8000"), WorkerType::Regular)
+                    .with_labels(HashMap::from([("model_id".to_string(), model.to_string())])),
+            ));
+        }
+        RouterManager::new(
+            RouterConfig::default(),
+            reqwest::Client::new(),
+            registry,
+            Arc::new(crate::policies::PolicyRegistry::new(
+                PolicyConfig::RoundRobin,
+            )),
+        )
+    }
+
+    async fn get_models_json(manager: &RouterManager) -> serde_json::Value {
+        let response = manager.get_models(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_openai_model_list() {
+        let manager = manager_with_models(&["model-a", "model-b"]);
+        let mut body = get_models_json(&manager).await;
+        body["data"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "object": "list",
+                "data": [
+                    {"id": "model-a", "object": "model", "created": 0, "owned_by": "vllm"},
+                    {"id": "model-b", "object": "model", "created": 0, "owned_by": "vllm"},
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_models_returns_empty_list_without_workers() {
+        let manager = manager_with_models(&[]);
+        assert_eq!(
+            get_models_json(&manager).await,
+            serde_json::json!({"object": "list", "data": []})
+        );
     }
 }

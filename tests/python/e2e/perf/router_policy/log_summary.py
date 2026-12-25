@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from tests.python.e2e.perf.baseline import BaselineAttempt, BaselineRegression
 from tests.python.e2e.perf.router_policy.case_loader import (
     cell_run_suffix,
     router_policy_result_path,
@@ -151,8 +152,7 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print("\n--- cell summary (worker/router streams stopped) ---", flush=True)
     if hint:
         print(f"DIAGNOSTIC {hint}", flush=True)
-    extras = _write_results_summary_from_calibration(out)
-    print_artifacts(out, workers, extras=extras)
+    print_artifacts(out, workers)
 
 
 def sum_metric(path, name):
@@ -254,16 +254,22 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
 
 
 def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
-    """Check index/affinity activity from the final snapshot of this cell's router."""
+    """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    if run.case.policy not in {"kv_aware", "kv_aware_aff"}:
+    if run.case.policy not in {"kv_aware", "kv_aware_aff", "kv_aware_bypass"}:
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
         "hit": (placement_metric, {"result": "hit"}),
         "miss": (placement_metric, {"result": "miss"}),
     }
+    if run.case.policy == "kv_aware_bypass":
+        selectors["accepted"] = (
+            "vllm_router_pd_prefill_bypass_total",
+            {"result": "accepted"},
+        )
+        selectors["skipped"] = ("vllm_router_pd_prefill_bypass_skipped_total", {})
     if run.case.policy == "kv_aware_aff":
         affinity_metric = "vllm_router_prefix_routing_decisions_total"
         affinity_labels = {"policy": "kv_aware", "stage": "regular"}
@@ -316,6 +322,12 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             "subscriptions and the engine publishes the sha256_cbor contract "
             f"(see #493); snapshot={snapshot}"
         )
+    if run.case.policy == "kv_aware_bypass":
+        checks["bypass"] = {key: counters[key] for key in ("accepted", "skipped")}
+        if not active(("accepted", "skipped")):
+            checks["errors"].append(f"Missing or invalid bypass activity in {snapshot}")
+        elif counters["accepted"] == 0:
+            print("DIAGNOSTIC no accepted bypass during replay", flush=True)
     if run.case.policy == "kv_aware_aff":
         checks["affinity"] = {
             "metric": affinity_metric,
@@ -479,6 +491,7 @@ def write_calibration(
     wall_seconds: float,
     stalled: bool,
     snapshot_errors: list[str] | None = None,
+    baseline: BaselineAttempt | None = None,
 ) -> None:
     """Write calibration.json from the replay rows, then print the summary."""
 
@@ -612,7 +625,19 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
-    (run.out / "calibration.json").write_text(json.dumps(stats, indent=2))
+    calibration = run.out / "calibration.json"
+    regression = None
+    if stats["ok"] and baseline is not None:
+        try:
+            baseline.check(stats)
+        except BaselineRegression as exc:
+            regression = exc
+            stats["ok"] = False
+            stats["baseline_regressions"] = exc.failures
+    calibration.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    if regression is not None:
+        print_failure_diagnostics(run, hint=str(regression))
+        raise regression
     emit_run_summary(
         run,
         stats,

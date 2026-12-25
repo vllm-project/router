@@ -1,5 +1,5 @@
 use super::*;
-use crate::program_scheduling::ProgramBindingStrategy;
+use crate::program_core::ProgramBindingStrategy;
 
 /// Configuration validator
 pub struct ConfigValidator;
@@ -7,6 +7,19 @@ pub struct ConfigValidator;
 impl ConfigValidator {
     /// Validate a complete router configuration
     pub fn validate(config: &RouterConfig) -> ConfigResult<()> {
+        if let Some(endpoint) = &config.mooncake_store_events {
+            if !endpoint.starts_with("tcp://")
+                || endpoint
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '@')
+                || endpoint.ends_with('/')
+                || crate::kv_index::canonical_endpoint(endpoint).is_err()
+            {
+                return Err(ConfigError::ValidationFailed {
+                    reason: "--mooncake-store-events must be a tcp://host:port address".into(),
+                });
+            }
+        }
         if let Some(ttl_secs) = config.kv_aware_session_affinity_ttl_secs {
             if !(1..=31_536_000).contains(&ttl_secs) {
                 return Err(ConfigError::InvalidValue {
@@ -15,6 +28,22 @@ impl ConfigValidator {
                     reason: "Must be between 1 and 31536000 seconds".to_string(),
                 });
             }
+        }
+        if config.session_affinity == SessionAffinityMode::Hard
+            && !(1..=31_536_000).contains(&config.session_affinity_ttl_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "session_affinity_ttl_secs".to_string(),
+                value: config.session_affinity_ttl_secs.to_string(),
+                reason: "Must be between 1 and 31536000 seconds".to_string(),
+            });
+        }
+        if !(1..=60_000).contains(&config.prefix_preparation_timeout_ms) {
+            return Err(ConfigError::InvalidValue {
+                field: "prefix_preparation_timeout_ms".to_string(),
+                value: config.prefix_preparation_timeout_ms.to_string(),
+                reason: "Must be between 1 and 60000 milliseconds".to_string(),
+            });
         }
         // Check if service discovery is enabled (either via discovery config or vLLM mode)
         let has_service_discovery = config.discovery.as_ref().is_some_and(|d| d.enabled)
@@ -28,6 +57,12 @@ impl ConfigValidator {
 
         Self::validate_mode(&config.mode, has_service_discovery)?;
         Self::validate_policy(&config.policy)?;
+        if let Some(policy) = &config.prefill_policy {
+            Self::validate_policy(policy)?;
+        }
+        if let Some(policy) = &config.decode_policy {
+            Self::validate_policy(policy)?;
+        }
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -234,7 +269,7 @@ impl ConfigValidator {
                         reason: format!("Unable to read prediction profile '{path}': {error}"),
                     }
                 })?;
-                crate::program_scheduling::prediction_profile::validate_profile_json(
+                crate::program_core::prediction_profile::validate_profile_json(
                     &raw,
                     &prediction.return_time_bucket_bounds_seconds,
                     &prediction.output_length_bucket_bounds_tokens,
@@ -509,6 +544,9 @@ impl ConfigValidator {
                 // Session expiration is sourced from the environment; no
                 // structured config to validate here.
             }
+            PolicyConfig::LeastLoad => {
+                // In-flight load is read from the worker. No extra config.
+            }
             PolicyConfig::RendezvousHash => {
                 // No specific validation needed
             }
@@ -538,6 +576,14 @@ impl ConfigValidator {
             return Err(ConfigError::InvalidValue {
                 field: "request_timeout_secs".to_string(),
                 value: config.request_timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+
+        if config.sse_forward_stall_timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "sse_forward_stall_timeout_secs".to_string(),
+                value: config.sse_forward_stall_timeout_secs.to_string(),
                 reason: "Must be > 0".to_string(),
             });
         }
@@ -1013,6 +1059,37 @@ mod tests {
             config.kv_aware_session_affinity_ttl_secs = Some(ttl);
             assert!(ConfigValidator::validate(&config).is_err());
         }
+
+        config.kv_aware_session_affinity_ttl_secs = None;
+        config.session_affinity = SessionAffinityMode::Hard;
+        config.session_affinity_ttl_secs = 7200;
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for ttl in [0, 31_536_001] {
+            config.session_affinity_ttl_secs = ttl;
+            assert!(ConfigValidator::validate(&config).is_err());
+        }
+    }
+
+    #[test]
+    fn prefix_preparation_timeout_defaults_to_one_second_and_is_bounded() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        assert_eq!(
+            config.prefix_preparation_timeout(),
+            std::time::Duration::from_secs(1)
+        );
+        for ms in [1, 2500, 60_000] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_ok(), "{ms}");
+        }
+        for ms in [0, 60_001] {
+            config.prefix_preparation_timeout_ms = ms;
+            assert!(ConfigValidator::validate(&config).is_err(), "{ms}");
+        }
     }
 
     #[test]
@@ -1051,28 +1128,28 @@ mod tests {
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     linear_seconds_per_1k_tokens: f64::NAN,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                prefill_cost_model: crate::program_scheduling::PrefillCostModel {
+                prefill_cost_model: crate::program_core::PrefillCostModel {
                     decode_throughput_alpha: 1.1,
                     ..valid.prefill_cost_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     fixed_step_seconds: 0.0,
                     ..valid.decode_throughput_model
                 },
                 ..valid.clone()
             },
             ProgramSchedulingConfig {
-                decode_throughput_model: crate::program_scheduling::DecodeThroughputModel {
+                decode_throughput_model: crate::program_core::DecodeThroughputModel {
                     context_step_seconds_per_token: -1.0,
                     ..valid.decode_throughput_model
                 },
@@ -1132,6 +1209,41 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn mooncake_events_require_a_tcp_connect_address() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::Random,
+        );
+        for valid in ["tcp://mooncake-master:5557", "tcp://[::1]:5557"] {
+            config.mooncake_store_events = Some(valid.into());
+            assert!(ConfigValidator::validate(&config).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "TCP://mooncake-master:5557",
+            "http://mooncake-master:5557",
+            "tcp://mooncake-master",
+            "tcp://mooncake-master:0",
+            "tcp://*:5557",
+            "tcp://0.0.0.0:5557",
+            "tcp://[::]:5557",
+            "tcp://@mooncake-master:5557",
+            "tcp://mooncake-master:5557/",
+            "tcp://mooncake-master:5557/events",
+            "tcp://mooncake-master:\t5557",
+        ] {
+            config.mooncake_store_events = Some(invalid.into());
+            let error = ConfigValidator::validate(&config).unwrap_err();
+            assert!(
+                error.to_string().contains("--mooncake-store-events"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1287,6 +1399,29 @@ mod tests {
         );
 
         assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn igw_validates_both_stage_overrides() {
+        let invalid = PolicyConfig::CacheAware {
+            cache_threshold: 2.0,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1_000_000,
+        };
+        for (prefill_policy, decode_policy) in
+            [(Some(invalid.clone()), None), (None, Some(invalid))]
+        {
+            let config = RouterConfig {
+                enable_igw: true,
+                prefill_policy,
+                decode_policy,
+                ..RouterConfig::default()
+            };
+            let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+            assert!(error.contains("cache_threshold"), "{error}");
+        }
     }
 
     #[test]
