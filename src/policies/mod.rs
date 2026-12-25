@@ -13,6 +13,7 @@ mod consistent_hash;
 mod factory;
 mod kv_aware;
 mod least_load;
+pub(crate) mod pd;
 mod power_of_two;
 mod random;
 mod registry;
@@ -282,9 +283,10 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Helper function to filter healthy workers and return their indices.
-/// This is status: a half-open worker whose probe is in flight is included,
-/// so policies that keep bindings (KV-aware, sticky sessions) keep them.
+/// Ask the worker for live availability. P/D projections delegate this
+/// check while isolating the mutable breaker handle. This is status: a
+/// half-open worker whose probe is in flight is included, so policies that
+/// keep bindings (KV-aware, sticky sessions) keep them.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
