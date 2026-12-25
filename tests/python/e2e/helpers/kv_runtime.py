@@ -18,11 +18,11 @@ from uuid import uuid4
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 
-from tests.python.e2e.acc.kv_events import KvEventProxy, batch_events
 from tests.python.e2e.function.helpers.launch import (
     find_distinct_available_ports,
     router_launch_prefix,
 )
+from tests.python.e2e.helpers.kv_events import KvEventProxy, batch_events
 from tests.python.helpers.mock_worker import kv_store
 from tests.python.helpers.process import launch_router, router_cmd
 

@@ -3,8 +3,8 @@
 import msgpack
 import pytest
 
-from tests.python.e2e.acc.kv_events import empty_batch
-from tests.python.e2e.acc.runtime import wait_for
+from tests.python.e2e.helpers.kv_events import empty_batch
+from tests.python.e2e.helpers.kv_runtime import wait_for
 from tests.python.helpers.mock_worker import kv_store
 
 

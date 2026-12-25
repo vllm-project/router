@@ -7,7 +7,7 @@ import pytest
 import requests
 from prometheus_client.parser import text_string_to_metric_families
 
-from tests.python.e2e.acc.runtime import BLOCK_SIZE, Scenario, wait_for
+from tests.python.e2e.helpers.kv_runtime import BLOCK_SIZE, Scenario, wait_for
 from tests.python.helpers.mock_worker import kv_store
 
 

@@ -38,9 +38,9 @@ on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
 
 | File | Level | When it is uploaded | What runs |
 | --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
+| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability and observability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
 | `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), CPU L1 prefix-encoding perf with the shared Qwen3-4B tokenizer and Rust gRPC mock (8 selected on/off waves; no GPU or image-build dependency), full xGMI matrix, full RDMA |
+| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability and observability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), CPU L1 prefix-encoding perf with the shared Qwen3-4B tokenizer and Rust gRPC mock (8 selected on/off waves; no GPU or image-build dependency), full xGMI matrix, full RDMA |
 | `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
 
 A pull request labeled `ready` uploads `test-ready.yml`, including forks,
@@ -88,10 +88,10 @@ authorizes repositories granted to that account.
 
 CPU steps keep `medium_cpu_queue_premerge` inline. The two premerge builds call Docker through `scripts/build-premerge.sh` to select a dependency image. Nightly builds and CPU tests use the Docker plugin. Dependency sets live in `ci_apt_packages.conf`, `requirements/`, and `scripts/install_packages.sh`. `rust` and `nvidia_pd` install apt packages. `router-bin` downloads the release binary and checks it. `lm-eval` installs the ROCm accuracy harness. A sourced `python` call downloads the binary and installs `.[dev]` into `/tmp/venv`. `python-wheel` uses that apt set and venv for `python -m build`.
 
-### Mock KV reliability acceptance
+### Mock KV reliability and observability tests
 
-The existing `Python Tests` jobs in ready and nightly run the general CPU
-Python tests and mock KV reliability acceptance sequentially in one job. The
+The `Python Tests` jobs in ready and nightly run the general CPU Python
+tests followed by both mock KV suites in the same job. The
 25-minute limit includes dependency installation, compilation, and all tests.
 The general tests remain serial because some use fixed ports. A PR labeled
 `ready` skips the three duplicate nightly CPU jobs; scheduled default-branch
@@ -101,9 +101,14 @@ L1 encoding performance job, which still runs when a PR has both `ready` and
 
 The general Python setup downloads this build's release Router. After those
 tests, `prepare_kv_reliability` installs the mock dependencies and sets
-`ROUTER_BIN` to that release executable. The observability cases use a local
-OTLP receiver and scrape the Router's Prometheus endpoint. The three pytest
-selections run as follows.
+`ROUTER_BIN` to that release executable. Both suites use the same CPU mock
+workers and KV event controls in `tests/python/e2e/helpers/`.
+
+- `tests/python/e2e/reliability/` covers event validation, recovery and cache credit.
+- `tests/python/e2e/function/observability/` checks exported routing decisions
+  and metrics with a local OTLP receiver and Prometheus scrapes.
+
+Each pytest invocation selects both directories and runs one group.
 
 - Ordinary cases on release with four pytest workers (`-n 4`).
 - `timing_sensitive` release cases serially, retaining their wall-clock bounds.
