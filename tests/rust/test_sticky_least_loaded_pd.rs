@@ -27,7 +27,7 @@ mod sticky_least_loaded_pd_tests {
     use std::sync::Arc;
     use tower::ServiceExt;
     use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
-    use vllm_router_rs::policies::{LoadBalancingPolicy, StickyLeastLoadedPolicy};
+    use vllm_router_rs::policies::{LoadBalancingPolicy, PrefillLoad, StickyLeastLoadedPolicy};
     use vllm_router_rs::routers::RouterFactory;
     use vllm_router_rs::server::AppContext;
 
@@ -66,6 +66,11 @@ mod sticky_least_loaded_pd_tests {
 
     impl PdFixture {
         async fn start() -> Self {
+            Self::start_with_prefill_delay(0).await
+        }
+
+        /// Each prefill worker holds every request for `prefill_delay_ms`.
+        async fn start_with_prefill_delay(prefill_delay_ms: u64) -> Self {
             let mut workers = Vec::new();
             let mut prefill_urls = Vec::new();
             let mut decode_urls = Vec::new();
@@ -80,7 +85,7 @@ mod sticky_least_loaded_pd_tests {
                     port: 0,
                     worker_type,
                     health_status: HealthStatus::Healthy,
-                    response_delay_ms: 0,
+                    response_delay_ms: if is_prefill { prefill_delay_ms } else { 0 },
                     fail_rate: 0.0,
                 });
                 let url = worker.start().await.unwrap();
@@ -173,6 +178,35 @@ mod sticky_least_loaded_pd_tests {
             (served(&self.prefill_ports), served(&self.decode_ports))
         }
 
+        /// A /v1/completions request of one session, sent without waiting
+        /// for its answer.
+        fn spawn_completion(
+            &self,
+            session_id: &str,
+            prompt: String,
+        ) -> tokio::task::JoinHandle<u16> {
+            let body = json!({"model": "mock-model", "prompt": prompt, "max_tokens": 4});
+            self.spawn_request(session_id, body)
+        }
+
+        /// A /v1/completions request of one session with this body, sent
+        /// without waiting for its answer.
+        fn spawn_request(
+            &self,
+            session_id: &str,
+            body: serde_json::Value,
+        ) -> tokio::task::JoinHandle<u16> {
+            let app = self.app.clone();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .header("x-session-id", session_id)
+                .body(Body::from(serde_json::to_string(&body).unwrap()))
+                .unwrap();
+            tokio::spawn(async move { app.oneshot(request).await.unwrap().status().as_u16() })
+        }
+
         async fn finish_session(&self, session_id: &str) {
             let request = Request::builder()
                 .method("POST")
@@ -201,6 +235,31 @@ mod sticky_least_loaded_pd_tests {
                 worker.stop().await;
             }
         }
+    }
+
+    /// Wait until the policy holds `sessions` sessions: each request is
+    /// placed at admission, long before its prefill answers.
+    async fn wait_for_sessions(policy: &StickyLeastLoadedPolicy, sessions: usize) {
+        for _ in 0..500 {
+            if policy.active_session_count() == sessions {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{sessions} sessions were not placed within 5 s");
+    }
+
+    /// Wait until the worker on `port` has received `requests` completions.
+    /// A worker records each request when it arrives, and the router sends a
+    /// prefill only once it has admitted and charged it.
+    async fn wait_for_requests(fx: &PdFixture, port: u16, requests: usize) {
+        for _ in 0..500 {
+            if fx.served_counts()[&port] == requests {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("port {port} did not receive {requests} requests within 5 s");
     }
 
     fn port_of(url: &str) -> u16 {
@@ -243,6 +302,109 @@ mod sticky_least_loaded_pd_tests {
         }
         assert_eq!(fx.active_sessions(true), 0);
         assert_eq!(fx.active_sessions(false), 0);
+
+        fx.stop().await;
+    }
+
+    /// Token mode on the request path: the router sizes each prefill from
+    /// its body and charges it until the prefill answers, so new sessions
+    /// avoid the worker that is busy with a large prompt.
+    #[tokio::test]
+    async fn test_pd_token_mode_places_new_sessions_by_inflight_prompt_tokens() {
+        let fx = PdFixture::start_with_prefill_delay(3000).await;
+        let policy = Arc::new(
+            StickyLeastLoadedPolicy::with_expiration_secs(7200)
+                .with_prefill_load(PrefillLoad::Tokens),
+        );
+        fx.context
+            .policy_registry
+            .set_prefill_policy(Arc::clone(&policy) as Arc<dyn LoadBalancingPolicy>);
+        let prefill_urls: Vec<String> = fx
+            .prefill_ports
+            .iter()
+            .map(|port| format!("http://127.0.0.1:{port}"))
+            .collect();
+        let sessions_on = |url: &str| policy.active_count_for(url);
+
+        // A large first turn holds one prefill worker.
+        let big = fx.spawn_completion("big", "x".repeat(40_000));
+        wait_for_sessions(&policy, 1).await;
+        let busy = prefill_urls
+            .iter()
+            .position(|url| sessions_on(url) == 1)
+            .expect("the big session is placed");
+
+        // Three small sessions arrive while it runs. All of them go to the
+        // other worker. Session counts would put one of the last two on the
+        // busy worker: the counts tie at 1 against 1 after the first.
+        let mut handles = vec![big];
+        for (placed, session) in [(2, "small-1"), (3, "small-2"), (4, "small-3")] {
+            handles.push(fx.spawn_completion(session, "hi".to_string()));
+            wait_for_sessions(&policy, placed).await;
+        }
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), 200);
+        }
+        assert_eq!(sessions_on(&prefill_urls[busy]), 1);
+        assert_eq!(sessions_on(&prefill_urls[1 - busy]), 3);
+
+        fx.stop().await;
+    }
+
+    /// A sticky session that repeats its request with
+    /// `skip_reading_prefix_cache: true` has its worker compute the whole
+    /// prompt again. Token mode charges the repeat all of it, so a new session
+    /// avoids that worker. Credited by the body it shares with the session's
+    /// previous request, the repeat would add almost nothing, and the new
+    /// session would go to that worker.
+    #[tokio::test]
+    async fn test_pd_token_mode_charges_a_repeat_that_skips_the_prefix_cache() {
+        let fx = PdFixture::start_with_prefill_delay(5000).await;
+        let policy = Arc::new(
+            StickyLeastLoadedPolicy::with_expiration_secs(7200)
+                .with_prefill_load(PrefillLoad::Tokens),
+        );
+        fx.context
+            .policy_registry
+            .set_prefill_policy(Arc::clone(&policy) as Arc<dyn LoadBalancingPolicy>);
+        let prefill_urls: Vec<String> = fx
+            .prefill_ports
+            .iter()
+            .map(|port| format!("http://127.0.0.1:{port}"))
+            .collect();
+        let sessions_on = |url: &str| policy.active_count_for(url);
+
+        // About 10K prompt tokens hold one prefill worker, 15K the other.
+        let prompt = "x".repeat(40_000);
+        let mut handles = vec![fx.spawn_completion("big", prompt.clone())];
+        wait_for_sessions(&policy, 1).await;
+        let busy = prefill_urls
+            .iter()
+            .position(|url| sessions_on(url) == 1)
+            .expect("the big session is placed");
+        handles.push(fx.spawn_completion("medium", "x".repeat(60_000)));
+        wait_for_sessions(&policy, 2).await;
+        assert_eq!(sessions_on(&prefill_urls[1 - busy]), 1);
+
+        // The big session sends its request again, skipping the prefix
+        // cache. It stays on its worker, which now has 20K tokens to compute.
+        let repeat = json!({
+            "model": "mock-model",
+            "prompt": prompt,
+            "max_tokens": 4,
+            "skip_reading_prefix_cache": true
+        });
+        handles.push(fx.spawn_request("big", repeat));
+        wait_for_requests(&fx, fx.prefill_ports[busy], 2).await;
+
+        // A new session goes to the worker with 15K.
+        handles.push(fx.spawn_completion("new", "hi".to_string()));
+        wait_for_sessions(&policy, 3).await;
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), 200);
+        }
+        assert_eq!(sessions_on(&prefill_urls[busy]), 1);
+        assert_eq!(sessions_on(&prefill_urls[1 - busy]), 2);
 
         fx.stop().await;
     }

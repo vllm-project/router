@@ -70,6 +70,11 @@ pub(super) enum Stage {
     Decode,
 }
 
+/// Prefill tokens one in-flight prefill request weighs on top of its charged
+/// prompt tokens, so equal token backlogs still prefer fewer requests and a
+/// fully cached prompt is not free.
+pub(super) const PREFILL_REQUEST_TOKEN_EQUIVALENT: u64 = 512;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdLoadSample {
     pub prefill_requests: usize,
@@ -178,6 +183,20 @@ impl PdLoadSample {
         }
     }
 
+    /// The unit Prefill ranks by for a policy that sizes its picks: the prompt
+    /// tokens charged to requests still in prefill, plus
+    /// [`PREFILL_REQUEST_TOKEN_EQUIVALENT`] per such request.
+    ///
+    /// `None` while one of them has an unknown size, as for
+    /// [`Self::decode_tokens`]; the stage then compares request counts.
+    pub(super) fn prefill_token_load(self) -> Option<u64> {
+        (self.unknown_prefill_requests == 0).then(|| {
+            self.active_prefill_tokens.saturating_add(
+                PREFILL_REQUEST_TOKEN_EQUIVALENT.saturating_mul(self.prefill_requests as u64),
+            )
+        })
+    }
+
     /// The unit Decode ranks by, when it can be known.
     ///
     /// `None` as soon as one admitted request on this endpoint has an unknown
@@ -236,6 +255,10 @@ pub struct PdRequestContext<'a> {
     pub lora_name: Option<&'a str>,
     /// Request cache salt scoping the binding digest.
     pub cache_salt: Option<&'a str>,
+    /// The request makes the backend compute its whole prompt without reading
+    /// the prefix cache (`skip_reading_prefix_cache`, prompt scoring), so
+    /// nothing a sizing prefill policy credits as cached applies to it.
+    pub skips_prefix_cache: bool,
     /// Prefill work per candidate, validated before admission ranks the workers.
     pub(super) prefill_pricing: Option<StagePricing<'a>>,
     /// Marginal Decode context per candidate, validated at its own commit.

@@ -318,7 +318,19 @@ vllm-router \
 
 This allows optimizing each stage independently:
 - **Prefill**: Use `consistent_hash` for cache locality or
-  [`kv_aware`](#kv-aware) for event-based prefix reuse.
+  [`kv_aware`](#kv-aware) for event-based prefix reuse. For long multi-turn
+  sessions without KV events, `sticky_least_loaded` with
+  `VLLM_ROUTER_SLL_PREFILL_LOAD=tokens` keeps each session on its prefill
+  worker and places a new session on the worker with the least in-flight
+  prefill work instead of the fewest sessions. That work is the estimated
+  prompt tokens of the requests in prefill (4 request-body bytes per token,
+  inline media included; a returning session is credited only the prefix its
+  request body verifiably shares with its previous one, in whole 1 KiB blocks
+  from the start, so an appended turn counts about its growth and a context
+  changed earlier counts from the change on; a request that skips the prefix
+  cache, with `skip_reading_prefix_cache` or prompt logprobs, counts whole)
+  plus 512 per request. While any of those requests has an unknown size,
+  for example a Program-scheduled turn, the stage compares request counts.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).
 

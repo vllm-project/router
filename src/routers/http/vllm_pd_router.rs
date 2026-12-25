@@ -20,7 +20,7 @@ use super::router::prepare_error_status;
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
-use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
+use crate::backend::preprocess::{http_skips_prefix_cache_read, ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
@@ -1521,6 +1521,7 @@ impl VllmPDRouter {
             affinity_key: affinity_key.clone(),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt,
+            skips_prefix_cache: http_skips_prefix_cache_read(request),
             prefill_pricing: prefill_prices.as_ref().map(StagePricing::Prepared),
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: path,
@@ -1731,6 +1732,8 @@ impl VllmPDRouter {
             affinity_key: input.affinity_key.clone(),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt: input.cache_salt.as_deref(),
+            // Decode only: no prefill is charged here.
+            skips_prefix_cache: false,
             prefill_pricing: None,
             decode_pricing: decode_prices.as_ref().map(StagePricing::Prepared),
             route: &input.route,
