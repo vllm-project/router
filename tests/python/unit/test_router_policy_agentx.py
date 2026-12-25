@@ -2,6 +2,7 @@
 
 import io
 import json
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from tests.python.e2e.perf.router_policy.stack_launcher import (
     start_workers,
 )
 from tests.python.helpers import process as process_helpers
+from tests.python.helpers import ports as port_helpers
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 SUITE = Path(__file__).parents[1] / "e2e/perf/router_policy"
@@ -394,6 +396,9 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", Worker)
     monkeypatch.setattr(process_helpers, "_http_ok", health)
+    monkeypatch.setattr(
+        process_helpers, "owns_listener", lambda *args: True, raising=False
+    )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
     run = open_cell(worker_case, out_dir=tmp_path)
     allocate_ports(run)
@@ -434,6 +439,211 @@ def test_worker_startup_timeout_cleans_up_every_started_process(worker_startup):
     assert not run.kv_port_holders
     assert not run.handshake_port_holders
     assert not run.nixl_port_holders
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_bind_collision_retries_with_new_leased_ports(
+    worker_startup, monkeypatch, failures
+):
+    run, processes, _ = worker_startup
+    original = subprocess.Popen
+    previous_ports = {
+        port
+        for value in run.ports.values()
+        for port in (value if isinstance(value, list) else [value])
+    }
+    ports_reference = run.ports
+
+    def spawn(*args, **kwargs):
+        process = original(*args, **kwargs)
+        if len(processes) <= failures:
+            process.stdout = io.StringIO(
+                "failed to bind listener: Address already in use (os error 98)\n"
+            )
+            process.returncode = 1
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    if failures == 3:
+        with pytest.raises(process_helpers.WorkerStartupError):
+            start_workers(run)
+        assert len(processes) == 3
+        assert not run.stack
+        assert all(process.poll() is not None for process in processes)
+    else:
+        # Readiness asserts that the entire current GPU batch was launched first.
+        monkeypatch.setattr(
+            process_helpers,
+            "_http_ok",
+            lambda _: len(processes) == run.case.worker_count + 1,
+        )
+        start_workers(run)
+        assert len(processes) == run.case.worker_count + 1
+        assert run.ports is ports_reference
+        assert previous_ports.isdisjoint(
+            port
+            for value in run.ports.values()
+            for port in (value if isinstance(value, list) else [value])
+        )
+        assert json.loads((run.out / "ports.json").read_text()) == run.ports
+        assert "Address already in use" in (
+            run.out / "engine0.log.attempt-1"
+        ).read_text(encoding="utf-8")
+        for i in range(run.case.worker_count):
+            command = json.loads((run.out / f"engine{i}.log.command.json").read_text())
+            assert command[command.index("--port") + 1] == str(run.ports["http"][i])
+
+
+def test_non_bind_worker_failure_is_not_retried(worker_startup, monkeypatch):
+    run, processes, _ = worker_startup
+    original = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = original(*args, **kwargs)
+        process.stdout = io.StringIO("CUDA out of memory\n")
+        process.returncode = 1
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(process_helpers.WorkerStartupError):
+        start_workers(run)
+    assert len(processes) == 1
+    assert not run.stack
+
+
+def test_live_worker_with_bind_warning_times_out_without_retry(
+    worker_startup, monkeypatch
+):
+    run, processes, _ = worker_startup
+    original = subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        process = original(*args, **kwargs)
+        process.stdout = io.StringIO("warning: address already in use\n")
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(TimeoutError):
+        start_workers(run, timeout=0)
+    assert len(processes) == run.case.worker_count
+
+
+def test_bind_retry_preserves_the_original_startup_deadline(
+    worker_startup, monkeypatch
+):
+    run, processes, _ = worker_startup
+    original = subprocess.Popen
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(stack_launcher.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(process_helpers, "_http_ok", lambda _: True)
+
+    def spawn(*args, **kwargs):
+        process = original(*args, **kwargs)
+        if len(processes) == 1:
+            process.stdout = io.StringIO("Address already in use\n")
+            process.returncode = 1
+            clock.now = 2.0
+        else:
+            clock.now = 4.0
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(TimeoutError):
+        start_workers(run, timeout=3)
+    assert len(processes) == run.case.worker_count + 1
+
+
+def test_worker_port_leases_outlive_the_tcp_holders(worker_startup, monkeypatch):
+    run, _, _ = worker_startup
+    port = run.ports["http"][0]
+    spare = port_helpers.find_available_port()
+    process_helpers.release_all_port_holders(run.port_holders)
+    monkeypatch.setattr(port_helpers, "_port_candidates", lambda: [port, spare])
+    with port_helpers.reserve_available_ports(1) as selected:
+        assert selected == [spare]
+    cleanup(run)
+    with port_helpers.reserve_available_ports(1) as selected:
+        assert selected == [port]
+
+
+def test_bind_collision_recovers_with_real_cpu_workers(tmp_path, monkeypatch):
+    script = tmp_path / "cpu_worker.py"
+    script.write_text(
+        """import socket, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+class Server(HTTPServer):
+    allow_reuse_address = False
+try:
+    server = Server(('127.0.0.1', int(sys.argv[1])), Handler)
+    grpc = socket.socket()
+    grpc.bind(('127.0.0.1', int(sys.argv[2])))
+    grpc.listen()
+except OSError as error:
+    print(f'worker bind failed: {error}', flush=True)
+    raise SystemExit(1)
+server.serve_forever()
+""",
+        encoding="utf-8",
+    )
+    run = stack_launcher.RouterPolicyStack(
+        case=SimpleNamespace(worker_count=2, prefill_count=0),
+        out=tmp_path,
+        env={},
+        gpus=["0", "1"],
+        clients=httpx.Client(),
+    )
+    allocate_ports(run)
+    first_http = run.ports["http"].copy()
+    started = []
+    foreign = socket.socket()
+    occupied = False
+    original_launch = stack_launcher.launch_worker
+
+    def command(run, index):
+        nonlocal occupied
+        if not occupied:
+            foreign.bind(("127.0.0.1", run.ports["http"][index]))
+            foreign.listen()
+            occupied = True
+        return [
+            sys.executable,
+            str(script),
+            str(run.ports["http"][index]),
+            str(run.ports["grpc"][index]),
+        ]
+
+    def launch(*args, **kwargs):
+        try:
+            worker = original_launch(*args, **kwargs)
+        except process_helpers.WorkerStartupError as error:
+            started.append(error.process)
+            raise
+        started.append(worker.proc)
+        return worker
+
+    monkeypatch.setattr(stack_launcher, "engine_command", command)
+    monkeypatch.setattr(stack_launcher, "launch_worker", launch)
+    try:
+        start_workers(run, timeout=30)
+        assert set(first_http).isdisjoint(run.ports["http"])
+        assert len(run.stack) == 2
+        assert all(worker.alive() for worker in run.stack)
+        assert any(process.poll() == 1 for process in started)
+        for i, worker in enumerate(run.stack):
+            assert port_helpers.owns_listener(
+                worker.proc, "127.0.0.1", run.ports["http"][i]
+            )
+    finally:
+        cleanup(run)
+        foreign.close()
+        run.clients.close()
+    assert all(process.poll() is not None for process in started)
 
 
 @pytest.mark.parametrize("router_status", [200, 503])
