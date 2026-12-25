@@ -14,9 +14,10 @@ pip install pre-commit && pre-commit install
 
 `pipeline.yml` runs a lightweight CPU bootstrap, following
 [vllm-omni's diff-aware bootstrap](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/upload_pipeline.py).
-When every changed path is under `docs/`, ends in `.md`, or is
-`mkdocs.yml`, it succeeds without uploading build or test jobs. This includes
-documentation additions and deletions. Mixed code/documentation changes run CI.
+The bootstrap skips build and test jobs when every changed path is under
+`docs/`, ends in `.md`, or matches `mkdocs.yml` or `.github/CODEOWNERS` exactly.
+This includes additions and deletions. Changes to source code or CI workflows
+alongside these files still run CI.
 For PRs (including `merge-test`), the bootstrap fetches the target branch and
 compares its merge base with `HEAD`. Merge queues compare against Buildkite's
 recorded queue base commit. Default-branch pushes always run full CI because
