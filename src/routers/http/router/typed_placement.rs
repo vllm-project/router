@@ -10,7 +10,7 @@ use crate::metrics::RouterMetrics;
 use crate::policies::{
     kv_aware_ops,
     regular::{RegularRequest, SelectedWorker},
-    KvRequestTokens, LoadBalancingPolicy, WorkerTokenInputs,
+    CompletionHistoryRequest, KvRequestTokens, LoadBalancingPolicy, WorkerTokenInputs,
 };
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
 use crate::request_identity::{resolve_affinity_identity, StableIdentity};
@@ -193,6 +193,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         target: Option<&str>,
         excluded: &[String],
         attempt: u32,
+        history: Option<&CompletionHistoryRequest>,
     ) -> Option<SelectedWorker> {
         let workers = self.router.available_workers(self.model_id);
         let kv = kv_aware_ops(policy);
@@ -261,6 +262,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 cache_salt,
                 affinity_key: keys.kv.as_ref(),
                 cache_read_fallback,
+                history: history.filter(|_| cache_read_fallback.is_none()),
             },
             destination,
             self.request.get_model(),
