@@ -123,13 +123,18 @@ steps:
       - .buildkite/ci_apt_packages.conf
       - .buildkite/scripts/install_packages.sh
       - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
+      - tests/python/helpers/router_manager.py
+      - tests/python/helpers/process.py
       - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
     mirror_hardwares: l4_2
     # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
-    # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
+    # Reuse these workers for cold and warm bypass probes after the sanity request.
     env:
       INTRA_NODE_DP_SIZE: "1"
       SKIP_LM_EVAL: "true"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
       NUM_SANITY_REQUESTS: "1"
     command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
     depends_on:
@@ -188,7 +193,7 @@ steps:
       - "/tmp/kv-aware-hybrid/results.xml"
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
-  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
+  # Probe both completion endpoints after the standard gRPC chat smoke.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
@@ -208,11 +213,14 @@ steps:
       - tests/python/integration/conftest.py
       - tests/python/integration/test_grpc_pd_disagg.py
       - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
       - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
     mirror_hardwares: l4_2
     # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:
       LOG_DIR: "/tmp/vllm-router-grpc-pd"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
     command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_2"
     depends_on:
       - "upload-ready-pipeline"
