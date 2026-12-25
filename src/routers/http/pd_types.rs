@@ -1133,6 +1133,7 @@ mod held_kv_tests {
             "grpc_success",
             "grpc_drop",
             "sse_error",
+            "sse_abort",
         ] {
             let recorder = PrometheusBuilder::new().build_recorder();
             let handle = recorder.handle();
@@ -1149,6 +1150,11 @@ mod held_kv_tests {
                 }
             }
             let response = match terminal {
+                "sse_abort" => (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\ndata: [DONE]\n\n",
+                )
+                    .into_response(),
                 "sse_error" => (
                     [("content-type", "text/event-stream")],
                     Body::from_stream(futures_util::stream::iter(
