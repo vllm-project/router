@@ -90,7 +90,7 @@ impl Admission {
         usage: impl Into<ProgramUsageObservation>,
         decode_seconds: Option<f64>,
     ) {
-        self.complete_with_pd_ttl(
+        self.settle(
             dispatch,
             success,
             terminate,
@@ -98,20 +98,6 @@ impl Admission {
             decode_seconds,
             None,
         );
-    }
-
-    /// A trusted PD adapter supplies its independently calibrated keep/drop TTL.
-    /// Capacity repair and the existing generation/placement/deadline transaction remain authoritative.
-    pub fn complete_with_pd_ttl(
-        &self,
-        dispatch: &ProgramDispatch,
-        success: bool,
-        terminate: bool,
-        usage: ProgramUsageObservation,
-        decode_seconds: Option<f64>,
-        pd_ttl: Option<std::time::Duration>,
-    ) {
-        self.settle(dispatch, success, terminate, usage, decode_seconds, pd_ttl);
     }
 
     /// Returns true exactly once for a live attempt. Late or duplicate
