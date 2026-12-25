@@ -1,0 +1,9 @@
+# Dynamo's [vllm] extra pins a different engine version. The native sidecar
+# connects to the same vLLM 0.30.0 engine through its gRPC endpoint.
+ai-dynamo==1.6.0
+ai-dynamo-runtime==1.6.0
+smg==1.14.0
+smg-grpc-servicer==0.15.0
+smg-grpc-proto==0.4.27
+vllm==0.30.0
+agentinfer==0.2.0

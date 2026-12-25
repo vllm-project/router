@@ -286,6 +286,22 @@ steps:
           - "tests/python/e2e/results/perf/router_policy/**/*"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
 
+      - label: ":bar_chart: Perf · AgentX SMG vs Dynamo (c8)"
+        key: "router-gateway-comparison-e2e"
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 180
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        command: |
+          set -e
+          bash tests/python/e2e/perf/router_policy/comparison/install.sh
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_gateway_comparison.py
+        artifact_paths:
+          - "tests/python/e2e/run/perf/router_policy/c*-*/comparison-*/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*"
+
   - group: "AMD Test"
     key: "pd-disagg-moriio-tests"
     steps:

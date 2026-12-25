@@ -225,11 +225,15 @@ def allocate_ports(run: RouterPolicyStack, *, exclude: set[int] | None = None) -
     n = run.case.worker_count
     holders, kv_holders, handshake_holders, nixl_holders = [], [], [], []
     count = 5 * n + 2 + (n if run.case.prefill_count else 0)
+    gateway = getattr(run.case, "router", {}).get("gateway")
+    excluded = exclude or set()
+    if gateway == "dynamo":
+        # Dynamo parses the frontend and sidecar system ports as signed i16.
+        count += n
+        excluded = excluded.union(range(32768, 65536))
     with ExitStack() as reservations:
         leased = iter(
-            reservations.enter_context(
-                reserve_available_ports(count, exclude=exclude or set())
-            )
+            reservations.enter_context(reserve_available_ports(count, exclude=excluded))
         )
 
         def reserve(target) -> int:
@@ -249,6 +253,9 @@ def allocate_ports(run: RouterPolicyStack, *, exclude: set[int] | None = None) -
             alloc["kv_pub"].append(reserve(kv_holders))
             alloc["kv_replay"].append(reserve(kv_holders))
         alloc["handshake"] = [reserve(handshake_holders) for _ in range(n)]
+        if gateway == "dynamo":
+            alloc["sidecar"] = [reserve(holders) for _ in range(n)]
+            alloc["router_metrics"] = alloc["router"]
         run.port_leases.enter_context(reservations.pop_all())
     run.port_holders = holders
     run.kv_port_holders = kv_holders
@@ -297,15 +304,29 @@ def engine_command(run: RouterPolicyStack, i: int):
         }
         engine["disable_hybrid_kv_cache_manager"] = True
     engine["safetensors_load_strategy"] = "prefetch"
+    # vLLM 0.30 binds PUB only for wildcard addresses; Router's static
+    # subscriber supports the inverse connection direction, while SMG and
+    # Dynamo native relays connect to the publisher.
+    publisher_host = (
+        "*" if run.case.router.get("gateway") in ("smg", "dynamo") else "127.0.0.1"
+    )
     engine["kv_events_config"] = {
         "enable_kv_cache_events": True,
         "publisher": "zmq",
-        "endpoint": f"tcp://127.0.0.1:{ports['kv_pub'][i]}",
+        "endpoint": f"tcp://{publisher_host}:{ports['kv_pub'][i]}",
         "replay_endpoint": f"tcp://127.0.0.1:{ports['kv_replay'][i]}",
         "buffer_steps": 10000,
         # vLLM 0.30 has no instance_topic option; use a fresh topic per start.
         "topic": uuid4().hex,
     }
+    if run.case.router.get("gateway") == "smg":
+        from tests.python.e2e.perf.router_policy.comparison.gateways import (
+            smg_worker_command,
+        )
+
+        return smg_worker_command(run, i, engine)
+    if pw.get("enforce_eager"):
+        engine["enforce_eager"] = True
     return vllm_rs_serve_cmd(
         run.case.vllm_rs,
         run.case.model,
@@ -379,6 +400,7 @@ def start_workers(run: RouterPolicyStack, *, timeout: float = 1800) -> None:
 def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
     case, ports = run.case, run.ports
     workers = []
+    gateway = getattr(case, "router", {}).get("gateway")
     for i in range(case.worker_count):
         release_worker_port_holders(run.port_holders, i, case.worker_count)
         _release_kv_port_holders(run, i)
@@ -391,6 +413,15 @@ def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
                 VLLM_NIXL_SIDE_CHANNEL_PORT=str(ports["nixl_side"][i]),
                 UCX_TLS=os.environ.get("UCX_TLS", "all"),
             )
+        if gateway == "smg":
+            worker_env.update(
+                SMG_VLLM_SERVICER_IMPL="rust",
+                SMG_VLLM_SERVICER_WARMUP="off",
+            )
+        elif gateway == "dynamo":
+            # Dynamo 1.6 accepts numeric external block hashes. This
+            # vLLM flag changes the event wire encoding, not cache hashing.
+            worker_env["VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES"] = "1"
         worker_cmd = engine_command(run, i)
         worker_log = run.out / f"engine{i}.log"
         Path(str(worker_log) + ".command.json").write_text(
@@ -410,7 +441,8 @@ def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
     wait_workers_ready(
         [
             (
-                f"http://127.0.0.1:{ports['http'][i]}/health",
+                f"http://127.0.0.1:{ports['http'][i]}/"
+                + ("metrics" if gateway == "smg" else "health"),
                 worker.proc,
                 worker.label,
             )
@@ -470,6 +502,10 @@ def router_command(run: RouterPolicyStack):
     return cmd
 
 
+def metrics_port(run: RouterPolicyStack) -> int:
+    return run.ports.get("router_metrics", run.ports["metrics"])
+
+
 def runtime_config(run: RouterPolicyStack):
     case = run.case
     ports = run.ports
@@ -483,7 +519,7 @@ def runtime_config(run: RouterPolicyStack):
     )
     values["backend"].update(
         base_url=f"http://127.0.0.1:{ports['router']}",
-        metrics_url=f"http://127.0.0.1:{ports['metrics']}/metrics",
+        metrics_url=f"http://127.0.0.1:{metrics_port(run)}/metrics",
         tokenizer_base_url=f"http://127.0.0.1:{ports['http'][0]}",
         model=served,
         endpoint=case.endpoint,
@@ -666,7 +702,7 @@ def snapshot(run: RouterPolicyStack, dest: Path, *, strict: bool = True) -> list
         f"engine{i}.prom": f"http://127.0.0.1:{ports['http'][i]}/metrics"
         for i in range(run.case.worker_count)
     }
-    endpoints["router.prom"] = f"http://127.0.0.1:{ports['metrics']}/metrics"
+    endpoints["router.prom"] = f"http://127.0.0.1:{metrics_port(run)}/metrics"
     errors = []
     for filename, url in endpoints.items():
         try:
@@ -701,7 +737,9 @@ def run_router_policy_cell(
     case = replace(
         case,
         model=model,
-        served_model_name=model if case.prefill_count else case.served_model_name,
+        served_model_name=model
+        if case.prefill_count or case.router.get("gateway")
+        else case.served_model_name,
     )
     run = open_cell(case, out_dir=out_dir)
     _active = run
@@ -729,6 +767,22 @@ def _run_cell(
         time.sleep(settle)
     allocate_ports(run)
     ports = run.ports
+    if case.router.get("gateway"):
+        run.env["PYTHONPATH"] = os.pathsep.join(
+            filter(
+                None,
+                [
+                    str(Path(__file__).resolve().parents[5]),
+                    run.env.get("PYTHONPATH", os.environ.get("PYTHONPATH", "")),
+                ],
+            )
+        )
+        run.env.update(
+            ROUTER_COMPARISON_GATEWAY=case.router["gateway"],
+            ROUTER_COMPARISON_MODEL=case.model,
+            ROUTER_COMPARISON_CONTEXT_LIMIT=str(case.per_worker["max_model_len"]),
+            ROUTER_COMPARISON_PROMPTS=str(run.out.resolve() / "prompt-hashes.jsonl"),
+        )
     entry = run.out / "replay_entry.py"
     entry.write_text(
         """import asyncio
@@ -752,6 +806,10 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
         self.upstream = saved
 
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
+
+if os.environ.get("ROUTER_COMPARISON_GATEWAY"):
+    from tests.python.e2e.perf.router_policy.comparison.replay_hooks import install
+    install()
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)
 if os.environ.get("AGENTX_TASK_WAVES") == "1":
@@ -787,14 +845,30 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
     started = time.monotonic()
     try:
         try:
-            preflight_router_bin(case.router_bin)
+            gateway = case.router.get("gateway")
+            if not gateway:
+                preflight_router_bin(case.router_bin)
             start_workers(run)
             if ports != configured_ports:
                 config = runtime_config(run)
-            _require_resolved_kv_events(run)
+            if gateway:
+                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                    verify_workers,
+                )
+
+                verify_workers(run)
+            if gateway in (None, "dynamo"):
+                _require_resolved_kv_events(run)
             print(f"ENGINES_READY {time.monotonic() - started:.0f}s", flush=True)
             release_router_port_holders(run.port_holders, case.worker_count)
-            router_argv = router_command(run)
+            if gateway in ("smg", "dynamo"):
+                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                    external_router_command,
+                )
+
+                router_argv = external_router_command(run)
+            else:
+                router_argv = router_command(run)
             router_log = run.out / "router.log"
             Path(str(router_log) + ".command.json").write_text(
                 json.dumps(router_argv, indent=2), encoding="utf-8"
@@ -809,6 +883,12 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
                     log_path=router_log,
                 )
             )
+            if gateway:
+                from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                    wait_gateways_ready,
+                )
+
+                wait_gateways_ready(run)
             print(f"ROUTER_READY {time.monotonic() - started:.0f}s", flush=True)
         except (OSError, RuntimeError, TimeoutError) as exc:
             cleanup(run)
@@ -841,6 +921,11 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
 
         def engines_busy():
             total = 0
+            metric_name = (
+                "smg_servicer_requests_active"
+                if case.router.get("gateway") == "smg"
+                else "vllm:num_requests_running"
+            )
             for i in range(case.worker_count):
                 try:
                     txt = httpx.get(
@@ -848,12 +933,16 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
                     ).text
                 except Exception:
                     return None
+                found = False
                 for line in txt.splitlines():
-                    if line.split("{")[0].strip() == "vllm:num_requests_running":
+                    if line.split("{")[0].split(" ")[0].strip() == metric_name:
                         try:
                             total += int(float(line.split()[-1]))
+                            found = True
                         except (ValueError, IndexError):
                             pass
+                if not found and case.router.get("gateway"):
+                    return None
             return total
 
         tick = 0
@@ -915,6 +1004,13 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
         replay_rc = replay.returncode
         if replay_rc not in (0, None):
             print(f"REPLAY exit code {replay_rc}", flush=True)
+        elif case.router.get("gateway") == "dynamo":
+            # A native functional check after the measured replay and metrics.
+            from tests.python.e2e.perf.router_policy.comparison.gateways import (
+                verify_dynamo_program_activity,
+            )
+
+            verify_dynamo_program_activity(run)
         cleanup(run)
         write_calibration(
             run,

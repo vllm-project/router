@@ -372,6 +372,28 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
     ]
 
 
+def test_nightly_gateway_comparison(upload_pipeline):
+    pipeline = yaml.safe_load(
+        upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
+    )
+    (step,) = [
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == "router-gateway-comparison-e2e"
+    ]
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert pod["nodeSelector"]["vllm.ai/ci-pool"] == "l4-isolated"
+    assert step["if"] == 'build.env("ROCM_ONLY") != "1"'
+    assert "image-build" in step["depends_on"]
+    command = "\n".join(step["command"])
+    assert command.index("comparison/install.sh") < command.index(
+        "test_gateway_comparison.py"
+    )
+    assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
+    assert any("comparison-*" in path for path in step["artifact_paths"])
+
+
 def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
     rendered = yaml.safe_load(
         upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")

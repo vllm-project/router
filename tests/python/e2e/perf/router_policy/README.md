@@ -321,3 +321,35 @@ failed in the test container. The PD slice writes `c8_t16.json` under the
 existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.
+
+## AgentX gateway baselines
+
+Nightly runs `router-gateway-comparison-e2e` on four L4 GPUs. It cold-starts
+SMG and Dynamo sequentially for each layout. Both use Qwen3-4B-Instruct-2507,
+vLLM 0.30.0, 12 GiB of GPU KV per worker and two waves of eight sessions.
+The [merged case](comparison/pd_merge.json) sends 64 requests to four
+workers. The [disaggregated case](comparison/pd_disagg.json) sends 34
+requests through two prefill and two decode workers using NIXL.
+
+Run from the repository root in a fresh NVIDIA CI container with four GPUs.
+The installer adds gateway packages to the active environment.
+
+```bash
+bash tests/python/e2e/perf/router_policy/comparison/install.sh
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_gateway_comparison.py
+```
+
+Each gateway must finish the same plan with matching prompt hashes, token
+counts and KV capacities. SMG uses native token-ID generation. Dynamo sends
+an extra session-final request per program. Its control tokens are recorded
+separately, and the control calls can affect elapsed time.
+
+Inspect `comparison.json` under `tests/python/e2e/run/perf/router_policy/c*-*/comparison-*/`.
+Positive percentages favor SMG relative to Dynamo. There is no performance
+threshold. Each validated pair produces two result files under
+`tests/python/e2e/results/perf/router_policy/`. These baselines do not measure
+vLLM Router performance.
+
+The merged slice uses four consecutive requests per session from the same
+[pinned AgentX source](data/README.md) as the disaggregated slice.
+Regenerate it with `python tests/python/e2e/perf/router_policy/data/extract_agentx_merge_ci.py traces.jsonl`.

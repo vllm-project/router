@@ -1,0 +1,42 @@
+{
+  "id": "pd_merge_agentx",
+  "runtime": {
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl",
+    "trace_type": "agentX",
+    "endpoint": "/v1/completions",
+    "trace_sha256": "1b594542fe1a8a183b257deef366d7bf96b11eef6c05be613fd3d0989e1a4cfd",
+    "sample_seed": 4773
+  },
+  "benchmark_params": {
+    "task-num": 16,
+    "max-concurrency": [
+      8
+    ],
+    "gap_scale": 0.1,
+    "max_inflight": 1,
+    "task_waves": true
+  },
+  "workers": {
+    "count": 4,
+    "protocol": "grpc",
+    "per_worker": {
+      "tensor_parallel_size": 1,
+      "max_model_len": 65536,
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 8192,
+      "kv_cache_memory_bytes": 12884901888,
+      "cpu_kv_bytes": 0,
+      "dtype": "bfloat16",
+      "enable_prefix_caching": true,
+      "prefix_caching_hash_algo": "sha256_cbor",
+      "kv_cache_metrics": true,
+      "kv_cache_metrics_sample": 0.01,
+      "block_size": 16,
+      "enforce_eager": true
+    }
+  },
+  "router_params": {
+    "protocol": "grpc"
+  }
+}

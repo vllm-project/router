@@ -103,7 +103,11 @@ def emit_run_summary(
 
     out = run.out
     workers = run.case.worker_count
-    summary_extra = _write_results_summary_from_calibration(out)
+    summary_extra = (
+        []
+        if getattr(run.case, "router", {}).get("gateway")
+        else _write_results_summary_from_calibration(out)
+    )
     failed = False
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -578,6 +582,8 @@ def write_calibration(
             "mean": statistics.mean(lat) if lat else None,
             "p50": pct(lat, 50),
             "p90": pct(lat, 90),
+            "p95": pct(lat, 95),
+            "p99": pct(lat, 99),
             "max": max(lat) if lat else None,
         },
         "worker_requests": worker_requests,
