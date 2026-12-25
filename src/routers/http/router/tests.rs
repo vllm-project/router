@@ -7581,34 +7581,52 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
     const TAIL: &[u8] = b"\x4b\xc1\xd0\x13\xab\xa3\x54\x5a\x9c\x98\x9e\xaa\x64\x55\xad\x54\x50\x94\x9f\x5b\x50\x12\x5f\x92\x9f\x9d\x9a\x57\xac\x64\x65\x68\xa0\xa3\x94\x9c\x9f\x5b\x90\x93\x5a\x92\x99\x9f\x87\x10\xae\x85\x1b\x14\xed\xe2\xef\xe7\x1a\xcb\xc5\x05\x00\x3f\x1c\xa3\xe7\x8b\x00\x00\x00";
     let stages = crate::backend::stages_enabled();
     const FIRST: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    const USAGE: &[u8] =
+        b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n";
+    const DONE: &[u8] = b"data: [DONE]\n\n";
+    const BOM: &[u8] = b"\xef\xbb\xbf";
     for (exact, force_gzip, bom) in [
         (false, false, false),
         (true, false, false),
         (false, true, false),
         (false, false, true),
+        (true, false, true),
     ] {
         let release = Arc::new(tokio::sync::Notify::new());
         let gate = release.clone();
-        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(move |headers: HeaderMap| {
-            let gate = gate.clone();
-            async move {
-                let identity = !force_gzip && headers.get(http::header::ACCEPT_ENCODING).is_some_and(|value| value == "identity");
-                let first = futures_util::stream::once(async move { Ok::<_, std::io::Error>(if identity && bom {
-                    bytes::Bytes::from([b"\xef\xbb\xbf".as_slice(), FIRST].concat())
-                } else {
-                    bytes::Bytes::from_static(if identity { FIRST } else { PREFIX })
-                }) });
-                let rest = futures_util::stream::once(async move {
-                    gate.notified().await;
-                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(if identity {
-                        b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
-                    } else { TAIL }))
-                });
-                let mut response = Response::builder().header(CONTENT_TYPE, "text/event-stream");
-                if !identity { response = response.header(http::header::CONTENT_ENCODING, "gzip"); }
-                response.body(Body::from_stream(first.chain(rest))).unwrap()
-            }
-        }));
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: HeaderMap| {
+                let gate = gate.clone();
+                async move {
+                    let identity = !force_gzip
+                        && headers
+                            .get(http::header::ACCEPT_ENCODING)
+                            .is_some_and(|value| value == "identity");
+                    let (first, tail) = if identity {
+                        (
+                            [if bom { BOM } else { &[] }, FIRST].concat(),
+                            [USAGE, DONE].concat(),
+                        )
+                    } else {
+                        (PREFIX.to_vec(), TAIL.to_vec())
+                    };
+                    let mut response = Response::builder()
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .header(CONTENT_LENGTH, first.len() + tail.len());
+                    if !identity {
+                        response = response.header(http::header::CONTENT_ENCODING, "gzip");
+                    }
+                    let first =
+                        futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) });
+                    let rest = futures_util::stream::once(async move {
+                        gate.notified().await;
+                        Ok::<_, std::io::Error>(tail)
+                    });
+                    response.body(Body::from_stream(first.chain(rest))).unwrap()
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -7635,13 +7653,13 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip"),
+            HeaderValue::from_static(if bom { "identity" } else { "gzip" }),
         );
         let response = router
             .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
             .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let encoded = force_gzip || !(exact || stages);
+        let encoded = force_gzip || !(exact || stages || bom);
         assert_eq!(
             response
                 .headers()
@@ -7651,6 +7669,10 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         assert_eq!(
             response.headers().contains_key("x-router-stages"),
             stages && !encoded
+        );
+        assert_eq!(
+            response.headers().contains_key(CONTENT_LENGTH),
+            encoded || !(exact || stages)
         );
         let mut body = response.into_body().into_data_stream();
         let first = tokio::time::timeout(Duration::from_millis(200), body.next()).await;
@@ -7665,10 +7687,26 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         }
         if encoded {
             assert_eq!(wire, [PREFIX, TAIL].concat());
-        } else if bom {
-            assert!(wire.starts_with(&[b"\xef\xbb\xbf".as_slice(), FIRST].concat()));
         } else {
-            assert_eq!(wire.starts_with(b": router-stages "), stages);
+            let mut payload = wire.as_slice();
+            if stages && !bom {
+                let comment = std::str::from_utf8(payload)
+                    .unwrap()
+                    .strip_prefix(": router-stages ")
+                    .unwrap();
+                let (stages, rest) = comment.split_once("\n\n").unwrap();
+                serde_json::from_str::<serde_json::Value>(stages).unwrap();
+                payload = rest.as_bytes();
+            }
+            // Filtering the usage data line preserves the event separator.
+            let expected = [
+                if bom { BOM } else { &[] },
+                FIRST,
+                if exact { b"\n".as_slice() } else { USAGE },
+                DONE,
+            ]
+            .concat();
+            assert_eq!(payload, expected);
         }
         server.abort();
     }
