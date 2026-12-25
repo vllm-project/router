@@ -544,8 +544,6 @@ impl ServiceRegistry {
     }
 
     /// The same endpoints with their registration generation.
-    #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn generations(&self, service_type: ServiceType) -> Vec<Snapshot<u64>> {
         self.snapshots(service_type, |registered| registered.generation)
     }

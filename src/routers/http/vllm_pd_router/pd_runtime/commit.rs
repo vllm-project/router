@@ -15,7 +15,7 @@ impl PdRuntime {
     ///
     /// The body and headers are borrowed from the caller instead of being
     /// carried in the input: only the cache refresh below reads them.
-    pub(super) async fn select_and_commit_decode(
+    pub(in crate::routers::http::vllm_pd_router) async fn select_and_commit_decode(
         &self,
         attempt: &PdAttempt,
         input: &DecodeCommitInput,
