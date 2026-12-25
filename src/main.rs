@@ -272,6 +272,10 @@ struct CliArgs {
     /// Mooncake Store event publisher for KV-aware routing.
     #[arg(long)]
     mooncake_store_events: Option<String>,
+    /// Placement-index document for `kv_aware` (`local` or external
+    /// `conductor`). See docs/load_balancing/kv_aware.md.
+    #[arg(long)]
+    kv_index_config: Option<std::path::PathBuf>,
     /// Transfer credit for host-resident KV blocks.
     #[arg(long, default_value_t = 0.8)]
     kv_penalty_host: f64,
@@ -534,6 +538,7 @@ impl CliArgs {
                 kv_penalty_external: self.kv_penalty_external,
                 kv_penalty_disk: self.kv_penalty_disk,
                 static_kv_event_sources: Box::default(),
+                kv_index: None,
             },
             "power_of_two" => PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 5, // Default value
@@ -562,7 +567,7 @@ impl CliArgs {
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
         // Determine routing mode
-        let mode = if self.enable_igw {
+        let mut mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
             RoutingMode::Regular {
                 worker_urls: vec![],
@@ -663,6 +668,11 @@ impl CliArgs {
                 reason: "--kv-event-source and --kv-hybrid-layout require --policy kv_aware in regular mode".to_string(),
             });
         }
+
+        // Placement-index backend (`--kv-index-config`).
+        let kv_index =
+            vllm_router_rs::kv_index::KvIndexConfig::load(self.kv_index_config.as_deref())?;
+        (policy, mode) = vllm_router_rs::kv_index::apply_kv_index_document(kv_index, policy, mode)?;
 
         // Service discovery configuration
         let discovery = if self.service_discovery {

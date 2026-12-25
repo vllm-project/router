@@ -63,6 +63,7 @@ impl ConfigValidator {
         if let Some(policy) = &config.decode_policy {
             Self::validate_policy(policy)?;
         }
+        Self::validate_kv_index_documents(config)?;
         Self::validate_server_settings(config)?;
         if let Some(program_scheduling) = &config.program_scheduling {
             Self::validate_program_scheduling(program_scheduling)?;
@@ -444,6 +445,55 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// One placement-index document drives the whole router, so every policy
+    /// that carries one must agree. Direct/serde RouterConfig construction can
+    /// otherwise attach different documents to the main and P/D stage policies.
+    fn validate_kv_index_documents(config: &RouterConfig) -> ConfigResult<()> {
+        fn document(policy: &PolicyConfig) -> Option<&crate::kv_index::KvIndexConfig> {
+            match policy {
+                PolicyConfig::KvAware { kv_index, .. } => kv_index.as_deref(),
+                _ => None,
+            }
+        }
+
+        let mut documents: Vec<(&'static str, &crate::kv_index::KvIndexConfig)> = Vec::new();
+        if let Some(document) = document(&config.policy) {
+            documents.push(("policy.kv_index", document));
+        }
+        if let Some(document) = config.prefill_policy.as_ref().and_then(document) {
+            documents.push(("prefill_policy.kv_index", document));
+        }
+        if let Some(document) = config.decode_policy.as_ref().and_then(document) {
+            documents.push(("decode_policy.kv_index", document));
+        }
+        if let RoutingMode::VllmPrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &config.mode
+        {
+            if let Some(document) = prefill_policy.as_ref().and_then(document) {
+                documents.push(("mode.prefill_policy.kv_index", document));
+            }
+            if let Some(document) = decode_policy.as_ref().and_then(document) {
+                documents.push(("mode.decode_policy.kv_index", document));
+            }
+        }
+        let Some((first_field, first)) = documents.first() else {
+            return Ok(());
+        };
+        for (field, document) in documents.iter().skip(1) {
+            if *document != *first {
+                return Err(ConfigError::ValidationFailed {
+                    reason: format!(
+                        "conflicting kv_index documents: {first_field} and {field} differ; one placement index serves the whole router"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Validate policy configuration
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
@@ -495,6 +545,7 @@ impl ConfigValidator {
                 kv_penalty_external,
                 kv_penalty_disk,
                 static_kv_event_sources,
+                kv_index,
             } => {
                 if !router_temperature.is_finite() || *router_temperature < 0.0 {
                     return Err(ConfigError::InvalidValue {
@@ -518,6 +569,15 @@ impl ConfigValidator {
                 }
                 for (worker, source) in static_kv_event_sources.iter() {
                     source.validate(worker)?;
+                }
+                if let Some(kv_index) = kv_index.as_deref() {
+                    kv_index
+                        .validate()
+                        .map_err(|reason| ConfigError::InvalidValue {
+                            field: "policy.kv_index".to_string(),
+                            value: "conductor".to_string(),
+                            reason,
+                        })?;
                 }
             }
             PolicyConfig::PowerOfTwo {
@@ -1634,6 +1694,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
         );
 
@@ -1794,6 +1855,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
         );
         config.pd_kv_event_sources.insert(
@@ -1979,6 +2041,7 @@ mod tests {
                         kv_penalty_external: 0.6,
                         kv_penalty_disk: 0.3,
                         static_kv_event_sources: Default::default(),
+                        kv_index: None,
                     });
                 }
             }
@@ -2011,6 +2074,7 @@ mod tests {
                     kv_penalty_external: 0.6,
                     kv_penalty_disk: 0.3,
                     static_kv_event_sources: Default::default(),
+                    kv_index: None,
                 }),
                 discovery_address: None,
             },
@@ -2165,5 +2229,60 @@ mod tests {
         };
         let err = ConfigValidator::validate(&config).unwrap_err().to_string();
         assert!(err.contains("policy is not kv_aware"), "{err}");
+    }
+
+    fn kv_aware_with_index(kv_index: crate::kv_index::KvIndexConfig) -> PolicyConfig {
+        PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+            kv_index: Some(Box::new(kv_index)),
+        }
+    }
+
+    fn conductor_document() -> crate::kv_index::KvIndexConfig {
+        use crate::kv_index::{
+            ConductorBackendConfig, ConductorHashSettings, KvIndexBackend, KvIndexConfig,
+        };
+        KvIndexConfig {
+            backend: KvIndexBackend::Conductor,
+            conductor: Some(ConductorBackendConfig {
+                url: "http://conductor:13333".to_string(),
+                tenant_id: "default".to_string(),
+                heartbeat_secs: 10,
+                evidence_ttl_ms: 50,
+                hash: ConductorHashSettings {
+                    python_hash_seed: "0".to_string(),
+                },
+            }),
+        }
+    }
+
+    #[test]
+    fn conflicting_kv_index_documents_are_rejected_for_direct_and_serde_config() {
+        use crate::kv_index::{KvIndexBackend, KvIndexConfig};
+        let mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["http://decode:8000".to_string()],
+            prefill_policy: Some(kv_aware_with_index(conductor_document())),
+            decode_policy: None,
+            discovery_address: None,
+        };
+        let config = RouterConfig::new(
+            mode,
+            kv_aware_with_index(KvIndexConfig {
+                backend: KvIndexBackend::Local,
+                conductor: None,
+            }),
+        );
+        let err = ConfigValidator::validate(&config).unwrap_err().to_string();
+        assert!(err.contains("conflicting kv_index documents"), "{err}");
+
+        let serialized = serde_json::to_string(&config).unwrap();
+        let parsed: RouterConfig = serde_json::from_str(&serialized).unwrap();
+        let err = ConfigValidator::validate(&parsed).unwrap_err().to_string();
+        assert!(err.contains("conflicting kv_index documents"), "{err}");
     }
 }

@@ -370,6 +370,11 @@ pub struct Router {
     _worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     _load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     kv_index_supervisor: Option<Arc<KvIndexSupervisor>>,
+    /// External placement index and this router's registrations with it, when
+    /// `--kv-index-config` selects `conductor`. Its provider replaces the
+    /// per-worker local one; registration is driven from the same handle.
+    conductor: Option<Arc<crate::kv_index::provider::conductor::ExternalRegistrations>>,
+    _conductor_reconcile: Option<tokio::task::JoinHandle<()>>,
     kv_reconcile_handle: Option<tokio::task::JoinHandle<()>>,
     // Serialize rank publication with last-sibling retirement, never network probes.
     kv_membership: Arc<Mutex<membership::PendingAdds>>,
@@ -449,7 +454,74 @@ impl Drop for Router {
         if let Some(task) = &self.kv_reconcile_handle {
             task.abort();
         }
+        if let Some(task) = &self._conductor_reconcile {
+            task.abort();
+        }
     }
+}
+
+/// The placement-index document from the top-level policy or, in P/D mode,
+/// from a stage policy that is `kv_aware`. All attached copies are equal.
+fn kv_index_document(
+    config: &crate::config::RouterConfig,
+) -> Option<&crate::kv_index::KvIndexConfig> {
+    fn of_policy(policy: &crate::config::PolicyConfig) -> Option<&crate::kv_index::KvIndexConfig> {
+        match policy {
+            crate::config::PolicyConfig::KvAware { kv_index, .. } => kv_index.as_deref(),
+            _ => None,
+        }
+    }
+    if let Some(document) = of_policy(&config.policy) {
+        return Some(document);
+    }
+    match &config.mode {
+        crate::config::RoutingMode::VllmPrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } => [prefill_policy, decode_policy]
+            .into_iter()
+            .flatten()
+            .find_map(of_policy),
+        _ => None,
+    }
+}
+
+/// Build the external placement index selected by `--kv-index-config`.
+///
+/// `None` means the document selects `local` (the default). Construction is
+/// offline, so an unreachable Conductor still starts the router and its
+/// queries degrade to misses. A document that selects `conductor` but cannot be
+/// built is an error: silently keeping the in-process index would contradict
+/// what the operator asked for.
+pub(super) fn conductor_runtime(
+    config: &crate::config::RouterConfig,
+) -> Result<Option<Arc<crate::kv_index::provider::conductor::ExternalRegistrations>>, String> {
+    use crate::kv_index::provider::conductor::ExternalRegistrations;
+    use crate::kv_index::KvIndexBackend;
+
+    let Some(document) = kv_index_document(config) else {
+        info!("no kv-index-config document: running on the in-process index");
+        return Ok(None);
+    };
+    if document.backend != KvIndexBackend::Conductor {
+        info!(
+            backend = document.backend.as_str(),
+            "running on the in-process index"
+        );
+        return Ok(None);
+    }
+    let conductor = document.conductor.as_ref().ok_or_else(|| {
+        "kv-index-config selects conductor but carries no conductor block".to_string()
+    })?;
+    let registrations = ExternalRegistrations::from_document(conductor)
+        .map_err(|error| format!("conductor placement cannot start: {error}"))?;
+    info!(
+        url = %conductor.url,
+        tenant = %conductor.tenant_id,
+        "external Conductor placement enabled"
+    );
+    Ok(Some(Arc::new(registrations)))
 }
 
 pub(crate) fn validate_http_rank(url: &str, dp_size: usize) -> Result<(), String> {
@@ -496,21 +568,36 @@ impl Router {
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         let default_policy = ctx.policy_registry.get_default_policy();
+        // One runtime per router: building it twice would spawn a second
+        // transport pool and repeat its startup work.
+        let conductor = conductor_runtime(&ctx.router_config)?;
+        // Static declarations are read here because both the local supervisor
+        // and the Conductor registration need the same resolved endpoints.
+        let static_kv_sources = match &ctx.router_config.policy {
+            crate::config::PolicyConfig::KvAware {
+                static_kv_event_sources,
+                ..
+            } => static_kv_event_sources.as_ref().clone(),
+            _ => HashMap::new(),
+        };
         let completion_history = HistoryPlugin::for_router(&ctx.router_config, pool_kind);
         let pending_kv_supervisor = if kv_aware_ops(default_policy.as_ref()).is_some() {
             let (mut supervisor, signals) =
                 crate::kv_index::KvIndexSupervisor::new_http_full_attention(ctx.client.clone());
             supervisor.set_worker_auth(worker_auth.clone());
             supervisor.set_strict_recovery(ctx.router_config.kv_event_strict_recovery);
-            let static_sources = match &ctx.router_config.policy {
-                crate::config::PolicyConfig::KvAware {
-                    static_kv_event_sources,
-                    ..
-                } => static_kv_event_sources.as_ref().clone(),
-                _ => HashMap::new(),
-            };
-            let mut supervisor = supervisor.with_static_sources(static_sources);
+            let mut supervisor = supervisor.with_static_sources(static_kv_sources.clone());
             supervisor.set_mooncake_endpoint(ctx.router_config.mooncake_store_events.clone());
+            // conductor-only: the external index owns placement facts, so this
+            // supervisor must publish endpoints and cache identity only -- it is
+            // switched off before any worker is registered below.
+            if conductor.is_some() {
+                supervisor.set_external_placement_only(true);
+                info!(
+                    "kv_index: conductor-only mode -- local residency index disabled, \
+                     endpoints still published for Conductor registration"
+                );
+            }
             Some((supervisor, signals))
         } else {
             None
@@ -602,6 +689,64 @@ impl Router {
         } else {
             None
         };
+        // Register the discovered workers with the external index. The
+        // supervisor resolves discovered endpoints first and the static
+        // declaration second; a worker with neither cannot earn placement
+        // credit and says so.
+        if let Some(registrations) = &conductor {
+            for (url, (info, _models)) in &kv_worker_info {
+                let Some(sources) = kv_index_supervisor
+                    .as_ref()
+                    .and_then(|supervisor| supervisor.worker_event_sources(url))
+                else {
+                    warn!(
+                        worker_url = url,
+                        "conductor mode needs this worker's event endpoints, but discovery \
+                         reported none and no --kv-event-source / --pd-kv-events is configured; \
+                         it will not be registered and cannot earn placement credit"
+                    );
+                    continue;
+                };
+                let hash_seed = kv_index_supervisor
+                    .as_ref()
+                    .and_then(|supervisor| supervisor.worker_hash_seed(url));
+                Self::register_external_target(
+                    registrations,
+                    url,
+                    info,
+                    &sources,
+                    url,
+                    hash_seed.as_deref(),
+                );
+            }
+        }
+        // Failover replay: a Conductor restart forgets every dynamic
+        // registration and nothing else would notice.
+        let conductor_reconcile = conductor.as_ref().and_then(|registrations| {
+            let interval = registrations.runtime().reconcile_interval;
+            if interval.is_zero() {
+                return None;
+            }
+            let registrations = registrations.clone();
+            Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(interval);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await; // the first tick fires immediately
+                loop {
+                    interval.tick().await;
+                    let registrations = registrations.clone();
+                    match tokio::task::spawn_blocking(move || registrations.reconcile()).await {
+                        Ok(Ok(0)) => {}
+                        Ok(Ok(restored)) => warn!(
+                            restored,
+                            "conductor reconciliation re-registered forgotten sources"
+                        ),
+                        Ok(Err(error)) => warn!(%error, "conductor reconciliation failed"),
+                        Err(error) => warn!(%error, "conductor reconciliation task failed"),
+                    }
+                }
+            }))
+        });
         for url in &worker_urls {
             let (base_url, dp_rank) = dp_utils::parse_worker_url(url);
             let worker_api_key = worker_auth.key_for(url);
@@ -655,6 +800,13 @@ impl Router {
             let registration = kv_index_supervisor
                 .as_ref()
                 .and_then(|s| s.worker_registration_for_worker(worker_arc.base_url()));
+            let registration = Self::conductor_registration(
+                registration.as_ref(),
+                info,
+                conductor.as_ref(),
+                kv_index_supervisor.as_deref(),
+                worker_arc.as_ref(),
+            );
             Self::attach_kv_provider(
                 &ctx.policy_registry,
                 &worker_arc,
@@ -843,6 +995,7 @@ impl Router {
         });
 
         let kv_membership = Arc::new(Mutex::new(membership::PendingAdds::default()));
+        let conductor_for_task = conductor.clone();
         let kv_reconcile_handle = kv_index_supervisor.as_ref().map(|supervisor| {
             let membership = kv_membership.clone();
             let supervisor = Arc::downgrade(supervisor);
@@ -859,10 +1012,11 @@ impl Router {
                         continue;
                     }
                     let _guard = membership.lock();
-                    Self::publish_kv_changes(
+                    Self::publish_kv_changes_with_conductor(
                         &supervisor,
                         &workers,
                         &policies,
+                        conductor_for_task.as_ref(),
                         completion_history,
                         |url| registrations.contains_key(url),
                     );
@@ -900,6 +1054,8 @@ impl Router {
             _worker_loads: worker_loads,
             _load_monitor_handle: load_monitor_handle,
             kv_index_supervisor,
+            conductor,
+            _conductor_reconcile: conductor_reconcile,
             kv_reconcile_handle,
             kv_membership,
             program_scheduler,
@@ -2179,6 +2335,7 @@ impl Router {
                         .await
                         .map_err(|e| format!("Failed to get dp-aware workers: {}", e))?;
                         let mut worker_added: bool = false;
+                        let mut conductor_registered = false;
                         for dp_url in &dp_url_vec {
                             if self.worker_registry.get_by_url(dp_url).is_some() {
                                 warn!("Worker {} already exists", dp_url);
@@ -2236,21 +2393,68 @@ impl Router {
                             }
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                             self.worker_registry.register(worker_arc.clone());
+                            let info = registration.as_ref().and_then(|r| r.info.as_ref());
+                            if let Some(conductor) = &self.conductor {
+                                if !conductor_registered {
+                                    if let Some(info) = info {
+                                        match self.kv_index_supervisor.as_ref().and_then(
+                                            |supervisor| supervisor.worker_event_sources(&base),
+                                        ) {
+                                            Some(sources) => {
+                                                let hash_seed = self
+                                                    .kv_index_supervisor
+                                                    .as_ref()
+                                                    .and_then(|supervisor| {
+                                                        supervisor.worker_hash_seed(&base)
+                                                    });
+                                                Self::register_external_target(
+                                                    conductor,
+                                                    &base,
+                                                    info,
+                                                    &sources,
+                                                    worker_arc.url(),
+                                                    hash_seed.as_deref(),
+                                                );
+                                                conductor_registered = true;
+                                            }
+                                            None => warn!(
+                                                worker_url = worker_arc.url(),
+                                                "conductor mode needs this worker's event endpoints, but discovery reported none and no --kv-event-source / --pd-kv-events is configured; it will not be registered and cannot earn placement credit"
+                                            ),
+                                        }
+                                    } else {
+                                        warn!(
+                                            worker_url = worker_arc.url(),
+                                            "conductor mode needs verified KV metadata before this worker can be registered; it will not earn placement credit"
+                                        );
+                                    }
+                                }
+                            }
                             let model_id = worker_arc.model_id();
                             let policy = self.policy_registry.on_worker_added(model_id, None);
                             let attach = |worker: &Arc<dyn Worker>| {
+                                let effective = Self::conductor_registration(
+                                    registration.as_ref(),
+                                    info,
+                                    self.conductor.as_ref(),
+                                    self.kv_index_supervisor.as_deref(),
+                                    worker.as_ref(),
+                                );
                                 Self::attach_kv_provider(
                                     &self.policy_registry,
                                     worker,
-                                    registration.as_ref(),
-                                    None,
+                                    effective.as_ref(),
+                                    info,
                                     self.completion_history,
                                 )
                             };
                             attach(&worker_arc);
                             // A retry can restore a subscriber for earlier, load-only ranks.
                             if discover
-                                && registration.as_ref().is_some_and(|r| r.provider.is_some())
+                                && (self.conductor.is_some()
+                                    || registration
+                                        .as_ref()
+                                        .is_some_and(|r| r.provider.is_some()))
                             {
                                 for sibling in
                                     self.worker_registry.get_by_type(&WorkerType::Regular)
