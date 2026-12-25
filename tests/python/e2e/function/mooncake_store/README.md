@@ -59,6 +59,13 @@ report is missing. It retains the raw responses in `automatic-capabilities.json`
 and the actual argv in `router-automatic-command.json`. Each pair owns a separate
 real Master/pool, tenant `default`; cleanup touches only test-owned processes/data.
 
+The positive automatic-discovery case currently fails on the pinned vLLM 0.30.0:
+the production plugin cannot import `vllm.distributed.mooncake_store`, and both
+workers omit the Store report. This compatibility gap is tracked in
+[issue #800](https://github.com/vllm-project/router/issues/800). The case remains
+enabled and fails normally, so the ready GPU job stays blocked until automatic
+reporting works on 0.30. The two configured restore controls pass independently.
+
 Probes assert exact Router credit, actual cached/external-hit tokens, successful
 load bytes, zero connector errors and exact text. Full Qwen3 uses invariant mode 1
 and a cold baseline. Hybrid GDN rejects invariant mode: B independently warms
