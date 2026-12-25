@@ -12,6 +12,58 @@ pip install pre-commit && pre-commit install
 
 ## Pipeline Files
 
+### Run one job from a PR comment
+
+Following [vLLM-Omni #11294](https://github.com/vllm-project/vllm-omni/pull/11294),
+a trusted commenter can request one existing test with a new PR conversation
+comment, for example `/ci grpc-pd-disagg-smoke`. Use a step's exact YAML `key`
+or `label` from `test-ready.yml`, `test-merge.yml`, or `test-nightly.yml`.
+Matching is case-sensitive. Prefix duplicate names with `ready/`, `merge/`,
+or `nightly/`, for example `/ci ready/:rust: Rust Unit Tests`.
+
+The bootstrap reads `buildkite:webhook` metadata and uploads the selected test
+with its existing build prerequisites. NVIDIA tests also include the CI image
+build without requiring a ready/nightly label. The requested run bypasses
+docs-only and changed-file filtering and the tier uploader's label gate.
+The `ROCM_ONLY` exclusion remains in effect. Unknown or ambiguous names,
+explicit skips, matrix/parallel steps, unsupported conditions, and dependencies
+on other tests fail without uploading the full pipeline. Bare `/ci` is a usage
+error; this feature does not post GitHub comments or require a GitHub write token.
+
+Regular label, merge, and scheduled builds keep the existing bootstrap path.
+The existing agent and queues handle comment builds. Authorization follows
+Buildkite's native trusted-author policy, as in Omni: GitHub owners, members,
+collaborators, or linked Buildkite users with pipeline build permission qualify.
+This does not implement a separate repository-write-permission check.
+
+To enable the feature, maintainers must configure the existing pipeline:
+
+- In GitHub settings, use Code trigger mode and enable **Build on new pull
+  request comment** with command word `/ci` and **contains** matching.
+- Send **Issue comments** and **Pull requests** webhook events. Disable
+  **Skip when pull request has existing build for commit and branch**, so
+  multiple targeted runs can use the same PR head. GitHub does not backfill
+  old PR events when a webhook is enabled; open a new PR or update an existing
+  one before testing the comment trigger.
+- Before enabling comment builds, turn off automatic **Update commit statuses**
+  and add conditional notifications to the existing Buildkite Steps editor.
+  Keep its upload step and the current full-CI context. For example, if the
+  current context is `buildkite/router`:
+
+  ```yaml
+  notify:
+    - github_commit_status:
+        context: buildkite/router
+      if: build.source_event != "issue_comment"
+    - github_commit_status:
+        context: buildkite/router-comment
+      if: build.source_event == "issue_comment"
+  ```
+
+Verify both a regular label build and a comment build after applying these
+settings. A single-test result must not update the full-CI status context.
+See [Buildkite's GitHub integration](https://buildkite.com/docs/pipelines/source-control/github).
+
 `pipeline.yml` runs a lightweight CPU bootstrap, following
 [vllm-omni's diff-aware bootstrap](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/scripts/upload_pipeline.py).
 When every changed path is under `docs/`, ends in `.md`, or is
