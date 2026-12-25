@@ -42,7 +42,7 @@ name with `-k`, without an additional timing marker.
 | --- | --- |
 | `full-full-same-full-block` | Qwen3-0.6B A writes real KV; GPU-cold B restores. Final-token cap and 3U+1 positive control. |
 | `hybrid-hybrid-same-incomplete-block` | Qwen3.5-0.8B restores attention/state; actual checkpoint deletion yields zero reuse; genuine engine writes rebuild restoration. |
-| `test_real_store_automatic_discovery[full-full-same]` | Reuse the full-attention engines, start Router without `--kv-hybrid-layout`, require both real workers to report Store access, then verify Router credit, physical reads and output. |
+| `full-full-same-automatic-discovery` | Reuse the full-attention engines, start Router without `--kv-hybrid-layout`, require both real workers to report Store access, then verify Router credit, physical reads and output. |
 
 U is the LCM of reported hash/GPU-block/Store-chunk units. Full input is 3U;
 hybrid input is 3U+U/2. Genuine 2U/3U/4U seeds plus a trailing token establish the
