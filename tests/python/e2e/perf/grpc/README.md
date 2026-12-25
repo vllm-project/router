@@ -3,7 +3,8 @@
 End-to-end perf on A100-class GPU: **`stack_launcher.py`** starts worker + **`vllm-router`**
 from `cases/*.json`, then runs **`bench_prefix_kvhit.py`** waves (warmup + concurrent load).
 
-Reference workload: Qwen3.8-27B (`vllm-rs serve` / `vllm serve` + `vllm-router` + prefix-KV bench).
+Reference workload: Qwen3-4B-Instruct-2507, shared with router-policy replay
+(`vllm-rs serve` / `vllm serve` + `vllm-router` + prefix-KV bench).
 
 ## Flow
 
@@ -83,9 +84,10 @@ Filter one wave: `-k hit99-c16-r32`.
 
 Pytest prints the node id, then runs **session fixtures** before the test body. With
 `-s`, stderr now shows `[perf stack]` / `[perf bench]` progress. Typical timeline for
-this case (27B-class, **131072** input tokens):
+this case (4B-class, **131072** input tokens):
 
-1. **`perf_stack`** — `vllm-rs serve` + router `/health` (often **10–30+ minutes** on first load).
+1. **`perf_stack`** — worker startup and router `/health`; first-load and
+   compilation time depend on the host and cache state.
 2. **Tokenizer** — building the 131k-token prompt (minutes).
 3. **Warmup** — two serial full-prefix requests (each up to `bench.timeout`, default **1800s**).
 4. **Wave** — 32 requests at concurrency 16 (long; 99% hit still sends large bodies).
@@ -110,9 +112,11 @@ Let **G** = rust gRPC, **R** = rust HTTP, **P** = python HTTP. Compare `wave.sum
 3. **hit_rate 99%:** G **e2e** must not regress vs P; G **ttft** should be ≥ **20% better** than P
    (`ttft_G <= 0.8 * ttft_P`).
 
-Pytest applies fixed per-wave baseline targets when the model, tokenizer, input
-token count, maximum output tokens, and warmup match the case. The targets for
-Rust gRPC use historical Python HTTP reference means. The short smoke above runs the functional
+Pytest applies per-wave baseline targets when the model, tokenizer, input
+token count, maximum output tokens, and warmup match the case. Qwen3-4B
+baselines are null pending calibration. Historical 27B reference means were
+cleared when the model changed; they are not valid Qwen3-4B gates.
+The short smoke above runs the functional
 checks and saves its measurements under `tests/python/e2e/run/perf/grpc/`.
 See [baseline comparison](../README.md#baseline-comparison).
 
@@ -122,7 +126,7 @@ See [baseline comparison](../README.md#baseline-comparison).
 |---------|---------|
 | `env` | host **127.0.0.1** |
 | `router` | port **16002**, Prometheus **29002/29001/29003** |
-| `worker` | HTTP **18002**, gRPC **15002** on `rust_grpc`, required `cli` (Qwen3.8-27B example: TP=2, **`--max-num-seqs 128`**, prefix caching) |
+| `worker` | HTTP **18002**, gRPC **15002** on `rust_grpc`, required `cli` (Qwen3-4B: TP=2, **`--max-num-seqs 128`**, prefix caching) |
 | `bench` | **tokens 131072**, **max_tokens 64**, **timeout 1800**, and waves at hit rates **0** and **0.99**. Each explicit wave can specify its own baseline metrics. Warmup via `PERF_WARMUP`. |
 
 Override bench via env: `PERF_TOKENS`, `PERF_MAX_TOKENS`, `PERF_TIMEOUT`.
@@ -180,8 +184,8 @@ Buildkite step **`:bar_chart: Perf · gRPC Prefix KV Test`** (`key: grpc-perf-e2
 `vllm-router` is on `PATH` (`/usr/local/bin/vllm-router`); the step does not set
 `ROUTER_BIN`. `VLLM_CI_HF_TOKEN` comes from `hf-readonly-token/token` on the
 isolated `h100_2` pod, and `upload_pipeline.py` exports it as `HF_TOKEN` before
-the step command. Both case
-JSON files set `model` to `Qwen/Qwen3.8-27B`. Stack and worker startup timeouts
+the step command. All three bundled case
+JSON files set `model` to `Qwen/Qwen3-4B-Instruct-2507`. Stack and worker startup timeouts
 use the default **1800s**. Step timeout **90 min**, then:
 
 `python -m pytest -sv tests/python/e2e/perf/grpc -k c16-r32 --perf-case=rust_grpc`
