@@ -222,10 +222,9 @@ impl PdKvState {
     }
 
     pub(super) fn is_current_worker(&self, worker: &Arc<dyn Worker>) -> bool {
-        self.registry.as_ref().is_none_or(|registry| {
-            let current = registry.get_by_url(worker.url());
-            current.is_some_and(|registered| Arc::ptr_eq(worker, &registered))
-        })
+        self.registry
+            .as_ref()
+            .is_none_or(|registry| registry.is_current(worker))
     }
 
     async fn bind_pools(&self, pools: [StagePool<'_>; 2]) {
@@ -1064,6 +1063,22 @@ mod kv_input_tests {
         }
     }
 
+    #[test]
+    fn static_bypass_requires_http_and_plain_full_attention_publishers() {
+        let url = "http://decode:8000";
+        let mut source = TestPublisher::new("kv/boot").static_source("m");
+        assert!(source.supports_prefill_bypass(url));
+        assert!(!source.supports_prefill_bypass("grpc://decode:50051"));
+        let mut layout_only = source.clone();
+        layout_only.endpoints.clear();
+        layout_only.replay_endpoints = None;
+        assert!(!layout_only.supports_prefill_bypass(url));
+        source.hybrid.as_mut().unwrap().ranks[0].speculative_tokens = 1;
+        assert!(!source.supports_prefill_bypass(url));
+        source.hybrid = None;
+        assert!(!source.supports_prefill_bypass(url));
+    }
+
     #[tokio::test]
     async fn discovered_and_static_sources_enable_real_prefix_credit() {
         use crate::kv_index::source::test_support::full_store;
@@ -1089,7 +1104,6 @@ mod kv_input_tests {
                 }});
                 let mut layout = publisher.layout("engine-model");
                 layout["ranks"][0]["rank"] = json!(rank);
-                layout["nixl_pull_local_prefill"] = json!(true);
                 if rank != 0 {
                     app = app.route("/metrics", get(move || async move {
                         format!("vllm:cache_config_info{{engine=\"{rank}\",prefix_caching_hash_algo=\"sha256_cbor\"}} 1\n")
@@ -1209,7 +1223,7 @@ mod kv_input_tests {
             assert!(work.placement_verified);
             drop(validated);
             let revision = state.local_prefill_revision(workers[0].as_ref());
-            assert_eq!(revision.is_some(), !static_source, "publisher rank {rank}");
+            assert!(revision.is_some(), "publisher rank {rank}");
             assert!(state.supervisor.local_prefill_revision(&base, 3).is_none());
             drop(state);
             task.abort();

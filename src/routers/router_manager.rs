@@ -7,6 +7,7 @@
 use crate::config::RouterConfig;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -278,27 +279,27 @@ impl RouterManager {
             ),
         };
 
-        // Register worker
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
-
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-        if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
+        let policy_hint = labels.get("policy").map(String::as_str);
+        let regular = if worker_arc.worker_type() == WorkerType::Regular {
+            self.routers
                 .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                router.discover_kv_worker(worker_arc.base_url()).await;
-                router.register_kv_target(&worker_arc);
-            } else {
+                .map(|router| router.clone())
+        } else {
+            None
+        };
+        let (worker_id, policy) = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router
+                .register_managed_worker(&worker_arc, policy_hint)
+                .await
+        } else {
+            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+            if worker_arc.worker_type() == WorkerType::Regular {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
                 }
@@ -309,7 +310,8 @@ impl RouterManager {
                     }
                 }
             }
-        }
+            (worker_id, policy)
+        };
 
         // Stateful policies (cache_aware) need init_workers() to build the
         // model's tree; without it every request takes the random fallback.
@@ -351,27 +353,28 @@ impl RouterManager {
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let removed = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.remove_registered_worker(url)
+        } else {
+            self.worker_registry.remove_by_url(url).inspect(|worker| {
+                if worker.worker_type() == WorkerType::Regular {
                     crate::routers::router::Router::unregister_kv_target(
                         &self.policy_registry,
                         worker.as_ref(),
                     );
                 }
-            }
-            self.policy_registry.on_worker_removed(worker.model_id());
+                self.policy_registry.on_worker_removed(worker.model_id());
+            })
+        };
+        if let Some(worker) = removed {
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -447,10 +450,7 @@ impl RouterManager {
         }
 
         let models_url = format!("{}/v1/models", url.trim_end_matches('/'));
-        let response = self
-            .client
-            .get(&models_url)
-            .send()
+        let response = crate::otel_http::send_request(self.client.get(&models_url))
             .await
             .map_err(|error| format!("request to {models_url} failed: {error}"))?;
         if !response.status().is_success() {
@@ -913,6 +913,27 @@ impl RouterTrait for RouterManager {
                 None => "No routers registered to handle this request".to_string(),
             };
             (StatusCode::NOT_FOUND, msg).into_response()
+        }
+    }
+
+    /// Route anthropic messages request
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let model_id = body.model.as_str();
+        let router = self.select_router_for_request(headers, Some(model_id));
+
+        if let Some(router) = router {
+            router.route_messages(headers, body, Some(model_id)).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Model '{}' not found or no router available", model_id),
+            )
+                .into_response()
         }
     }
 

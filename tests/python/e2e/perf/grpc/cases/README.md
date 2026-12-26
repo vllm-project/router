@@ -15,8 +15,9 @@ Use the stem (`rust_grpc`) in CI/docs for bundled cases.
 
 ## Model
 
-Optional **`model`** in JSON (HF id or local path). The `rust_grpc` and `python_http`
-cases default to `Qwen/Qwen3.8-27B`. Set **`export MODEL=...`** to override the JSON.
+Optional **`model`** in JSON (HF id or local path). All three bundled cases
+default to `Qwen/Qwen3-4B-Instruct-2507`, matching router-policy replay.
+Set **`export MODEL=...`** to override the JSON.
 Tests skip when neither the environment nor the case file supplies a model.
 
 ## Binaries (`router.bin`, `worker.bin`)

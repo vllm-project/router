@@ -1,29 +1,30 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
+use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
 use super::{
-    dp_utils, error_chain, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode,
+    dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
-    DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, Method, PdAttempt, PdEndpoint,
-    PdRequestContext, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType, StatusCode,
+    DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, PdAttempt, PdEndpoint,
+    PdRequestContext, PdRuntime, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
     UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
 use crate::config::{PolicyConfig, RouterConfig, RoutingMode};
 use crate::core::worker::worker_get;
+use crate::kv_decision::KvDecisionStage;
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::policies::{KvAwareOps, KvAwarePolicy, PromptHashes};
 use crate::server::{PdPrefillBypassConfig, PdPrefillBypassPolicy};
 use futures_util::{stream, FutureExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tracing::Instrument;
 
 const REFRESH: Duration = Duration::from_secs(5);
-const ERROR_CODE: &str = "local_prefill_limit_exceeded";
-const ERROR_HEADER: &str = "x-vllm-error-code";
 
 #[derive(Debug)]
 struct Capacity {
@@ -69,8 +70,11 @@ impl PdPrefillBypassConfig {
         }
         let sources = &router.pd_kv_event_sources;
         for url in decode_urls {
-            if sources.contains_key(split_worker_rank(url).0) {
-                tracing::warn!(worker = %url, "Static KV sources disable prefill bypass for this Decode");
+            if sources
+                .get(split_worker_rank(url).0)
+                .is_some_and(|source| !source.supports_prefill_bypass(url))
+            {
+                tracing::warn!(worker = %url, "Static KV sources for bypass require HTTP and a full-attention layout with per-rank publishers and replay");
             }
         }
         Ok(Some(PrefillBypass {
@@ -79,21 +83,16 @@ impl PdPrefillBypassConfig {
         }))
     }
 
-    // The worker enforces an inclusive limit. Keep the ratio strict even for 0.017 * 3000.
-    fn limit(&self, prompt: usize, remaining: usize, load: Option<f64>) -> Option<usize> {
+    fn allows(&self, prompt: usize, remaining: usize, load: Option<f64>) -> bool {
         use PdPrefillBypassPolicy::*;
+        let short = remaining as f64 / (prompt as f64) < self.max_ratio;
         let busy = matches!(load.zip(self.p_busy_token_ratio), Some((p, limit)) if p > limit);
-        let bound = self.max_tokens.min(prompt);
-        let exclusive = match self.policy? {
-            BusyPrefill | ShortSuffixOrBusyPrefill if busy => bound,
-            BusyPrefill => return None,
-            _ => {
-                let n = prompt as f64;
-                let whole = (self.max_ratio * n).floor();
-                bound.min(whole as usize + usize::from(whole / n < self.max_ratio))
-            }
-        };
-        (remaining < exclusive).then(|| exclusive - 1)
+        match self.policy {
+            Some(ShortSuffix) => short,
+            Some(BusyPrefill) => busy,
+            Some(ShortSuffixOrBusyPrefill) => short || busy,
+            None => false,
+        }
     }
 }
 
@@ -162,15 +161,13 @@ async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>)
     result.ok()?
 }
 
-tokio::task_local! {
-    // Disable bypass only in the one retry after a typed refusal.
-    static SPLIT_RETRY: ();
-}
-
 impl PrefillBypass {
     /// Install once before serving requests. Capacity probes require a Tokio runtime.
     pub fn install(self, router: &dyn RouterTrait) -> Result<(), String> {
-        let pd = router.as_any().downcast_ref::<VllmPDRouter>();
+        let pd = router
+            .as_any()
+            .downcast_ref::<VllmPDRouter>()
+            .map(|router| &router.runtime);
         let pd = pd.filter(|p| p.kv_connector == KvConnector::Nixl && p.epd.is_none());
         let pd = pd.ok_or("prefill bypass requires vLLM NIXL P/D without EPD")?;
         let load_aware = self.config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
@@ -184,7 +181,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -208,7 +205,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = VllmPDRouter::discovered_base_url(&url);
+                            let base = PdRuntime::discovered_base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -233,7 +230,7 @@ impl PrefillBypass {
     }
 }
 
-impl VllmPDRouter {
+impl PdRuntime {
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
         &self,
@@ -244,7 +241,7 @@ impl VllmPDRouter {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
-        otel_http::send_client_request(
+        otel_http::prepare_client_request(
             dp_utils::add_dp_rank_header(builder, rank),
             headers,
             ClientRequestOptions {
@@ -254,6 +251,8 @@ impl VllmPDRouter {
                 request_phase: Some("decode"),
             },
         )
+        .with_error_description(pd_error_description)
+        .send()
         .await
     }
 
@@ -267,9 +266,6 @@ impl VllmPDRouter {
     ) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
-        if SPLIT_RETRY.try_with(|_| ()).is_ok() {
-            return None;
-        }
         let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
         if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
@@ -334,22 +330,21 @@ impl VllmPDRouter {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
-        let mut limit = None;
-        let mut allows = |loads: &Loads| {
+        // No prefill has been sent yet. Read the charge before the reservation locks.
+        let own = attempt.prefill_token_charge();
+        let allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
                 return false;
             }
             let ratio = capacity().and_then(|budget| {
                 let load = loads.get(&p_key)?;
-                let own = attempt.prefill_token_charge();
                 if load.unknown_prefill_requests != usize::from(own.is_none()) {
                     return None;
                 }
                 let other = load.active_prefill_tokens.checked_sub(own.unwrap_or(0))?;
                 Some(other as f64 / budget as f64)
             });
-            limit = config.limit(prompt.len(), remaining, ratio);
-            limit.is_some()
+            config.allows(prompt.len(), remaining, ratio)
         };
         let admitted = if let Some(input) = commit {
             let workers = std::slice::from_ref(decode);
@@ -371,9 +366,6 @@ impl VllmPDRouter {
         }
 
         let start = Instant::now();
-        let params = json!({
-            "do_remote_prefill": false, "do_remote_decode": false, "max_local_prefill_tokens": limit?,
-        });
         if let Some(obs) = attempt.kv_observation() {
             obs.record_once(Err(UnavailableReason::PdUsageNotComparable));
         }
@@ -382,60 +374,48 @@ impl VllmPDRouter {
         let id = uuid::Uuid::new_v4().to_string();
         let mut grpc_outcome = None;
         let duration;
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
+        // Send the full prompt without a KV handoff so vLLM can reuse its local prefix.
         let response = if let Some((prepared, _)) = grpc {
             let response = self
                 .grpc_frontend
-                .dispatch_decode(decode.url(), prepared.clone(), id, Some(params))
+                .dispatch_decode(decode.url(), prepared.clone(), id, None)
+                .instrument(dispatch)
                 .await;
             duration = start.elapsed();
             RouterMetrics::record_pd_decode_request(base);
-            let status = response.extensions().get::<tonic::Status>();
-            let refusal = status.is_some_and(|s| {
-                let code = s.metadata().get(ERROR_HEADER);
-                s.code() == tonic::Code::FailedPrecondition && code.is_some_and(|v| v == ERROR_CODE)
-            });
-            (!refusal).then(|| {
-                grpc_outcome = grpc_decode_outcome(&response);
-                own_grpc_decode(response, attempt)
-            })
+            grpc_outcome = grpc_decode_outcome(&response);
+            own_grpc_decode(response, attempt)
         } else {
-            let mut body = request.clone();
-            body["kv_transfer_params"] = params;
-            let decode_profile = self.start_profiling(base).await;
+            let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
-            let sent = self.send_http_decode(target, &id, (&body, path, headers));
-            let response = sent.await;
-            self.stop_profiling(base, decode_profile).await;
-            duration = start.elapsed();
-            match local_http_response(response, request["stream"] == true, attempt, base).await {
+            let sent = self.send_http_decode(target, &id, (request, path, headers));
+            let response = sent.instrument(dispatch).await;
+            // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
+            let success = matches!(&response, Ok(r) if r.status().is_success());
+            let local = local_http_response(response, request["stream"] == true, attempt, base);
+            let result = if success {
+                self.profiler.stop_detached(base, profiling);
+                duration = start.elapsed();
+                local.await
+            } else {
+                // Read diagnostics during cleanup, keeping the legacy timing boundary.
+                let cleanup = async {
+                    self.profiler.stop(base, profiling).await;
+                    start.elapsed()
+                };
+                let (result, elapsed) = tokio::join!(local, cleanup);
+                duration = elapsed;
+                result
+            };
+            match result {
                 Ok(response) => response,
                 Err(error) => {
                     attempt.finish_decode();
-                    let status = if error.is_timeout() {
-                        StatusCode::GATEWAY_TIMEOUT
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    let msg = format!("Decode request failed to {base}: {}", error_chain(&error));
-                    Some((status, msg).into_response())
+                    PdRequestError::from_reqwest(PdPhase::Decode, error).into_response()
                 }
             }
-        };
-        let Some(response) = response else {
-            attempt.release();
-            RouterMetrics::pd_bypass("refused").increment(1);
-            let body = request.clone();
-            let Some((prepared, _)) = grpc else {
-                let retry = self.route_transparent(headers, path, &Method::POST, body);
-                return Some(SPLIT_RETRY.scope((), retry).await);
-            };
-            let workers = match self.available_grpc_workers() {
-                Ok(workers) => workers,
-                Err(response) => return Some(*response),
-            };
-            let retry = self.route_grpc_prepared(headers, body, path, prepared.clone(), workers);
-            return Some(SPLIT_RETRY.scope((), Box::pin(retry)).await);
         };
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, duration);
@@ -455,22 +435,22 @@ impl VllmPDRouter {
     }
 }
 
-// Keep Decode's own usage intact. Only a tagged refusal permits a split retry.
+// Keep Decode's own usage intact.
 async fn local_http_response(
     result: reqwest::Result<reqwest::Response>,
     streaming: bool,
     attempt: &PdAttempt,
     base: &str,
-) -> reqwest::Result<Option<Response>> {
+) -> reqwest::Result<Response> {
     let response = result?;
     RouterMetrics::record_pd_decode_request(base);
     let status = response.status();
-    let code = response.headers().get(ERROR_HEADER);
-    if status == StatusCode::UNPROCESSABLE_ENTITY && code.is_some_and(|v| v == ERROR_CODE) {
-        return Ok(None);
+    if !status.is_success() {
+        attempt.finish_decode();
+        let error = capture_upstream_error(PdPhase::Decode, response).await;
+        return Ok(error.into_response());
     }
     let mut headers = header_utils::preserve_response_headers(response.headers());
-    headers.remove(ERROR_HEADER);
     headers.remove(http::header::CONTENT_LENGTH);
     let body = if streaming {
         ResponseBody::Passthrough(Body::from_stream(response.bytes_stream()))
@@ -480,12 +460,10 @@ async fn local_http_response(
     let body = match body {
         ResponseBody::Buffered(bytes) => {
             attempt.finish_decode();
-            if status.is_success() {
-                RouterMetrics::pd_bypass("accepted").increment(1);
-            }
+            RouterMetrics::pd_bypass("accepted").increment(1);
             Body::from(bytes)
         }
-        ResponseBody::Passthrough(body) if status.is_success() => {
+        ResponseBody::Passthrough(body) => {
             let state = (body.into_data_stream(), base.to_owned());
             Body::from_stream(stream::try_unfold(state, |(mut source, base)| async move {
                 let Some(chunk) = source.next().await else {
@@ -499,9 +477,8 @@ async fn local_http_response(
                 Ok::<_, axum::Error>(Some((bytes, (source, base))))
             }))
         }
-        ResponseBody::Passthrough(body) => body,
     };
-    Ok(Some((status, headers, body).into_response()))
+    Ok((status, headers, body).into_response())
 }
 
 const BYPASS: &str = "vllm_router_pd_prefill_bypass_total";
@@ -516,7 +493,7 @@ impl RouterMetrics {
         metrics::describe_counter!(BYPASS, "Direct Decode dispatches by result");
         metrics::describe_counter!(SKIPPED, "Prefill bypass skips by reason");
         metrics::describe_counter!(CAPACITY, "Prefill capacity checks by budget availability");
-        for result in ["accepted", "refused", "failed", "stream_failed"] {
+        for result in ["accepted", "failed", "stream_failed"] {
             Self::pd_bypass(result).increment(0);
         }
         for reason in [
@@ -544,15 +521,14 @@ fn skip_bypass(reason: &'static str) -> Option<Response> {
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[test]
-fn bypass_limits_are_strict_even_when_the_ratio_rounds_up() {
+fn bypass_ratios_are_strict() {
     let config = PdPrefillBypassConfig {
         policy: Some(PdPrefillBypassPolicy::ShortSuffixOrBusyPrefill),
         max_tokens: 64,
         max_ratio: 0.017,
         p_busy_token_ratio: Some(0.8),
     };
-    assert_eq!(config.limit(3000, 50, None), Some(50));
-    assert_eq!(config.limit(3000, 51, Some(0.8)), None);
-    assert_eq!(config.limit(3000, 63, Some(0.9)), Some(63));
-    assert_eq!(config.limit(3000, 64, Some(0.9)), None);
+    assert!(config.allows(3000, 50, None));
+    assert!(!config.allows(3000, 51, Some(0.8)));
+    assert!(config.allows(3000, 51, Some(0.9)));
 }
