@@ -438,6 +438,11 @@ impl WorkerLifecycle {
             return SourceAction::Stop;
         }
         if matches!(outcome, StaticHybridMatch::ExtraPublishers { .. }) {
+            // Mapping local zero to a nonzero rank requires a sole publisher.
+            if self.external_rank_verified {
+                self.stop_layout(&mut state);
+                return SourceAction::Stop;
+            }
             state.note_extra_publishers();
         }
         if probe_renews_trust(outcome) {

@@ -2084,6 +2084,23 @@ async fn layout_without_endpoints_discovers_publishers_for_the_declared_topic() 
 }
 
 #[tokio::test]
+async fn missing_discovery_endpoint_cannot_renew_a_learned_publisher() {
+    let (worker, task) = spawn_metrics_only_worker(axum::Router::new()).await;
+    let client = reqwest::Client::new();
+    let mut config = layout_only_sources("boot", 16, "m");
+    let learned = static_worker_discovery(&worker, &config);
+    let outcome = static_hybrid_sources_match(&client, &worker, None, &learned, None).await;
+    assert!(!probe_renews_trust(&outcome));
+
+    config.endpoints.push("tcp://127.0.0.1:5557".into());
+    config.replay_endpoints = Some(vec!["tcp://127.0.0.1:5558".into()]);
+    let declared = static_worker_discovery(&worker, &config);
+    let outcome = static_hybrid_sources_match(&client, &worker, None, &declared, None).await;
+    assert!(probe_renews_trust(&outcome));
+    task.abort();
+}
+
+#[tokio::test]
 async fn declared_http_layout_uses_the_reported_hash_block_size() {
     use axum::{routing::get, Router};
     use serde_json::json;
@@ -2177,6 +2194,7 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         .await[&worker]
         .provider
         .is_some());
+    assert!(pd.local_prefill_revision(&worker, 0).is_some());
     // Disabling hybrid layouts retires the previously installed provider.
     assert!(
         pd.refresh_workers(&bases, &bases, &HashSet::new()).await[&worker]
@@ -2222,11 +2240,14 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
         discovered.ranks[0].publisher_topic.as_deref(),
         Some("boot-1")
     );
+    assert!(pd.local_prefill_revision(&worker, 0).is_none());
     assert!(pd
         .refresh_workers(&bases, &HashSet::new(), &HashSet::new())
         .await[&worker]
         .provider
         .is_some());
+    assert!(pd.local_prefill_revision(&worker, 0).is_some());
+    assert!(pd.local_prefill_revision(&worker, 1).is_none());
     server.abort();
 }
 
@@ -3639,6 +3660,99 @@ fn adapter_names_are_not_served_base_models() {
     assert!(worker_serves_base_model(&worker, "qwen35"));
     assert!(worker_serves_base_model(&worker, "alias-a"));
     assert!(!worker_serves_base_model(&worker, "lora1"));
+}
+
+#[tokio::test]
+async fn declared_layout_maps_only_a_verified_external_publisher_to_local_zero() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        "vllm:cache_config_info{engine=\"3\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+    )
+    .await;
+    let source = worker.sources.lock()["0"].clone();
+    let extra = worker.sources.lock()["1"].clone();
+    *worker.sources.lock() = serde_json::json!({"3": source});
+    let mut config = layout_only_sources("", 16, "mock-model");
+    let rank = &mut config.hybrid.as_mut().unwrap().ranks[0];
+    rank.rank = 3;
+    rank.publisher_topic = None;
+    for include_base in [false, true] {
+        let (pinned, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+        let mut configs = HashMap::from([(format!("{}@3", worker.url), config.clone())]);
+        if include_base {
+            configs.insert(worker.url.clone(), config.clone());
+        }
+        let pinned = pinned.with_static_sources(configs);
+        let info = pinned.on_worker_added(&worker.url).await.unwrap();
+        assert_eq!(info.ranks, [3]);
+        let provider = pinned.match_provider_for_worker(&worker.url).unwrap();
+        assert_eq!(provider.index_rank(0), Some(0));
+        assert_eq!(provider.index_rank(3), Some(3));
+        pinned.shutdown();
+    }
+
+    let supervisor = worker
+        .supervisor
+        .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
+    let info = supervisor.on_worker_added(&worker.url).await.unwrap();
+    assert_eq!(info.ranks, [3]);
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(3));
+    assert_eq!(provider.index_rank(3), None);
+
+    // The fast source probe must revoke both credit and bypass before the
+    // next descriptor refresh if another publisher appears at this URL.
+    let life = supervisor.lifecycle_for_worker(&worker.url);
+    assert!(supervisor.local_prefill_revision(&worker.url, 0).is_some());
+    assert_eq!(
+        life.observe_layout(&StaticHybridMatch::ExtraPublishers {
+            layout_verified: true,
+        }),
+        SourceAction::Stop
+    );
+    assert!(supervisor.local_prefill_revision(&worker.url, 0).is_none());
+
+    worker.sources.lock()["0"] = extra;
+    supervisor.refresh_discovered_workers().await;
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(0));
+
+    // Rank 3 stayed bound throughout. Recheck the set of published ranks.
+    worker.sources.lock().as_object_mut().unwrap().remove("0");
+    supervisor
+        .lifecycle_for_worker(&worker.url)
+        .state
+        .lock()
+        .checked = None;
+    supervisor.refresh_discovered_workers().await;
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(3));
+
+    // Ownership can change without a change to the published event source.
+    *worker.metrics.lock() = "vllm:cache_config_info{engine=\"2\"} 1\n".into();
+    supervisor
+        .lifecycle_for_worker(&worker.url)
+        .state
+        .lock()
+        .checked = None;
+    supervisor.refresh_discovered_workers().await;
+    let provider = supervisor.match_provider_for_worker(&worker.url).unwrap();
+    assert_eq!(provider.index_rank(0), Some(0));
+}
+
+#[tokio::test]
+async fn declared_layout_retries_unavailable_publishers_at_startup() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let sources = worker.sources.lock().take();
+    let config = layout_only_sources("kv/admission/0", 16, "mock-model");
+    let supervisor = worker
+        .supervisor
+        .with_static_sources(HashMap::from([(worker.url.clone(), config)]));
+    let info = supervisor.on_worker_added(&worker.url).await.unwrap();
+    assert!(info.cache_key.is_none());
+    *worker.sources.lock() = sources;
+    supervisor.refresh_discovered_workers().await;
+    assert!(supervisor.match_provider_for_worker(&worker.url).is_some());
 }
 
 #[tokio::test]

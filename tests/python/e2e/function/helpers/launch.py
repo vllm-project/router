@@ -160,11 +160,10 @@ def resolve_vllm_rs_bin() -> str | None:
     on_path = shutil.which("vllm-rs")
     if on_path:
         return on_path
-    if importlib.util.find_spec("vllm") is None:
+    spec = importlib.util.find_spec("vllm")
+    if not spec or not spec.origin:
         return None
-    import vllm
-
-    bundled = Path(vllm.__file__).resolve().parent / "vllm-rs"
+    bundled = Path(spec.origin).resolve().with_name("vllm-rs")
     if bundled.is_file() and os.access(bundled, os.X_OK):
         return str(bundled)
     return None

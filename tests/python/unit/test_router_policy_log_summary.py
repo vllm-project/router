@@ -857,9 +857,9 @@ def test_loaded_scenario_keeps_its_name_across_concurrency(
     package = tmp_path / "vllm"
     package.mkdir()
     (package / "vllm-rs").touch()
-    monkeypatch.setitem(
-        sys.modules, "vllm", SimpleNamespace(__file__=str(package / "__init__.py"))
-    )
+    (package / "__init__.py").write_text("raise AssertionError('imported vllm')")
+    monkeypatch.delitem(sys.modules, "vllm", raising=False)
+    monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setattr(
         case_loader,
         "packaged_replay_agentx_yaml",

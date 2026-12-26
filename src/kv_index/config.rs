@@ -34,15 +34,20 @@ pub struct PdKvEventSources {
 }
 
 impl PdKvEventSources {
-    /// HTTP vLLM 0.30 has no event discovery. A declared full-attention
-    /// layout binds each publisher to a per-boot topic and replay endpoint.
+    /// With a layout file alone, the worker still supplies the per-boot
+    /// topic and replay endpoint. Registration verifies both before bypass.
     pub(crate) fn supports_prefill_bypass(&self, worker: &str) -> bool {
         !crate::backend::is_grpc_url(worker)
-            && !self.endpoints.is_empty()
-            && self
-                .hybrid
-                .as_ref()
-                .is_some_and(|layout| layout.is_plain_full_attention())
+            && self.hybrid.as_ref().is_some_and(|layout| {
+                if self.endpoints.is_empty() {
+                    layout
+                        .ranks
+                        .iter()
+                        .all(|rank| rank.publisher_topic.is_none())
+                } else {
+                    layout.is_plain_full_attention()
+                }
+            })
     }
 }
 

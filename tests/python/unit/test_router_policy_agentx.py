@@ -35,9 +35,9 @@ def replay_dependencies(tmp_path, monkeypatch):
     package = tmp_path / "vllm"
     package.mkdir()
     (package / "vllm-rs").touch()
-    monkeypatch.setitem(
-        sys.modules, "vllm", SimpleNamespace(__file__=str(package / "__init__.py"))
-    )
+    (package / "__init__.py").write_text("raise AssertionError('imported vllm')")
+    monkeypatch.delitem(sys.modules, "vllm", raising=False)
+    monkeypatch.syspath_prepend(tmp_path)
     monkeypatch.setattr(
         case_loader,
         "packaged_replay_agentx_yaml",
@@ -860,9 +860,9 @@ def test_replay_uses_the_matching_adapter_template(
     vllm_package = tmp_path / "vllm"
     vllm_package.mkdir()
     (vllm_package / "vllm-rs").touch()
-    monkeypatch.setitem(
-        sys.modules, "vllm", SimpleNamespace(__file__=str(vllm_package / "__init__.py"))
-    )
+    (vllm_package / "__init__.py").write_text("raise AssertionError('imported vllm')")
+    monkeypatch.delitem(sys.modules, "vllm", raising=False)
+    monkeypatch.syspath_prepend(tmp_path)
     case = case_loader.load_router_policy_case(SUITE / "cases" / f"{scenario}.json")
     assert case.replay_config.name == template
     run = SimpleNamespace(

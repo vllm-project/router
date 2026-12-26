@@ -1044,7 +1044,7 @@ async fn discover_worker(
                     hash: Some(rank.hash_algorithm.clone()),
                 })
             });
-        // The layout plugin reports the served name, while GetModelInfo also
+        // The worker reports the served name, while GetModelInfo also
         // exposes the checkpoint identity used as the index key.
         let served_model_aliases: Vec<_> = model
             .as_ref()

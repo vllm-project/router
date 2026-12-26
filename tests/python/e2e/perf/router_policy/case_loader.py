@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -61,14 +62,13 @@ def _vllm_rs_bin() -> str:
     ``vllm/__init__.py``.
     """
 
-    try:
-        import vllm
-    except ImportError as exc:
+    spec = importlib.util.find_spec("vllm")
+    if not spec or not spec.origin:
         raise RuntimeError(
             "vllm is not installed in this Python env; "
             "the CI image installs vllm==0.30.0"
-        ) from exc
-    candidate = Path(vllm.__file__).resolve().parent / "vllm-rs"
+        )
+    candidate = Path(spec.origin).resolve().with_name("vllm-rs")
     if not candidate.is_file():
         raise RuntimeError(f"vllm-rs is not in the installed vllm package: {candidate}")
     return str(candidate)

@@ -202,7 +202,20 @@ impl KvIndexSupervisor {
                 .filter(|(base, lifecycle)| {
                     let needs_probe = {
                         let state = lifecycle.state.lock();
-                        state.retry_sources || state.hash_fence.is_active()
+                        // A manual layout can bind one rank while the URL
+                        // publishes several. Recheck ownership when the extra
+                        // publishers disappear without changing that binding.
+                        state.retry_sources
+                            || state.hash_fence.is_active()
+                            || (self.full_attention_http
+                                && !crate::backend::is_grpc_url(base)
+                                && state.info.as_ref().is_some_and(
+                                    |info| matches!(info.ranks.as_slice(), [rank] if *rank != 0),
+                                )
+                                && self
+                                    .static_sources
+                                    .get(base.as_str())
+                                    .is_some_and(|source| source.endpoints.is_empty()))
                     };
                     if lifecycle.external_rank.is_some() || needs_probe {
                         return lifecycle.refresh_due();
@@ -438,8 +451,11 @@ pub(super) async fn static_hybrid_sources_match(
     .await
     {
         Ok(Ok(sources)) => sources,
-        Ok(Err(unavailable)) => return StaticHybridMatch::Unavailable(unavailable.probe),
-        Err(_) => return StaticHybridMatch::Unavailable(SourcesProbe::Failed),
+        // Only a static endpoint can remain authoritative after a 404.
+        Ok(Err(unavailable)) if !super::layout_only(discovery) => {
+            return StaticHybridMatch::Unavailable(unavailable.probe);
+        }
+        _ => return StaticHybridMatch::Unavailable(SourcesProbe::Failed),
     };
     let Some(host) = worker_host(http_url) else {
         return StaticHybridMatch::Differs;

@@ -45,6 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BYPASS_HASH_ARGS=()
 BYPASS_DECODE_ARGS=()
 if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  # shellcheck source=tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
   source "$SCRIPT_DIR/prefill_bypass.sh"
 fi
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
@@ -74,7 +75,15 @@ resolve_vllm_rs() {
     command -v vllm-rs
     return
   fi
-  python3 -c "import os, vllm; print(os.path.join(os.path.dirname(vllm.__file__), 'vllm-rs'))"
+  python3 - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec("vllm")
+if not spec or not spec.origin:
+    raise SystemExit("vllm-rs not on PATH and vLLM wheel missing; set VLLM_RS")
+print(Path(spec.origin).with_name("vllm-rs"))
+PY
 }
 
 version_at_least() {
