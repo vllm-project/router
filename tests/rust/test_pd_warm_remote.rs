@@ -248,6 +248,7 @@ struct StateData {
     auth_gate: Arc<AtomicBool>,
     fail_capability: Arc<AtomicBool>,
     pause_next_call: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
+    pause_next_capability: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
 }
 struct Engine {
     url: String,
@@ -284,6 +285,7 @@ async fn engine_with_cold_metadata(
         auth_gate: Arc::new(AtomicBool::new(false)),
         fail_capability: Arc::new(AtomicBool::new(false)),
         pause_next_call: Arc::new(Mutex::new(None)),
+        pause_next_capability: Arc::new(Mutex::new(None)),
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
@@ -295,6 +297,11 @@ async fn engine_with_cold_metadata(
         }))
         .route("/pd_capabilities",get(|State(s):State<StateData>,headers:HeaderMap|async move{
             s.capability_probes.fetch_add(1,Ordering::SeqCst);
+            let pause = s.pause_next_capability.lock().unwrap().take();
+            if let Some(barrier) = pause {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
             if s.auth_gate.load(Ordering::SeqCst)
                 && headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some("Bearer op-key")
             {
@@ -1035,6 +1042,72 @@ async fn local_append_checks_prefill_availability_only_for_remote_fallback() {
                 .is_some());
         }
     }
+}
+
+/// Issue #795: the only P permit is held for the whole turn, so a turn that
+/// joins the queue ends in a 429 queue timeout instead of a 503.
+async fn unavailable_prefill_is_rejected_before_its_permit_queue(local: bool) {
+    let p = engine(true, false, false).await;
+    let d = engine(false, false, false).await;
+    let extra = json!({"max_prefill_requests_per_target": 1});
+    let r = router_with_warm_remote(&p, &d, local, extra).await;
+    assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
+    d.state.fail_local.store(local, Ordering::SeqCst);
+
+    // An unread P error body owns the permit.
+    p.state.reject_status.store(429, Ordering::SeqCst);
+    let request = serde_json::from_value(completion_body("other", &[7, 8], true, false)).unwrap();
+    let holder = r.route_completion(None, &request, Some("test")).await;
+    assert_eq!(holder.status(), StatusCode::TOO_MANY_REQUESTS);
+    p.state.reject_status.store(0, Ordering::SeqCst);
+
+    // The successor verifies its warm source on D after selecting P.
+    let blocked = Arc::new(tokio::sync::Barrier::new(2));
+    *d.state.pause_next_capability.lock().unwrap() = Some(blocked.clone());
+    let mut turn = Box::pin(call(&r, next_prompt(), false));
+    tokio::select! {
+        _ = &mut turn => panic!("the successor must reach the source check"),
+        arrived = tokio::time::timeout(std::time::Duration::from_secs(3), blocked.wait()) => {
+            arrived.unwrap();
+        }
+    }
+    let registry = r.worker_registry();
+    let revision = registry.revision();
+    let prefill = registry.get_by_url(&p.url).unwrap();
+    prefill.circuit_breaker().force_open();
+    blocked.wait().await;
+
+    assert_eq!(turn.await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(registry.revision(), revision);
+    assert_eq!(prefill.load(), 1, "the permit was held throughout");
+    assert_eq!(p.state.calls.lock().unwrap().len(), 2);
+    let local_appends = d
+        .state
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|call| {
+            call.pointer("/kv_transfer_params/pd_local_max_miss_tokens")
+                .is_some()
+        })
+        .count();
+    assert_eq!(local_appends, usize::from(local));
+
+    // The rejected turn released its Program and D registration.
+    drop(holder);
+    prefill.circuit_breaker().reset();
+    assert_eq!(call(&r, vec![7, 8, 9], false).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn initial_remote_turn_skips_the_queue_of_an_unavailable_prefill() {
+    unavailable_prefill_is_rejected_before_its_permit_queue(false).await;
+}
+
+#[tokio::test]
+async fn local_append_fallback_skips_the_queue_of_an_unavailable_prefill() {
+    unavailable_prefill_is_rejected_before_its_permit_queue(true).await;
 }
 
 #[tokio::test]
