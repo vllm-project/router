@@ -129,6 +129,7 @@ class RouterArgs:
     worker_metric_label: str = "slot"
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
+    kv_aware_completion_history: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -290,6 +291,12 @@ class RouterArgs:
             "(1-31536000). P/D uses decode-only soft affinity based on pending "
             "plus active decode requests. Prefill remains token-cost based. "
             "Omit to disable affinity.",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-aware-completion-history",
+            action="store_true",
+            default=RouterArgs.kv_aware_completion_history,
+            help="Use bounded prefix history to break eligible Regular kv_aware ties",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",
