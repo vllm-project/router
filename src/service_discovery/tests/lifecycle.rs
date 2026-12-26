@@ -32,7 +32,7 @@ fn capture_warnings() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultG
 
 #[tokio::test]
 async fn startup_warns_once_only_for_overlapping_pd_selectors() {
-    let router = create_test_router().await;
+    let (_, router, _) = pd_pool().await;
     let mut broad = create_pd_config();
     broad.prefill_selector.remove("component");
     let mut single = create_pd_config();
@@ -64,10 +64,32 @@ async fn startup_warns_once_only_for_overlapping_pd_selectors() {
 async fn identical_selectors_fail_before_kubernetes_client_setup() {
     let mut config = create_pd_config();
     config.decode_selector.clone_from(&config.prefill_selector);
-    let error = start_service_discovery(config, create_test_router().await)
-        .await
-        .unwrap_err();
+    let (_, router, _) = pd_pool().await;
+    let error = start_service_discovery(config, router).await.unwrap_err();
     assert!(error.to_string().contains("identical selectors"), "{error}");
+}
+
+#[tokio::test]
+async fn direct_watcher_rejects_invalid_modes_before_client_setup() {
+    let regular = create_test_router().await;
+    let (_, pd, pd_config) = pd_pool().await;
+    let regular_config = ServiceDiscoveryConfig {
+        enabled: true,
+        selector: [("app".into(), "vllm".into())].into(),
+        ..Default::default()
+    };
+    let empty = ServiceDiscoveryConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    for (router, config, reason) in [
+        (regular.clone(), empty, "non-empty selector"),
+        (regular, pd_config, "pd_mode"),
+        (pd, regular_config, "pd_mode"),
+    ] {
+        let error = start_service_discovery(config, router).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
 #[tokio::test]

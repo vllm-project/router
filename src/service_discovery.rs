@@ -35,6 +35,20 @@ pub struct ServiceDiscoveryConfig {
     pub bootstrap_port_annotation: String,
 }
 
+impl ServiceDiscoveryConfig {
+    pub(crate) fn validate_for_router(&self, router_pd_mode: bool) -> Result<(), &'static str> {
+        if self.pd_mode != router_pd_mode {
+            return Err("Kubernetes discovery pd_mode must match the router's P/D mode");
+        }
+        crate::config::validate_discovery_selectors(
+            self.pd_mode,
+            &self.selector,
+            &self.prefill_selector,
+            &self.decode_selector,
+        )
+    }
+}
+
 impl Default for ServiceDiscoveryConfig {
     fn default() -> Self {
         ServiceDiscoveryConfig {
@@ -257,22 +271,21 @@ pub async fn start_service_discovery(
     }
 
     // Direct Rust callers can attach a watcher to an already constructed router.
-    if router
-        .as_any()
-        .downcast_ref::<VllmPDRouter>()
-        .is_some_and(VllmPDRouter::uses_zmq_discovery)
-    {
+    let pd_router = router.as_any().downcast_ref::<VllmPDRouter>();
+    if pd_router.is_some_and(VllmPDRouter::uses_zmq_discovery) {
         return Err(config_error(
             "Failure",
             crate::config::MIXED_PD_DISCOVERY_ERROR,
         ));
     }
 
+    // Match the same concrete router used by handle_pod_event for P/D adds.
+    config
+        .validate_for_router(pd_router.is_some())
+        .map_err(|message| config_error("Failure", message))?;
     if config.pd_mode {
         let prefill = &config.prefill_selector;
         let decode = &config.decode_selector;
-        crate::config::validate_pd_selectors(prefill, decode)
-            .map_err(|message| config_error("Failure", message))?;
         if selectors_may_overlap(prefill, decode) {
             warn!("Prefill and decode selectors may overlap. Kubernetes discovery excludes Pods matching both selectors from both roles. Use distinct values for a shared label such as role");
         }

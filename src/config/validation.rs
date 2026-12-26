@@ -15,13 +15,27 @@ pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> Config
             reason: MIXED_PD_DISCOVERY_ERROR.into(),
         });
     }
+    if matches!(mode, RoutingMode::OpenAI { .. }) {
+        return Err(ConfigError::ValidationFailed {
+            reason: "OpenAI mode does not support service discovery".into(),
+        });
+    }
     Ok(())
 }
 
-pub(crate) fn validate_pd_selectors(
+pub(crate) fn validate_discovery_selectors(
+    pd_mode: bool,
+    selector: &HashMap<String, String>,
     prefill: &HashMap<String, String>,
     decode: &HashMap<String, String>,
 ) -> Result<(), &'static str> {
+    if !pd_mode {
+        return if selector.is_empty() {
+            Err("Regular mode with service discovery requires a non-empty selector")
+        } else {
+            Ok(())
+        };
+    }
     if prefill.is_empty() && decode.is_empty() {
         return Err("vLLM PD mode with service discovery requires at least one non-empty selector (prefill or decode)");
     }
@@ -661,31 +675,15 @@ impl ConfigValidator {
             });
         }
 
-        // Validate selectors based on mode
-        match mode {
-            RoutingMode::Regular { .. } => {
-                if discovery.selector.is_empty() {
-                    return Err(ConfigError::ValidationFailed {
-                        reason: "Regular mode with service discovery requires a non-empty selector"
-                            .to_string(),
-                    });
-                }
-            }
-            RoutingMode::VllmPrefillDecode { .. } => {
-                validate_pd_selectors(&discovery.prefill_selector, &discovery.decode_selector)
-                    .map_err(|reason| ConfigError::ValidationFailed {
-                        reason: reason.into(),
-                    })?;
-            }
-            RoutingMode::OpenAI { .. } => {
-                // OpenAI mode doesn't use service discovery
-                return Err(ConfigError::ValidationFailed {
-                    reason: "OpenAI mode does not support service discovery".to_string(),
-                });
-            }
-        }
-
-        Ok(())
+        validate_discovery_selectors(
+            mode.is_pd_mode(),
+            &discovery.selector,
+            &discovery.prefill_selector,
+            &discovery.decode_selector,
+        )
+        .map_err(|reason| ConfigError::ValidationFailed {
+            reason: reason.into(),
+        })
     }
 
     /// Validate metrics configuration

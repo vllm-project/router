@@ -1141,16 +1141,11 @@ fn validate_effective_discovery(
         return Ok(());
     }
     crate::config::validate_kubernetes_discovery_source(mode)?;
-    if discovery.pd_mode {
-        crate::config::validate_pd_selectors(
-            &discovery.prefill_selector,
-            &discovery.decode_selector,
-        )
+    discovery
+        .validate_for_router(mode.is_pd_mode())
         .map_err(|reason| ConfigError::ValidationFailed {
             reason: reason.into(),
-        })?;
-    }
-    Ok(())
+        })
 }
 
 /// Start the server with worker generation canaries disabled.
@@ -1663,25 +1658,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn effective_watcher_rejects_empty_regular_selector() {
+        let regular = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let watcher = ServiceDiscoveryConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let err = validate_effective_discovery(&regular, &watcher).unwrap_err();
+        assert!(err.to_string().contains("non-empty selector"), "{err}");
+    }
+
+    #[test]
+    fn effective_watcher_rejects_mismatched_modes() {
+        let regular = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = pd_routing_mode(None);
+        for (mode, pd_mode) in [(&pd, false), (&regular, true)] {
+            let mut watcher = ServiceDiscoveryConfig {
+                enabled: true,
+                pd_mode,
+                selector: [("app".into(), "vllm".into())].into(),
+                prefill_selector: [("role".into(), "prefill".into())].into(),
+                ..Default::default()
+            };
+            let err = validate_effective_discovery(mode, &watcher).unwrap_err();
+            assert!(err.to_string().contains("pd_mode"), "{err}");
+            watcher.enabled = false;
+            validate_effective_discovery(mode, &watcher).unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn startup_rejects_invalid_effective_pd_discovery() {
+    async fn startup_rejects_invalid_effective_discovery() {
         use crate::config::PolicyConfig;
 
         // Rust callers can configure the watcher independently of RouterConfig.discovery.
-        for (address, decode_role, expected) in [
-            (None, "prefill", "identical selectors"),
+        let regular = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        for (mode, pd_mode, decode_role, expected) in [
             (
-                Some("127.0.0.1:0".to_owned()),
+                pd_routing_mode(None),
+                true,
+                "prefill",
+                "identical selectors",
+            ),
+            (
+                pd_routing_mode(Some("127.0.0.1:0".to_owned())),
+                true,
                 "decode",
                 "--vllm-discovery-address",
             ),
+            (regular.clone(), false, "decode", "non-empty selector"),
+            (regular, true, "decode", "pd_mode"),
+            (pd_routing_mode(None), false, "decode", "pd_mode"),
         ] {
-            let router_config = RouterConfig::new(pd_routing_mode(address), PolicyConfig::Random);
+            let router_config = RouterConfig::new(mode, PolicyConfig::Random);
             let server = ServerConfig {
                 router_config,
                 service_discovery_config: Some(ServiceDiscoveryConfig {
                     enabled: true,
-                    pd_mode: true,
+                    pd_mode,
                     prefill_selector: [("role".into(), "prefill".into())].into(),
                     decode_selector: [("role".into(), decode_role.into())].into(),
                     ..Default::default()
