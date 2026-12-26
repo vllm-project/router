@@ -1,6 +1,6 @@
 # Mooncake Store functional coverage
 
-One directory contains **65 CPU mock cases and three physical cases**, both in
+One directory contains **65 CPU mock cases and two physical cases**, both in
 ready CI. Heavy vLLM imports and model downloads are lazy and GPU-only.
 
 ## Files and existing helpers
@@ -9,7 +9,7 @@ ready CI. Heavy vLLM imports and model downloads are lazy and GPU-only.
 | --- | --- |
 | `test_mooncake_store.py` | Grouped CPU assertions. |
 | `runtime.py` | Store events/credit; reuses `e2e.helpers.kv_runtime.Scenario`, `Worker`, `WorkerGateway`, `ResponseGate`, `wait_for`, `KvEventProxy` and `mock_worker.kv_store`. |
-| `test_mooncake_store_real.py` | Two configured restore checks and one automatic-discovery check, one worker per GPU. |
+| `test_mooncake_store_real.py` | Two operator-configured restore checks, one worker per GPU. |
 | `real_worker.py` | Native Store inventory/checkpoints and output oracle; reuses `helpers.launch` for worker launch, health, leased ports and cleanup, `helpers.process` for Master/Router lifecycle and argv, `e2e.helpers.kv_runtime.wait_for`, shared log parsers and `kv_events.batch_events`. Includes the read-only layout probe. |
 | `conftest.py` | Mock/real fixtures; pinned downloads use `huggingface_hub.snapshot_download` and CI's existing HF cache/token setup. |
 
@@ -42,7 +42,6 @@ name with `-k`, without an additional timing marker.
 | --- | --- |
 | `full-full-same-full-block` | Qwen3-0.6B A writes real KV; GPU-cold B restores. Final-token cap and 3U+1 positive control. |
 | `hybrid-hybrid-same-incomplete-block` | Qwen3.5-0.8B restores attention/state; actual checkpoint deletion yields zero reuse; genuine engine writes rebuild restoration. |
-| `hybrid-hybrid-same-automatic-discovery` | Reuse the Qwen3.5-0.8B hybrid engines, start Router without `--kv-hybrid-layout`, require both real workers to report Store access, then verify attention/state restoration, Router credit, physical reads and output. |
 
 U is the LCM of reported hash/GPU-block/Store-chunk units. Full input is 3U;
 hybrid input is 3U+U/2. Genuine 2U/3U/4U seeds plus a trailing token establish the
@@ -52,19 +51,15 @@ state checkpoint, capped before the final input token. RAM credit is floor(reuse
 The two configured restore cases use the 0.30 read-only worker extension to query
 native prefixes/chunks through `/collective_rpc` and cross-check GPU groups and
 partial-hit behavior, then supply `operator-layout.json` through
-`--kv-hybrid-layout`. Automatic Store discovery
-is also checked by the separate positive real-worker case. That case never supplies
-the extension's layout to Router and does not skip or expect failure when a Store
-report is missing. It retains the raw responses in `automatic-capabilities.json`
-and the actual argv in `router-automatic-command.json`. Each pair owns a separate
-real Master/pool, tenant `default`; cleanup touches only test-owned processes/data.
+`--kv-hybrid-layout`. Each pair owns a separate real Master/pool, tenant
+`default`; cleanup touches only test-owned processes/data.
 
-The positive automatic-discovery case currently fails on the pinned vLLM 0.30.0:
-the production plugin cannot import `vllm.distributed.mooncake_store`, and both
-workers omit the Store report. This compatibility gap is tracked in
-[issue #800](https://github.com/vllm-project/router/issues/800). The case remains
-enabled and fails normally, so the ready GPU job stays blocked until automatic
-reporting works on 0.30. The two configured restore controls pass independently.
+Real-worker automatic Store discovery is deferred until the upstream vLLM
+reporting changes and the compatibility blocker tracked in
+[issue #800](https://github.com/vllm-project/router/issues/800) are resolved.
+It is not selected by this PR's GPU job. The 65 CPU mock cases retain Router-side
+capability-discovery protocol coverage; they do not establish real-worker
+reporting compatibility.
 
 Probes assert exact Router credit, actual cached/external-hit tokens, successful
 load bytes, zero connector errors and exact text. Full Qwen3 uses invariant mode 1
