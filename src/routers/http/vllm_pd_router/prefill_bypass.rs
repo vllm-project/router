@@ -1,7 +1,7 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
-use super::super::pd_types::{Loads, Stage};
+use super::super::pd_types::{Loads, ProgramWork, Stage};
 use super::{
     dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
@@ -38,6 +38,15 @@ struct Capacity {
 pub struct PrefillBypass {
     config: PdPrefillBypassConfig,
     budgets: parking_lot::RwLock<HashMap<String, Capacity>>,
+    guarded: parking_lot::RwLock<HashMap<String, GuardObservation>>,
+}
+
+#[derive(Debug)]
+struct GuardObservation {
+    revision: u64,
+    worker: Weak<dyn Worker>,
+    confirmed: bool,
+    observed: Instant,
 }
 
 impl PdPrefillBypassConfig {
@@ -80,6 +89,7 @@ impl PdPrefillBypassConfig {
         Ok(Some(PrefillBypass {
             config: self,
             budgets: Default::default(),
+            guarded: Default::default(),
         }))
     }
 
@@ -221,6 +231,184 @@ impl PrefillBypass {
 }
 
 impl PdRuntime {
+    /// Try local prefill on an already bound static gRPC Decode rank. A refusal
+    /// is carried back to the Program caller, which owns the only remote retry.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_program_local_prefill(
+        &self,
+        (request, path, headers): (&Value, &str, Option<&HeaderMap>),
+        plan: &mut super::program_prefill::ProgramPrefillPlan,
+        decode: &Arc<dyn Worker>,
+        prepared: &PreparedRequest,
+        prompts: &Arc<[Vec<u32>]>,
+        turn: &crate::routers::http::program_adapter::ProgramCompletion,
+        runtime: &super::pd_program_adapter::PdProgramExecution,
+        permit: Option<Arc<super::super::pd_request_gate::Permit>>,
+    ) -> Option<Response> {
+        use crate::backend::grpc::LocalPrefillRefused;
+
+        let feature = self.prefill_bypass.get()?;
+        let config = feature.config;
+        let dispatch = turn.dispatch();
+        if !runtime.guarded_local_prefill
+            || self.use_discovery
+            || self.kv_connector != KvConnector::Nixl
+            || !eligible_request(path, request)
+            || self.get_nixl_push_identity(plan.worker.as_ref()).is_some()
+            || !runtime.observations.pd_decode_is_idle(&dispatch.target_id)
+        {
+            return None;
+        }
+        let state = self.pd_router.kv_state.as_deref()?;
+        let revision = state.local_prefill_revision(decode.as_ref())?;
+        let d_key = (Stage::Decode, PdEndpoint::for_worker(decode.as_ref()));
+        let p_key = (Stage::Prefill, PdEndpoint::for_worker(plan.worker.as_ref()));
+        let policy = self.policy_registry.get_decode_policy();
+        let worker = std::slice::from_ref(decode);
+        let prompt = prepared.tokenized.token_ids.len();
+        let absolute_limit = config.max_tokens.min(prompt).checked_sub(1)?;
+        let short_limit = ((config.max_ratio * prompt as f64).ceil() as usize)
+            .checked_sub(1)
+            .map(|limit| limit.min(absolute_limit))
+            .and_then(|limit| {
+                if (limit as f64) / (prompt as f64) < config.max_ratio {
+                    Some(limit)
+                } else {
+                    limit.checked_sub(1)
+                }
+            });
+        let deadline = runtime.queue_deadline(dispatch);
+        let (prices, confirmed) = tokio::time::timeout_at(deadline, async {
+            tokio::join!(
+                state.prepare_decode_prices(worker, &policy, request, path, headers, Some(prompts)),
+                async {
+                    let cached = feature.guarded.read().get(decode.url()).and_then(|sample| {
+                        (sample.revision == revision
+                            && sample.worker.ptr_eq(&Arc::downgrade(decode))
+                            && sample.observed.elapsed() <= REFRESH)
+                            .then_some(sample.confirmed)
+                    });
+                    if let Some(confirmed) = cached {
+                        return confirmed;
+                    }
+                    let confirmed = state
+                        .verify_local_prefill_guard(
+                            decode.as_ref(),
+                            revision,
+                            self.pd_router.probe_key(decode.base_url()),
+                        )
+                        .await;
+                    feature.guarded.write().insert(
+                        decode.url().to_owned(),
+                        GuardObservation {
+                            revision,
+                            worker: Arc::downgrade(decode),
+                            confirmed,
+                            observed: Instant::now(),
+                        },
+                    );
+                    confirmed
+                }
+            )
+        })
+        .await
+        .ok()?;
+        let prices = prices.filter(|_| confirmed)?;
+        let mut worker_limit = 0;
+        let attempt = self.pd_router.pd_load.admit_program_if(
+            plan.worker.clone(),
+            decode.clone(),
+            true,
+            None,
+            None,
+            ProgramWork {
+                context_tokens: Some(prompt as u64),
+                ..Default::default()
+            },
+            |loads, _| {
+                if loads
+                    .get(&d_key)
+                    .is_some_and(|sample| sample.occupancy(Stage::Decode) != 0)
+                    || self
+                        .live_program_targets(&plan.id, &dispatch.target_id, &plan.worker, decode)
+                        .is_none()
+                    || state.local_prefill_revision(decode.as_ref()) != Some(revision)
+                    || !runtime.observations.dispatch_is_current(dispatch)
+                    || !runtime.observations.pd_decode_is_idle(&dispatch.target_id)
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return None;
+                }
+                let busy = config
+                    .p_busy_token_ratio
+                    .and_then(|minimum| {
+                        let budgets = feature.budgets.read();
+                        let budget = budgets.get(plan.worker.base_url())?;
+                        let current = budget.revision == self.pd_router.worker_registry.revision()
+                            && budget.observed.elapsed() <= REFRESH * 2;
+                        let sample = loads.get(&p_key)?;
+                        Some(
+                            current
+                                && sample.unknown_prefill_requests == 0
+                                && sample.active_prefill_tokens as f64 / budget.tokens? as f64
+                                    > minimum,
+                        )
+                    })
+                    .unwrap_or(false);
+                use PdPrefillBypassPolicy::*;
+                let limit = match config.policy {
+                    Some(BusyPrefill | ShortSuffixOrBusyPrefill) if busy => Some(absolute_limit),
+                    Some(ShortSuffix | ShortSuffixOrBusyPrefill) => short_limit,
+                    _ => None,
+                };
+                let priced = prices.validate(worker);
+                worker_limit = limit.filter(|limit| {
+                    priced
+                        .tokens()
+                        .get(decode.url())
+                        .is_some_and(|remaining| *remaining <= *limit as u64)
+                })?;
+                Some(priced)
+            },
+        )?;
+        drop(plan.reservation.take());
+        attempt.hold_program_decode_permit(permit);
+        attempt.begin_decode();
+        let start = Instant::now();
+        RouterMetrics::record_pd_decode_request(decode.base_url());
+        let response = self
+            .grpc_frontend
+            .dispatch_decode_observed(
+                decode.url(),
+                prepared.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                Some(serde_json::json!({
+                    "do_remote_prefill": false,
+                    "do_remote_decode": false,
+                    "max_local_prefill_tokens": worker_limit,
+                })),
+                Some(turn.engine_observer()),
+            )
+            .await;
+        let outcome = if response.extensions().get::<LocalPrefillRefused>().is_some() {
+            "refused"
+        } else {
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start.elapsed());
+            if !response.status().is_success() {
+                RouterMetrics::record_pd_decode_error(decode.base_url());
+            }
+            record_grpc_decode_stream_failure(grpc_decode_outcome(&response), decode.base_url());
+            "dispatched"
+        };
+        metrics::counter!("vllm_router_pd_program_bypass_total", "outcome" => outcome).increment(1);
+        Some(
+            attempt
+                .clone()
+                .track_response(own_grpc_decode(response, &attempt)),
+        )
+    }
+
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
         &self,

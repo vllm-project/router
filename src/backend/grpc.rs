@@ -504,6 +504,10 @@ impl GrpcEngineBackend {
         let detok_tokenizer = handle.tokenizer();
         let detok_prompt_ids = tokenized.token_ids.clone();
         let abort_request_id = handoff.engine_request_id.clone();
+        let guarded_local_prefill = handoff
+            .kv_transfer_params
+            .as_ref()
+            .is_some_and(|params| params.get("max_local_prefill_tokens").is_some());
         let mut proto = match chat_to_generate_request(
             request,
             tokenized.token_ids.as_ref().to_vec(),
@@ -549,7 +553,7 @@ impl GrpcEngineBackend {
 
         let t_invoke = Instant::now();
         let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let stream =
+        let mut stream =
             match tokio::time::timeout_at(deadline, client.generate_stream(tonic_req)).await {
                 Ok(Ok(s)) => {
                     abort.answered();
@@ -558,11 +562,7 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    return (
-                        grpc_status_code(&status),
-                        format!("grpc GenerateStream: {}", status.message()),
-                    )
-                        .into_response();
+                    return opening_error(status, guarded_local_prefill);
                 }
                 Ok(Err(_)) | Err(_) => {
                     return (
@@ -572,6 +572,21 @@ impl GrpcEngineBackend {
                         .into_response();
                 }
             };
+        let opening = if guarded_local_prefill {
+            // Give the scheduler the worker's explicit refusal before publishing
+            // a response body. Once any frame arrives, the attempt owns the stream.
+            match read_generation(&mut stream, self.request_timeout, deadline).await {
+                Ok(frame) => frame,
+                Err(status) => {
+                    if local_prefill_refused(&status) {
+                        abort.disarm();
+                    }
+                    return opening_error(status, true);
+                }
+            }
+        } else {
+            None
+        };
         let grpc_invoke_ms = t_invoke.elapsed().as_secs_f64() * 1000.0;
 
         let xfer_ms = grpc_connect_ms + grpc_invoke_ms;
@@ -615,11 +630,34 @@ impl GrpcEngineBackend {
             observer,
         };
         if request.stream {
-            stream_openai(stream, reply, n_prompt_tokens, deadline).await
+            stream_openai(stream, opening, reply, n_prompt_tokens, deadline).await
         } else {
-            collect_openai(stream, reply, deadline).await
+            collect_openai(stream, opening, reply, deadline).await
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalPrefillRefused;
+
+fn local_prefill_refused(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get("x-vllm-error-code")
+            .is_some_and(|value| value == "local_prefill_limit_exceeded")
+}
+
+fn opening_error(status: tonic::Status, guarded: bool) -> Response {
+    let mut response = (
+        grpc_status_code(&status),
+        format!("grpc GenerateStream: {}", status.message()),
+    )
+        .into_response();
+    if guarded && local_prefill_refused(&status) {
+        response.extensions_mut().insert(LocalPrefillRefused);
+    }
+    response
 }
 
 fn stages_header(stages: &serde_json::Value) -> HeaderValue {
@@ -718,6 +756,7 @@ fn progress_only(
 
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
     deadline: tokio::time::Instant,
@@ -758,7 +797,11 @@ async fn stream_openai(
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
             loop {
-                match read_generation(&mut stream, request_timeout, deadline).await {
+                let frame = match opening.take() {
+                    Some(frame) => Ok(Some(frame)),
+                    None => read_generation(&mut stream, request_timeout, deadline).await,
+                };
+                match frame {
                     Ok(None) => break,
                     Ok(Some(msg)) => {
                         if progress_only(&msg, on_progress.as_ref()) {
@@ -935,6 +978,7 @@ async fn stream_openai(
 
 async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     deadline: tokio::time::Instant,
 ) -> Response {
@@ -968,7 +1012,11 @@ async fn collect_openai(
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
     loop {
-        match read_generation(&mut stream, request_timeout, deadline).await {
+        let frame = match opening.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => read_generation(&mut stream, request_timeout, deadline).await,
+        };
+        match frame {
             Ok(None) => break,
             Ok(Some(msg)) => {
                 if progress_only(&msg, on_progress.as_ref()) {

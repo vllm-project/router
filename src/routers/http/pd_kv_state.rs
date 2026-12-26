@@ -644,6 +644,13 @@ impl PdKvState {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
         let base = worker.base_url();
         let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if worker.dp_rank().is_none() {
+            // An unpinned RPC may reach any rank, even one without a subscriber.
+            let registration = self.supervisor.worker_registration_for_worker(base)?;
+            if registration.revision != revision || registration.current.is_none() {
+                return None;
+            }
+        }
         if self.discovered_decodes.get().is_none() {
             return Some(revision);
         }
@@ -651,6 +658,20 @@ impl PdKvState {
         let target = targets.get(worker.url())?;
         let live = target.discovery.as_ref()?.strong_count() > 0;
         (live && target.revision == revision).then_some(revision)
+    }
+
+    pub(super) async fn verify_local_prefill_guard(
+        &self,
+        worker: &dyn Worker,
+        revision: u64,
+        api_key: Option<&str>,
+    ) -> bool {
+        let Ok(rank) = u32::try_from(worker.dp_rank().unwrap_or(0)) else {
+            return false;
+        };
+        self.supervisor
+            .verify_local_prefill_guard(worker.base_url(), rank, revision, api_key)
+            .await
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.

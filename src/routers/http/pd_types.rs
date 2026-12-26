@@ -963,6 +963,70 @@ mod tests {
     use std::fmt;
 
     #[test]
+    fn local_prefill_holds_validation_until_decode_is_charged() {
+        struct PricePin<'a> {
+            manager: &'a PdLoadManager,
+            endpoint: PdEndpoint,
+            released: &'a std::cell::Cell<bool>,
+        }
+        impl Drop for PricePin<'_> {
+            fn drop(&mut self) {
+                let loads = self
+                    .manager
+                    .loads
+                    .try_lock()
+                    .expect("pin dropped before commit");
+                let sample = &loads.active[&(Stage::Decode, self.endpoint.clone())];
+                assert_eq!(
+                    (sample.pending_decode_requests, sample.pending_decode_tokens),
+                    (1, 42)
+                );
+                self.released.set(true);
+            }
+        }
+
+        let manager = PdLoadManager::default();
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
+        let work = ProgramWork {
+            context_tokens: Some(42),
+            ..Default::default()
+        };
+        assert!(manager
+            .admit_program_if(
+                prefill.clone(),
+                decode.clone(),
+                true,
+                None,
+                None,
+                work,
+                |_, _| None::<()>,
+            )
+            .is_none());
+        assert!(manager.snapshot().is_empty());
+        let released = std::cell::Cell::new(false);
+        let endpoint = PdEndpoint::for_worker(decode.as_ref());
+        let attempt = manager
+            .admit_program_if(prefill, decode, true, None, None, work, |_, _| {
+                Some(PricePin {
+                    manager: &manager,
+                    endpoint,
+                    released: &released,
+                })
+            })
+            .unwrap();
+        assert!(released.get(), "pin must not survive into worker I/O");
+        drop(attempt);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
     fn bound_pair_without_trace_releases_only_its_own_load() {
         let manager = PdLoadManager::default();
         let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(

@@ -826,6 +826,20 @@ impl ConfigValidator {
                     });
                 }
             }
+            if program.pd.guarded_local_prefill
+                && (!config.supports_grpc_program_pairs()
+                    || config.enable_igw
+                    || config.epd.is_some()
+                    || config.discovery.as_ref().is_some_and(|d| d.enabled)
+                    || !matches!(
+                        config.mode.get_decode_policy(&config.policy),
+                        PolicyConfig::KvAware { .. }
+                    ))
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "pd.guarded_local_prefill requires static NIXL gRPC P/D with a kv_aware Decode policy and no EPD or IGW".into(),
+                });
+            }
             if pd_mode || config.enable_igw {
                 program
                     .pd
@@ -865,6 +879,18 @@ impl ConfigValidator {
                     return Err(ConfigError::IncompatibleConfig {
                         reason: "gRPC Program P/D requires static grpc:// workers".into(),
                     });
+                }
+                if program.pd.guarded_local_prefill {
+                    for decode in decode_urls {
+                        let base = crate::backend::strip_dp_suffix(decode);
+                        if config.pd_kv_event_sources.contains_key(base) {
+                            return Err(ConfigError::IncompatibleConfig {
+                                reason: format!(
+                                    "pd.guarded_local_prefill requires worker-discovered Decode KV sources for {base}; remove its pd_kv_event_sources override"
+                                ),
+                            });
+                        }
+                    }
                 }
                 for (url, prefill) in decode_urls
                     .iter()
@@ -2021,6 +2047,57 @@ mod tests {
         grpc.program_scheduling.as_mut().unwrap().pd.warm_remote = true;
         let err = ConfigValidator::validate(&grpc).unwrap_err();
         assert!(err.to_string().contains("require HTTP"), "{err}");
+    }
+
+    #[test]
+    fn guarded_grpc_program_rejects_a_manual_decode_event_source() {
+        let p = "grpc://p:50051";
+        let d = "grpc://d:50052";
+        let mut config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(p.into(), None)],
+                decode_urls: vec![d.into()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: pd_config_with_static_kv_sources().policy,
+            kv_connector: crate::config::KvConnector::Nixl,
+            program_scheduling: Some(
+                serde_json::from_value(serde_json::json!({
+                    "token_capacity_per_dp_rank": 10000,
+                    "enable_batch_gain_admission": false,
+                    "metrics_base_urls": { (p): "http://p:8000", (d): "http://d:8000" },
+                    "pd": {"guarded_local_prefill": true}
+                }))
+                .unwrap(),
+            ),
+            ..RouterConfig::default()
+        };
+        ConfigValidator::validate(&config).unwrap();
+        config.pd_kv_event_sources.insert(
+            d.into(),
+            PdKvEventSources {
+                endpoints: vec!["tcp://d:5557".into()],
+                replay_endpoints: None,
+                block_size: 16,
+                model: None,
+                hybrid: None,
+            },
+        );
+        let err = ConfigValidator::validate(&config).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("worker-discovered Decode KV sources"),
+            "{err}"
+        );
+        config
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .pd
+            .guarded_local_prefill = false;
+        ConfigValidator::validate(&config).unwrap();
     }
 
     fn pd_config_with_static_kv_sources() -> RouterConfig {

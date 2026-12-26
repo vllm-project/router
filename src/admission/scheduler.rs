@@ -117,6 +117,15 @@ impl Admission {
         observation.running_requests
     }
 
+    pub(crate) fn pd_decode_is_idle(&self, target: &str) -> bool {
+        let state = self.state.lock();
+        state.observations.get(target).is_some_and(|sample| {
+            self.observation_is_fresh(sample, Instant::now())
+                && sample.running_requests == Some(0)
+                && sample.waiting_requests == Some(0)
+        })
+    }
+
     pub fn pd_rank_kv_usage(&self, target: &str) -> Option<f64> {
         let state = self.state.lock();
         let observation = state.observations.get(target)?;

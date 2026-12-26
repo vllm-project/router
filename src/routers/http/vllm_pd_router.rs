@@ -1003,21 +1003,23 @@ impl PdRuntime {
 
     fn missing_mooncake_v2_handoff(&self, prefill_response: &Value) -> bool {
         self.kv_connector == KvConnector::MooncakeV2
-            && !prefill_response
-                .get("kv_transfer_params")
-                .is_some_and(Self::valid_mooncake_v2_handoff)
+            && !self.valid_pull_handoff(&prefill_response["kv_transfer_params"])
     }
 
-    fn invalid_grpc_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
-        const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
-        warn!(prefill_url = prefill, path, "{MESSAGE}");
+    fn invalid_grpc_handoff(&self, prefill: &str, path: &str, started: Instant) -> Response {
+        let message = if self.kv_connector == KvConnector::Nixl {
+            "Prefill returned no valid NIXL pull handoff after local Prefill refusal"
+        } else {
+            "Prefill returned no valid Mooncake V2 KV handoff"
+        };
+        warn!(prefill_url = prefill, path, "{message}");
         RouterMetrics::record_pd_prefill_error(prefill);
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, started.elapsed());
-        (StatusCode::BAD_GATEWAY, MESSAGE).into_response()
+        (StatusCode::BAD_GATEWAY, message).into_response()
     }
 
-    fn valid_mooncake_v2_handoff(params: &Value) -> bool {
+    fn valid_pull_handoff(&self, params: &Value) -> bool {
         let Some(groups) = params["remote_block_ids"].as_array() else {
             return false;
         };
@@ -1026,30 +1028,35 @@ impl PdRuntime {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
         });
-        let has_peer_identity = ["remote_engine_id", "remote_request_id", "remote_host"]
-            .into_iter()
-            .all(|field| {
-                params[field]
-                    .as_str()
-                    .is_some_and(|value| !value.trim().is_empty())
-            });
+        let present = |field: &str| {
+            params[field]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
         let valid_port = params["remote_port"]
             .as_u64()
             .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port));
-        // Decode only renews a lease when Prefill supplies remote blocks.
-        let valid_lease = groups
+        let has_blocks = groups
             .iter()
-            .all(|group| group.as_array().is_some_and(Vec::is_empty))
-            || params["remote_kv_lease_duration"]
-                .as_u64()
-                .is_some_and(|seconds| seconds >= 6);
-
-        params["do_remote_prefill"].as_bool() == Some(true)
+            .any(|group| group.as_array().is_some_and(|ids| !ids.is_empty()));
+        params["do_remote_prefill"] == true
             && valid_groups
-            && has_peer_identity
+            && present("remote_engine_id")
+            && present("remote_host")
             && valid_port
-            && params["remote_num_prompt_tokens"].is_u64()
-            && valid_lease
+            && match self.kv_connector {
+                KvConnector::Nixl => has_blocks && !Self::is_nixl_push_mode(params),
+                KvConnector::MooncakeV2 => {
+                    // Decode only renews a lease when Prefill supplies remote blocks.
+                    present("remote_request_id")
+                        && params["remote_num_prompt_tokens"].is_u64()
+                        && (!has_blocks
+                            || params["remote_kv_lease_duration"]
+                                .as_u64()
+                                .is_some_and(|seconds| seconds >= 6))
+                }
+                _ => false,
+            }
     }
 
     /// Build kv_transfer_params for the decode request (Mooncake only).
@@ -7813,6 +7820,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(decode_params, pull_kvt);
+        assert!(router.runtime.valid_pull_handoff(&pull_kvt));
+        for (field, value) in [
+            ("do_remote_prefill", json!(false)),
+            ("remote_block_ids", json!([[]])),
+            ("transfer_mode", json!("push")),
+        ] {
+            let mut invalid = pull_kvt.clone();
+            invalid[field] = value;
+            assert!(!router.runtime.valid_pull_handoff(&invalid), "{field}");
+        }
     }
 
     #[tokio::test]

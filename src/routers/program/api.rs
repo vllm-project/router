@@ -40,6 +40,10 @@ impl ProgramScheduler {
         self.admission.pd_rank_load(target)
     }
 
+    pub(crate) fn pd_decode_is_idle(&self, target: &str) -> bool {
+        self.admission.pd_decode_is_idle(target)
+    }
+
     pub fn pd_rank_kv_usage(&self, target: &str) -> Option<f64> {
         self.admission.pd_rank_kv_usage(target)
     }

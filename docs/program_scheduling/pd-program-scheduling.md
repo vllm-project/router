@@ -120,7 +120,7 @@ With HTTP service discovery, KV-aware Program binding watches Decode KV events
 even when Prefill bypass is disabled. If a new registration reuses a URL,
 the Router falls back to request counts until it has current prices.
 
-### Queue accounting
+### Queue accounting and local prefill
 
 With static P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
 work waiting for D or P permits. vLLM service discovery requires this option
@@ -141,8 +141,22 @@ is still in progress. Set
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
 Decode cost ordering. Once an eligible request reaches that age, the gate
 gives precedence to the oldest eligible request. Decode and Prefill waits
-share the deadline measured from the request's original arrival. `pd.progress_ttl` separately enables the existing
+share the deadline measured from the request's original arrival, including
+any guarded retry. `pd.progress_ttl` separately enables the existing
 Progress-TTL fit for cold Program turns.
+
+For guarded local prefill, set `pd.guarded_local_prefill` and choose a
+[`--pd-bypass-policy`](../load_balancing/kv_aware.md#prefill-bypass).
+Use static NIXL pull workers with KV-aware Decode and a Decode worker build
+that advertises `nixl_pull_local_prefill` for its live KV layout. Decode must
+report its KV publishers through gRPC discovery. A manual Decode
+`pd_kv_event_sources` override is rejected when guarded local prefill is enabled.
+The Router checks that D is idle, has a verified prefix, and still reports
+the same publisher for the selected rank and cache layout. The worker enforces
+`max_local_prefill_tokens` against its own cache lookup. A marked budget
+refusal before the worker sends any response frame, including prompt info or
+progress, can trigger one P→D retry on the bound D rank using the original
+queue deadline.
 
 ## Program identity
 
@@ -189,9 +203,11 @@ Rules enforced by the Router:
 2. Admit the FIFO head on a compatible D rank. Check the logical count,
    token budget and fresh backend observations. A serial successor can run
    after the previous attempt settles.
-3. Select P once for the turn. Remote work waits for a P permit and
-   releases it after the P body ends. A local D-only attempt skips the
-   P permit. A fallback reuses the selected P worker.
+3. Select P for the turn. Remote work waits for a P permit and releases
+   it after the P body ends. A local D-only attempt skips the P permit.
+   HTTP fallback reuses the selected P. After a guarded local refusal,
+   gRPC selects P again. Once both permits are held, gRPC rechecks the
+   selected P's KV cache to account for work saved during the wait.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before
    reuse. TTL retention keeps a Program seat independently of execution permits.
@@ -253,6 +269,7 @@ remain Router 503s.
 | `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |
 | `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
+| `guarded_local_prefill` | `false` | Allow guarded D-local prefill in static NIXL pull gRPC P/D. |
 | `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Native and Program requests in the pool both see the queued work. |
 | `prefill_recompute_weight` | `1` | Positive integer multiplying new tokens when ranking KV-aware P candidates. Accounting uses unweighted work. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |

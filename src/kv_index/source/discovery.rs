@@ -417,6 +417,32 @@ impl KvIndexSupervisor {
         .then_some(state.revision)
     }
 
+    pub(crate) async fn verify_local_prefill_guard(
+        &self,
+        base: &str,
+        rank: u32,
+        revision: u64,
+        api_key: Option<&str>,
+    ) -> bool {
+        let Some((layout, sources)) = probe::fetch_guarded_prefill_layout(base, api_key).await
+        else {
+            return false;
+        };
+        let lifecycles = self.lifecycles.lock();
+        let Some(lifecycle) = lifecycles.get(base) else {
+            return false;
+        };
+        let Some(rank) = lifecycle.index_rank(rank) else {
+            return false;
+        };
+        let state = lifecycle.state.lock();
+        state.revision == revision
+            && lifecycle.trusted_at(&state, std::time::Instant::now)
+            && state.descriptor.as_ref().is_some_and(|descriptor| {
+                descriptor.matches_guarded_prefill(rank, &layout, &sources)
+            })
+    }
+
     /// Resolve a worker's declared sources, folding per-rank declarations
     /// (`base@0`, `base@1`) into the base entry. Regular startup discovers the
     /// base URL and fans it out to its DP ranks afterwards, so a declaration

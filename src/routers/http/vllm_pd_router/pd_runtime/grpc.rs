@@ -7,6 +7,7 @@ pub(super) struct GrpcProgram<'a> {
     completion: &'a ProgramCompletion,
     observations: &'a pd_program_adapter::PdObservations,
     dispatch: &'a ProgramDispatch,
+    guarded_retry: bool,
     prefill: OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
 }
@@ -154,6 +155,32 @@ impl PdRuntime {
         };
         let mut plan = choose_prefill().await?;
         let decode_permit = runtime.reserve_decode(dispatch, plan.work).await?;
+        let mut replacement = None;
+        if let Some(mut response) = self
+            .try_program_local_prefill(
+                (&request, path, headers),
+                &mut plan,
+                &decode,
+                &prepared,
+                &prompts,
+                &completion,
+                runtime,
+                decode_permit.clone(),
+            )
+            .await
+        {
+            let retry = response
+                .extensions_mut()
+                .remove::<crate::backend::grpc::LocalPrefillRefused>()
+                .and_then(|_| completion.restart_pd_attempt());
+            let Some(retry) = retry else {
+                return Ok(settle_grpc_response(response, streaming, completion));
+            };
+            drop(response);
+            replacement = Some(retry);
+            plan = choose_prefill().await?;
+        }
+        let dispatch = replacement.as_ref().unwrap_or(dispatch);
         let decode_current = || runtime.observations.dispatch_is_current(dispatch) && live(&decode);
         let mut replanned = false;
         let (prefill, permit, attempt) = loop {
@@ -229,6 +256,7 @@ impl PdRuntime {
                     completion: &completion,
                     observations: &runtime.observations,
                     dispatch,
+                    guarded_retry: replacement.is_some(),
                     prefill: permit,
                     deadline,
                 }),
@@ -287,7 +315,8 @@ impl PdRuntime {
             }
         };
 
-        if commit.is_none() {
+        let guarded_retry = program.as_ref().is_some_and(|turn| turn.guarded_retry);
+        if commit.is_none() && !guarded_retry {
             let concurrent_params = match self.kv_connector {
                 KvConnector::Nixl => {
                     self.get_nixl_push_identity(prefill_worker.as_ref())
@@ -391,9 +420,12 @@ impl PdRuntime {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+        // After D refused local work, a missing handoff would retry it uncapped.
+        if (guarded_retry || self.kv_connector == KvConnector::MooncakeV2)
+            && !self.valid_pull_handoff(&prefill_response_json["kv_transfer_params"])
+        {
             attempt.release();
-            return Self::invalid_grpc_mooncake_v2_handoff(&prefill_base_url, path, start_time);
+            return self.invalid_grpc_handoff(&prefill_base_url, path, start_time);
         }
 
         // Prefill is done, so the decode pool can be read live. The committed
