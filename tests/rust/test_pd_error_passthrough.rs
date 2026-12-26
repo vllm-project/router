@@ -154,6 +154,8 @@ async fn error_body_sizes_do_not_change_safety_or_status() {
 #[tokio::test]
 async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_required() {
     for discovery in [false, true] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let f = Fixture::new(Duration::from_secs(2), discovery).await;
         let response = f
             .request("/v1/chat/completions", "p-invalid-json", false)
@@ -164,17 +166,57 @@ async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_requ
         assert_eq!(f.d_calls.load(Ordering::SeqCst), 0);
         f.assert_no_load();
         f.warmup().await;
-        let response = f
-            .request("/v1/chat/completions", "p-invalid-json", false)
-            .await;
-        assert_eq!(
-            response.status(),
-            200,
-            "cached push identity needs no new P JSON"
+        for model in ["p-invalid-json", "p-null", "p-array", "p-string"] {
+            let response = f.request("/v1/chat/completions", model, false).await;
+            assert_eq!(response.status(), 200, "cached push should ignore {model}");
+            response.bytes().await.unwrap();
+        }
+        let scrape = recorder.handle().render();
+        // Only the first attempt required a parsable Prefill response.
+        // Warmup and all four cached pushes reached Decode successfully.
+        assert!(
+            scrape
+                .lines()
+                .any(|l| l == r#"vllm_router_pd_handoff_total{result="failed"} 1"#),
+            "{scrape}"
         );
-        response.bytes().await.unwrap();
+        assert!(
+            scrape
+                .lines()
+                .any(|l| l == r#"vllm_router_pd_handoff_total{result="ok"} 5"#),
+            "{scrape}"
+        );
         f.assert_no_load();
     }
+}
+
+#[tokio::test]
+async fn concurrent_ack_abort_precedes_decode_timeout_in_metrics() {
+    let timeout = Duration::from_secs(1);
+    check_abort_before_timeout(Fixture::direct(timeout).await).await;
+    check_abort_before_timeout(Fixture::mooncake(timeout).await).await;
+}
+
+async fn check_abort_before_timeout(f: Fixture) {
+    f.warmup().await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    assert_error(
+        f.request("/v1/chat/completions", "p-abort-d-timeout", false)
+            .await,
+        504,
+        "decode",
+    )
+    .await;
+    let scrape = recorder.handle().render();
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == r#"vllm_router_pd_handoff_total{result="failed"} 1"#),
+        "{scrape}"
+    );
+    assert!(!scrape.contains(r#"vllm_router_pd_handoff_total{result="timeout"}"#));
+    f.assert_no_load();
 }
 
 #[tokio::test]

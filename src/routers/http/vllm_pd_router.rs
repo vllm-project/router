@@ -3,6 +3,7 @@
 use super::completion_route::reject_full_report;
 use super::dp_utils;
 use super::logprobs_merge;
+use super::pd_handoff::Outcome as HandoffOutcome;
 use super::pd_profiling::PdProfiler;
 use super::pd_program_adapter::{self, PdProgramRuntime};
 use super::pd_request_error::{

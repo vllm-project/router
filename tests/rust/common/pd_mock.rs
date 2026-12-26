@@ -375,6 +375,19 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
             json!({"kv_transfer_params": {"remote_engine_id":"P"}, "prompt_logprobs": [null, {"1": {"logprob": -0.5}}]})
         } else { json!({"choices":[{"message":{"content":"A"}}]}) }).into_response();
     }
+    if stage.prefill {
+        match model {
+            "p-null" => return Json(Value::Null).into_response(),
+            "p-array" => return Json(json!([])).into_response(),
+            "p-string" => return Json(json!("ack")).into_response(),
+            "p-abort-d-timeout" => {
+                return Json(json!({"choices":[{"finish_reason":"abort"}]})).into_response()
+            }
+            _ => {}
+        }
+    } else if model == "p-abort-d-timeout" {
+        std::future::pending::<()>().await;
+    }
     if model == "p-invalid-json" && stage.prefill {
         return SECRET.into_response();
     }
@@ -471,6 +484,9 @@ impl Fixture {
     pub async fn new(timeout: Duration, discovery: bool) -> Self {
         Self::build(timeout, discovery, false, KvConnector::Nixl).await
     }
+    pub async fn mooncake(timeout: Duration) -> Self {
+        Self::build(timeout, false, false, KvConnector::Mooncake).await
+    }
     pub async fn profiled(timeout: Duration) -> Self {
         Self::build(timeout, false, true, KvConnector::Nixl).await
     }
@@ -490,6 +506,10 @@ impl Fixture {
         let d_calls = Arc::new(AtomicUsize::new(0));
         let p = serve(
             Router::new()
+                .route(
+                    "/query",
+                    get(|| async { Json(json!({"0":{"engine_id":"P"}})) }),
+                )
                 .route("/health", get(|| async { "ok" }))
                 .fallback(stage)
                 .with_state(Stage {
@@ -523,7 +543,9 @@ impl Fixture {
                 prefill_urls: if discovery {
                     vec![]
                 } else {
-                    vec![(p.url.clone(), None)]
+                    let bootstrap = (connector == KvConnector::Mooncake)
+                        .then(|| reqwest::Url::parse(&p.url).unwrap().port().unwrap());
+                    vec![(p.url.clone(), bootstrap)]
                 },
                 decode_urls: if discovery {
                     vec![]

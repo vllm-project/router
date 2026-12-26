@@ -367,6 +367,10 @@ pub fn init_metrics() {
         "Total prefill requests per worker"
     );
     describe_counter!(
+        "vllm_router_pd_handoff_total",
+        "HTTP prefill-to-decode attempts by outcome at decode acceptance"
+    );
+    describe_counter!(
         "vllm_router_pd_decode_requests_total",
         "Total decode requests per worker"
     );

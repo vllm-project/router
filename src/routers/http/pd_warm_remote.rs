@@ -13,6 +13,7 @@ use crate::metrics::RouterMetrics;
 use crate::program_core::pd_cost::{bounded_pd_duration, solve_pd_ttl, PdPath};
 use crate::program_core::{ProgramDispatch, ProgramRef, ProgramTarget, ScheduleError};
 use crate::routers::header_utils;
+use crate::routers::http::pd_handoff::{Handoff, Outcome as HandoffOutcome};
 use axum::{
     body::Body,
     http::{HeaderMap, StatusCode},
@@ -531,15 +532,20 @@ fn forward_backend_response(
 async fn read_bounded(
     response: reqwest::Response,
     max: usize,
-    stage: Option<&'static str>,
+    mut prefill: Option<&mut Handoff>,
 ) -> Result<Vec<u8>, String> {
     let mut body = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|_| "PD body transport failure")?;
+        let chunk = chunk.map_err(|error| {
+            if let Some(attempt) = prefill.as_mut() {
+                attempt.finish(HandoffOutcome::transport(&error));
+            }
+            "PD body transport failure"
+        })?;
         if bytes.len().saturating_add(chunk.len()) > max {
-            if let Some(stage) = stage {
-                RouterMetrics::record_pd_body_over_limit(stage);
+            if prefill.is_some() {
+                RouterMetrics::record_pd_body_over_limit("prefill");
             }
             return Err("PD response exceeded bounded metadata envelope".into());
         }
@@ -547,6 +553,7 @@ async fn read_bounded(
     }
     Ok(bytes)
 }
+#[allow(clippy::too_many_arguments)]
 async fn prefill(
     client: &reqwest::Client,
     p: &ProgramTarget,
@@ -555,6 +562,7 @@ async fn prefill(
     params: Option<&Value>,
     config: &PdProgramSchedulingConfig,
     deadline: tokio::time::Instant,
+    handoff: &mut Handoff,
 ) -> Result<Value, PrefillError> {
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
@@ -575,11 +583,16 @@ async fn prefill(
     check_queue_deadline(deadline).map_err(|_| PrefillError::QueueTimeout)?;
     let response = crate::otel_http::send_request(request)
         .await
-        .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
+        .map_err(|error| {
+            HandoffOutcome::transport(&error).record();
+            PrefillError::Failed("PD prefill transport failure".into())
+        })?;
+    handoff.start();
     if !response.status().is_success() {
+        handoff.finish(HandoffOutcome::status(response.status()));
         return Err(PrefillError::Upstream(response));
     }
-    let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
+    let bytes = read_bounded(response, config.max_response_bytes, Some(handoff))
         .await
         .map_err(PrefillError::Failed)?;
     let value: Value = serde_json::from_slice(&bytes)
@@ -593,6 +606,7 @@ async fn prefill(
             "Missing verified P transfer metadata".into(),
         ));
     }
+    handoff.prefill("/v1/completions", &value);
     Ok(value)
 }
 

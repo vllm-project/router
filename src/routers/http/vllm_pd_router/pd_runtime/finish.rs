@@ -89,6 +89,9 @@ impl PdRuntime {
             profiling,
             request,
         } = context;
+        request_metrics
+            .handoff
+            .finish(HandoffOutcome::status(decode_response.status()));
         request_metrics.record();
         RouterMetrics::record_pd_prefill_request(prefill_http);
         RouterMetrics::record_pd_decode_request(decode_http);
