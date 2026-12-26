@@ -56,6 +56,9 @@ pub struct PdRequestContext<'a> {
     pub(crate) prefill_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub(crate) decode_cache: Option<&'a crate::policies::PreparedCacheSelection>,
     pub headers: Option<&'a RequestHeaders>,
+    /// Hard session pin in front of a stateless stage policy. Separate from
+    /// kv_aware's affinity key. `None` places the request by policy.
+    pub session: Option<crate::session_affinity::StageSession<'a>>,
     /// Stable session identity for the optional kv_aware decode binding.
     /// Resolved at request entry, only when the affinity switch is on;
     /// `None` selects per request on both stages.
@@ -89,6 +92,18 @@ impl<'a> StagePricing<'a> {
             StagePricing::Validated(validated.insert(prices.validate(workers)))
         } else {
             self
+        }
+    }
+}
+
+impl<'a> PdRequestContext<'a> {
+    pub(crate) fn stage_cache(
+        &self,
+        stage: Stage,
+    ) -> Option<&'a crate::policies::PreparedCacheSelection> {
+        match stage {
+            Stage::Prefill => self.prefill_cache,
+            Stage::Decode => self.decode_cache,
         }
     }
 }

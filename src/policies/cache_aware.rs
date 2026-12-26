@@ -99,6 +99,19 @@ pub struct PreparedCacheSelection {
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
 }
 
+impl PreparedCacheSelection {
+    /// Insert the keys already prepared for one rank. The candidate map is
+    /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
+    /// used `Worker::base_url()` when those keys were built.
+    fn record_selected(&self, worker_url: &str) {
+        if let Some((keys, _)) = self.candidates.get(worker_url) {
+            for key in keys {
+                self.tree.insert(key, worker_url);
+            }
+        }
+    }
+}
+
 /// Cache-aware routing policy
 ///
 /// Routes requests based on cache affinity when load is balanced,
@@ -718,6 +731,21 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         )
     }
 
+    /// A pinned turn does not rerank. It still leaves its prompt in the tree,
+    /// so a later unpinned session finds that prefix.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        prompt: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+    ) {
+        if let Some(prompt) = prompt {
+            prompt.record_selected(worker.url());
+        }
+        RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "sticky_hit");
+        worker.record_processed_policy_decision(self.name());
+    }
+
     fn needs_cache_routing_key(&self) -> bool {
         true
     }
@@ -956,6 +984,46 @@ mod tests {
                 assert!(tree.get_tenant_char_count()[worker.url()] <= config.max_tree_size);
             }
         }
+    }
+
+    #[test]
+    fn record_prompt_leaves_the_prefix_on_a_worker_chosen_elsewhere() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let prompt: Arc<[Vec<u32>]> = Arc::from(vec![vec![7; 64]]);
+        let inputs = workers
+            .iter()
+            .map(|worker| (worker.base_url().to_owned(), prompt.clone()))
+            .collect();
+        policy.record_prompt(
+            &workers[1],
+            KvRequestTokens::PerWorker(&inputs),
+            Some("model-a"),
+            None,
+            None,
+        );
+        workers[1].increment_load();
+        assert_eq!(
+            policy.select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                Some("model-a"),
+                None,
+                None,
+                "prefill"
+            ),
+            Some(1)
+        );
     }
 
     #[test]

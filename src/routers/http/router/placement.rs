@@ -9,7 +9,7 @@ use crate::policies::{
     AffinityKey, LoadBalancingPolicy,
 };
 use crate::request_identity::StableIdentity;
-use crate::session_affinity::{pin_key, SessionAffinity};
+use crate::session_affinity::{pin_key_from_identity, SessionAffinity};
 use axum::http::HeaderMap;
 use std::{borrow::Cow, sync::Arc};
 
@@ -111,7 +111,7 @@ impl Router {
         policy: &dyn LoadBalancingPolicy,
     ) -> Option<Arc<SessionAffinity>> {
         let pin = self.policy_registry.session_affinity();
-        (pin.is_enabled() && SessionAffinity::applies(policy.name())).then_some(pin)
+        pin.for_policy(policy.name()).is_some().then_some(pin)
     }
 
     /// Only parse the identity when needed. Native pins use the registered
@@ -127,13 +127,10 @@ impl Router {
         let use_kv =
             self.kv_aware_session_affinity_ttl_secs.is_some() && kv_aware_ops(policy).is_some();
         let identity = (use_kv || use_pin).then(identity).flatten();
-        let session = identity.as_ref().filter(|_| use_pin).map(|id| {
-            pin_key(
-                id.source.as_str(),
-                &id.program_id,
-                routing_model.unwrap_or(""),
-            )
-        });
+        let session = identity
+            .as_ref()
+            .filter(|_| use_pin)
+            .map(|id| pin_key_from_identity(id, routing_model));
         let kv = identity
             .filter(|_| use_kv)
             .map(|id| AffinityKey::from_identity(id, affinity_model.unwrap_or("default")));

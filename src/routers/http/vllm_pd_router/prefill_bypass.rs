@@ -181,7 +181,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                super::super::discovered_workers::expand(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -205,7 +205,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = PdRuntime::discovered_base_url(&url);
+                            let base = super::super::discovered_workers::base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {

@@ -129,11 +129,28 @@ pub struct RouterConfig {
     #[serde(default)]
     pub kv_aware_completion_history: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    /// In P/D it is the default for both stage pins.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
     /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
+    /// P/D prefill session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning without P/D or IGW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity: Option<SessionAffinityMode>,
+    /// P/D decode session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning without P/D or IGW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity: Option<SessionAffinityMode>,
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity_ttl_secs: Option<u64>,
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity_ttl_secs: Option<u64>,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate
     /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
     /// cache-aware and KV-aware selection. A worker that has not answered by
@@ -1507,6 +1524,10 @@ impl Default for RouterConfig {
             kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -1604,6 +1625,29 @@ impl RouterConfig {
     /// Check if running in IGW (Inference Gateway) mode
     pub fn is_igw_mode(&self) -> bool {
         self.enable_igw
+    }
+
+    /// Whether this launch line serves P/D. IGW runs a P/D router next to the
+    /// regular one, behind a placeholder `mode`.
+    pub fn has_pd_stages(&self) -> bool {
+        self.enable_igw || self.mode.is_pd_mode()
+    }
+
+    /// The prefill and decode policies. IGW keeps its overrides outside `mode`.
+    /// `RouterFactory::create_igw_pd_router` reads this when it builds the P/D
+    /// router.
+    pub fn stage_policies(&self) -> (&PolicyConfig, &PolicyConfig) {
+        if self.enable_igw {
+            (
+                self.prefill_policy.as_ref().unwrap_or(&self.policy),
+                self.decode_policy.as_ref().unwrap_or(&self.policy),
+            )
+        } else {
+            (
+                self.mode.get_prefill_policy(&self.policy),
+                self.mode.get_decode_policy(&self.policy),
+            )
+        }
     }
 }
 
@@ -2491,6 +2535,10 @@ mod tests {
             kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2572,6 +2620,10 @@ mod tests {
             kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2650,6 +2702,10 @@ mod tests {
             kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
