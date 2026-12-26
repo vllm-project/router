@@ -23,6 +23,28 @@ steps:
   - group: ":hammer: Build"
     key: "build"
     steps:
+      # Release builds omit cfg(test) code that can break on the combined SHA.
+      - label: ":rust: Compile Rust tests (merge queue)"
+        key: "queue-rust-tests"
+        if: build.merge_queue.base_branch == pipeline.default_branch
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              command:
+                - bash
+                - -ec
+                - |
+                  bash .buildkite/scripts/install_packages.sh rust
+                  cargo test --no-run --features cpu,ready --lib --bins --tests
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
       - label: ":rust: Build Rust (Release)"
         if: |
           build.env("NIGHTLY") != "1" &&
