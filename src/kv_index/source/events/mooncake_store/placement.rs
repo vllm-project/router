@@ -235,7 +235,10 @@ impl SourceBinding {
                         }
                     })
                     .collect::<Vec<_>>();
-                self.credit_for_pages(&pages, cap, self.replay_tokens).0
+                // The Store coordinator does not pass the request length to
+                // draft managers. Keep checking the window at the hit.
+                self.credit_for_pages(&pages, cap, self.replay_tokens, None)
+                    .0
             };
             let restore = if let Some((_, _, plan)) = pool
                 .endpoints
