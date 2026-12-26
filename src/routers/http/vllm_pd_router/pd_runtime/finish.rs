@@ -12,7 +12,9 @@ impl PdRuntime {
         profiling: &mut Option<Uuid>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Bytes, PdDispatchError> {
-        let result = Self::consume_prefill_response(response, base, attempt, permit).await;
+        let result =
+            Self::consume_prefill_response(response, base, attempt, permit, self.pd_held_kv_mode)
+                .await;
         if result.is_ok() {
             self.profiler.stop_detached(base, profiling.take());
         }
@@ -24,6 +26,7 @@ impl PdRuntime {
         base: &str,
         attempt: &PdAttempt,
         permit: Option<OwnedSemaphorePermit>,
+        held_kv_mode: PdHeldKvMode,
     ) -> Result<Bytes, PdDispatchError> {
         let mut result = async {
             let response = response.map_err(|error| {
@@ -58,6 +61,7 @@ impl PdRuntime {
                     observe_unavailable(observation, status, UnavailableReason::ResponseError);
                 }
             })?;
+            attempt.prefill_completed(held_kv_mode);
             debug!("📥 Prefill response body size: {} bytes", bytes.len());
             Ok(bytes)
         }
@@ -94,6 +98,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_decode_request(decode_http);
         debug!("📥 Decode response status: {}", decode_response.status());
         if !decode_response.status().is_success() {
+            attempt.record_decode_outcome(false);
             debug!(
                 header_count = decode_response.headers().len(),
                 "📥 Decode response headers omitted for non-success response"
@@ -136,6 +141,7 @@ impl PdRuntime {
                     PdRequestError::from_reqwest(PdPhase::Decode, error)
                 })? {
                 ResponseBody::Buffered(bytes) => {
+                    attempt.record_decode_outcome(status.is_success());
                     attempt.finish_decode();
                     finalize_decode_body(
                         status,

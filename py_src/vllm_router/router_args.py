@@ -130,6 +130,8 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    pd_decode_commit_wait_ms: int = 0
+    pd_held_kv_mode: str = "unknown"
 
     @staticmethod
     def add_cli_args(
@@ -578,6 +580,18 @@ class RouterArgs:
             "'mooncake-v2' uses vLLM-Ascend MooncakeConnectorV2 in pull mode. "
             "'moriio' uses the MoRI-IO connector (either READ or WRITE modes).",
         )
+        parser.add_argument(
+            f"--{prefix}pd-decode-commit-wait-ms",
+            type=int,
+            default=RouterArgs.pd_decode_commit_wait_ms,
+            help="Additional wait in milliseconds after an empty deferred Decode commitment; 0 disables waiting.",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-held-kv-mode",
+            choices=["unknown", "prefill", "transferred"],
+            default=RouterArgs.pd_held_kv_mode,
+            help="Explicit KV ownership after completed Prefill: unknown, retained on prefill, or already transferred.",
+        )
         # Prometheus configuration
         parser.add_argument(
             f"--{prefix}prometheus-port",
@@ -811,6 +825,10 @@ class RouterArgs:
         if self.sse_forward_stall_timeout_secs <= 0:
             raise ValueError("sse_forward_stall_timeout_secs must be > 0")
 
+        if self.pd_decode_commit_wait_ms < 0:
+            raise ValueError("pd_decode_commit_wait_ms must be nonnegative")
+        if self.pd_held_kv_mode not in ("unknown", "prefill", "transferred"):
+            raise ValueError("pd_held_kv_mode must be unknown, prefill, or transferred")
         if self.kv_aware_session_affinity_ttl_secs is not None and not (
             1 <= self.kv_aware_session_affinity_ttl_secs <= 31_536_000
         ):

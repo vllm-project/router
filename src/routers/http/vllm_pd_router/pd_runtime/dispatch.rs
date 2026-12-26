@@ -359,10 +359,10 @@ impl PdRuntime {
                 .await
             {
                 Ok(worker) => decode_worker = worker,
-                Err((status, message)) => {
+                Err(error) => {
                     RouterMetrics::record_pd_error("server_selection");
                     request_metrics.record();
-                    return Ok((status, message).into_response());
+                    return Ok(error.response(&attempt));
                 }
             }
         }
@@ -475,8 +475,16 @@ impl PdRuntime {
     {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
+        let held_kv_mode = self.pd_held_kv_mode;
         let mut p = Box::pin(async move {
-            Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit).await
+            Self::consume_prefill_response(
+                prefill.await,
+                &base,
+                &pending,
+                prefill_permit,
+                held_kv_mode,
+            )
+            .await
         });
         let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {

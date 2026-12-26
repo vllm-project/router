@@ -65,6 +65,7 @@ impl PdRuntime {
                         decode_worker: &decode_worker,
                         targets: &decode_targets,
                         prefill_trace: prefill_trace.as_ref(),
+                        held_kv_mode: self.pd_held_kv_mode,
                     }
                     .execute(
                         runtime,

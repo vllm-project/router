@@ -6,6 +6,7 @@ without starting actual router instances.
 """
 
 import argparse
+import dataclasses
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -16,6 +17,20 @@ from vllm_router.launch_router import RouterArgs, parse_router_args
 from vllm_router.router import Router, policy_from_str
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
+
+def test_router_args_preserves_positional_program_scheduling():
+    names = [field.name for field in dataclasses.fields(RouterArgs)]
+    defaults = dataclasses.astuple(RouterArgs())
+    through_connector = defaults[: names.index("kv_connector") + 1]
+
+    args = RouterArgs(*through_connector, True, "{}")
+
+    assert args.enable_program_scheduling is True
+    assert args.program_scheduling_config_json == "{}"
+    assert args.pd_decode_commit_wait_ms == 0
+    assert args.pd_held_kv_mode == "unknown"
+    args._validate_router_args()
 
 
 class TestListenBacklogArg:
@@ -41,8 +56,6 @@ class TestListenBacklogArg:
         later positional slot. Anchor on fields that existed before listen_backlog,
         so appending newer fields after it later does not break this test.
         """
-        import dataclasses
-
         names = [field.name for field in dataclasses.fields(RouterArgs)]
         backlog = names.index("listen_backlog")
         assert backlog > names.index("max_concurrent_requests")
@@ -273,7 +286,9 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("pd_held_kv_mode")
+            > names.index("pd_decode_commit_wait_ms")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -319,6 +334,9 @@ class TestSessionAffinityArgs:
                 assert default is not Ellipsis, name
                 positional.append(default)
         NativeRouter(*positional)
+        # Legacy arguments after pd_kv_events: event sources, replay sources,
+        # block size, model, strict recovery, and hybrid layout.
+        NativeRouter(*positional, [], [], 16, None, True, None)
 
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):

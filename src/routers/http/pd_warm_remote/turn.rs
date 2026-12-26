@@ -16,6 +16,7 @@ pub(in crate::routers::http) struct WarmRequest<'a> {
     pub decode_worker: &'a Arc<dyn Worker>,
     pub targets: &'a [ProgramTarget],
     pub prefill_trace: Option<&'a KvDecisionTrace>,
+    pub held_kv_mode: crate::config::PdHeldKvMode,
 }
 
 struct VerifiedPair<'a> {
@@ -299,6 +300,7 @@ impl VerifiedPair<'_> {
     async fn read(
         &self,
         dispatch: &ProgramDispatch,
+        attempt: &PdAttempt,
         params: Option<&Value>,
     ) -> Result<Value, PrefillError> {
         prefill(
@@ -309,6 +311,8 @@ impl VerifiedPair<'_> {
             params,
             &self.remote.config,
             self.runtime.queue_deadline(dispatch),
+            attempt,
+            self.input.held_kv_mode,
         )
         .await
     }
@@ -573,7 +577,7 @@ impl WarmRequest<'_> {
             let url = &pair.p.base_url;
             RouterMetrics::record_pd_prefill_request(url.strip_prefix("http://").unwrap_or(url));
             let mut response = pair
-                .read(&dispatch, params)
+                .read(&dispatch, &attempt, params)
                 .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                 .await;
             let retry = reading_warm
@@ -596,7 +600,7 @@ impl WarmRequest<'_> {
                 warm_remote.read_outcome_in_profile(false, &pair.de.profile);
                 plan.cold();
                 response = pair
-                    .read(&dispatch, None)
+                    .read(&dispatch, &attempt, None)
                     .instrument(KvDecisionTrace::prefill_dispatch_span(&attempt_span))
                     .await;
             }

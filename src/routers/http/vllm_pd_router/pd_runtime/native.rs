@@ -29,7 +29,7 @@ impl PdRuntime {
     /// `router_prompts` replaces backend rendering with the router's own
     /// token ids, which is what `grpc://` workers receive.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn admit_pair_with_tokens(
+    pub(in crate::routers::http::vllm_pd_router) async fn admit_pair_with_tokens(
         &self,
         prefill_workers: &[Arc<dyn Worker>],
         decode_workers: &[Arc<dyn Worker>],

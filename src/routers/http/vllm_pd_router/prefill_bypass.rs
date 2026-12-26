@@ -356,7 +356,7 @@ impl PdRuntime {
                     })
             };
             let pricing = (&policy, None, None);
-            self.commit_decode(attempt, input, request, workers, pricing, guard)
+            self.commit_decode(attempt, input, request, workers, pricing, None, guard)
                 .is_ok()
         } else {
             attempt.check_decode_reservation(reserved, allows)
@@ -427,7 +427,7 @@ impl PdRuntime {
                 RouterMetrics::pd_bypass(if *failed { "stream_failed" } else { "accepted" })
                     .increment(1)
             });
-            record_grpc_decode_stream_failure(Some(outcome), base);
+            record_grpc_decode_stream_failure(Some(outcome), base, attempt);
         } else if grpc.is_some() {
             RouterMetrics::pd_bypass("accepted").increment(1);
         }

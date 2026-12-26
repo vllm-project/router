@@ -171,7 +171,10 @@ impl PdRuntime {
             .await;
         attempt.finish_prefill();
         let prefill_kv = match prefill_result {
-            Ok(kv) => kv,
+            Ok(kv) => {
+                attempt.prefill_completed(self.pd_held_kv_mode);
+                kv
+            }
             Err(response) => {
                 attempt.release();
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -205,12 +208,11 @@ impl PdRuntime {
                     .await
                 {
                     Ok(worker) => worker,
-                    Err((status, message)) => {
-                        attempt.release();
+                    Err(error) => {
                         RouterMetrics::record_pd_error("server_selection");
                         RouterMetrics::record_pd_request(path);
                         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-                        return (status, message).into_response();
+                        return error.response(attempt);
                     }
                 }
             }
@@ -245,7 +247,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         RouterMetrics::record_pd_decode_request(&decode_base_url);
         if response.status().is_success() {
-            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
+            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url, attempt);
         } else {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
         }
@@ -345,6 +347,7 @@ impl PdRuntime {
                 match prefill_result {
                     Ok(kv) => {
                         attempt.finish_prefill();
+                        attempt.prefill_completed(self.pd_held_kv_mode);
                         let (response, _, decode_outcome) = decode.await;
                         if !response.status().is_success() {
                             return fail(response, false);
@@ -371,7 +374,11 @@ impl PdRuntime {
                     () = decode_failed => return fail(response, false),
                 };
                 match prefill_result {
-                    Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
+                    Ok(kv) => {
+                        attempt.finish_prefill();
+                        attempt.prefill_completed(self.pd_held_kv_mode);
+                        (kv, response, decode_outcome)
+                    },
                     Err(prefill_response) => return fail(prefill_response, true),
                 }
             }
@@ -387,7 +394,7 @@ impl PdRuntime {
         }
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
+        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url, attempt);
         response
     }
 }

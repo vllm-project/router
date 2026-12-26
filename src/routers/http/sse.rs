@@ -1,5 +1,7 @@
 //! SSE framing shared by local response consumers; payload semantics stay local.
 
+use super::response_usage::is_failed_response;
+
 #[derive(Default)]
 pub(super) struct FrameScanner {
     line_has_bytes: bool,
@@ -58,4 +60,110 @@ pub(super) fn sse_lines(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])
         bytes = tail;
         Some((line, ending))
     })
+}
+
+/// Observe explicit SSE failures without changing or delaying forwarded bytes.
+#[derive(Default)]
+pub(super) struct ErrorObserver {
+    scanner: FrameScanner,
+    frame: Vec<u8>,
+    oversized: bool,
+}
+
+impl ErrorObserver {
+    const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+    pub(super) fn observe(&mut self, mut chunk: &[u8]) -> bool {
+        while !chunk.is_empty() {
+            let end = self.scanner.frame_end(chunk);
+            let consumed = end.unwrap_or(chunk.len());
+            if !self.oversized {
+                if consumed > Self::MAX_FRAME_BYTES - self.frame.len() {
+                    self.frame.clear();
+                    self.oversized = true;
+                } else {
+                    self.frame.extend_from_slice(&chunk[..consumed]);
+                }
+            }
+            chunk = &chunk[consumed..];
+            if end.is_some() {
+                let failed = !self.oversized && self.frame_failed();
+                self.frame.clear();
+                self.oversized = false;
+                if failed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn frame_failed(&self) -> bool {
+        // Skip ordinary token events, but inspect escaped JSON keys and values.
+        let frame = self.frame.as_slice();
+        let needs_parse = frame.contains(&b'\\')
+            || frame
+                .windows(5)
+                .any(|bytes| matches!(bytes, b"error" | b"abort"))
+            || frame
+                .windows(6)
+                .any(|bytes| matches!(bytes, b"status" | b"failed"));
+        if !needs_parse {
+            return false;
+        }
+        let mut data = Vec::new();
+        let mut event = None;
+        for (line, _) in sse_lines(frame.strip_prefix(b"\xef\xbb\xbf").unwrap_or(frame)) {
+            if let Some(value) = line.strip_prefix(b"event:") {
+                event = Some(value.strip_prefix(b" ").unwrap_or(value));
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                if !data.is_empty() {
+                    data.push(b'\n');
+                }
+                data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
+            }
+        }
+        event == Some(b"error".as_slice())
+            || serde_json::from_slice(&data).is_ok_and(|value| is_failed_response(&value))
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_observer_handles_fragmented_frames_and_ignores_content() {
+        for frame in [
+            b"event: error\r\ndata: {}\r\n\r\n".as_slice(),
+            b"data: {\"error\":\ndata: \"failed\"}\n\n",
+            b"data: {\"type\":\"error\"}\r\r",
+            b"data: {\"\\u0065rror\":\"failed\"}\n\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"stop\"},{\"finish_reason\":\"abort\"}]}\n\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"\\u0061bort\"}]}\n\n",
+            b"data: {\"type\":\"response.failed\"}\n\n",
+            b"data: {\"response\":{\"status\":\"cancelled\"}}\n\n",
+        ] {
+            for split in 0..=frame.len() {
+                let mut observer = ErrorObserver::default();
+                let first = observer.observe(&frame[..split]);
+                assert!(first || observer.observe(&frame[split..]), "split {split}");
+            }
+        }
+        let mut observer = ErrorObserver::default();
+        assert!(
+            !observer.observe(b"data: {\"choices\":[{\"text\":\"error\"}]}\n\ndata: [DONE]\n\n")
+        );
+        assert!(!observer.observe(b"data: {\"error\":null,\"choices\":[]}\n\n"));
+        assert!(!observer.observe(b"data: {\"choices\":[{\"text\":\"abort\"}]}\n\n"));
+        assert!(!observer.observe(b"data: {\"error\":\"unterminated\"}"));
+    }
+
+    #[test]
+    fn oversized_frames_do_not_hide_later_errors() {
+        let mut observer = ErrorObserver::default();
+        assert!(!observer.observe(&vec![b'x'; ErrorObserver::MAX_FRAME_BYTES + 1]));
+        assert!(observer.observe(b"\n\nevent: error\n\n"));
+    }
 }
