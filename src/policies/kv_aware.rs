@@ -310,6 +310,11 @@ impl ValidatedWorkPrices<'_> {
         Some(self.candidates.get(worker_url)?.work)
     }
 
+    pub(crate) fn verified_prefill_tokens(&self, worker_url: &str) -> Option<u64> {
+        let work = self.prefill_work(worker_url)?;
+        work.placement_verified.then_some(work.new_prefill_tokens)
+    }
+
     pub(crate) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
         let candidate = self.candidates.get(worker_url)?;
         Some(KvRoutePrediction::Single {

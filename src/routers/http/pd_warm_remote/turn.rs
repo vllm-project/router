@@ -3,7 +3,7 @@
 //! the same decode path.
 use super::*;
 use crate::routers::http::pd_program_adapter::within_queue_deadline;
-use crate::routers::http::pd_types::{PdAttempt, PdLoadManager};
+use crate::routers::http::pd_types::{PdAttempt, PdLoadManager, ProgramWork, QueuedPrefill};
 
 /// Borrowed request and already selected workers. Only the caller owns
 /// completion, the execution permit and publication of the final response.
@@ -16,6 +16,7 @@ pub(in crate::routers::http) struct WarmRequest<'a> {
     pub decode_worker: &'a Arc<dyn Worker>,
     pub targets: &'a [ProgramTarget],
     pub prefill_trace: Option<&'a KvDecisionTrace>,
+    pub missing_tokens: Option<u64>,
 }
 
 struct VerifiedPair<'a> {
@@ -289,7 +290,7 @@ impl VerifiedPair<'_> {
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
         let permit = self.runtime.reserve_prefill(&self.p.id, dispatch).await?;
         self.check_start(dispatch, false).await?;
-        let activated = attempt.activate_local_fallback();
+        let activated = attempt.activate_local_fallback(self.input.missing_tokens);
         if !activated {
             return Err(ScheduleError::NoTargets);
         }
@@ -435,6 +436,7 @@ impl WarmRequest<'_> {
         warm_remote: Arc<PdWarmRemoteRuntime>,
         turn: &mut RunningTurn<'_>,
         pd_load: &Arc<PdLoadManager>,
+        reservation: &mut Option<QueuedPrefill>,
     ) -> WarmOutcome {
         if runtime.discovery {
             warm_remote.count("unverified_discovery_fallback");
@@ -506,12 +508,19 @@ impl WarmRequest<'_> {
         if let Err(error) = pair.check_start(&dispatch, local).await {
             return WarmOutcome::Rejected(error);
         }
-        let attempt = pd_load.admit_program(
+        let Some(attempt) = pd_load.admit_program(
             self.prefill_worker.clone(),
             self.decode_worker.clone(),
             local,
             None,
-        );
+            reservation.take(),
+            ProgramWork {
+                missing_tokens: self.missing_tokens,
+                context_tokens: Some(prompt.len() as u64),
+            },
+        ) else {
+            return WarmOutcome::Rejected(ScheduleError::NoTargets);
+        };
         let original_attempt = dispatch.attempt_id();
         let trace_attempt = |current: &ProgramDispatch| {
             self.prefill_trace

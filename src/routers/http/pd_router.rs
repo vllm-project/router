@@ -3634,7 +3634,9 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
-    use super::super::pd_types::{PdEndpoint, PdLoadSample, Stage, StagePricing};
+    use super::super::pd_types::{
+        ActiveLoads as Loads, PdEndpoint, PdLoadSample, Stage, StagePricing,
+    };
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::kv_decision::{KvDecisionOutcome, KvDecisionStage};
@@ -4246,6 +4248,94 @@ mod admission_tests {
         };
         let (selection, _) = select_decode(&Loads::new(), &workers, &policy, &ctx).unwrap();
         assert_eq!(selection.worker_index, 1);
+    }
+
+    #[test]
+    fn queued_prefill_changes_native_least_load_only_until_cancelled() {
+        use crate::policies::pd::ProgramPick;
+        let manager = PdLoadManager::default();
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let policy = crate::policies::LeastLoadPolicy::new();
+        let _active = [0, 1, 1].map(|i| manager.admit_bound(p[i].clone(), d[0].clone()));
+        let native_pick = || {
+            manager.read_loads(|loads| {
+                select_pair(loads, &p, &d, &policy, &policy, &context(), true)
+                    .unwrap()
+                    .prefill
+                    .worker_index
+            })
+        };
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
+        assert_eq!(native_pick(), 0);
+        let registry = Arc::new(crate::core::WorkerRegistry::new());
+        for worker in &p {
+            registry.register(worker.clone());
+        }
+        let waiting = [0, 1].map(|prior| {
+            manager
+                .reserve_prefill(&p, &registry, |loads| {
+                    use crate::policies::pd::PdReadLoad;
+                    assert_eq!(
+                        loads
+                            .sample(Stage::Prefill, &PdEndpoint::for_worker(p[0].as_ref()))
+                            .requests,
+                        1 + prior
+                    );
+                    Some(ProgramPick {
+                        index: 0,
+                        missing_tokens: Some(32),
+                        context_tokens: Some(32),
+                    })
+                })
+                .unwrap()
+                .1
+        });
+        assert_eq!(manager.prefill_loads(&p), [3, 2]);
+        assert_eq!(native_pick(), 1);
+        drop(waiting);
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
+        assert_eq!(native_pick(), 0);
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn queued_prefill_prices_verified_work_then_degrades_the_whole_pool() {
+        use crate::policies::pd::ProgramPrefillInput;
+        let p = pool("p", 2);
+        let tokens = vec![42; 33];
+        let policy = resident_prefix_policy(&p, &tokens);
+        let (_, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
+        let input = ProgramPrefillInput {
+            workers: &p,
+            request_text: None,
+            headers: None,
+            cache: None,
+            prompt_lengths: &[Some(33), Some(33)],
+            recompute_weight: 8,
+        };
+        let mut loads = Loads::new();
+        let key = (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref()));
+        loads.insert(
+            key.clone(),
+            PdLoadSample {
+                prefill_requests: 1,
+                active_prefill_tokens: 40,
+                ..Default::default()
+            },
+        );
+        let pick = input.select(&policy, &loads, Some(&validated)).unwrap();
+        assert_eq!(pick.index, 1);
+        assert_eq!(pick.missing_tokens, Some(1));
+        loads.get_mut(&key).unwrap().unknown_prefill_requests = 1;
+        assert_eq!(
+            input
+                .select(&policy, &loads, Some(&validated))
+                .unwrap()
+                .index,
+            0
+        );
     }
 
     #[test]

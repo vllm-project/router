@@ -54,6 +54,8 @@ pub(super) struct PdProgramExecution {
     pub discovery: bool,
     prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     prefill_limit: usize,
+    pub reserve_prefill_work: bool,
+    pub prefill_recompute_weight: u32,
     queue_timeout: Duration,
 }
 
@@ -287,6 +289,8 @@ impl PdProgramRuntime {
                 discovery,
                 prefill_gates,
                 prefill_limit: config.pd.max_prefill_requests_per_target,
+                reserve_prefill_work: config.pd.reserve_prefill_work,
+                prefill_recompute_weight: config.pd.prefill_recompute_weight,
                 queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             },
             scheduler,
@@ -1223,6 +1227,8 @@ mod tests {
             worker_registry: Arc::new(WorkerRegistry::new()),
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
             prefill_limit: 1,
             queue_timeout: Duration::from_millis(40),
         };

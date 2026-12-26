@@ -287,6 +287,10 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
+    /// Make queued Program P work visible to both Native and Program selection.
+    pub reserve_prefill_work: bool,
+    /// Ranking multiplier only. The ledger always charges actual token estimates.
+    pub prefill_recompute_weight: u32,
     /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
     pub explicit_ttl: bool,
     /// Continue to fit the existing Acting TTL for cold P/D turns.
@@ -363,6 +367,8 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
             explicit_ttl: false,
             progress_ttl: false,
             exclusive_capacity_accounting: true,
@@ -394,6 +400,16 @@ impl Default for PdProgramSchedulingConfig {
 }
 
 impl PdProgramSchedulingConfig {
+    pub(crate) fn validate_prefill_work_discovery(
+        &self,
+        vllm_discovery: bool,
+    ) -> Result<(), String> {
+        if self.reserve_prefill_work && vllm_discovery {
+            return Err("pd.reserve_prefill_work requires static P/D worker URLs. Disable it for vLLM service discovery.".into());
+        }
+        Ok(())
+    }
+
     /// True when a warm-read or automatic-TTL *master* switch is on.
     ///
     /// `feedback` and `ttl_online` are sub-knobs: on their own they must not

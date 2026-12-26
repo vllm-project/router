@@ -192,12 +192,16 @@ remain Router 503s.
 | --- | --- | --- |
 | `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
 | `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
+| `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Native and Program requests in the pool both see the queued work. |
+| `prefill_recompute_weight` | `1` | Positive integer multiplying new tokens when ranking KV-aware P candidates. Accounting uses unweighted work. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |
 | `exclusive_capacity_accounting` | `true` | treat native D occupancy and Program reservations as the same KV instead of adding them |
 | `prefill_kv_high_watermark` | `0.85` | when P KV usage is above it, tighten the Program-count cap back to the P permit count; `0` disables |
 | `prefill_kv_window_seconds` | `10.0` | sampling window for the P watermark guard |
 | `kv_events` | `false` | subscribe to KV events for advisory residency; never authorizes a transfer |
 | `kv_hash_mode` | `sha256` | `sha256`, `python_hash_seed`, `xxhash_cbor` |
+
+For example, set `"pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}` in the Program scheduling JSON to count work while waiting for a P permit. With `kv_aware`, the score is outstanding tokens plus the weighted estimate of new tokens. If any eligible P has unknown work, all candidates use request counts for that decision. Other policies keep their own selection rules. In particular, Native `least_load` can choose a different P while a Program waits. Cancelling rolls back the pending charge. Dispatch transfers it to the active ledger in the same operation. Set `reserve_prefill_work` to `false` or omit it to restore in-flight-only accounting.
 
 ### `pd` — warm remote KV reuse
 

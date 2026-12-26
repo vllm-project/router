@@ -1,5 +1,6 @@
 //! One bound decode per turn, one prefill choice shared by warm and cold dispatch.
 use super::*;
+use crate::program_core::ScheduleError;
 use crate::routers::http::pd_warm_remote::{self, RunningTurn, WarmOutcome};
 
 impl PdRuntime {
@@ -47,17 +48,25 @@ impl PdRuntime {
         prefill_candidates.retain(|(_, worker)| {
             eligibility.allows_prefill(worker.as_ref(), decode_worker.as_ref())
         });
-        let workers: Vec<_> = prefill_candidates
-            .iter()
-            .map(|(_, worker)| worker.clone())
-            .collect();
-        let Some((index, prefill_trace)) =
-            self.select_program_prefill_index(&workers, &request, path, headers)
-        else {
-            RouterMetrics::record_pd_error("server_selection");
-            return program_unavailable(&completion, "No feasible registered P/D pair");
+        let dispatch = completion.dispatch();
+        let deadline = runtime.queue_deadline(dispatch);
+        let plan = tokio::time::timeout_at(
+            deadline,
+            self.plan_program_prefill(&prefill_candidates, &request, path, headers, None, runtime),
+        )
+        .await;
+        let mut plan = match plan {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                RouterMetrics::record_pd_error("server_selection");
+                return program_unavailable(&completion, "No feasible registered P/D pair");
+            }
+            Err(_) => {
+                completion.finish(false);
+                return pd_program_adapter::error_response(ScheduleError::QueueTimeout);
+            }
         };
-        let (prefill_id, prefill_worker) = prefill_candidates.swap_remove(index);
+
         if let Some(warm_remote) = &runtime.warm_remote {
             if !self.use_discovery && matches!(self.kv_connector, KvConnector::Nixl) {
                 if !eligibility.allows_decode(decode_worker.as_ref()) {
@@ -69,16 +78,18 @@ impl PdRuntime {
                     request: &request,
                     path,
                     headers,
-                    prefill_worker: &prefill_worker,
+                    prefill_worker: &plan.worker,
                     decode_worker: &decode_worker,
                     targets: &decode_targets,
-                    prefill_trace: prefill_trace.as_ref(),
+                    prefill_trace: plan.trace.as_ref(),
+                    missing_tokens: plan.work.missing_tokens,
                 }
                 .execute(
                     runtime,
                     warm_remote.clone(),
                     &mut RunningTurn(&mut completion),
                     &self.pd_router.pd_load,
+                    &mut plan.reservation,
                 )
                 .await;
                 let result =
@@ -107,7 +118,7 @@ impl PdRuntime {
             }
         }
         let permit = match runtime
-            .reserve_prefill(&prefill_id, completion.dispatch())
+            .reserve_prefill(&plan.id, completion.dispatch())
             .await
         {
             Ok(permit) => permit,
@@ -116,6 +127,7 @@ impl PdRuntime {
                 return pd_program_adapter::error_response(error);
             }
         };
+        let prefill_worker = plan.worker;
         let current = || {
             eligibility.allows_decode(decode_worker.as_ref())
                 && eligibility.allows_prefill(prefill_worker.as_ref(), decode_worker.as_ref())
@@ -123,7 +135,7 @@ impl PdRuntime {
                     .observations
                     .dispatch_is_current(completion.dispatch())
                 && match &discovered {
-                    Some(check) => check(&prefill_id),
+                    Some(check) => check(&plan.id),
                     None => {
                         self.pd_router.worker_registry.is_current(&prefill_worker)
                             && self.pd_router.worker_registry.is_current(&decode_worker)
@@ -139,12 +151,16 @@ impl PdRuntime {
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
-        let attempt = self.pd_router.pd_load.admit_program(
+        let Some(attempt) = self.pd_router.pd_load.admit_program(
             prefill_worker.clone(),
             decode_worker.clone(),
             false,
-            prefill_trace,
-        );
+            plan.trace,
+            plan.reservation,
+            plan.work,
+        ) else {
+            return program_unavailable(&completion, "Prefill registration changed while queued");
+        };
         let result = self
             .process_vllm_two_stage_request(
                 request,

@@ -183,9 +183,17 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+mod queue;
+pub(super) use queue::{Loads, QueuedPrefill};
+pub(super) type ActiveLoads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
 
-impl PdReadLoad for Loads {
+impl Loads {
+    pub(super) fn get(&self, key: &(Stage, PdEndpoint)) -> Option<&PdLoadSample> {
+        self.active.get(key)
+    }
+}
+
+impl PdReadLoad for ActiveLoads {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.keys().map(|(stage, endpoint)| (*stage, endpoint))
     }
@@ -214,12 +222,23 @@ fn prompt_tokens(prefill: &StageDecision) -> Option<u64> {
         .map(|new| new.saturating_add(prefill.credited_prefix_tokens.unwrap_or(0)))
 }
 
+/// Unweighted execution estimates, independent of whether queueing is charged.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ProgramWork {
+    pub missing_tokens: Option<u64>,
+    pub context_tokens: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
     loads: Arc<Mutex<Loads>>,
 }
 
 impl PdLoadManager {
+    pub(super) fn read_loads<T>(&self, read: impl FnOnce(&Loads) -> T) -> T {
+        read(&self.loads.lock())
+    }
+
     pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
         self.request_counts(Stage::Prefill, workers)
     }
@@ -240,8 +259,8 @@ impl PdLoadManager {
 
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) fn snapshot(&self) -> Loads {
-        self.loads.lock().clone()
+    pub(super) fn snapshot(&self) -> ActiveLoads {
+        self.loads.lock().active.clone()
     }
 
     /// The router supplies selection; this manager owns only admission and
@@ -277,6 +296,7 @@ impl PdLoadManager {
         let prompt = prompt_tokens(prefill);
         // Neither stage is charged until both selections have succeeded.
         let p = loads
+            .active
             .entry((Stage::Prefill, prefill.endpoint.clone()))
             .or_default();
         let prefill_tokens = p.charge_prefill(prefill.new_prefill_tokens);
@@ -284,6 +304,7 @@ impl PdLoadManager {
         let now = std::time::Instant::now();
         let (decode_endpoint, affinity, decode_state, pending_since) = if reserve_decode {
             let d = loads
+                .active
                 .entry((Stage::Decode, decode.endpoint.clone()))
                 .or_default();
             d.pending_decode_requests += 1;
@@ -357,6 +378,7 @@ impl PdLoadManager {
         let mut loads = self.loads.lock();
         let (decision, receipt) = select(&loads)?;
         let d = loads
+            .active
             .entry((Stage::Decode, decision.endpoint.clone()))
             .or_default();
         d.pending_decode_requests += 1;
@@ -386,15 +408,17 @@ impl PdLoadManager {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
     ) -> PdAttempt {
-        self.admit_program(prefill_worker, decode_worker, false, None)
+        let work = ProgramWork::default();
+        self.admit_program(prefill_worker, decode_worker, false, None, None, work)
+            .expect("unreserved Program admission cannot lose a lease")
     }
 
     /// Charge a P/D pair the caller already bound.
     ///
     /// Program scheduling picks the decode engine by affinity before dispatch,
     /// so it cannot go through policy selection, but its occupancy must stay
-    /// visible to native admission and to `/metrics`. The prefill token count is
-    /// unknown here, so the attempt is charged as an unknown-size prefill.
+    /// visible to native admission and to `/metrics`. Transfer queued work to
+    /// the active charge under the same lock.
     ///
     /// A local append uses D alone. Keep the selected P as a fallback without
     /// reporting execution, even transiently, until a remote retry owns P.
@@ -404,38 +428,58 @@ impl PdLoadManager {
         decode_worker: Arc<dyn Worker>,
         local_append: bool,
         prefill_trace: Option<KvDecisionTrace>,
-    ) -> PdAttempt {
+        mut reservation: Option<QueuedPrefill>,
+        work: ProgramWork,
+    ) -> Option<PdAttempt> {
+        let decode_prompt_tokens = work.context_tokens;
         let prefill = PdEndpoint::for_worker(prefill_worker.as_ref());
         let decode = PdEndpoint::for_worker(decode_worker.as_ref());
-        {
-            let mut loads = self.loads.lock();
-            if !local_append {
-                let p = loads.entry((Stage::Prefill, prefill.clone())).or_default();
-                p.charge_prefill(None);
-                p.publish(Stage::Prefill, &prefill);
-            }
-            let d = loads.entry((Stage::Decode, decode.clone())).or_default();
-            d.pending_decode_requests += 1;
-            d.unknown_decode_requests += 1;
-            d.publish(Stage::Decode, &decode);
+        if local_append {
+            drop(reservation.take());
         }
+        let prefill_tokens = {
+            let mut loads = self.loads.lock();
+            let prefill_tokens = if local_append {
+                None
+            } else {
+                // Withdraw the original estimate, then charge the current one.
+                if let Some(lease) = reservation.as_mut() {
+                    lease.activate(&self.loads, &mut loads, &prefill_worker)?;
+                }
+                let p = loads
+                    .active
+                    .entry((Stage::Prefill, prefill.clone()))
+                    .or_default();
+                let charged = p.charge_prefill(work.missing_tokens);
+                p.publish(Stage::Prefill, &prefill);
+                charged
+            };
+            let d = loads
+                .active
+                .entry((Stage::Decode, decode.clone()))
+                .or_default();
+            d.pending_decode_requests += 1;
+            match decode_prompt_tokens {
+                Some(tokens) => d.pending_decode_tokens += tokens,
+                None => d.unknown_decode_requests += 1,
+            }
+            d.publish(Stage::Decode, &decode);
+            prefill_tokens
+        };
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
             prefill,
             prefill_trace,
             observation: None,
-            // The prompt length is unknown here, so the Decode charge is
-            // unknown too and the pool stays on request counts for this
-            // attempt.
-            decode_prompt_tokens: None,
+            decode_prompt_tokens,
             state: Mutex::new(AttemptState {
                 draining_prefill: false,
                 draining_decode: false,
                 prefill_worker: local_append.then(|| prefill_worker.clone()),
                 decode_worker: None,
                 prefill: !local_append,
-                prefill_tokens: None,
+                prefill_tokens,
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
@@ -444,7 +488,7 @@ impl PdLoadManager {
             }),
         }));
         attempt.attach_workers(prefill_worker, decode_worker);
-        attempt
+        Some(attempt)
     }
 }
 
@@ -519,11 +563,11 @@ impl AttemptInner {
         }
         let mut loads = self.loads.lock();
         let key = (Stage::Prefill, self.prefill.clone());
-        if let Some(load) = loads.get_mut(&key) {
+        if let Some(load) = loads.active.get_mut(&key) {
             load.release_prefill(state.prefill_tokens);
             load.publish(Stage::Prefill, &self.prefill);
             if load.idle() {
-                loads.remove(&key);
+                loads.active.remove(&key);
             }
         }
         if let Some(worker) = state.prefill_worker.as_ref() {
@@ -542,6 +586,7 @@ impl AttemptInner {
         };
         let mut loads = self.loads.lock();
         let load = loads
+            .active
             .get_mut(&(Stage::Decode, endpoint.clone()))
             .expect("admitted decode");
         load.pending_decode_requests -= 1;
@@ -575,7 +620,7 @@ impl AttemptInner {
         };
         let mut loads = self.loads.lock();
         let key = (Stage::Decode, endpoint.clone());
-        if let Some(load) = loads.get_mut(&key) {
+        if let Some(load) = loads.active.get_mut(&key) {
             match state.decode {
                 DecodeState::Pending => {
                     load.pending_decode_requests -= 1;
@@ -596,7 +641,7 @@ impl AttemptInner {
             }
             load.publish(Stage::Decode, &endpoint);
             if load.idle() {
-                loads.remove(&key);
+                loads.active.remove(&key);
             }
         }
         if let Some(worker) = state.decode_worker.as_ref() {
@@ -685,7 +730,10 @@ impl PdAttempt {
             return;
         }
         let mut loads = self.0.loads.lock();
-        let Some(load) = loads.get_mut(&(Stage::Prefill, self.0.prefill.clone())) else {
+        let Some(load) = loads
+            .active
+            .get_mut(&(Stage::Prefill, self.0.prefill.clone()))
+        else {
             return;
         };
         if load.restate_prefill(state.prefill_tokens, remaining) {
@@ -753,7 +801,7 @@ impl PdAttempt {
             && check(&self.0.loads.lock())
     }
 
-    pub(super) fn activate_local_fallback(&self) -> bool {
+    pub(super) fn activate_local_fallback(&self, missing_tokens: Option<u64>) -> bool {
         let mut state = self.0.state.lock();
         if state.prefill || !matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
             return false;
@@ -763,12 +811,15 @@ impl PdAttempt {
         };
         let mut loads = self.0.loads.lock();
         let key = &self.0.prefill;
-        let load = loads.entry((Stage::Prefill, key.clone())).or_default();
-        load.prefill_requests += 1;
-        load.unknown_prefill_requests += 1;
+        let load = loads
+            .active
+            .entry((Stage::Prefill, key.clone()))
+            .or_default();
+        let tokens = load.charge_prefill(missing_tokens);
         load.publish(Stage::Prefill, key);
         worker.increment_load();
         worker.increment_processed();
+        state.prefill_tokens = tokens;
         state.prefill = true;
         true
     }
@@ -938,16 +989,20 @@ mod tests {
         ));
         let d: Arc<dyn Worker> = Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
         let manager = PdLoadManager::default();
-        let attempt = manager.admit_program(p.clone(), d.clone(), true, None);
+        let work = ProgramWork::default();
+        let attempt = manager
+            .admit_program(p.clone(), d.clone(), true, None, None, work)
+            .unwrap();
         attempt.begin_decode();
         assert_eq!((p.load(), p.processed_requests(), d.load()), (0, 0, 1));
-        assert!(attempt.activate_local_fallback());
-        assert!(!attempt.activate_local_fallback());
+        assert!(attempt.activate_local_fallback(Some(11)));
+        assert!(!attempt.activate_local_fallback(Some(12)));
+        assert_eq!(attempt.prefill_token_charge(), Some(11));
         assert_eq!((p.load(), p.processed_requests(), d.load()), (1, 1, 1));
         attempt.finish_prefill();
         assert_eq!((p.load(), d.load()), (0, 1));
         attempt.release();
-        assert!(!attempt.activate_local_fallback());
+        assert!(!attempt.activate_local_fallback(Some(11)));
         assert_eq!((p.load(), d.load()), (0, 0));
     }
 

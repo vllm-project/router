@@ -651,6 +651,43 @@ async fn http_program_rejects_overlapping_decode_registrations() {
 }
 
 #[tokio::test]
+async fn http_program_never_renders_or_dispatches_to_another_models_prefill() {
+    check_prefill_model_filter(true, 1).await;
+    check_prefill_model_filter(false, 8).await;
+}
+
+async fn check_prefill_model_filter(reserve: bool, weight: u32) {
+    let p = mock(true).await;
+    let other = mock_with_options(true, None, false, Some("other")).await;
+    let unknown = mock_with_options(true, None, false, None).await;
+    let d = mock(false).await;
+    let mut config = router_config(&p, &d, true, 2, 1024);
+    if let RoutingMode::VllmPrefillDecode { prefill_policy, .. } = &mut config.mode {
+        *prefill_policy = Some(serde_json::from_value(json!({"type":"kv_aware"})).unwrap());
+    }
+    let pd = &mut config.program_scheduling.as_mut().unwrap().pd;
+    pd.reserve_prefill_work = reserve;
+    pd.prefill_recompute_weight = weight;
+    let router = router_from_config(&p, &d, config).await;
+    for worker in [&other, &unknown] {
+        router
+            .add_prefill_server(worker.url.clone(), None)
+            .await
+            .unwrap();
+    }
+    let model = if reserve { "test" } else { "test-alias" };
+    let mut turn = request(true);
+    turn.model = Some(model.into());
+    let response = router.route_completion(None, &turn, Some(model)).await;
+    drain_success(response).await;
+    let calls = p.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "render");
+    assert!(other.calls.lock().unwrap().is_empty());
+    assert!(unknown.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn http_program_waits_for_compatible_decode_capacity() {
     for model in [Some("test"), None] {
         check_compatible_decode(ProgramBindingStrategy::KvAware, model).await;
