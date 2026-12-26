@@ -448,7 +448,7 @@ impl GrpcEngineBackend {
             engine_request_id.clone(),
         )
         .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
-        if let Some(media) = &prepared.media {
+        if let Some(media) = prepared.media() {
             media
                 .apply(&mut proto)
                 .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
@@ -568,6 +568,7 @@ impl GrpcEngineBackend {
         handoff: KvHandoff,
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
+        let media = prepared.media().cloned();
         let PreparedRequest {
             request,
             tokenized,
@@ -576,7 +577,6 @@ impl GrpcEngineBackend {
             t_req,
             shape,
             emit_token_ids,
-            media,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();

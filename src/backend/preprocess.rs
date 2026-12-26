@@ -1031,17 +1031,17 @@ impl TokenizerCache {
 
     pub async fn resolve(&self, model: Option<&str>) -> Result<FrontendHandle> {
         if let Some(pinned) = self.pinned.read().clone() {
-            return Ok(FrontendHandle(pinned));
+            return Ok(FrontendHandle::new(pinned));
         }
         let (key, source) = model_resolution(model)?;
         if let Some(hit) = self.by_model.get(&key) {
-            return Ok(FrontendHandle(Frontend::Vllm(hit.clone())));
+            return Ok(FrontendHandle::new(Frontend::Vllm(hit.clone())));
         }
         // Loading a tokenizer is expensive. Re-check under a single-flight
         // lock so a cold burst does not load the same model N times.
         let _load_guard = self.load_lock.lock().await;
         if let Some(hit) = self.by_model.get(&key) {
-            return Ok(FrontendHandle(Frontend::Vllm(hit.clone())));
+            return Ok(FrontendHandle::new(Frontend::Vllm(hit.clone())));
         }
         let frontend = Arc::new(
             VllmFrontend::load(
@@ -1054,7 +1054,7 @@ impl TokenizerCache {
             .map_err(|e| anyhow!("vllm-chat load {source} for key {key}: {e}"))?,
         );
         self.by_model.insert(key, frontend.clone());
-        Ok(FrontendHandle(Frontend::Vllm(frontend)))
+        Ok(FrontendHandle::new(Frontend::Vllm(frontend)))
     }
 }
 
@@ -1099,18 +1099,30 @@ fn model_resolution(request_model: Option<&str>) -> Result<(String, String)> {
 }
 
 #[derive(Clone)]
-pub struct FrontendHandle(Frontend);
+pub struct FrontendHandle {
+    frontend: Frontend,
+    /// Experimental gRPC EPD only. Stored here so [`super::frontend::PreparedRequest`]
+    /// keeps the public field set from before that handoff.
+    pub(crate) media: Option<super::frontend::MediaState>,
+}
 
 impl FrontendHandle {
+    fn new(frontend: Frontend) -> Self {
+        Self {
+            frontend,
+            media: None,
+        }
+    }
+
     pub fn tokenizer(&self) -> Option<super::vllm_frontend::DynTokenizer> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => Some(frontend.tokenizer()),
             Frontend::TestIds(_) => None,
         }
     }
 
     pub fn default_temperature(&self) -> Result<Option<f32>> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => frontend.default_temperature(),
             Frontend::TestIds(_) => Ok(None),
         }
@@ -1118,7 +1130,7 @@ impl FrontendHandle {
 
     /// See [`VllmFrontend::media_marker`].
     pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => frontend.media_marker(modality),
             // Pinned test prompts use 1 for an image pad and 2 for a video pad.
             Frontend::TestIds(_) => match modality {
@@ -1176,7 +1188,7 @@ pub(crate) fn check_output_adapter_support(request: &ChatCompletionRequest) -> R
 }
 
 fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>> {
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(ids) => Some(if ids.is_empty() {
             Err(anyhow!("pinned test token_ids are empty"))
         } else {
@@ -1202,7 +1214,7 @@ pub fn tokenize_chat_request_timed(
         return pinned;
     }
     check_output_adapter_support(request)?;
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
         Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
     }
@@ -1218,7 +1230,7 @@ pub fn tokenize_chat_request_with_media(
         return pinned.map(|out| (out, None));
     }
     check_output_adapter_support(request)?;
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
         Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, true),
     }
@@ -1237,7 +1249,7 @@ pub fn tokenize_chat_request_for_count_timed(
     if let Some(pinned) = pinned_test_tokenize(frontend) {
         return pinned;
     }
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
         Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
     }
@@ -1256,7 +1268,7 @@ pub fn tokenize_completion_text(
     add_special_tokens: bool,
     cache_salt: Option<&str>,
 ) -> anyhow::Result<TokenizeOut> {
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(ids) => {
             if ids.is_empty() {
                 return Err(anyhow!("pinned test token_ids are empty"));

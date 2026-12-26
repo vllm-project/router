@@ -66,8 +66,6 @@ pub struct PreparedRequest {
     pub shape: ResponseShape,
     /// Client opted in with `return_token_ids`; ids are withheld otherwise.
     pub emit_token_ids: bool,
-    /// Experimental gRPC EPD only.
-    pub(super) media: Option<MediaState>,
 }
 
 impl PreparedRequest {
@@ -85,7 +83,6 @@ impl PreparedRequest {
             t_req,
             shape,
             emit_token_ids: false,
-            media: None,
         }
     }
 
@@ -98,17 +95,22 @@ impl PreparedRequest {
     }
 
     pub fn media(&self) -> Option<&MediaState> {
-        self.media.as_ref()
+        self.handle.media.as_ref()
+    }
+
+    /// Mark this prepared request as waiting for the encoder stage.
+    pub(crate) fn set_pending_media(&mut self, order: Option<Vec<MediaPartSource>>) {
+        self.handle.media = Some(MediaState::Pending { order });
     }
 
     /// Replace the EPD media: the encoder stage's result, or what P
     /// returned for D after preprocessing raw media itself.
     pub fn set_media(&mut self, media: GrpcMedia) {
-        self.media = Some(MediaState::Encoded(Box::new(media)));
+        self.handle.media = Some(MediaState::Encoded(Box::new(media)));
     }
 
     fn encoded_media(&self) -> Option<&GrpcMedia> {
-        match &self.media {
+        match &self.handle.media {
             Some(MediaState::Encoded(media)) => Some(media),
             _ => None,
         }
@@ -117,7 +119,7 @@ impl PreparedRequest {
     /// The request as an E→P→D decode worker gets it: the prompt layout and
     /// KV, not P's encoder-cache reservations.
     pub fn for_decode(mut self) -> Self {
-        if let Some(MediaState::Encoded(media)) = self.media.as_mut() {
+        if let Some(MediaState::Encoded(media)) = self.handle.media.as_mut() {
             media.ec_transfer_params = None;
         }
         self
@@ -133,7 +135,7 @@ impl PreparedRequest {
     /// sit at unexpanded markers: the marker prompt is shorter than the
     /// worker's, so it must not be reported as exact.
     pub fn exact_prompt_tokens(&self) -> Option<usize> {
-        let markers_remain = match &self.media {
+        let markers_remain = match &self.handle.media {
             None => false,
             Some(MediaState::Pending { order }) => {
                 media_markers_present(&self.request, order.as_deref())
@@ -421,7 +423,7 @@ impl EngineFrontend {
             (handle, t_req, resolve_ms),
             ResponseShape::Chat,
         );
-        prepared.media = Some(MediaState::Pending { order });
+        prepared.set_pending_media(order);
         Ok(prepared)
     }
 
@@ -857,6 +859,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_request_keeps_the_public_struct_literal() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![1, 2, 3]);
+        let text: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        let prepared = frontend.prepare(text).await.unwrap();
+        // Downstream crates still build this with the seven public fields.
+        let rebuilt = PreparedRequest {
+            request: prepared.request.clone(),
+            tokenized: prepared.tokenized.clone(),
+            handle: prepared.handle.clone(),
+            resolve_ms: prepared.resolve_ms,
+            t_req: prepared.t_req,
+            shape: prepared.shape,
+            emit_token_ids: prepared.emit_token_ids,
+        };
+        assert_eq!(rebuilt.tokenized.token_ids, prepared.tokenized.token_ids);
+        assert!(rebuilt.media().is_none());
+    }
+
+    #[tokio::test]
     async fn pending_media_cannot_be_dispatched() {
         let frontend = EngineFrontend::new();
         frontend.pin_test_token_ids(vec![1, 2, 3]);
@@ -891,7 +916,7 @@ mod tests {
             .with_ec_transfer_params(serde_json::json!({"ec_items": []})),
         );
 
-        let Some(MediaState::Encoded(media)) = prepared.for_decode().media else {
+        let Some(MediaState::Encoded(media)) = prepared.for_decode().media().cloned() else {
             panic!("decode keeps the encoded media");
         };
         assert_eq!(media.items.len(), 1);
