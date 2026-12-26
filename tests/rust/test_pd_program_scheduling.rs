@@ -632,6 +632,13 @@ async fn http_program_recovers_from_a_transient_model_probe_failure() {
             .is_err());
         assert!(extra.model_errors.lock().unwrap().is_empty());
     }
+    // A comma-delimited label cannot represent this response. Retry the
+    // unusable snapshot before publishing the static worker.
+    extra
+        .model_errors
+        .lock()
+        .unwrap()
+        .push((StatusCode::OK, json!({"data":[{"id":"m,1"}]})));
     router
         .add_prefill_server(extra.url.clone(), None)
         .await

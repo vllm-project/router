@@ -429,8 +429,32 @@ impl PdLoadManager {
         decode_worker: Arc<dyn Worker>,
         local_append: bool,
         prefill_trace: Option<KvDecisionTrace>,
-        mut reservation: Option<QueuedPrefill>,
+        reservation: Option<QueuedPrefill>,
         work: ProgramWork,
+    ) -> Option<PdAttempt> {
+        self.admit_program_if(
+            prefill_worker,
+            decode_worker,
+            local_append,
+            prefill_trace,
+            reservation,
+            work,
+            |_, _| Some(()),
+        )
+    }
+
+    /// Hold the validator's evidence through the ledger commit. Release it
+    /// before returning to the caller so no read pin crosses worker I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admit_program_if<G>(
+        &self,
+        prefill_worker: Arc<dyn Worker>,
+        decode_worker: Arc<dyn Worker>,
+        local_append: bool,
+        prefill_trace: Option<KvDecisionTrace>,
+        mut reservation: Option<QueuedPrefill>,
+        mut work: ProgramWork,
+        validate: impl FnOnce(&Loads, &mut Option<u64>) -> Option<G>,
     ) -> Option<PdAttempt> {
         let decode_prompt_tokens = work.context_tokens;
         let prefill = PdEndpoint::for_worker(prefill_worker.as_ref());
@@ -438,8 +462,10 @@ impl PdLoadManager {
         if local_append {
             drop(reservation.take());
         }
+        let guard;
         let prefill_tokens = {
             let mut loads = self.loads.lock();
+            guard = validate(&loads, &mut work.missing_tokens)?;
             let prefill_tokens = if local_append {
                 None
             } else {
@@ -467,6 +493,7 @@ impl PdLoadManager {
             d.publish(Stage::Decode, &decode);
             prefill_tokens
         };
+        drop(guard);
         let attempt = PdAttempt(Arc::new(AttemptInner {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),

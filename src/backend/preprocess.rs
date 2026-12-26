@@ -445,7 +445,7 @@ pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'st
 
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
-pub(crate) fn router_token_inputs(
+fn router_token_inputs(
     urls: impl IntoIterator<Item = String>,
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
@@ -459,7 +459,7 @@ pub(crate) fn router_token_inputs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn prepare_http_token_inputs(
+async fn prepare_http_token_inputs(
     client: &Client,
     mut urls: Vec<String>,
     is_current: &(dyn Fn(&str) -> bool + Sync),
@@ -944,6 +944,51 @@ pub(crate) fn prepare_completion_direct_inputs(
     )
 }
 
+/// Keep the registrations used to select each base through render and every fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_worker_token_inputs(
+    client: &Client,
+    registry: Option<&WorkerRegistry>,
+    workers: &[Arc<dyn Worker>],
+    body: &serde_json::Value,
+    route: &str,
+    headers: Option<&HeaderMap>,
+    api_key: Option<&str>,
+    budget: Duration,
+    render_images: bool,
+    prompts: Option<&Arc<[Vec<u32>]>>,
+) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
+    if let Some(prompts) = prompts {
+        let bases = workers.iter().map(|w| w.base_url().to_owned());
+        return router_token_inputs(bases, body, prompts);
+    }
+    let mut origins = std::collections::HashMap::<_, Vec<_>>::new();
+    for worker in workers {
+        origins.entry(worker.base_url()).or_default().push(worker);
+    }
+    prepare_http_token_inputs(
+        client,
+        origins.keys().map(|url| (*url).to_owned()).collect(),
+        &|base| {
+            origins.get(base).is_some_and(|ranks| {
+                ranks.iter().all(|w| {
+                    match w.load_state().and_then(|s| s.discovery_owner.as_ref()) {
+                        Some(owner) => owner.strong_count() != 0,
+                        None => registry.is_none_or(|r| r.is_current(w)),
+                    }
+                })
+            })
+        },
+        body,
+        route,
+        headers,
+        api_key,
+        budget,
+        render_images,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_kv_inputs(
     client: &Client,
@@ -956,24 +1001,17 @@ pub(crate) async fn prepare_http_kv_inputs(
     budget: Duration,
     render_images: bool,
 ) -> WorkerTokenInputs {
-    let mut origins = std::collections::HashMap::<_, Vec<_>>::new();
-    for worker in workers {
-        origins.entry(worker.base_url()).or_default().push(worker);
-    }
-    let results = prepare_http_token_inputs(
+    let results = prepare_worker_token_inputs(
         client,
-        origins.keys().map(|url| (*url).to_owned()).collect(),
-        &|base| {
-            origins
-                .get(base)
-                .is_some_and(|ranks| ranks.iter().all(|w| registry.is_current(w)))
-        },
+        Some(registry),
+        workers,
         body,
         route,
         headers,
         api_key,
         budget,
         render_images,
+        None,
     )
     .await;
     let mut inputs = WorkerTokenInputs::new();

@@ -2,8 +2,8 @@
 
 use super::pd_types::{PdEndpoint, PdPrefillInput};
 use crate::backend::preprocess::{
-    http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
-    router_token_inputs,
+    http_cache_read_fallback, http_input_requires_render, prepare_worker_token_inputs,
+    router_cache_identity,
 };
 use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
@@ -438,16 +438,11 @@ impl PdKvState {
         Option<PdWorkPrices>,
     ) {
         let started = Instant::now();
-        let bases = |workers: &[Arc<dyn Worker>]| -> Vec<String> {
-            workers
-                .iter()
-                .map(|worker| worker.base_url().to_owned())
-                .collect()
-        };
-        let prefill_bases = bases(prefill_workers);
-        let decode_bases = bases(decode_workers);
-        let mut all_bases = prefill_bases.clone();
-        all_bases.extend(decode_bases.iter().cloned());
+        let all_bases: Vec<_> = prefill_workers
+            .iter()
+            .chain(decode_workers)
+            .map(|w| w.base_url().to_owned())
+            .collect();
         let allow_credit = self.credit_by_base(&all_bases, request).await;
         // Decide whether any Decode candidate can be credited *before* rendering: a salted
         // request, an unverified identity or a pool that publishes no events all end with
@@ -469,10 +464,10 @@ impl PdKvState {
             && self.all_priceable(decode_workers, request, &allow_credit);
         let auth = (headers, self.api_key.as_deref());
         let (prefill_results, decode_results) = tokio::join!(
-            self.tokenize(prefill_bases, request, route, auth, router_prompts),
+            self.tokenize(prefill_workers, request, route, auth, router_prompts),
             async {
                 if decode_priced_here {
-                    self.tokenize(decode_bases, request, route, auth, router_prompts)
+                    self.tokenize(decode_workers, request, route, auth, router_prompts)
                         .await
                 } else {
                     HashMap::new()
@@ -508,29 +503,46 @@ impl PdKvState {
     /// Render the request against each base, or reuse the router's own ids.
     pub(super) async fn tokenize(
         &self,
-        bases: Vec<String>,
+        workers: &[Arc<dyn Worker>],
         request: &Value,
         route: &str,
         (headers, api_key): (Option<&HeaderMap>, Option<&str>),
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<crate::backend::preprocess::HttpTokenInput, &'static str>> {
-        match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
-            None => {
-                prepare_http_token_inputs(
-                    &self.client,
-                    bases,
-                    &|_| true,
-                    request,
-                    route,
-                    headers,
-                    api_key,
-                    self.prefix_preparation_timeout,
-                    self.render_images,
-                )
-                .await
-            }
-        }
+        prepare_worker_token_inputs(
+            &self.client,
+            self.registry.as_deref(),
+            workers,
+            request,
+            route,
+            headers,
+            api_key,
+            self.prefix_preparation_timeout,
+            self.render_images,
+            router_prompts,
+        )
+        .await
+    }
+
+    /// Recheck only the chosen P after the permit waits. gRPC already owns
+    /// the exact token IDs, so this needs no render or worker RPC.
+    pub(super) fn reprice_grpc_prefill(
+        &self,
+        worker: &Arc<dyn Worker>,
+        request: &Value,
+        prompts: &[Vec<u32>],
+    ) -> Option<PdWorkPrices> {
+        let kv = kv_aware_ops(self.prefill_policy.as_deref()?)?;
+        let bases = [worker.base_url().to_owned()];
+        let eligibility = self
+            .supervisor
+            .worker_model_eligibility(&bases, request.get("model").and_then(Value::as_str));
+        let credit = router_cache_identity(request).is_ok()
+            && self.all_priceable(std::slice::from_ref(worker), request, &eligibility);
+        kv.prepare_prefill_prices(
+            &[(worker.as_ref(), prompts, credit)],
+            &mut PromptHashes::new(),
+        )
     }
 
     /// Pure: rendered prompts plus credit eligibility become `PdPrefillInput`s.
@@ -675,7 +687,7 @@ impl PdKvState {
         }
         let auth = (headers, self.api_key.as_deref());
         let results = self
-            .tokenize(bases, request, route, auth, router_prompts)
+            .tokenize(workers, request, route, auth, router_prompts)
             .await;
         self.decode_prices_from_results(
             kv,
@@ -991,6 +1003,27 @@ pub(super) mod kv_input_tests {
                 )[0];
             assert_eq!(work.new_prefill_tokens, 3);
             assert!(!work.placement_verified); // No event source: exact tokens, zero fabricated credit.
+
+            // An old selection cannot send the request to its replacement.
+            let registry = Arc::new(WorkerRegistry::new());
+            registry.register(Arc::new(BasicWorker::new(
+                base.clone(),
+                WorkerType::Regular,
+            )));
+            state.registry = Some(registry);
+            let results = state
+                .tokenize(
+                    &workers,
+                    &json!({"model":"m","prompt":"hello"}),
+                    "/v1/completions",
+                    (Some(&headers), None),
+                    None,
+                )
+                .await;
+            assert_eq!(
+                results[&base].as_ref().err(),
+                Some(&"preparation_unavailable")
+            );
             task.abort();
         }
     }

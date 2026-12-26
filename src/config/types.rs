@@ -1567,6 +1567,26 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// The Program path enforces a pair allowlist only with a static gRPC
+    /// topology. Warm HTTP handoff requires an independent compatibility check.
+    pub(crate) fn supports_grpc_program_pairs(&self) -> bool {
+        self.kv_connector == KvConnector::Nixl
+            && self
+                .program_scheduling
+                .as_ref()
+                .is_some_and(|program| !program.pd.warm_remote_enabled())
+            && matches!(&self.mode, RoutingMode::VllmPrefillDecode {
+                prefill_urls, decode_urls, discovery_address: None, ..
+            } if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                && prefill_urls.iter().all(|(url, _)| crate::backend::is_grpc_url(url))
+                && decode_urls.iter().all(|url| crate::backend::is_grpc_url(url)))
+    }
+
+    pub(crate) fn allows_hybrid_pd_sources(&self) -> bool {
+        self.program_scheduling.is_none()
+            || (self.supports_grpc_program_pairs() && !self.pd_worker_pairs.is_empty())
+    }
+
     /// Configuration-only gates. An enabled flag does not qualify a request or registration.
     pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
         if !matches!(self.mode, RoutingMode::Regular { .. }) {

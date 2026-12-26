@@ -6,7 +6,7 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{prepare_worker_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -142,10 +142,19 @@ async fn program_worker_labels(
     url: &str,
     api_key: Option<&str>,
     admin: &PdAdminAuth,
+    role: &WorkerType,
     program: Option<&ProgramSchedulingConfig>,
+    dp_size: usize,
 ) -> Result<HashMap<String, String>, String> {
-    if program.is_none() || crate::backend::is_grpc_url(url) {
+    let Some(program) = program else {
         return Ok(HashMap::new());
+    };
+    if crate::backend::is_grpc_url(url) {
+        let labels =
+            crate::backend::control::validate_grpc_program_worker(url, api_key, None, dp_size)
+                .await?;
+        program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
+        return Ok(labels);
     }
     // Keep the native HTTP model pool unchanged. Program admission checks
     // the served names, including the primary name, in the alias label.
@@ -153,34 +162,27 @@ async fn program_worker_labels(
     if base != crate::backend::strip_dp_suffix(url) {
         return Err("Ambiguous rank suffix on HTTP Program worker URL".into());
     }
-    // A registration keeps its labels until removal. Retry a transient probe
-    // once and never publish a failed probe as a legacy unlabeled worker.
-    use crate::kv_index::discovery::{probe_base_models, served_model_labels};
+    use crate::kv_index::discovery::{probe_program_models, served_model_labels};
     // Only configured HTTP inference endpoints may use the inference key.
     let inference_key = admin
         .configured(url)
         .then(|| std::env::var("OPENAI_API_KEY").ok())
         .flatten();
-    let probe = || probe_base_models(client, &base, api_key.or(inference_key.as_deref()), rank);
-    let mut result = probe().await;
-    let retry = match &result {
-        Ok(models) => models.as_ref().is_some_and(HashSet::is_empty),
-        Err(e) => e
-            .status()
-            .is_none_or(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429)),
-    };
-    if retry {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        result = probe().await;
-    }
-    let models = result.map_err(|e| format!("Cannot determine Program models for {url}: {e}"))?;
+    let models = probe_program_models(
+        client,
+        &base,
+        api_key.or(inference_key.as_deref()),
+        rank,
+        false,
+    )
+    .await?;
     let has_endpoint = models.is_some();
     let labels = served_model_labels(
         client,
         &base,
         admin.key_for(url),
         rank,
-        Some(models.unwrap_or_default()),
+        Some(models.into_iter().flatten().collect()),
     )
     .await;
     if has_endpoint && labels.is_empty() {
@@ -273,27 +275,19 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        let bases = workers
-            .iter()
-            .map(|worker| worker.base_url().to_owned())
-            .collect::<Vec<_>>();
-        match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
-            None => {
-                prepare_http_token_inputs(
-                    &self.client,
-                    bases,
-                    &|_| true,
-                    request,
-                    route,
-                    headers,
-                    self.api_key.as_deref(),
-                    self.prefix_preparation_timeout,
-                    false,
-                )
-                .await
-            }
-        }
+        prepare_worker_token_inputs(
+            &self.client,
+            Some(&self.worker_registry),
+            workers,
+            request,
+            route,
+            headers,
+            self.api_key.as_deref(),
+            self.prefix_preparation_timeout,
+            false,
+            router_prompts,
+        )
+        .await
     }
 
     /// Whether the shared KV state is needed at all: it exists for whichever
@@ -630,7 +624,9 @@ impl PdRouterBase {
                 self.probe_key(&url)
             },
             &self.admin_auth,
+            &worker_type,
             self.program_scheduling.as_deref(),
+            self.dp_size,
         )
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
@@ -654,7 +650,7 @@ impl PdRouterBase {
         }
         self.worker_registry
             .register_pd_batch(&workers, self.program_scheduling.is_some())
-            .map_err(|_| PDRouterError::WorkerAlreadyExists { url: url.clone() })?;
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         info!(
             "Added {} server {} as {} worker(s)",
@@ -968,7 +964,9 @@ impl PdRouterBase {
                         url,
                         key.as_deref(),
                         admin,
+                        &worker_type,
                         program_scheduling,
+                        fallback_dp_size,
                     )
                     .await?;
                     Ok::<_, String>((url, worker_type, key, labels))
@@ -1079,7 +1077,7 @@ impl PdRouterBase {
                         .is_some()
                         .then(|| decode_policy.clone()),
                     ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.program_scheduling.is_none(),
+                    ctx.router_config.allows_hybrid_pd_sources(),
                     ctx.router_config.epd.is_none(),
                 )
                 .await,
@@ -1689,6 +1687,24 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn mixed_program_transport_is_a_configuration_error() {
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        let mut router = create_test_pd_router();
+        router.program_scheduling = Some(Arc::default());
+        router.worker_registry.register(Arc::new(BasicWorker::new(
+            "grpc://d:50051".into(),
+            WorkerType::Decode,
+        )));
+        let error = router.add_prefill_server(url, None).await.unwrap_err();
+        server.abort();
+        assert!(
+            error.to_string().contains("mixed worker schemes"),
+            "{error}"
+        );
+        assert!(router.worker_registry.get_prefill_workers().is_empty());
     }
 
     #[tokio::test]

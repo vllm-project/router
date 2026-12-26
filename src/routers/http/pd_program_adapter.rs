@@ -59,6 +59,7 @@ pub(super) struct PdProgramExecution {
     decode_gates: RequestGates,
     decode_priority_chunk_tokens: u32,
     pub needs_decode_priority_cost: bool,
+    pub worker_check_interval: Duration,
     pub reserve_prefill_work: bool,
     pub prefill_recompute_weight: u32,
     queue_timeout: Duration,
@@ -125,7 +126,8 @@ impl PdProgramRuntime {
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(scheduler.metrics_base_urls());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -193,6 +195,7 @@ impl PdProgramRuntime {
         let pressure_workers = workers.clone();
         let pressure_services = services.clone();
         let pressure_client = ctx.client.clone();
+        let pressure_urls = scheduler.metrics_base_urls();
         let pressure_scheduler = scheduler.clone();
         let pressure_interval =
             Duration::from_secs_f64(config.pd.prefill_kv_window_seconds.max(1.0));
@@ -208,7 +211,8 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let metrics_url = pressure_urls.get(&url).unwrap_or(&url);
+                            let endpoint = format!("{}/metrics", metrics_url.trim_end_matches('/'));
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -312,6 +316,7 @@ impl PdProgramRuntime {
                     config.pd.decode_priority_max_wait_seconds,
                 ),
                 decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
                 needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
                 reserve_prefill_work: config.pd.reserve_prefill_work,
                 prefill_recompute_weight: config.pd.prefill_recompute_weight,
@@ -371,7 +376,13 @@ impl PdProgramRuntime {
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
         let default_output = self.scheduler.decode_buffer_tokens();
-        reserve_output_budget(&mut identity, request, path, default_output);
+        reserve_output_budget(
+            &mut identity,
+            request,
+            path,
+            default_output,
+            prepared_tokens.is_some(),
+        );
         let routing_text = self
             .scheduler
             .uses_cache_aware_binding()
@@ -544,12 +555,20 @@ fn completion_prompt_count(request: &Value, path: &str) -> usize {
     }
 }
 
-fn requested_output_budget(request: &Value, path: &str, default_output: usize) -> Option<usize> {
+fn reserve_output_budget(
+    identity: &mut ProgramIdentity,
+    request: &Value,
+    path: &str,
+    default_output: usize,
+    grpc: bool,
+) {
     let wire_limit = request
         .get("max_completion_tokens")
         .or_else(|| request.get("max_tokens"))
         .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok());
+        .and_then(|n| usize::try_from(n).ok())
+        // GenerateStream encodes both omission and zero as max_new_tokens = 0.
+        .filter(|&n| !grpc || n != 0);
     let choices = request.get("n").and_then(Value::as_u64).unwrap_or(1).max(1);
     let best_of = if path == "/v1/completions" {
         request
@@ -567,25 +586,13 @@ fn requested_output_budget(request: &Value, path: &str, default_output: usize) -
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
     let prompt_count = completion_prompt_count(request, path);
-    let per_choice = wire_limit.unwrap_or(default_output);
-    if wire_limit.is_none() && choices == 1 && prompt_count == 1 {
-        return None;
-    }
-    Some(
-        per_choice
-            .saturating_mul(choices)
-            .saturating_mul(prompt_count),
-    )
-}
-
-fn reserve_output_budget(
-    identity: &mut ProgramIdentity,
-    request: &Value,
-    path: &str,
-    default_output: usize,
-) {
-    if let Some(limit) = requested_output_budget(request, path, default_output) {
-        identity.reserve_pd_output(limit);
+    if wire_limit.is_some() || choices > 1 || prompt_count > 1 {
+        identity.reserve_pd_output(
+            wire_limit
+                .unwrap_or(default_output)
+                .saturating_mul(choices)
+                .saturating_mul(prompt_count),
+        );
     }
 }
 
@@ -682,12 +689,10 @@ pub(super) fn discovered_decode_worker(
     configured_dp: usize,
     target_id: &str,
 ) -> Option<Arc<dyn Worker>> {
-    let (address, _, size) = decode_instance_entries(
-        services.get_instance_snapshots(ServiceType::Decode),
-        configured_dp,
-    )
-    .into_iter()
-    .find(|(url, _, _)| discovered_target(url).id == target_id)?;
+    let (address, owner, size) =
+        decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
+            .into_iter()
+            .find(|(url, _, _)| discovered_target(url).id == target_id)?;
     let (base, rank) = dp_utils::parse_worker_url(&address);
     let url = if base.starts_with("http://") || base.starts_with("https://") {
         base.clone()
@@ -697,13 +702,13 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(
-            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
-        ),
+        Some(rank) => {
+            Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery(owner))
+        }
         None => Arc::new(
             BasicWorker::new(url, WorkerType::Decode)
                 .with_dp_size(size)
-                .with_discovery_metrics(),
+                .with_discovery(owner),
         ),
     })
 }
@@ -1166,101 +1171,63 @@ mod tests {
         );
     }
 
+    fn output_budget(body: &Value, path: &str, grpc: bool) -> Option<usize> {
+        let mut identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{"program_id":"budget","expected_resume":true}}})),
+            Some("model"),
+        ).unwrap().unwrap();
+        reserve_output_budget(&mut identity, body, path, 100, grpc);
+        identity.request_hints().expected_output_tokens
+    }
+
+    #[test]
+    fn grpc_default_wire_limit_has_one_reservation() {
+        use crate::backend::convert::{chat_to_generate_request, prepare_grpc_completion};
+        for limit in [None, Some(0), Some(12)] {
+            let body = json!({"prompt":[1,2], "max_tokens":limit});
+            let prepared =
+                prepare_grpc_completion(&serde_json::from_value(body.clone()).unwrap()).unwrap();
+            let wire = chat_to_generate_request(&prepared.chat, prepared.token_ids, "id".into())
+                .unwrap()
+                .stopping
+                .unwrap()
+                .max_new_tokens;
+            let budget = output_budget(&body, "/v1/completions", true);
+            assert_eq!(budget, (wire > 0).then_some(wire as usize));
+            assert_eq!(output_budget(&body, "/v1/completions", false), limit);
+        }
+    }
+
     #[test]
     fn generated_choices_are_included_in_pd_output_reservation() {
-        const DEFAULT_OUTPUT: usize = 100;
-        let identity = || {
-            ProgramIdentity::from_request(
-                None,
-                Some(&json!({"vllm_xargs":{"agentic_context":{
-                    "program_id":"budget","expected_resume":true
-                }}})),
-                Some("model"),
-            )
-            .unwrap()
-            .unwrap()
-        };
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_completion_tokens":128,"n":2}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(192));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":["first","second","third"]}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(300));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(512));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(400));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":1}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, None);
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":0}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
+        let chat = "/v1/chat/completions";
+        let completions = "/v1/completions";
+        for (path, body, expected) in [
+            (chat, json!({"max_tokens":256,"n":4}), Some(1024)),
+            (chat, json!({"max_completion_tokens":128,"n":2}), Some(256)),
+            (
+                completions,
+                json!({"max_tokens":256,"n":2,"best_of":4}),
+                Some(1024),
+            ),
+            (
+                completions,
+                json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
+                Some(192),
+            ),
+            (
+                completions,
+                json!({"prompt":["first","second","third"]}),
+                Some(300),
+            ),
+            (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
+            (chat, json!({"n":4}), Some(400)),
+            (chat, json!({"n":1}), None),
+            (chat, json!({"max_tokens":256,"n":0}), Some(256)),
+        ] {
+            assert_eq!(output_budget(&body, path, false), expected, "{path} {body}");
+        }
     }
 
     #[test]
@@ -1282,6 +1249,7 @@ mod tests {
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
             needs_decode_priority_cost: false,
+            worker_check_interval: Duration::from_millis(10),
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,
             decode_gates: RequestGates::new(1, 1),

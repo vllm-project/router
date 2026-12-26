@@ -1,6 +1,42 @@
 use super::*;
 use crate::program_core::ProgramBindingStrategy;
 
+impl ProgramSchedulingConfig {
+    // IGW may serve only regular workers. Check capacity when it actually registers P/D.
+    pub(crate) fn validate_pd_admission(&self) -> Result<(), String> {
+        if self.prediction_profile.mode == PredictionMode::Active {
+            return Err(
+                "active return-time prediction does not support vLLM PD mode; use off or shadow"
+                    .into(),
+            );
+        }
+        if self.binding_only
+            || self.enable_batch_gain_admission
+            || self.token_capacity_per_dp_rank.is_none()
+            || !(1..=u32::MAX as usize).contains(&self.pd.max_prefill_requests_per_target)
+            || !matches!(
+                self.pd.kv_hash_mode.as_str(),
+                "sha256" | "python_hash_seed" | "xxhash_cbor"
+            )
+        {
+            return Err("PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".into());
+        }
+        Ok(())
+    }
+
+    /// A gRPC inference address cannot serve the HTTP scrapes required by admission.
+    pub(crate) fn validate_pd_metrics_url(&self, url: &str, prefill: bool) -> Result<(), String> {
+        let base = crate::backend::strip_dp_suffix(url);
+        if (!prefill || self.pd.prefill_kv_high_watermark > 0.0)
+            && crate::backend::is_grpc_url(base)
+            && !self.metrics_base_urls.contains_key(base)
+        {
+            return Err(format!("Program P/D requires metrics_base_urls for {base}"));
+        }
+        Ok(())
+    }
+}
+
 /// Configuration validator
 pub struct ConfigValidator;
 
@@ -769,12 +805,9 @@ impl ConfigValidator {
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         if let Some(program) = &config.program_scheduling {
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
-            if (!matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode)
-                || (pd_mode && config.connection_mode != ConnectionMode::Http)
-            {
+            if !matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode {
                 return Err(ConfigError::IncompatibleConfig {
-                    reason: "Program scheduling requires regular HTTP mode or vLLM PD HTTP mode"
-                        .to_string(),
+                    reason: "Program scheduling requires regular or vLLM P/D mode".into(),
                 });
             }
             if program.binding_strategy == ProgramBindingStrategy::KvAware {
@@ -793,17 +826,15 @@ impl ConfigValidator {
                     });
                 }
             }
-            if pd_mode && program.prediction_profile.mode == PredictionMode::Active {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason:
-                        "active return-time prediction does not support vLLM PD mode; use off or shadow"
-                            .to_string(),
-                });
-            }
-            if pd_mode {
+            if pd_mode || config.enable_igw {
                 program
                     .pd
                     .validate()
+                    .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+            }
+            if pd_mode {
+                program
+                    .validate_pd_admission()
                     .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
             } else if program.pd.warm_remote_enabled() {
                 return Err(ConfigError::IncompatibleConfig {
@@ -821,18 +852,44 @@ impl ConfigValidator {
                     .pd
                     .validate_prefill_work_discovery(discovery_address.is_some())
                     .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
-                if prefill_urls
-                    .iter()
-                    .map(|(url, _)| url.as_str())
-                    .chain(decode_urls.iter().map(String::as_str))
-                    .any(crate::backend::is_grpc_url)
+                if config.connection_mode == ConnectionMode::Grpc
+                    && (decode_urls.is_empty()
+                        || prefill_urls.is_empty()
+                        || !decode_urls
+                            .iter()
+                            .all(|url| crate::backend::is_grpc_url(url))
+                        || !prefill_urls
+                            .iter()
+                            .all(|(url, _)| crate::backend::is_grpc_url(url)))
                 {
                     return Err(ConfigError::IncompatibleConfig {
-                        reason: "Program scheduling dispatches over HTTP and cannot run on grpc:// P/D workers".to_string(),
+                        reason: "gRPC Program P/D requires static grpc:// workers".into(),
+                    });
+                }
+                for (url, prefill) in decode_urls
+                    .iter()
+                    .map(|url| (url, false))
+                    .chain(prefill_urls.iter().map(|(url, _)| (url, true)))
+                {
+                    program
+                        .validate_pd_metrics_url(url, prefill)
+                        .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+                }
+                if program.pd.warm_remote_enabled()
+                    && prefill_urls
+                        .iter()
+                        .map(|(url, _)| url.as_str())
+                        .chain(decode_urls.iter().map(String::as_str))
+                        .any(crate::backend::is_grpc_url)
+                {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason:
+                            "warm remote, LocalAppend and automatic TTL require HTTP P/D workers"
+                                .to_string(),
                     });
                 }
             }
-            if pd_mode
+            if (pd_mode || config.enable_igw)
                 && (!(0.0..=1.0).contains(&program.pd.prefill_kv_high_watermark)
                     || program.pd.prefill_kv_window_seconds <= 0.0
                     || !program.pd.prefill_kv_window_seconds.is_finite())
@@ -844,21 +901,6 @@ impl ConfigValidator {
             if program.pd.prefill_recompute_weight == 0 {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "pd.prefill_recompute_weight must be positive".to_string(),
-                });
-            }
-            if pd_mode
-                && (program.binding_only
-                    || program.enable_batch_gain_admission
-                    || program.token_capacity_per_dp_rank.is_none()
-                    || program.pd.max_prefill_requests_per_target == 0
-                    || program.pd.max_prefill_requests_per_target > u32::MAX as usize
-                    || !matches!(
-                        program.pd.kv_hash_mode.as_str(),
-                        "sha256" | "python_hash_seed" | "xxhash_cbor"
-                    ))
-            {
-                return Err(ConfigError::IncompatibleConfig {
-                    reason: "PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".to_string(),
                 });
             }
         }
@@ -1030,14 +1072,14 @@ fn validate_pd_worker_pairs(config: &RouterConfig) -> ConfigResult<()> {
     else {
         return Err(invalid("--pd-pair requires P/D disaggregation".into()));
     };
-    if config.program_scheduling.is_some()
+    if (config.program_scheduling.is_some() && !config.supports_grpc_program_pairs())
         || !matches!(
             config.mode.get_prefill_policy(&config.policy),
             PolicyConfig::KvAware { .. }
         )
     {
         return Err(invalid(
-            "--pd-pair requires a KV-aware Prefill policy with Program scheduling disabled".into(),
+            "--pd-pair requires KV-aware Prefill and either native routing or static NIXL gRPC Program routing".into(),
         ));
     }
     let base_url = crate::backend::strip_dp_suffix;
@@ -1925,10 +1967,20 @@ mod tests {
             .contains("kv_aware Program binding"));
         config.decode_policy = Some(config.policy.clone());
         ConfigValidator::validate(&config).unwrap();
+        config
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .pd
+            .decode_priority_max_wait_seconds = 1;
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("max_decode_requests_per_target"));
     }
 
     #[test]
-    fn test_grpc_pd_workers_reject_program_scheduling() {
+    fn test_grpc_pd_program_scheduling_allows_local_kv_only() {
         let program: ProgramSchedulingConfig = serde_json::from_value(serde_json::json!({
             "token_capacity_per_dp_rank": 100000,
             "enable_batch_gain_admission": false,
@@ -1946,9 +1998,29 @@ mod tests {
             ..RouterConfig::default()
         };
         assert!(ConfigValidator::validate(&config("http://p:8000", "http://d:8000")).is_ok());
-        let err =
-            ConfigValidator::validate(&config("grpc://p:50051", "grpc://d:50052")).unwrap_err();
-        assert!(err.to_string().contains("grpc://"), "{err}");
+        let mut grpc = config("grpc://p:50051", "grpc://d:50052");
+        let err = ConfigValidator::validate(&grpc).unwrap_err();
+        assert!(err.to_string().contains("metrics_base_urls"), "{err}");
+        grpc.program_scheduling.as_mut().unwrap().metrics_base_urls = [
+            ("grpc://p:50051".into(), "http://p:8000".into()),
+            ("grpc://d:50052".into(), "http://d:8000".into()),
+        ]
+        .into();
+        ConfigValidator::validate(&grpc).unwrap();
+        let mut invalid = grpc.clone();
+        invalid
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .metrics_base_urls
+            .insert("grpc://d:50052".into(), "grpc://d:50052".into());
+        let err = ConfigValidator::validate(&invalid).unwrap_err();
+        assert!(err.to_string().contains("HTTP(S)"), "{err}");
+        grpc.connection_mode = ConnectionMode::Grpc;
+        ConfigValidator::validate(&grpc).unwrap();
+        grpc.program_scheduling.as_mut().unwrap().pd.warm_remote = true;
+        let err = ConfigValidator::validate(&grpc).unwrap_err();
+        assert!(err.to_string().contains("require HTTP"), "{err}");
     }
 
     fn pd_config_with_static_kv_sources() -> RouterConfig {
