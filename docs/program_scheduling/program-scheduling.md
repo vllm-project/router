@@ -76,6 +76,14 @@ vllm-router \
 
 `--policy` remains the native request-level fallback for requests without Program identity. `binding_strategy` in `program-scheduling.json` independently selects the initial Rank for a new Program. After startup, verify that the diagnostics contain the expected number of concrete DP Ranks and fresh backend observations before sending production traffic.
 
+For example, `{"capacity_first_binding":true,"binding_strategy":"program_round_robin"}` delays the initial choice until a Rank has room.
+Sessions and nested tasks retain separate identities. Both regular Workers and PD decode Ranks use the same admission checks.
+The policy scores a read-only candidate list. A stale choice consumes neither a seat nor a round-robin step.
+On a later turn the Program reuses its valid placement and checks the new demand.
+New bindings compete with feasible resumes for the same rank using request
+priority, force-resume and segment yield, then the arrival time of each Program's head turn.
+Set `capacity_first_binding` to `false` and use a legacy strategy to restore binding before queuing.
+
 ```bash
 curl -fsS http://127.0.0.1:3001/health
 curl -fsS http://127.0.0.1:3001/scheduling/diagnostics | python -m json.tool
@@ -98,6 +106,7 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `global_queue` | `false` | When `false`, a paused Program can resume only on its bound Rank. When `true`, resume first tries the previous Rank and may then select another Rank that passes the cross-Rank capacity gates. |
 | `resume_order` | `mru` | Orders ordinary Rank-local resume candidates within the same force-resume, request-priority, and segment-yield tier. Supported values are `mru` and `fcfs`; cross-Rank resume is always FCFS. |
 | `cross_rank_headroom_ratio` | `1.2` | Controls cross-Rank migration conservatism. A destination must have at least the source Rank's free capacity plus this multiple of the Program's complete estimated context. It has no effect when `global_queue` is `false`. |
+| `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
 | `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, and `cache_aware`; it does not replace admission or resume decisions. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |
@@ -243,7 +252,10 @@ useful. It keeps estimated scheduling decisions indefinitely, even after a
 fingerprint verifies, and records how prepared counts would change queued
 front admissions. Counterfactuals use the same rank admission plan (count, low
 watermark, growth reserve, and batch-gain); the results appear in
-`vllm_router_agent_aware_context_token_shadow_total`. Shadow still prepares
+`vllm_router_agent_aware_context_token_shadow_total`. Before capacity-first
+binding, each eligible rank gets one sample for the arriving queue head,
+including when the estimate fits nowhere. Scoring retries add no samples.
+Shadow still prepares
 facts and collects Engine usage, including the streaming usage handling below;
 enabling HTTP text preparation in shadow has the same second-tokenization cost.
 
@@ -293,7 +305,15 @@ For `agent_hint`, `session_id` becomes both Program ID and session ID, `task_id`
 
 Resume first selects expired force-resume deadlines, then larger request priorities. Within each equal force/priority cohort, a Program paused because it reached `max_segment_rounds` ranks behind other candidates. Rank-local ordering defaults to MRU and can be changed to FCFS, while cross-Rank candidates always use FCFS. Successful resume clears the one-shot yield marker. Priority and yield ordering only change selection order and never grant a new capacity bypass; established force-resume admission behavior remains unchanged.
 
-The first implementation contains no automatic privileged Program, relationship handoff, privileged TTL, or privileged capacity demotion. Programs that consume a complete continuous segment yield once to other waiters, while force resume bounds starvation.
+An unbound capacity-first request uses its own `deadline_seconds` or the
+configured `force_resume_timeout_seconds`, measured from arrival and capped
+by the queue timeout. In every queue, cancelling the head restores the next
+request's own arrival time and deadline. A completed segment yields to an unbound
+waiter when releasing its rank would make that waiter eligible.
+
+In colocated mode with binding before admission, the queue head uses its
+own output hint or the configured decode buffer. Overlapping turns share the
+largest live output allowance. Any increase requires a capacity check.
 
 Acting Programs hold their seats until TTL expiry, terminal release or capacity repair. Waiting Programs never preempt in-flight work.
 

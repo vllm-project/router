@@ -14,11 +14,15 @@ impl Admission {
         &self,
         state: &mut ProgramSchedulerState,
         now: Instant,
+        local_done: bool,
     ) -> bool {
         let model_pools = state.global_queues.keys().cloned().collect::<Vec<_>>();
         let mut changed = false;
         for model_pool in model_pools {
             loop {
+                if local_done {
+                    break;
+                }
                 let queued = self.global_local_resume_order(state, &model_pool, now);
                 let Some((program, target_id, plan)) = queued.into_iter().find_map(|program| {
                     let target_id = state.decisions.get(&program)?.last_target.clone()?;
@@ -120,7 +124,7 @@ impl Admission {
             .filter(|_| self.source_has_resume_pressure(state, program, now))
             .filter(|target| self.destination_has_context_headroom(state, program, target, now))
             .filter_map(|target| {
-                self.rank_admission_plan(state, program, target, now)
+                self.waiting_resume_plan(state, program, target, now)
                     .map(|plan| (target.clone(), plan))
             })
             .collect::<Vec<_>>();
