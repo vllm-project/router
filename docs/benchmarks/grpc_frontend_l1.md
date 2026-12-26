@@ -5,6 +5,8 @@ Same mock worker and JSON fields as the
 The prompt is one shared chat history plus a unique last user turn, rendered
 with the Qwen template so the cut falls on `<|im_end|>`.
 
+See the [L0 and L1 benchmark results](grpc_frontend_cache_comparison.md) for published timings and a three-run CPU comparison.
+
 ```bash
 cargo test --features cpu,ready --release --test grpc_frontend_bench grpc_frontend_l1_overhead -- --ignored --nocapture
 ```
