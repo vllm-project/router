@@ -13,6 +13,7 @@ use crate::kv_index::observation::UnavailableReason;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::routers::header_utils;
+use crate::routers::http::usage_metrics;
 use crate::routers::http::{
     dp_utils,
     program_adapter::{settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd},
@@ -306,7 +307,7 @@ impl Router {
         // status, body and content type instead of proxying it as an event
         // stream. Other routes keep streaming errors so completion load
         // accounting holds until the body is done.
-        if !is_stream || (route == "/v1/messages" && !status.is_success()) {
+        let response = if !is_stream || (route == "/v1/messages" && !status.is_success()) {
             // For non-streaming requests, preserve headers
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
@@ -392,7 +393,12 @@ impl Router {
                 (None, None)
             };
 
-            // Spawn task to forward stream and detect completion
+            // Only the producer sees usage events removed from the client stream.
+            let mut raw_usage = if strip_usage && status.is_success() {
+                usage_metrics::FinalUsage::new(route, true)
+            } else {
+                None
+            };
             let producer_load = load.clone();
             let producer = tokio::spawn(async move {
                 let mut stream = stream;
@@ -449,6 +455,9 @@ impl Router {
                                     false,
                                 ),
                             };
+                            if let Some(usage) = &mut raw_usage {
+                                usage.observe(&bytes);
+                            }
                             let outgoing = match usage_stripper.as_mut() {
                                 Some(stripper) => match stripper.push(&bytes) {
                                     Ok(Some(bytes)) => bytes,
@@ -518,6 +527,13 @@ impl Router {
                         producer_load.begin_decode();
                     }
                 }
+                if let Some(sample) = raw_usage
+                    .filter(|_| stream_succeeded)
+                    .and_then(usage_metrics::FinalUsage::sample)
+                {
+                    // The client may still drop the body with [DONE] queued.
+                    forward.state.terminal.lock().get_or_insert(Ok(sample));
+                }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
                 }
@@ -531,6 +547,11 @@ impl Router {
             // For every policy, dropping the body before EOF aborts the producer,
             // including when a retry discards this response. EOF disarms the handle.
             hold_forwarded_stream(response, load, Some(producer.abort_handle()), output_frame)
+        };
+        if strip_usage {
+            response
+        } else {
+            usage_metrics::track(response, route, is_stream)
         }
     }
 
@@ -833,6 +854,11 @@ impl Router {
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }
+        let response = if worker.connection_mode() == crate::core::ConnectionMode::Http {
+            usage_metrics::track(response, path, is_stream)
+        } else {
+            response
+        };
         if load.tracks_worker() {
             hold_request_load_with_output_frame(response, load, streaming_producer, None)
         } else {

@@ -20,6 +20,7 @@ mod response_usage;
 pub mod router;
 mod sse;
 mod usage_merge;
+mod usage_metrics;
 mod usage_stream;
 pub mod vllm_pd_router;
 pub mod vllm_service_discovery;

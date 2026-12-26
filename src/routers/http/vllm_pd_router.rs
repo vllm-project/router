@@ -2254,11 +2254,12 @@ impl RouterTrait for VllmPDRouter {
                         .into_response()
                 }
             };
+            let streaming = request["stream"].as_bool().unwrap_or(false);
             if let Some(response) = self
                 .process_program_request(request, "/v1/chat/completions", headers)
                 .await
             {
-                return response;
+                return super::usage_metrics::track(response, "/v1/chat/completions", streaming);
             }
         }
         match serde_json::to_value(body) {
@@ -2292,11 +2293,12 @@ impl RouterTrait for VllmPDRouter {
                         .into_response()
                 }
             };
+            let streaming = request["stream"].as_bool().unwrap_or(false);
             if let Some(response) = self
                 .process_program_request(request, "/v1/completions", headers)
                 .await
             {
-                return response;
+                return super::usage_metrics::track(response, "/v1/completions", streaming);
             }
         }
         match serde_json::to_value(body) {
@@ -2466,9 +2468,12 @@ impl RouterTrait for VllmPDRouter {
             method, path
         );
 
-        self.runtime
+        let streaming = body["stream"].as_bool().unwrap_or(false);
+        let response = self
+            .runtime
             .execute(body, path, headers, PdStart::Http)
-            .await
+            .await;
+        super::usage_metrics::track(response, path, streaming)
     }
 }
 

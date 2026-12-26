@@ -59,3 +59,25 @@ pub(super) fn sse_lines(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])
         Some((line, ending))
     })
 }
+
+/// A field without a colon has an empty value. The last event name wins.
+pub(super) fn event_fields(event: &[u8]) -> (Option<&[u8]>, Vec<u8>) {
+    let mut data = Vec::new();
+    let mut kind = None;
+    for (line, _) in sse_lines(event) {
+        let mut parts = line.splitn(2, |&byte| byte == b':');
+        let field = parts.next().unwrap_or_default();
+        let value = parts.next().unwrap_or_default();
+        let value = value.strip_prefix(b" ").unwrap_or(value);
+        match field {
+            b"event" => kind = Some(value),
+            b"data" => {
+                data.extend_from_slice(value);
+                data.push(b'\n');
+            }
+            _ => {}
+        }
+    }
+    data.pop();
+    (kind, data)
+}

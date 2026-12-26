@@ -98,7 +98,8 @@ const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
 /// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
 /// the body, which does not have a separate waker for this slot.
 struct SseForwardState {
-    terminal: Mutex<Option<String>>,
+    // Successful streams may carry final usage filtered out of the client bytes.
+    terminal: Mutex<Option<Result<super::usage_metrics::UsageSample, String>>>,
     route: String,
     stop_recorded: AtomicBool,
 }
@@ -107,12 +108,8 @@ impl SseForwardState {
     fn set_error(&self, message: String) {
         let mut slot = self.terminal.lock();
         if slot.is_none() {
-            *slot = Some(message);
+            *slot = Some(Err(message));
         }
-    }
-
-    fn take_error(&self) -> Option<String> {
-        self.terminal.lock().take()
     }
 
     fn record_stop(&self, reason: &'static str) {
@@ -248,7 +245,15 @@ impl Stream for SseForwardBody {
             // told the stream failed without losing frames it is owed.
             Poll::Ready(None) if !this.read_terminal => {
                 this.read_terminal = true;
-                Poll::Ready(this.state.take_error().map(Err))
+                let terminal = this.state.terminal.lock().take();
+                match terminal {
+                    Some(Err(error)) => Poll::Ready(Some(Err(error))),
+                    Some(Ok(usage)) => {
+                        usage.record();
+                        Poll::Ready(None)
+                    }
+                    None => Poll::Ready(None),
+                }
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,

@@ -101,17 +101,7 @@ fn rewrite_frame(
     if !needs_parse {
         return None;
     }
-    let mut data = Vec::new();
-    let mut has_data = false;
-    for (line, _) in sse_lines(frame) {
-        if let Some(value) = line.strip_prefix(b"data:") {
-            if has_data {
-                data.push(b'\n');
-            }
-            data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-            has_data = true;
-        }
-    }
+    let (_, data) = super::sse::event_fields(frame);
     if data.is_empty() || data == b"[DONE]" {
         return None;
     }
