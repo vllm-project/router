@@ -41,6 +41,7 @@ impl PdRuntime {
         let kv_aware = kv_aware_ops(policy.as_ref()).is_some();
         let needs_pricing = runtime.reserve_prefill_work
             || prompts.is_some()
+            || runtime.needs_decode_priority_cost
             || (runtime.prefill_recompute_weight != 1 && kv_aware);
         let (pick, reservation, trace) = if self.use_discovery || !needs_pricing {
             // Legacy HTTP: sample once, then run the policy outside the lock.

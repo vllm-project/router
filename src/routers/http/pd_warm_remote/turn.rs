@@ -459,6 +459,7 @@ impl WarmRequest<'_> {
         turn: &mut RunningTurn<'_>,
         pd_load: &Arc<PdLoadManager>,
         reservation: &mut Option<QueuedPrefill>,
+        decode_permit: Option<Arc<crate::routers::http::pd_request_gate::Permit>>,
     ) -> WarmOutcome {
         if runtime.discovery {
             warm_remote.count("unverified_discovery_fallback");
@@ -543,6 +544,7 @@ impl WarmRequest<'_> {
         ) else {
             return WarmOutcome::Rejected(ScheduleError::NoTargets);
         };
+        attempt.hold_program_decode_permit(decode_permit);
         let original_attempt = dispatch.attempt_id();
         let trace_attempt = |current: &ProgramDispatch| {
             self.prefill_trace

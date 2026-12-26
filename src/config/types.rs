@@ -287,6 +287,11 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
+    /// Maximum concurrently dispatched turns per bound Decode rank. Zero disables the gate.
+    pub max_decode_requests_per_target: usize,
+    /// Cost ordering with age-based FIFO protection. Zero selects FIFO.
+    pub decode_priority_max_wait_seconds: u32,
+    pub decode_priority_chunk_tokens: u32,
     /// Make queued Program P work visible to both Native and Program selection.
     pub reserve_prefill_work: bool,
     /// Ranking multiplier only. The ledger always charges actual token estimates.
@@ -367,6 +372,9 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            max_decode_requests_per_target: 0,
+            decode_priority_max_wait_seconds: 0,
+            decode_priority_chunk_tokens: 0,
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,
             explicit_ttl: false,
@@ -420,6 +428,18 @@ impl PdProgramSchedulingConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.decode_priority_max_wait_seconds > 0 && self.max_decode_requests_per_target == 0 {
+            return Err(
+                "pd.decode_priority_max_wait_seconds requires max_decode_requests_per_target"
+                    .into(),
+            );
+        }
+        if self.decode_priority_chunk_tokens > 0 && self.decode_priority_max_wait_seconds == 0 {
+            return Err(
+                "pd.decode_priority_chunk_tokens requires decode_priority_max_wait_seconds".into(),
+            );
+        }
+
         if self.protocol_revision != "vllm-0.28.0-pd-feedback-v1"
             || !(1..=65536).contains(&self.max_candidates)
             || !(1..=1048576).contains(&self.max_prefix_tokens)

@@ -73,6 +73,10 @@ impl PdRuntime {
             }
         };
 
+        let decode_permit = match runtime.reserve_decode(dispatch, plan.work).await {
+            Ok(permit) => permit,
+            Err(error) => return pd_program_adapter::error_response(error),
+        };
         if let Some(warm_remote) = &runtime.warm_remote {
             if !self.use_discovery && matches!(self.kv_connector, KvConnector::Nixl) {
                 if !eligibility.allows_decode(decode_worker.as_ref()) {
@@ -96,6 +100,7 @@ impl PdRuntime {
                     &mut RunningTurn(&mut completion),
                     &self.pd_router.pd_load,
                     &mut plan.reservation,
+                    decode_permit.clone(),
                 )
                 .await;
                 let result =
@@ -167,6 +172,7 @@ impl PdRuntime {
         ) else {
             return program_unavailable(&completion, "Prefill registration changed while queued");
         };
+        attempt.hold_program_decode_permit(decode_permit);
         let result = self
             .process_vllm_two_stage_request(
                 request,
