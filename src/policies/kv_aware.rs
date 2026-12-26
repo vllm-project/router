@@ -310,6 +310,11 @@ impl ValidatedWorkPrices<'_> {
         Some(self.candidates.get(worker_url)?.work)
     }
 
+    pub(crate) fn verified_prefill_tokens(&self, worker_url: &str) -> Option<u64> {
+        let work = self.prefill_work(worker_url)?;
+        work.placement_verified.then_some(work.new_prefill_tokens)
+    }
+
     pub(crate) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
         let candidate = self.candidates.get(worker_url)?;
         Some(KvRoutePrediction::Single {
@@ -3451,6 +3456,36 @@ impl KvAwarePolicy {
         }
     }
 
+    pub(crate) fn pick_prefill_tied(
+        &self,
+        costs: &[f64],
+        occupancy: &[usize],
+        pick: impl FnOnce(&[usize]) -> Option<usize>,
+    ) -> Option<usize> {
+        if costs.len() != occupancy.len() || costs.iter().any(|cost| !cost.is_finite()) {
+            return None;
+        }
+        if self.params.router_temperature <= 0.0 {
+            let (best_index, best_cost) = costs
+                .iter()
+                .enumerate()
+                .min_by(|(li, left), (ri, right)| {
+                    left.total_cmp(right)
+                        .then_with(|| occupancy[*li].cmp(&occupancy[*ri]))
+                })
+                .map(|(index, cost)| (index, *cost))?;
+            // The caller can resolve ties only after both ranking signals agree.
+            let tied: Vec<usize> = (0..costs.len())
+                .filter(|&index| {
+                    costs[index] == best_cost && occupancy[index] == occupancy[best_index]
+                })
+                .collect();
+            pick(&tied)
+        } else {
+            self.picker.pick(costs)
+        }
+    }
+
     fn pick_decode_tied(
         &self,
         loads: &[usize],
@@ -3645,29 +3680,7 @@ impl KvAwareOps for KvAwarePolicy {
     }
 
     fn pick_prefill(&self, costs: &[f64], occupancy: &[usize]) -> Option<usize> {
-        if costs.len() != occupancy.len() || costs.iter().any(|cost| !cost.is_finite()) {
-            return None;
-        }
-        if self.params.router_temperature <= 0.0 {
-            let (best_index, best_cost) = costs
-                .iter()
-                .enumerate()
-                .min_by(|(li, left), (ri, right)| {
-                    left.total_cmp(right)
-                        .then_with(|| occupancy[*li].cmp(&occupancy[*ri]))
-                })
-                .map(|(index, cost)| (index, *cost))?;
-            // Occupancy is the last ranking signal. Candidates that also match
-            // it are equally good, so spread them instead of taking the first.
-            let tied: Vec<usize> = (0..costs.len())
-                .filter(|&index| {
-                    costs[index] == best_cost && occupancy[index] == occupancy[best_index]
-                })
-                .collect();
-            pick_tied(&tied)
-        } else {
-            self.picker.pick(costs)
-        }
+        self.pick_prefill_tied(costs, occupancy, pick_tied)
     }
 
     fn pick_decode(&self, loads: &[usize], additional: &[u64]) -> Option<usize> {

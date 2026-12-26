@@ -813,9 +813,14 @@ impl ConfigValidator {
             if let RoutingMode::VllmPrefillDecode {
                 prefill_urls,
                 decode_urls,
+                discovery_address,
                 ..
             } = &config.mode
             {
+                program
+                    .pd
+                    .validate_prefill_work_discovery(discovery_address.is_some())
+                    .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
                 if prefill_urls
                     .iter()
                     .map(|(url, _)| url.as_str())
@@ -834,6 +839,11 @@ impl ConfigValidator {
             {
                 return Err(ConfigError::IncompatibleConfig {
                     reason: "PD prefill_kv_high_watermark must be within [0, 1] and prefill_kv_window_seconds must be finite and > 0; a zero watermark disables the guard".to_string(),
+                });
+            }
+            if program.pd.prefill_recompute_weight == 0 {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "pd.prefill_recompute_weight must be positive".to_string(),
                 });
             }
             if pd_mode
@@ -1218,6 +1228,45 @@ mod tests {
             Some("/definitely/missing/prediction-profile.json".to_string());
 
         assert!(ConfigValidator::validate_program_scheduling(&config).is_ok());
+    }
+
+    #[test]
+    fn queued_prefill_defaults_off_and_requires_a_positive_weight() {
+        let defaults = ProgramSchedulingConfig::default();
+        assert!(!defaults.pd.reserve_prefill_work);
+        assert_eq!(defaults.pd.prefill_recompute_weight, 1);
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), Some(8081))],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::Random,
+        );
+        let program = serde_json::from_str::<ProgramSchedulingConfig>(
+            r#"{
+            "token_capacity_per_dp_rank": 100000,
+            "enable_batch_gain_admission": false,
+            "pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}
+        }"#,
+        )
+        .unwrap();
+        assert!(program.pd.reserve_prefill_work);
+        assert_eq!(program.pd.prefill_recompute_weight, 8);
+        config.program_scheduling = Some(program);
+        ConfigValidator::validate(&config).unwrap();
+        config
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .pd
+            .prefill_recompute_weight = 0;
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("prefill_recompute_weight"));
     }
 
     #[test]
@@ -1767,6 +1816,52 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn program_prefill_work_reservation_requires_static_pd() {
+        let config = |discovery_address: Option<String>| {
+            let (prefill_urls, decode_urls) = if discovery_address.is_some() {
+                (vec![], vec![])
+            } else {
+                (
+                    vec![("http://prefill:8000".into(), None)],
+                    vec!["http://decode:8000".into()],
+                )
+            };
+            RouterConfig {
+                mode: RoutingMode::VllmPrefillDecode {
+                    prefill_urls,
+                    decode_urls,
+                    prefill_policy: None,
+                    decode_policy: None,
+                    discovery_address,
+                },
+                program_scheduling: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "token_capacity_per_dp_rank": 4096,
+                        "enable_batch_gain_admission": false,
+                        "pd": {"reserve_prefill_work": true}
+                    }))
+                    .unwrap(),
+                ),
+                ..RouterConfig::default()
+            }
+        };
+
+        ConfigValidator::validate(&config(None)).unwrap();
+        let mut discovered = config(Some("127.0.0.1:36367".into()));
+        let error = ConfigValidator::validate(&discovered).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("pd.reserve_prefill_work requires static P/D"));
+        discovered
+            .program_scheduling
+            .as_mut()
+            .unwrap()
+            .pd
+            .reserve_prefill_work = false;
+        ConfigValidator::validate(&discovered).unwrap();
     }
 
     #[test]

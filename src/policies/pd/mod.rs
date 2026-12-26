@@ -9,7 +9,7 @@ mod stage;
 mod types;
 mod worker;
 
-pub(crate) use program::recommend_program_decode;
+pub(crate) use program::{recommend_program_decode, ProgramPick, ProgramPrefillInput};
 pub(crate) use types::{
     ObservedPdSelection, ObservedStageDecision, PdReadLoad, Stage, StageLoad, StagePricing,
 };

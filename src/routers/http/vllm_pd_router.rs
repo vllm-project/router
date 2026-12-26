@@ -53,6 +53,7 @@ use uuid::Uuid;
 mod pd_runtime;
 mod prefill_bypass;
 mod program_decode;
+mod program_prefill;
 use pd_runtime::{AuthorizedTurn, PdStart};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
@@ -1918,6 +1919,11 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        if let Some(program) = &ctx.router_config.program_scheduling {
+            program
+                .pd
+                .validate_prefill_work_discovery(discovery_address.is_some())?;
+        }
         // Carries the configured request/connect timeouts; a bare
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
