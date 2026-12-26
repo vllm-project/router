@@ -181,9 +181,15 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
-                    registrations.insert(url.to_owned(), owner.clone());
-                })
+                PdRuntime::expand_discovery_candidates(
+                    instances,
+                    Decode,
+                    dp,
+                    |url, owner| {
+                        registrations.insert(url.to_owned(), owner.clone());
+                    },
+                    |_, _| None,
+                )
             }));
         }
         let feature = Arc::new(self);
