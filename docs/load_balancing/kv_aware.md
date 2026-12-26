@@ -317,8 +317,7 @@ For a manual layout, add only the fields the deployment needs.
 - Set `hash_block_size` (tokens) on every rank for gRPC or static event sources. HTTP event discovery can read it from worker metrics.
 - `partial_hash_hits: true` when the worker can reuse prefixes at boundaries inside a cache block.
 - `hash_seed` (string) when the worker uses a custom `PYTHONHASHSEED`. Use the same value.
-- For NIXL P/D, match the worker's `prefill_backoff` on each Prefill rank. For example, use `{"min_tokens": 1, "checkpoint_alignment_tokens": 576}` only if it backs off one token and aligns to 576-token checkpoints. Omit the alignment when checkpoint backoff is disabled.
-- For Mooncake P/D, set `prefill_truncates_prompt` on the Prefill rank to match the connector's prompt truncation policy.
+- For NIXL or Mooncake P/D, set `prefill_backoff` on each Prefill rank to match the worker. Use `{"min_tokens": 1, "checkpoint_alignment_tokens": 576}` only for a one-token backoff aligned to 576-token checkpoints. Omit the alignment when disabled.
 
 ## Static event endpoints
 
