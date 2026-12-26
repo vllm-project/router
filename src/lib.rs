@@ -457,8 +457,6 @@ impl Router {
         kv_event_replay_source = vec![],
         kv_event_block_size = 16,
         kv_event_model = None,
-        pd_decode_commit_wait_ms = 0,
-        pd_held_kv_mode = String::from("unknown"),
         kv_event_strict_recovery = false,
         kv_hybrid_layout = None,
         kv_event_topic = vec![],
@@ -477,7 +475,9 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        pd_decode_commit_wait_ms = 0,
+        pd_held_kv_mode = String::from("unknown")
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -555,8 +555,6 @@ impl Router {
         kv_event_replay_source: Vec<String>,
         kv_event_block_size: u32,
         kv_event_model: Option<String>,
-        pd_decode_commit_wait_ms: u64,
-        pd_held_kv_mode: String,
         kv_event_strict_recovery: bool,
         kv_hybrid_layout: Option<std::path::PathBuf>,
         kv_event_topic: Vec<String>,
@@ -575,6 +573,8 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        pd_decode_commit_wait_ms: u64,
+        pd_held_kv_mode: String,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)

@@ -286,7 +286,9 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("pd_held_kv_mode")
+            > names.index("pd_decode_commit_wait_ms")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -332,6 +334,9 @@ class TestSessionAffinityArgs:
                 assert default is not Ellipsis, name
                 positional.append(default)
         NativeRouter(*positional)
+        # Legacy arguments after pd_kv_events: event sources, replay sources,
+        # block size, model, strict recovery, and hybrid layout.
+        NativeRouter(*positional, [], [], 16, None, True, None)
 
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
