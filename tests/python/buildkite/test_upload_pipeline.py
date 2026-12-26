@@ -372,6 +372,29 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
     ]
 
 
+@pytest.mark.parametrize("competitor", ["smg", "dynamo"])
+def test_nightly_competitor_job(upload_pipeline, competitor):
+    pipeline = yaml.safe_load(
+        upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
+    )
+    (step,) = [
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == f"router-{competitor}-perf-e2e"
+    ]
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert pod["nodeSelector"]["vllm.ai/ci-pool"] == "l4-isolated"
+    assert step["if"] == 'build.env("ROCM_ONLY") != "1"'
+    assert "image-build" in step["depends_on"]
+    command = "\n".join(step["command"])
+    assert command.index(f"competitors/install.sh {competitor}") < command.index(
+        f"test_router_policy_scenarios.py --competitor {competitor}"
+    )
+    assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
+    assert "tests/python/e2e/run/perf/router_policy/c*-*/**/*" in step["artifact_paths"]
+
+
 def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
     rendered = yaml.safe_load(
         upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")

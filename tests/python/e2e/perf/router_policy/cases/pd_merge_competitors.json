@@ -1,0 +1,27 @@
+{
+  "id": "pd_merge_agentx",
+  "workload_from": "pd_merge_cache_aware.json",
+  "competitors": {
+    "smg": "smg_sticky_cache_aware",
+    "dynamo": "dynamo_thunderagent_kv"
+  },
+  "runtime": {
+    "trace_path": "tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl",
+    "trace_type": "agentX",
+    "endpoint": "/v1/completions",
+    "trace_sha256": "1b594542fe1a8a183b257deef366d7bf96b11eef6c05be613fd3d0989e1a4cfd",
+    "sample_seed": 4773
+  },
+  "benchmark_params": {
+    "task-num": 16,
+    "gap_scale": 0.1,
+    "task_waves": true
+  },
+  "workers": {
+    "per_worker": {
+      "max_model_len": 65536,
+      "block_size": 16,
+      "enforce_eager": true
+    }
+  }
+}

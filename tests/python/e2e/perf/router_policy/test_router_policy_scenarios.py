@@ -28,6 +28,9 @@ from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import (
     TRACE_FILE as AGENTX_TRACE_FILE,
     WINDOWS,
 )
+from tests.python.e2e.perf.router_policy.data.extract_agentx_merge_ci import (
+    TRACE_FILE as AGENTX_MERGE_TRACE_FILE,
+)
 from tests.python.e2e.perf.router_policy.stack_launcher import run_router_policy_cell
 
 _AGENTX_WAVE_SIZE = 8
@@ -70,6 +73,7 @@ def _requests(value: Any, kind_field: str) -> list[dict[str, Any]]:
 
 def _expected_requests(
     result_dir: Path,
+    plan: dict[str, Any],
     task_num: int,
     expected_inventory: tuple[int, int] | None,
     expected_waves: tuple[frozenset[str], ...],
@@ -79,7 +83,6 @@ def _expected_requests(
     source = json.loads(
         (result_dir / "replay-source-analysis.json").read_text(encoding="utf-8")
     )
-    plan = json.loads((result_dir / "replay-plan.json").read_text(encoding="utf-8"))
     sources: dict[str, set[str]] = {}
     for session in _records(source["sessions"], "source sessions"):
         if session.get("replayable") is not True:
@@ -177,6 +180,7 @@ def validate_replay(
     task_num: int,
     expected_inventory: tuple[int, int] | None,
     expected_waves: tuple[frozenset[str], ...] = (),
+    validate_usage: bool = False,
 ) -> dict[str, Any]:
     """Validate request identities and the pinned AgentX execution plan."""
     errors: list[str] = []
@@ -216,8 +220,9 @@ def validate_replay(
     if duplicates:
         errors.append(f"duplicate request IDs in {duplicates} extra rows")
     try:
+        plan = json.loads((result_dir / "replay-plan.json").read_text(encoding="utf-8"))
         expected = _expected_requests(
-            result_dir, task_num, expected_inventory, expected_waves
+            result_dir, plan, task_num, expected_inventory, expected_waves
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(f"invalid replay plan/source inventory: {exc}")
@@ -231,26 +236,44 @@ def validate_replay(
         errors.append(
             f"request identity mismatch: {len(expected - actual)} missing, {len(actual - expected)} unexpected"
         )
+    if validate_usage and not errors:
+        checks["workload_fingerprint"] = plan["workload_fingerprint"]
+        by_id = {row["request_id"]: row for row in rows}
+        for task in plan["tasks"]:
+            for node in _requests(task["requests"], "node_type"):
+                row = by_id[node["runtime_request_id"]]
+                if any(
+                    row.get(key) != node[f"planned_{key}"]
+                    for key in ("input_tokens", "output_tokens")
+                ):
+                    errors.append(f"usage differs from plan for {node['source_key']}")
     return checks
 
 
-def _run_cell(case_file: Path, concurrency: int) -> Path:
-    config = case_at_concurrency(load_case(case_file), concurrency)
+def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) -> Path:
+    config = case_at_concurrency(
+        load_case(case_file), concurrency, competitor=competitor
+    )
     baseline_config = BaselineConfig.from_case(config, where=case_file)
-    case = load_router_policy_case(case_file.resolve(), concurrency=concurrency)
+    case = load_router_policy_case(
+        case_file.resolve(), concurrency=concurrency, competitor=competitor
+    )
     trace_file = case.trace_path.name
     # Independent fixture facts: a truncated import/plan cannot redefine them.
     expected_inventory: tuple[int, int] | None = {
         "tracelab-ci-uniform-28.jsonl": (8, 28),
         AGENTX_TRACE_FILE: (16, 34),
+        AGENTX_MERGE_TRACE_FILE: (16, 64),
     }[trace_file]
     expected_waves = ()
-    if trace_file == AGENTX_TRACE_FILE:
+    if trace_file in (AGENTX_TRACE_FILE, AGENTX_MERGE_TRACE_FILE):
         if case.concurrency != _AGENTX_WAVE_SIZE or not case.task_waves:
             raise ValueError("pinned AgentX replay requires eight-session task waves")
-        if case.max_inflight != 2:
-            raise ValueError("pinned AgentX replay requires max_inflight=2")
-        expected_waves = _AGENTX_WAVES
+        inflight = 2 if trace_file == AGENTX_TRACE_FILE else 1
+        if case.max_inflight != inflight:
+            raise ValueError(f"pinned AgentX replay requires max_inflight={inflight}")
+        if trace_file == AGENTX_TRACE_FILE:
+            expected_waves = _AGENTX_WAVES
     if (
         case.trace_type == "tracelab"
         and not case.trace_sha256
@@ -259,7 +282,8 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         expected_inventory = None
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
-    if baseline_config.metrics:
+    # Keep discovery state and replay files isolated when a run suffix is reused.
+    if competitor or baseline_config.metrics:
         out.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
@@ -272,14 +296,17 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
         ),
     )
 
+    validator = partial(
+        validate_replay,
+        expected_inventory=expected_inventory,
+        expected_waves=expected_waves,
+        validate_usage=competitor is not None,
+    )
+
     def run(attempt: BaselineAttempt) -> Path:
         return run_router_policy_cell(
             case,
-            replay_validator=partial(
-                validate_replay,
-                expected_inventory=expected_inventory,
-                expected_waves=expected_waves,
-            ),
+            replay_validator=validator,
             out_dir=out / f"attempt-{attempt.number}" if attempt.metrics else out,
             run_suffix=run_suffix,
             baseline=attempt,
@@ -288,6 +315,8 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     return run_with_baseline(baseline_config, run)
 
 
-def test_router_policy_replay_cell(case_file: Path, concurrency: int):
+def test_router_policy_replay_cell(
+    case_file: Path, concurrency: int, competitor: str | None
+):
     """Workers → router → replay; one concurrency from a scenario JSON."""
-    _run_cell(case_file, concurrency)
+    _run_cell(case_file, concurrency, competitor)

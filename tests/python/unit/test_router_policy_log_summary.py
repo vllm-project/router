@@ -67,6 +67,31 @@ def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies
     ]
 
 
+def test_competitor_checks_tokens_after_shared_replay_validation(tmp_path):
+    result = tmp_path / "result"
+    result.mkdir()
+    rows = _write_replay_artifacts(result, {"s": ["r"]}, ["s"])
+    plan_path = result / "replay-plan.json"
+    plan = json.loads(plan_path.read_text())
+    plan["workload_fingerprint"] = "workload"
+    plan["tasks"][0]["requests"][0].update(
+        planned_input_tokens=8, planned_output_tokens=2
+    )
+    plan_path.write_text(json.dumps(plan))
+    rows[0].update(input_tokens=8, output_tokens=2)
+
+    def validate():
+        return validate_replay(
+            result, rows, task_num=1, expected_inventory=(1, 1), validate_usage=True
+        )
+
+    checks = validate()
+    assert not checks["errors"]
+    assert checks["workload_fingerprint"] == "workload"
+    rows[0]["output_tokens"] = 1
+    assert validate()["errors"] == ["usage differs from plan for r"]
+
+
 @pytest.mark.parametrize(
     "sampled_sources,row_count,error",
     [
@@ -1294,3 +1319,183 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     assert prefill["new_prompt_tokens_max_mean"] is None
     assert prefill["prefix_cache_hit_rate"] is None
     assert prefill["unavailable_metrics"] == []
+
+
+@pytest.mark.parametrize(
+    "competitor,policy,metrics",
+    [
+        (
+            "smg",
+            "smg_sticky_cache_aware",
+            'smg_scheduler_admit_total{outcome="admitted"} 1\nsmg_kv_index_lookup_seconds_count 1\nsmg_kv_event_batches_total{disposition="applied"} 1\n',
+        ),
+        (
+            "dynamo",
+            "dynamo_thunderagent_kv",
+            'dynamo_router_overhead_indexer_find_matches_ms_count 1\ndynamo_component_kv_cache_events_applied{event_type="stored",status="ok"} 1\n',
+        ),
+    ],
+)
+def test_competitor_publishes_its_own_valid_cell(
+    calibration_run, competitor, policy, metrics
+):
+    run = calibration_run
+    run.case = SimpleNamespace(
+        policy=policy,
+        router={"competitor": competitor},
+        scenario=f"pd_merge_agentx_{competitor}",
+        prefill_count=0,
+        concurrency=8,
+        task_num=1,
+        worker_count=1,
+        model="model",
+        trace_sha256="digest",
+        sample_seed=4773,
+        gap_scale=0.1,
+        max_inflight=1,
+        per_worker={"block_size": 16},
+    )
+    (run.out / "before").mkdir()
+    before = run.out / "before/engine0.prom"
+    after = run.out / "after/engine0.prom"
+    if competitor == "smg":
+        before.write_text(
+            'smg_servicer_requests_total{finish_reason="stop"} 2\n'
+            "smg_servicer_prompt_tokens_cached_total 10\n"
+            "smg_servicer_prompt_tokens_total 20\n"
+        )
+        after.write_text(
+            'smg_servicer_requests_total{rank="0",finish_reason="stop"} 2\n'
+            'smg_servicer_requests_total{finish_reason="length",rank="0"} 1\n'
+            'smg_servicer_requests_total{finish_reason="abort"} 3\n'
+            'smg_servicer_requests_total{finish_reason="error"} 4\n'
+            'smg_servicer_requests_total{finish_reason="cut"} 5\n'
+            "smg_servicer_prompt_tokens_cached_total 35\n"
+            "smg_servicer_prompt_tokens_total 120\n"
+        )
+    else:
+        before.write_text("# TYPE vllm:request_success counter\n")
+        after.write_text(
+            'vllm:request_success_total{finished_reason="length"} 1\n'
+            'vllm:request_success_total{engine="0",finished_reason="stop"} 1\n'
+            'vllm:request_success_total{finished_reason="abort"} 3\n'
+            'vllm:request_success_total{finished_reason="error"} 4\n'
+        )
+        (run.out / "dynamo-session-final.jsonl").write_text(
+            '{"program_id":"s:lead","status":200,'
+            '"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
+        )
+    row = dict(
+        request_id="req",
+        session_id="s",
+        actor_id="lead",
+        status="success",
+        started_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:00:01+00:00",
+        ttft_seconds=0.1,
+        latency_seconds=0.5,
+        output_tokens=3,
+        duration_seconds=1.0,
+    )
+    (run.out / "result/requests.jsonl").write_text(json.dumps(row) + "\n")
+
+    def publish():
+        log_summary.write_calibration(
+            run,
+            replay_validator=accepted_replay,
+            result_dir=run.out / "result",
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+        )
+
+    with pytest.raises(SystemExit):
+        publish()
+    assert not list((run.out / "published").rglob("*.json"))
+    (run.out / "after/router.prom").write_text(metrics)
+    publish()
+    dest = case_loader.router_policy_result_path(run.case.scenario, 8, 1, "unit_test")
+    stats = json.loads(dest.read_text())
+    assert stats["router_policy"] == policy
+    assert stats["competitor"] == competitor
+    assert stats["trace_sha256"] == "digest"
+    assert stats["topology"] == "pd_merged"
+    assert stats["worker_requests"] == ([1] if competitor == "smg" else [2])
+    if competitor == "smg":
+        assert (
+            stats["cache_hit_rate"] == stats["prefill"]["prefix_cache_hit_rate"] == 0.25
+        )
+        assert stats["prefill"]["new_prompt_tokens"] is None
+    assert stats["throughput_tok_s"] == 3
+    assert stats["control_requests"] == (0 if competitor == "smg" else 1)
+    assert stats["replay_seconds"] == (1 if competitor == "smg" else 2)
+    assert stats["replay_throughput_tok_s"] == (3 if competitor == "smg" else 1.5)
+
+    after.write_text("unrelated_counter 1\n")
+    if competitor == "dynamo":
+        (run.out / "dynamo-session-final.jsonl").unlink()
+    publish()
+    stats = json.loads(dest.read_text())
+    assert stats["worker_requests"] == [None]
+    assert stats["cache_hit_rate"] is None
+    if competitor == "dynamo":
+        assert stats["throughput_tok_s"] == 3
+        assert stats["control_requests"] is None
+        assert stats["replay_throughput_tok_s"] is None
+
+
+def test_smg_cache_rate_weights_prefill_tokens_and_excludes_decode(prefill_run):
+    run = prefill_run
+    run.case.router = {"competitor": "smg"}
+    for i, (hits, tokens) in enumerate([(10, 100), (90, 300), (500, 500), (500, 500)]):
+        for phase, factor in [("before", 0), ("after", 1)]:
+            (run.out / phase / f"engine{i}.prom").write_text(
+                f'smg_servicer_prompt_tokens_cached_total{{rank="0"}} {hits * factor}\n'
+                f'smg_servicer_prompt_tokens_total{{rank="0"}} {tokens * factor}\n'
+            )
+    assert log_summary._prefill_metrics(run)["prefix_cache_hit_rate"] == 0.25
+
+
+def test_dynamo_program_coverage(tmp_path):
+    path = tmp_path / "controls.jsonl"
+    row = dict(
+        session_id="s",
+        actor_id="lead",
+        started_at="2026-01-01T00:00:00",
+        finished_at="2026-01-01T00:00:01",
+    )
+    rows = [row, row, dict(row, actor_id="other")]
+    lead = dict(program_id="s:lead", status=200, finished_at="2026-01-01T00:00:02")
+    other = dict(lead, program_id="s:other", finished_at="2026-01-01T00:00:03")
+
+    def measure(*controls):
+        path.write_text("".join(json.dumps(c) + "\n" for c in controls))
+        return log_summary._dynamo_replay_metrics(path, rows)
+
+    assert measure(other, lead) == (2, 3)
+    assert measure(lead) == (None, None)
+    assert measure(lead, lead) == (None, None)
+    assert measure(lead, other, other) == (None, None)
+    assert measure(lead, dict(other, program_id="x:other")) == (None, None)
+    assert measure(lead, dict(other, status=500)) == (None, None)
+    assert measure(lead, dict(other, finished_at=None)) == (2, None)
+
+
+def test_dynamo_failed_attempts_are_not_worker_completions(tmp_path):
+    snapshot = tmp_path / "engine0.prom"
+    counter = "vllm:request_success_total"
+    snapshot.write_text(f'{counter}{{finished_reason="abort"}} 2\n')
+    assert log_summary.sum_metric(snapshot, counter, competitor="dynamo") == 0
+    assert log_summary.sum_metric(snapshot, counter) == 2
+
+
+def test_session_final_timing_uses_latest_response():
+    rows = [
+        {"started_at": "2026-01-01T00:00:00", "finished_at": "2026-01-01T00:00:01"},
+        {"started_at": "2026-01-01T00:00:04", "finished_at": "2026-01-01T00:00:06"},
+    ]
+    controls = [{"finished_at": "2026-01-01T00:00:04"}]
+    assert log_summary._makespan_seconds(rows, controls=controls) == 6
+    controls.append({"finished_at": "2026-01-01T00:00:08"})
+    assert log_summary._makespan_seconds(rows, controls=controls) == 8
+    assert log_summary._makespan_seconds(rows, controls=[{}]) is None

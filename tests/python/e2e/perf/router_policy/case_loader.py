@@ -131,10 +131,29 @@ def packaged_replay_agentx_yaml(trace_type: str = "tracelab") -> Path:
     )
 
 
-def load_case(case_file: Path) -> dict[str, Any]:
+def _read_case(case_file: Path) -> dict[str, Any]:
     case = json.loads(case_file.read_text(encoding="utf-8-sig"))
     if not isinstance(case, dict):
         raise ValueError(f"case root must be an object: {case_file}")
+    return case
+
+
+def load_case(case_file: Path) -> dict[str, Any]:
+    """Share the workload with a sibling case without inheriting policy or gates."""
+    case = _read_case(case_file)
+    if "workload_from" in case:
+        source = _read_case(case_file.with_name(case["workload_from"]))
+        for section in ("runtime", "benchmark_params"):
+            case[section] = {**source[section], **case.get(section, {})}
+        workers = case.get("workers", {})
+        case["workers"] = {
+            **source["workers"],
+            **workers,
+            "per_worker": {
+                **source["workers"]["per_worker"],
+                **workers.get("per_worker", {}),
+            },
+        }
     return case
 
 
@@ -360,7 +379,9 @@ def concurrency_levels(case: dict[str, Any]) -> list[int]:
     return [int(raw)]
 
 
-def case_at_concurrency(case: dict[str, Any], concurrency: int) -> dict[str, Any]:
+def case_at_concurrency(
+    case: dict[str, Any], concurrency: int, *, competitor: str | None = None
+) -> dict[str, Any]:
     """Copy a scenario JSON and pin one concurrency.
 
     Each scenario/concurrency pair needs its own output directory so cells
@@ -373,13 +394,19 @@ def case_at_concurrency(case: dict[str, Any], concurrency: int) -> dict[str, Any
     stamped["benchmark_params"] = bench
     router = case.get("router_params") or {}
     scenario = str(case.get("id") or router.get("policy") or "router_policy")
+    if competitor is not None:
+        policy = case["competitors"][competitor]
+        stamped["router_params"] = {"competitor": competitor, "policy": policy}
+        scenario = f"{scenario}_{competitor}"
+    elif "competitors" in case:
+        raise ValueError(f"{scenario} requires --competitor smg or --competitor dynamo")
     stamped["scenario"] = scenario
     stamped["id"] = f"c{int(concurrency)}-{scenario}"
     return stamped
 
 
 def load_router_policy_case(
-    case_file: Path, *, concurrency: int | None = None
+    case_file: Path, *, concurrency: int | None = None, competitor: str | None = None
 ) -> RouterPolicyCase:
     """Load one case JSON into ``RouterPolicyCase``."""
 
@@ -392,7 +419,7 @@ def load_router_policy_case(
             raise RuntimeError(f"{case_file}: pass concurrency; file lists {levels}")
     elif int(concurrency) not in levels:
         raise RuntimeError(f"{case_file}: concurrency {concurrency} not in {levels}")
-    raw = case_at_concurrency(raw, int(concurrency))
+    raw = case_at_concurrency(raw, int(concurrency), competitor=competitor)
     runtime = resolve_runtime(raw)
     bench = raw.get("benchmark_params") or {}
     workers = raw.get("workers") or {}

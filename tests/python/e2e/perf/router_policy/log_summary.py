@@ -31,13 +31,16 @@ class ReplayValidator(Protocol):
     ) -> dict[str, Any]: ...
 
 
-METRIC = re.compile(r"^([a-zA-Z0-9_:]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$")
 PROM_SAMPLE = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+\S+)?")
 PROM_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 PREFILL_COUNTERS = {
     "vllm:prefix_cache_hits_total": "prefix_cache_hits",
     "vllm:prefix_cache_queries_total": "prefix_cache_queries",
     "vllm:prompt_tokens_by_source_total": "new_prompt_tokens",
+}
+SMG_PREFILL_COUNTERS = {
+    "smg_servicer_prompt_tokens_cached_total": "prefix_cache_hits",
+    "smg_servicer_prompt_tokens_total": "prefix_cache_queries",
 }
 
 
@@ -155,20 +158,45 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name):
-    total = 0.0
+def sum_metric(path, name, *, before_replay=False, competitor=None):
+    total = None
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    # vLLM declares its counter before creating the first finish-reason series.
+    if (
+        before_replay
+        and name == "vllm:request_success_total"
+        and "# TYPE vllm:request_success counter" in lines
+    ):
+        total = 0.0
     for line in lines:
-        match = METRIC.match(line)
-        if match and match.group(1) == name:
-            total += float(match.group(3))
+        match = PROM_SAMPLE.fullmatch(line.strip())
+        if not match or match[1] != name:
+            continue
+        if name == "smg_servicer_requests_total":
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if labels.get("finish_reason") not in {"stop", "length"}:
+                continue
+        elif competitor == "dynamo" and name == "vllm:request_success_total":
+            # vLLM Rust counts failed attempts under the success counter too.
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if labels.get("finished_reason") in {"abort", "error"}:
+                if total is None:
+                    total = 0.0
+                continue
+        try:
+            value = float(match[3])
+        except ValueError:
+            return None
+        total = (total or 0.0) + value
+        if value < 0 or not math.isfinite(total):
+            return None
     return total
 
 
-def _prefill_counters(path: Path) -> dict[str, float | None]:
+def _prefill_counters(path: Path, names: dict[str, str]) -> dict[str, float | None]:
     """Read token counters, preserving missing or invalid samples as unknown."""
 
     counters: dict[str, float | None] = dict.fromkeys(PREFILL_COUNTERS.values())
@@ -179,9 +207,9 @@ def _prefill_counters(path: Path) -> dict[str, float | None]:
     invalid: set[str] = set()
     for line in lines:
         match = PROM_SAMPLE.fullmatch(line.strip())
-        if not match or match[1] not in PREFILL_COUNTERS:
+        if not match or match[1] not in names:
             continue
-        field = PREFILL_COUNTERS[match[1]]
+        field = names[match[1]]
         if field == "new_prompt_tokens":
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("source") != "local_compute":
@@ -205,11 +233,13 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
     """Summarize interval counters for Prefill workers (all workers when merged)."""
 
     worker_count = run.case.prefill_count or run.case.worker_count
+    smg = getattr(run.case, "router", {}).get("competitor") == "smg"
+    names = SMG_PREFILL_COUNTERS if smg else PREFILL_COUNTERS
     workers: list[dict[str, Any]] = []
     unavailable: list[str] = []
     for i in range(worker_count):
-        before = _prefill_counters(run.out / "before" / f"engine{i}.prom")
-        after = _prefill_counters(run.out / "after" / f"engine{i}.prom")
+        before = _prefill_counters(run.out / "before" / f"engine{i}.prom", names)
+        after = _prefill_counters(run.out / "after" / f"engine{i}.prom", names)
         worker: dict[str, Any] = {"worker_index": i}
         for field in PREFILL_COUNTERS.values():
             start, end = before[field], after[field]
@@ -257,7 +287,12 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
     """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    if run.case.policy not in {"kv_aware", "kv_aware_aff", "kv_aware_bypass"}:
+    competitor = getattr(run.case, "router", {}).get("competitor")
+    if not competitor and run.case.policy not in {
+        "kv_aware",
+        "kv_aware_aff",
+        "kv_aware_bypass",
+    }:
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
@@ -280,6 +315,23 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
                 for outcome in outcomes
             }
         )
+
+    if competitor == "smg":
+        selectors = {
+            "admitted": ("smg_scheduler_admit_total", {"outcome": "admitted"}),
+            "kv_lookups": ("smg_kv_index_lookup_seconds_count", {}),
+            "kv_events": ("smg_kv_event_batches_total", {"disposition": "applied"}),
+        }
+        if run.case.prefill_count:
+            selectors["nixl"] = ("smg_pd_kv_connector_mode_total", {"mode": "nixl"})
+    elif competitor == "dynamo":
+        selectors = {
+            "kv_lookups": ("dynamo_router_overhead_indexer_find_matches_ms_count", {}),
+            "kv_events": (
+                "dynamo_component_kv_cache_events_applied",
+                {"event_type": "stored", "status": "ok"},
+            ),
+        }
 
     counters: dict[str, float | None] = dict.fromkeys(selectors, 0.0)
     snapshot = run.out / "after/router.prom"
@@ -313,6 +365,15 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
         return all(value is not None for value in values) and any(
             value > 0 for value in values
         )
+
+    if competitor:
+        checks["competitor_activity"] = counters
+        for field in selectors:
+            if not active((field,)):
+                checks["errors"].append(
+                    f"Missing or invalid {competitor} activity for {field} in {snapshot}"
+                )
+        return checks
 
     checks["placement_lookups"] = {field: counters[field] for field in ("hit", "miss")}
     if not active(("hit", "miss")):
@@ -353,8 +414,10 @@ def pct(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
-def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
-    """Replay window: max(finished_at) - min(started_at) over successful requests."""
+def _makespan_seconds(
+    ok_rows: list[dict[str, Any]], *, controls: list[dict[str, Any]] | None = None
+) -> float | None:
+    """Time from the first generation start through the last included response."""
 
     starts: list[datetime] = []
     ends: list[datetime] = []
@@ -364,16 +427,46 @@ def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
         if not started or not finished:
             continue
         try:
-            starts.append(datetime.fromisoformat(str(started)))
-            ends.append(datetime.fromisoformat(str(finished)))
+            start = datetime.fromisoformat(str(started))
+            end = datetime.fromisoformat(str(finished))
         except ValueError:
             continue
-    if not starts:
+        starts.append(start)
+        ends.append(end)
+    if not starts or (controls is not None and len(starts) != len(ok_rows)):
         return None
-    span = (max(ends) - min(starts)).total_seconds()
+    try:
+        for control in controls or ():
+            ends.append(datetime.fromisoformat(control["finished_at"]))
+        span = (max(ends) - min(starts)).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
     if span <= 0:
         return None
     return span
+
+
+def _dynamo_replay_metrics(
+    path: Path, rows: list[dict[str, Any]]
+) -> tuple[int | None, float | None]:
+    """Require one successful session-final per distinct replay program."""
+    try:
+        programs = {f"{row['session_id']}:{row['actor_id']}" for row in rows}
+        controls = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if (
+            not programs
+            or len(controls) != len(programs)
+            or {c["program_id"] for c in controls} != programs
+            or any(not 200 <= c["status"] < 300 for c in controls)
+        ):
+            return None, None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    return len(controls), _makespan_seconds(rows, controls=controls)
 
 
 def _quantiles(values: list[float]) -> dict[str, Any]:
@@ -530,6 +623,12 @@ def write_calibration(
                 tpot_ms.append(sample)
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
     makespan = _makespan_seconds(ok)
+    competitor = getattr(case, "router", {}).get("competitor")
+    request_counter = (
+        "smg_servicer_requests_total"
+        if competitor == "smg"
+        else "vllm:request_success_total"
+    )
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
@@ -537,15 +636,23 @@ def write_calibration(
             run.out / "before" / f"engine{i}.prom",
             run.out / "after" / f"engine{i}.prom",
         )
-        start = sum_metric(before, "vllm:request_success_total")
-        end = sum_metric(after, "vllm:request_success_total")
-        worker_requests.append(
-            end - start if start is not None and end is not None else None
+        start = sum_metric(
+            before, request_counter, before_replay=True, competitor=competitor
         )
-        cache_hits.append(sum_metric(after, "vllm:prefix_cache_hits_total"))
-        cache_queries.append(sum_metric(after, "vllm:prefix_cache_queries_total"))
+        end = sum_metric(after, request_counter, competitor=competitor)
+        worker_requests.append(
+            end - start
+            if start is not None and end is not None and end >= start
+            else None
+        )
+        if competitor != "smg":
+            cache_hits.append(sum_metric(after, "vllm:prefix_cache_hits_total"))
+            cache_queries.append(sum_metric(after, "vllm:prefix_cache_queries_total"))
+    prefill = _prefill_metrics(run)
     cache_hit_rate = None
-    if all(value is not None for value in (*cache_hits, *cache_queries)):
+    if competitor == "smg":
+        cache_hit_rate = prefill["prefix_cache_hit_rate"]
+    elif all(value is not None for value in (*cache_hits, *cache_queries)):
         queries = sum(cache_queries)
         cache_hit_rate = sum(cache_hits) / queries if queries else None
     stats = {
@@ -583,7 +690,7 @@ def write_calibration(
         "worker_requests": worker_requests,
         "cache_hit_rate": cache_hit_rate,
         "snapshot_errors": list(snapshot_errors or []),
-        "prefill": _prefill_metrics(run),
+        "prefill": prefill,
         "router_policy_checks": _router_policy_checks(run),
         "replay_validation": replay_validator(result_dir, rows, task_num=case.task_num),
     }
@@ -625,6 +732,28 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
+    if competitor:
+        control_count, replay_seconds = 0, makespan
+        if competitor == "dynamo":
+            control_count, replay_seconds = _dynamo_replay_metrics(
+                run.out / "dynamo-session-final.jsonl", ok
+            )
+        stats.update(
+            control_requests=control_count,
+            replay_seconds=replay_seconds,
+            replay_throughput_tok_s=output_tokens / replay_seconds
+            if replay_seconds
+            else None,
+            competitor=competitor,
+            model=case.model,
+            trace_sha256=case.trace_sha256,
+            sample_seed=case.sample_seed,
+            gap_scale=case.gap_scale,
+            max_inflight=case.max_inflight,
+            worker_count=case.worker_count,
+            prefill_count=case.prefill_count,
+            per_worker=case.per_worker,
+        )
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:

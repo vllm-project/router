@@ -441,6 +441,21 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
         run.clients.close()
 
 
+def test_smg_readiness_shares_worker_deadline(worker_startup, monkeypatch):
+    from tests.python.e2e.perf.router_policy.competitors import launch
+
+    run, _, health_checks = worker_startup
+    monkeypatch.setitem(run.case.router, "competitor", "smg")
+    verify = Mock()
+    monkeypatch.setattr(launch, "verify_workers", verify)
+    before = stack_launcher.time.monotonic()
+    start_workers(run, timeout=180)
+    after = stack_launcher.time.monotonic()
+    assert all(url.endswith("/metrics") for url in health_checks)
+    verify.assert_called_once()
+    assert before + 180 <= verify.call_args.kwargs["deadline"] <= after + 180
+
+
 def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeypatch):
     run, processes, health_checks = worker_startup
     monkeypatch.setenv("UCX_TLS", "tcp,self")

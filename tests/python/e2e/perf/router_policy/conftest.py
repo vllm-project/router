@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from pathlib import Path
 
 import pytest
 
-from tests.python.e2e.perf.router_policy.case_loader import concurrency_levels
+from tests.python.e2e.perf.router_policy.case_loader import (
+    concurrency_levels,
+    load_case,
+)
 
 CASES_DIR = Path(__file__).parent / "cases"
 
@@ -24,21 +26,33 @@ def _router_policy_cell_gap():
         time.sleep(gap)
 
 
-def _scenario_cells() -> list[tuple[Path, int]]:
-    """One JSON per policy; expand benchmark_params.max-concurrency into cells."""
+def pytest_addoption(parser):
+    parser.addoption(
+        "--competitor",
+        choices=("smg", "dynamo"),
+        help="Run the selected competitor on the AgentX workloads",
+    )
 
-    cells: list[tuple[Path, int]] = []
+
+def _scenario_cells(competitor: str | None = None) -> list[tuple[Path, int]]:
+    cells = []
     for path in sorted(CASES_DIR.glob("*.json")):
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = load_case(path)
+        if competitor is None and "competitors" in raw:
+            continue
+        if competitor is not None and competitor not in raw.get("competitors", {}):
+            continue
         cells.extend((path, level) for level in concurrency_levels(raw))
     return cells
 
 
 def pytest_generate_tests(metafunc):
-    if "case_file" in metafunc.fixturenames and "concurrency" in metafunc.fixturenames:
-        cells = _scenario_cells()
+    if {"case_file", "concurrency", "competitor"} <= set(metafunc.fixturenames):
+        competitor = metafunc.config.getoption("--competitor")
+        cells = _scenario_cells(competitor)
+        prefix = f"{competitor}/" if competitor else ""
         metafunc.parametrize(
-            ("case_file", "concurrency"),
-            cells,
-            ids=[f"{path.stem}/c{level}" for path, level in cells],
+            ("case_file", "concurrency", "competitor"),
+            [(path, level, competitor) for path, level in cells],
+            ids=[f"{prefix}{path.stem}/c{level}" for path, level in cells],
         )
