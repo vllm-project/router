@@ -28,31 +28,31 @@ def _router_policy_cell_gap():
 
 def pytest_addoption(parser):
     parser.addoption(
-        "--gateway",
+        "--competitor",
         choices=("smg", "dynamo"),
-        help="Run the selected gateway on the AgentX workloads",
+        help="Run the selected competitor on the AgentX workloads",
     )
 
 
-def _scenario_cells(gateway: str | None = None) -> list[tuple[Path, int]]:
+def _scenario_cells(competitor: str | None = None) -> list[tuple[Path, int]]:
     cells = []
     for path in sorted(CASES_DIR.glob("*.json")):
         raw = load_case(path)
-        if gateway is None and "gateways" in raw:
+        if competitor is None and "competitors" in raw:
             continue
-        if gateway is not None and gateway not in raw.get("gateways", {}):
+        if competitor is not None and competitor not in raw.get("competitors", {}):
             continue
         cells.extend((path, level) for level in concurrency_levels(raw))
     return cells
 
 
 def pytest_generate_tests(metafunc):
-    if {"case_file", "concurrency", "gateway"} <= set(metafunc.fixturenames):
-        gateway = metafunc.config.getoption("--gateway")
-        cells = _scenario_cells(gateway)
-        prefix = f"{gateway}/" if gateway else ""
+    if {"case_file", "concurrency", "competitor"} <= set(metafunc.fixturenames):
+        competitor = metafunc.config.getoption("--competitor")
+        cells = _scenario_cells(competitor)
+        prefix = f"{competitor}/" if competitor else ""
         metafunc.parametrize(
-            ("case_file", "concurrency", "gateway"),
-            [(path, level, gateway) for path, level in cells],
+            ("case_file", "concurrency", "competitor"),
+            [(path, level, competitor) for path, level in cells],
             ids=[f"{prefix}{path.stem}/c{level}" for path, level in cells],
         )

@@ -1,4 +1,4 @@
-"""CPU checks for the gateway workloads and replay integrity."""
+"""CPU checks for the competitor workloads and replay integrity."""
 
 import json
 from copy import deepcopy
@@ -11,12 +11,12 @@ from tests.python.e2e.perf.router_policy import case_loader
 from tests.python.e2e.perf.router_policy import (
     test_router_policy_scenarios as scenarios,
 )
-from tests.python.e2e.perf.router_policy.gateways.launch import (
+from tests.python.e2e.perf.router_policy.competitors.launch import (
     dynamo_policy,
     dynamo_workers_ready,
     smg_router_command,
 )
-from tests.python.e2e.perf.router_policy.gateways.replay import (
+from tests.python.e2e.perf.router_policy.competitors.replay import (
     DynamoReplayClient,
 )
 from tests.python.e2e.perf.router_policy.conftest import (
@@ -61,12 +61,12 @@ def test_dynamo_replay_preserves_token_ids_and_native_hints():
 
 
 @pytest.mark.parametrize("layout,prefill", [("pd_merge", 0), ("pd_disagg", 2)])
-def test_gateways_use_shared_deployment(tmp_path, monkeypatch, layout, prefill):
+def test_competitors_use_shared_deployment(tmp_path, monkeypatch, layout, prefill):
     monkeypatch.setattr(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
     case = case_loader.load_router_policy_case(
-        CASES / f"{layout}_gateways.json", gateway="dynamo"
+        CASES / f"{layout}_competitors.json", competitor="dynamo"
     )
     assert case.concurrency == 8
     assert case.task_num == 16 and case.task_waves
@@ -96,13 +96,13 @@ def test_gateways_use_shared_deployment(tmp_path, monkeypatch, layout, prefill):
         yaml.safe_dump({"experiment": {}, "backend": {}, "replay": {}})
     )
     workloads = []
-    for gateway in ("smg", "dynamo"):
+    for competitor in ("smg", "dynamo"):
         arm = case_loader.load_router_policy_case(
-            CASES / f"{layout}_gateways.json", gateway=gateway
+            CASES / f"{layout}_competitors.json", competitor=competitor
         )
         assert arm.per_worker == case.per_worker
-        assert arm.scenario == f"{layout}_agentx_{gateway}"
-        run = open_cell(arm, out_dir=tmp_path / gateway)
+        assert arm.scenario == f"{layout}_agentx_{competitor}"
+        run = open_cell(arm, out_dir=tmp_path / competitor)
         run.ports = ports
         try:
             bench = yaml.safe_load(runtime_config(run).read_text())
@@ -120,7 +120,7 @@ def test_gateways_use_shared_deployment(tmp_path, monkeypatch, layout, prefill):
             events = json.loads(cmd[cmd.index("--kv-events-config") + 1])
             assert events["endpoint"] == f"tcp://*:{ports['kv_pub'][0]}"
             assert ("--kv-transfer-config" in cmd) == bool(prefill)
-            if gateway == "smg":
+            if competitor == "smg":
                 argv = smg_router_command(run)
                 assert "--priority-scheduler-enabled" in argv
                 assert "--routing-key-override" in argv
@@ -145,7 +145,7 @@ def test_dynamo_readiness_counts_generation_instances(
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
     case = case_loader.load_router_policy_case(
-        CASES / f"{layout}_gateways.json", gateway="dynamo"
+        CASES / f"{layout}_competitors.json", competitor="dynamo"
     )
     case = replace(case, served_model_name="/local/model/Qwen3-4B")
     run = open_cell(case, out_dir=tmp_path)
@@ -181,7 +181,7 @@ def test_smg_native_transport_preserves_token_ids_and_usage():
 
     import httpx
 
-    from tests.python.e2e.perf.router_policy.gateways.smg_transport import (
+    from tests.python.e2e.perf.router_policy.competitors.smg_transport import (
         SMGReplayClient,
     )
 
@@ -263,7 +263,7 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
         case_loader, "packaged_replay_agentx_yaml", lambda _: tmp_path / "replay.yaml"
     )
     case = case_loader.load_router_policy_case(
-        CASES / "pd_merge_gateways.json", gateway="dynamo"
+        CASES / "pd_merge_competitors.json", competitor="dynamo"
     )
     run = open_cell(case, out_dir=tmp_path)
     try:
@@ -277,21 +277,22 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
         run.clients.close()
 
 
-def test_gateway_selection_is_opt_in():
+def test_competitor_selection_is_opt_in():
     ordinary = set(_scenario_cells())
-    for gateway in ("smg", "dynamo"):
-        selected = set(_scenario_cells(gateway))
+    for competitor in ("smg", "dynamo"):
+        selected = set(_scenario_cells(competitor))
         assert selected == {
-            (CASES / f"pd_{layout}_gateways.json", 8) for layout in ("merge", "disagg")
+            (CASES / f"pd_{layout}_competitors.json", 8)
+            for layout in ("merge", "disagg")
         }
         assert ordinary and not ordinary.intersection(selected)
 
 
 @pytest.mark.parametrize("layout", ["pd_merge", "pd_disagg"])
-def test_gateway_cases_share_workload_and_run_independently(
+def test_competitor_cases_share_workload_and_run_independently(
     tmp_path, monkeypatch, layout
 ):
-    path = CASES / f"{layout}_gateways.json"
+    path = CASES / f"{layout}_competitors.json"
     config = case_loader.load_case(path)
     reference = case_loader.load_case(CASES / f"{layout}_cache_aware.json")
     assert "baseline_metrics" not in config and "retry" not in config
@@ -313,7 +314,7 @@ def test_gateway_cases_share_workload_and_run_independently(
         )
         assert replay_validator.keywords["validate_usage"]
         assert case.scenario in out_dir.parent.name
-        if case.router["gateway"] == "dynamo":
+        if case.router["competitor"] == "dynamo":
             (out_dir / "dynamo-discovery").mkdir(parents=True)
         assert case.trace_path.is_file()
         seen.append(case)
@@ -321,9 +322,9 @@ def test_gateway_cases_share_workload_and_run_independently(
 
     monkeypatch.setattr(scenarios, "run_router_policy_cell", measure)
     outputs = {}
-    for gateway in ("smg", "dynamo"):
-        outputs[gateway] = scenarios._run_cell(path, 8, gateway)
-        assert seen[-1].router["gateway"] == gateway
+    for competitor in ("smg", "dynamo"):
+        outputs[competitor] = scenarios._run_cell(path, 8, competitor)
+        assert seen[-1].router["competitor"] == competitor
     assert len(seen) == 2
     smg, dynamo = seen
     assert smg.policy != dynamo.policy

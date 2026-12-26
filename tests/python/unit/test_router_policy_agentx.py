@@ -442,10 +442,10 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
 
 
 def test_smg_readiness_shares_worker_deadline(worker_startup, monkeypatch):
-    from tests.python.e2e.perf.router_policy.gateways import launch
+    from tests.python.e2e.perf.router_policy.competitors import launch
 
     run, _, health_checks = worker_startup
-    monkeypatch.setitem(run.case.router, "gateway", "smg")
+    monkeypatch.setitem(run.case.router, "competitor", "smg")
     verify = Mock()
     monkeypatch.setattr(launch, "verify_workers", verify)
     before = stack_launcher.time.monotonic()

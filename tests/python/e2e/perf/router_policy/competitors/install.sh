@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install on top of the repository NVIDIA CI image, one gateway per job.
+# Install on top of the repository NVIDIA CI image, one competitor per job.
 set -euo pipefail
 case "${1:-}" in
     smg) packages=(smg==1.14.0 smg-grpc-servicer==0.15.0 smg-grpc-proto==0.4.27) ;;
@@ -8,7 +8,7 @@ case "${1:-}" in
     *) echo "Usage: $0 smg|dynamo" >&2; exit 2 ;;
 esac
 # Keep all CUDA/engine dependencies that were resolved by the CI image.
-# Pin the NIXL version as well, so both gateways use the same transfer library.
+# Pin the NIXL version as well, so both competitors use the same transfer library.
 constraints=$(mktemp)
 trap 'rm -f "$constraints"' EXIT
 python - "$constraints" <<'PY'
@@ -32,5 +32,5 @@ if [[ "$1" == smg ]]; then
 else
     python -m dynamo.vllm.sidecar --help >/dev/null
     python -m dynamo.frontend --help >/dev/null
-    python -m tests.python.e2e.perf.router_policy.gateways.launch
+    python -m tests.python.e2e.perf.router_policy.competitors.launch
 fi

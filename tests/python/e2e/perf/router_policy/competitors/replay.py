@@ -40,7 +40,7 @@ def install() -> None:
     from agentinfer.agentbench.replay.transport import ReplayTransport
     from transformers import AutoTokenizer
 
-    gateway = os.environ["ROUTER_REPLAY_GATEWAY"]
+    competitor = os.environ["ROUTER_REPLAY_COMPETITOR"]
     context_limit = int(os.environ["ROUTER_REPLAY_CONTEXT_LIMIT"])
     out = Path(os.environ["ROUTER_REPLAY_OUT"])
     tokenizer = AutoTokenizer.from_pretrained(
@@ -73,7 +73,7 @@ def install() -> None:
     def headers(self, task, node):
         values = original_headers(self, task, node)
         program_id = f"{task.runtime_session_id}:{node.actor_id}"
-        if gateway == "smg":
+        if competitor == "smg":
             values["x-smg-routing-key"] = program_id
             return values
         values["x-dynamo-session-id"] = program_id
@@ -85,19 +85,19 @@ def install() -> None:
 
     def body(self, task, node, prompt):
         values = original_body(self, task, node, prompt)
-        if gateway == "dynamo":
+        if competitor == "dynamo":
             values["nvext"] = {"agent_hints": {"osl": node.planned_output_tokens}}
         return values
 
     async def send(self, task, node, prompt):
         if prompt.token_ids is None:
-            raise ValueError("gateway replay requires token-ID prompts")
+            raise ValueError("competitor replay requires token-ID prompts")
         result = await original_send(self, task, node, prompt)
         await release_dynamo_program(self, task, node, prompt, result)
         return result
 
     async def release_dynamo_program(self, task, node, prompt, result):
-        if gateway != "dynamo" or not result.success:
+        if competitor != "dynamo" or not result.success:
             return
         key = (task.runtime_session_id, node.actor_id)
         completed = completed_program_turns.setdefault(key, set())
@@ -146,13 +146,13 @@ def install() -> None:
 
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        if gateway == "smg":
-            from tests.python.e2e.perf.router_policy.gateways.smg_transport import (
+        if competitor == "smg":
+            from tests.python.e2e.perf.router_policy.competitors.smg_transport import (
                 SMGReplayClient,
             )
 
             self.client = SMGReplayClient(self.client)
-        elif gateway == "dynamo":
+        elif competitor == "dynamo":
             self.client = DynamoReplayClient(self.client)
 
     ReplayTransport.__init__ = initialize

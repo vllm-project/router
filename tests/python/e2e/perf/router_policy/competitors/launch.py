@@ -1,4 +1,4 @@
-"""Native SMG and Dynamo gateways for the four-GPU policy suite."""
+"""Native SMG and Dynamo competitors for the four-GPU policy suite."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ def _dynamo_policy_args(policy: Path) -> list[str]:
 
 
 def external_router_command(run: RouterPolicyStack) -> list[str]:
-    if run.case.router["gateway"] == "smg":
+    if run.case.router["competitor"] == "smg":
         return smg_router_command(run)
     return dynamo_router_command(run)
 
@@ -201,7 +201,7 @@ def verify_workers(run: RouterPolicyStack, *, deadline: float) -> None:
     """Verify each engine's model/context before the replay uses it."""
     expected = run.case.per_worker["max_model_len"]
     facts = []
-    if run.case.router["gateway"] == "smg":
+    if run.case.router["competitor"] == "smg":
         import grpc
         from grpc_health.v1 import health_pb2, health_pb2_grpc
         from smg_grpc_proto.generated import vllm_engine_pb2, vllm_engine_pb2_grpc
@@ -255,17 +255,19 @@ def verify_workers(run: RouterPolicyStack, *, deadline: float) -> None:
     (run.out / "engine-models.json").write_text(json.dumps(facts, indent=2))
 
 
-def wait_gateways_ready(run: RouterPolicyStack) -> None:
+def wait_competitor_ready(run: RouterPolicyStack) -> None:
     """Wait for all workers to be registered before taking the initial snapshot."""
     base = f"http://127.0.0.1:{run.ports['router']}"
-    gateway = run.case.router["gateway"]
+    competitor = run.case.router["competitor"]
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         for proc in run.stack:
             if proc.proc.poll() is not None:
-                raise RuntimeError(f"{proc.label} exited before the gateway was ready")
+                raise RuntimeError(
+                    f"{proc.label} exited before the competitor was ready"
+                )
         try:
-            if gateway == "dynamo":
+            if competitor == "dynamo":
                 # v1.6 readiness URL lookup rejects some model names containing
                 # slashes, including an offline model's absolute path. Check the
                 # advertised serving model and the discovered generation endpoints.
@@ -276,7 +278,7 @@ def wait_gateways_ready(run: RouterPolicyStack) -> None:
                 response.raise_for_status()
                 ready = response.json()
                 if dynamo_workers_ready(run, models, ready):
-                    (run.out / "gateway-ready.json").write_text(
+                    (run.out / "competitor-ready.json").write_text(
                         json.dumps({"models": models, "health": ready}, indent=2)
                     )
                     return
@@ -288,14 +290,14 @@ def wait_gateways_ready(run: RouterPolicyStack) -> None:
                 if len(workers) == run.case.worker_count and all(
                     worker.get("is_healthy") for worker in workers
                 ):
-                    (run.out / "gateway-ready.json").write_text(
+                    (run.out / "competitor-ready.json").write_text(
                         json.dumps(ready, indent=2)
                     )
                     return
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             pass
         time.sleep(2)
-    raise RuntimeError(f"{gateway}: four workers did not register")
+    raise RuntimeError(f"{competitor}: four workers did not register")
 
 
 def dynamo_workers_ready(run: RouterPolicyStack, models: dict, health: dict) -> bool:

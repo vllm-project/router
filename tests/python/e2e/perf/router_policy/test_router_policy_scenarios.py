@@ -250,11 +250,13 @@ def validate_replay(
     return checks
 
 
-def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> Path:
-    config = case_at_concurrency(load_case(case_file), concurrency, gateway=gateway)
+def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) -> Path:
+    config = case_at_concurrency(
+        load_case(case_file), concurrency, competitor=competitor
+    )
     baseline_config = BaselineConfig.from_case(config, where=case_file)
     case = load_router_policy_case(
-        case_file.resolve(), concurrency=concurrency, gateway=gateway
+        case_file.resolve(), concurrency=concurrency, competitor=competitor
     )
     trace_file = case.trace_path.name
     # Independent fixture facts: a truncated import/plan cannot redefine them.
@@ -281,7 +283,7 @@ def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> 
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
     # Keep discovery state and replay files isolated when a run suffix is reused.
-    if gateway or baseline_config.metrics:
+    if competitor or baseline_config.metrics:
         out.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
@@ -298,7 +300,7 @@ def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> 
         validate_replay,
         expected_inventory=expected_inventory,
         expected_waves=expected_waves,
-        validate_usage=gateway is not None,
+        validate_usage=competitor is not None,
     )
 
     def run(attempt: BaselineAttempt) -> Path:
@@ -314,7 +316,7 @@ def _run_cell(case_file: Path, concurrency: int, gateway: str | None = None) -> 
 
 
 def test_router_policy_replay_cell(
-    case_file: Path, concurrency: int, gateway: str | None
+    case_file: Path, concurrency: int, competitor: str | None
 ):
     """Workers → router → replay; one concurrency from a scenario JSON."""
-    _run_cell(case_file, concurrency, gateway)
+    _run_cell(case_file, concurrency, competitor)

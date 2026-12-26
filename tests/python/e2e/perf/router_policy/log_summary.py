@@ -154,7 +154,7 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name, *, before_replay=False):
+def sum_metric(path, name, *, before_replay=False, competitor=None):
     total = None
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
@@ -174,6 +174,13 @@ def sum_metric(path, name, *, before_replay=False):
         if name == "smg_servicer_requests_total":
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("finish_reason") not in {"stop", "length"}:
+                continue
+        elif competitor == "dynamo" and name == "vllm:request_success_total":
+            # vLLM Rust counts failed attempts under the success counter too.
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if labels.get("finished_reason") in {"abort", "error"}:
+                if total is None:
+                    total = 0.0
                 continue
         try:
             value = float(match[3])
@@ -274,8 +281,8 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
     """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    gateway = getattr(run.case, "router", {}).get("gateway")
-    if not gateway and run.case.policy not in {
+    competitor = getattr(run.case, "router", {}).get("competitor")
+    if not competitor and run.case.policy not in {
         "kv_aware",
         "kv_aware_aff",
         "kv_aware_bypass",
@@ -303,7 +310,7 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             }
         )
 
-    if gateway == "smg":
+    if competitor == "smg":
         selectors = {
             "admitted": ("smg_scheduler_admit_total", {"outcome": "admitted"}),
             "kv_lookups": ("smg_kv_index_lookup_seconds_count", {}),
@@ -311,7 +318,7 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
         }
         if run.case.prefill_count:
             selectors["nixl"] = ("smg_pd_kv_connector_mode_total", {"mode": "nixl"})
-    elif gateway == "dynamo":
+    elif competitor == "dynamo":
         selectors = {
             "kv_lookups": ("dynamo_router_overhead_indexer_find_matches_ms_count", {}),
             "kv_events": (
@@ -353,12 +360,12 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             value > 0 for value in values
         )
 
-    if gateway:
-        checks["gateway_activity"] = counters
+    if competitor:
+        checks["competitor_activity"] = counters
         for field in selectors:
             if not active((field,)):
                 checks["errors"].append(
-                    f"Missing or invalid {gateway} activity for {field} in {snapshot}"
+                    f"Missing or invalid {competitor} activity for {field} in {snapshot}"
                 )
         return checks
 
@@ -587,10 +594,10 @@ def write_calibration(
                 tpot_ms.append(sample)
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
     makespan = _makespan_seconds(ok)
-    gateway = getattr(case, "router", {}).get("gateway")
+    competitor = getattr(case, "router", {}).get("competitor")
     request_counter = (
         "smg_servicer_requests_total"
-        if gateway == "smg"
+        if competitor == "smg"
         else "vllm:request_success_total"
     )
     worker_requests = []
@@ -600,8 +607,10 @@ def write_calibration(
             run.out / "before" / f"engine{i}.prom",
             run.out / "after" / f"engine{i}.prom",
         )
-        start = sum_metric(before, request_counter, before_replay=True)
-        end = sum_metric(after, request_counter)
+        start = sum_metric(
+            before, request_counter, before_replay=True, competitor=competitor
+        )
+        end = sum_metric(after, request_counter, competitor=competitor)
         worker_requests.append(
             end - start
             if start is not None and end is not None and end >= start
@@ -690,9 +699,9 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
-    if gateway:
+    if competitor:
         control_count, replay_seconds = 0, makespan
-        if gateway == "dynamo":
+        if competitor == "dynamo":
             log = run.out / "dynamo-session-final.jsonl"
             try:
                 controls = [
@@ -712,7 +721,7 @@ def write_calibration(
             replay_throughput_tok_s=output_tokens / replay_seconds
             if replay_seconds
             else None,
-            gateway=gateway,
+            competitor=competitor,
             model=case.model,
             trace_sha256=case.trace_sha256,
             sample_seed=case.sample_seed,

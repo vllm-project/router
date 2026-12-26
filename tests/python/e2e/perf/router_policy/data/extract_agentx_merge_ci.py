@@ -1,4 +1,4 @@
-"""Reproduce the 16-session AgentX slice for the L4 merged gateway comparison."""
+"""Reproduce the 16-session AgentX slice for the L4 merged competitor comparison."""
 
 from __future__ import annotations
 

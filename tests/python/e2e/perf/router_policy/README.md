@@ -322,30 +322,30 @@ existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.
 
-## Independent AgentX gateway runs
+## Independent AgentX competitor runs
 
 Nightly runs `router-smg-perf-e2e` and `router-dynamo-perf-e2e` in separate
-four-L4 jobs. Each job installs its gateway, then runs both layouts with
+four-L4 jobs. Each job installs its competitor, then runs both layouts with
 Qwen3-4B-Instruct-2507, vLLM 0.30.0 and 12 GiB of GPU KV per worker.
 The default pytest selection still runs only vLLM Router.
 
 Run from the repository root in a fresh NVIDIA CI container with four GPUs.
-Set `gateway` to `smg` or `dynamo` before installing the corresponding packages.
+Set `competitor` to `smg` or `dynamo` before installing the corresponding packages.
 
 ```bash
-gateway=smg
-bash tests/python/e2e/perf/router_policy/gateways/install.sh "$gateway"
-python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway "$gateway"
+competitor=smg
+bash tests/python/e2e/perf/router_policy/competitors/install.sh "$competitor"
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor "$competitor"
 ```
 
-Each layout has one workload for both gateways. The manifest inherits the
-runtime, benchmark and workers from `workload_from`. The `gateways` map sets
-the dashboard policy label for the selected gateway.
+Each layout has one workload for both competitors. The manifest inherits the
+runtime, benchmark and workers from `workload_from`. The `competitors` map sets
+the dashboard policy label for the selected competitor.
 
-- [Merged](cases/pd_merge_gateways.json) replays 64 requests on four workers
+- [Merged](cases/pd_merge_competitors.json) replays 64 requests on four workers
   with a 65,536-token context. The existing merged Router series uses
   TraceLab and is a different workload.
-- [Disaggregated](cases/pd_disagg_gateways.json) uses the existing Router
+- [Disaggregated](cases/pd_disagg_competitors.json) uses the existing Router
   AgentX workload and worker settings, with 34 requests on two prefill
   and two decode workers using NIXL.
 
@@ -361,7 +361,8 @@ leaves the full replay rate null.
 
 `worker_requests` measures successful completions at each worker, including
 control traffic and retries that reached the engine. SMG counts only `stop`
-and `length` finishes. A missing counter yields null for that worker.
+and `length` finishes. Dynamo excludes vLLM attempts with `finished_reason`
+set to `abort` or `error`. A missing counter yields null for that worker.
 
 Each successful cell publishes its own JSON to
 `tests/python/e2e/results/perf/router_policy/`. Compare the series on the

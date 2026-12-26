@@ -1,7 +1,7 @@
 {
   "id": "pd_merge_agentx",
   "workload_from": "pd_merge_cache_aware.json",
-  "gateways": {
+  "competitors": {
     "smg": "smg_sticky_cache_aware",
     "dynamo": "dynamo_thunderagent_kv"
   },

@@ -67,7 +67,7 @@ def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies
     ]
 
 
-def test_gateway_checks_tokens_after_shared_replay_validation(tmp_path):
+def test_competitor_checks_tokens_after_shared_replay_validation(tmp_path):
     result = tmp_path / "result"
     result.mkdir()
     rows = _write_replay_artifacts(result, {"s": ["r"]}, ["s"])
@@ -1322,7 +1322,7 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
 
 
 @pytest.mark.parametrize(
-    "gateway,policy,metrics",
+    "competitor,policy,metrics",
     [
         (
             "smg",
@@ -1336,14 +1336,14 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
         ),
     ],
 )
-def test_gateway_publishes_its_own_valid_cell(
-    calibration_run, gateway, policy, metrics
+def test_competitor_publishes_its_own_valid_cell(
+    calibration_run, competitor, policy, metrics
 ):
     run = calibration_run
     run.case = SimpleNamespace(
         policy=policy,
-        router={"gateway": gateway},
-        scenario=f"pd_merge_agentx_{gateway}",
+        router={"competitor": competitor},
+        scenario=f"pd_merge_agentx_{competitor}",
         prefill_count=0,
         concurrency=8,
         task_num=1,
@@ -1358,7 +1358,7 @@ def test_gateway_publishes_its_own_valid_cell(
     (run.out / "before").mkdir()
     before = run.out / "before/engine0.prom"
     after = run.out / "after/engine0.prom"
-    if gateway == "smg":
+    if competitor == "smg":
         before.write_text('smg_servicer_requests_total{finish_reason="stop"} 2\n')
         after.write_text(
             'smg_servicer_requests_total{rank="0",finish_reason="stop"} 2\n'
@@ -1369,7 +1369,12 @@ def test_gateway_publishes_its_own_valid_cell(
         )
     else:
         before.write_text("# TYPE vllm:request_success counter\n")
-        after.write_text('vllm:request_success_total{finished_reason="length"} 2\n')
+        after.write_text(
+            'vllm:request_success_total{finished_reason="length"} 1\n'
+            'vllm:request_success_total{engine="0",finished_reason="stop"} 1\n'
+            'vllm:request_success_total{finished_reason="abort"} 3\n'
+            'vllm:request_success_total{finished_reason="error"} 4\n'
+        )
         (run.out / "dynamo-session-final.jsonl").write_text(
             '{"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
         )
@@ -1404,25 +1409,33 @@ def test_gateway_publishes_its_own_valid_cell(
     dest = case_loader.router_policy_result_path(run.case.scenario, 8, 1, "unit_test")
     stats = json.loads(dest.read_text())
     assert stats["router_policy"] == policy
-    assert stats["gateway"] == gateway
+    assert stats["competitor"] == competitor
     assert stats["trace_sha256"] == "digest"
     assert stats["topology"] == "pd_merged"
-    assert stats["worker_requests"] == ([1] if gateway == "smg" else [2])
+    assert stats["worker_requests"] == ([1] if competitor == "smg" else [2])
     assert stats["throughput_tok_s"] == 3
-    assert stats["control_requests"] == (0 if gateway == "smg" else 1)
-    assert stats["replay_seconds"] == (1 if gateway == "smg" else 2)
-    assert stats["replay_throughput_tok_s"] == (3 if gateway == "smg" else 1.5)
+    assert stats["control_requests"] == (0 if competitor == "smg" else 1)
+    assert stats["replay_seconds"] == (1 if competitor == "smg" else 2)
+    assert stats["replay_throughput_tok_s"] == (3 if competitor == "smg" else 1.5)
 
     after.write_text("unrelated_counter 1\n")
-    if gateway == "dynamo":
+    if competitor == "dynamo":
         (run.out / "dynamo-session-final.jsonl").unlink()
     publish()
     stats = json.loads(dest.read_text())
     assert stats["worker_requests"] == [None]
-    if gateway == "dynamo":
+    if competitor == "dynamo":
         assert stats["throughput_tok_s"] == 3
         assert stats["control_requests"] is None
         assert stats["replay_throughput_tok_s"] is None
+
+
+def test_dynamo_failed_attempts_are_not_worker_completions(tmp_path):
+    snapshot = tmp_path / "engine0.prom"
+    counter = "vllm:request_success_total"
+    snapshot.write_text(f'{counter}{{finished_reason="abort"}} 2\n')
+    assert log_summary.sum_metric(snapshot, counter, competitor="dynamo") == 0
+    assert log_summary.sum_metric(snapshot, counter) == 2
 
 
 def test_session_final_timing_uses_latest_response():

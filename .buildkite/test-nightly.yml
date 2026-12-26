@@ -296,8 +296,8 @@ steps:
           - "image-build"
         command: |
           set -e
-          bash tests/python/e2e/perf/router_policy/gateways/install.sh smg
-          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway smg
+          bash tests/python/e2e/perf/router_policy/competitors/install.sh smg
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor smg
         artifact_paths:
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
           - "tests/python/e2e/results/perf/router_policy/**/*"
@@ -312,8 +312,8 @@ steps:
           - "image-build"
         command: |
           set -e
-          bash tests/python/e2e/perf/router_policy/gateways/install.sh dynamo
-          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --gateway dynamo
+          bash tests/python/e2e/perf/router_policy/competitors/install.sh dynamo
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor dynamo
         artifact_paths:
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
           - "tests/python/e2e/results/perf/router_policy/**/*"
