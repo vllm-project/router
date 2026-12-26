@@ -224,6 +224,7 @@ impl PdRouterBase {
                 prepare_http_token_inputs(
                     &self.client,
                     bases,
+                    &|_| true,
                     request,
                     route,
                     headers,

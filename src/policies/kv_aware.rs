@@ -2511,6 +2511,56 @@ impl KvAwarePolicy {
         )
     }
 
+    /// Score an immutable Program snapshot without taking execution load,
+    /// learning affinity, or emitting an actual worker-selection metric.
+    pub(crate) fn recommend_program(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        input: QualifiedKvInput<'_>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) -> Option<usize> {
+        let identity = SelectionIdentity {
+            lora_name,
+            cache_salt,
+            affinity_key: None,
+        };
+        let mut plan = self.prepare_selection(workers, input, &identity, true, false, false)?;
+        plan.discard_revoked_credit();
+        let mut views = self.candidate_views(workers, &plan);
+        let mut pins = Vec::new();
+        let mut has_credit = false;
+        for (position, view) in views.iter_mut().enumerate() {
+            let params = CostParams {
+                block_size: plan.bindings[position].block_size,
+                ..self.params
+            };
+            if request_prefill_tokens(view, &params) >= view.input_tokens as u64 {
+                continue;
+            }
+            // Use the same lookup evidence as dispatch. HTTP load is keyed by
+            // origin, but the publisher's instance ID and rank own the KV proof.
+            if let Some((guards, _)) = pin_credit(plan.placement_for(position)) {
+                pins.extend(guards);
+                has_credit = true;
+            } else {
+                view.matches = &[];
+                view.prefill_tokens = None;
+            }
+        }
+        let position = if has_credit {
+            let (costs, components) = self.score_candidates(&plan, &views)?;
+            self.pick_among(plan.has_tokens, &costs, &components)?
+        } else {
+            // A cold Program may stay on this rank for many turns.
+            (0..views.len()).min_by_key(|&i| {
+                let load = views[i].load;
+                (load.active_requests, load.active_prefill_tokens)
+            })?
+        };
+        Some(plan.healthy[position])
+    }
+
     pub(crate) fn select_worker_with_qualified_inputs(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -2965,6 +3015,15 @@ impl KvAwarePolicy {
             .iter()
             .filter_map(WorkerPrompts::input_tokens)
             .max()
+            // A bound Program re-prices only its winner. A failed render
+            // can still use the other origins' lengths, never their KV hits.
+            .or_else(|| match input.tokens {
+                KvRequestTokens::PerWorker(inputs) if workers.len() == 1 => inputs
+                    .values()
+                    .filter_map(|ids| WorkerPrompts::Batch(ids).input_tokens())
+                    .max(),
+                _ => None,
+            })
             .unwrap_or(0);
         let has_tokens = known_input_tokens > 0;
         if !has_tokens {
@@ -5813,6 +5872,42 @@ mod tests {
             .score(&[candidate], &CostParams::default(), &mut costs)
             .unwrap();
         assert!(costs[0] > 0.0);
+    }
+
+    #[test]
+    fn program_recommendation_uses_prepared_ids_without_reserving_the_worker() {
+        let policy = KvAwarePolicy::default();
+        let warm = register_full(&policy, "grpc://warm", target("grpc://warm", 0), "model", 2);
+        policy.register_target("grpc://cold", target("grpc://cold", 0));
+        let ids = [1_u32, 2, 3, 4, 5, 6];
+        warm_full(&warm, 0, &ids[..4]);
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new("grpc://cold".into(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("grpc://warm".into(), WorkerType::Regular)),
+        ];
+        workers[1].increment_load();
+        let recommend = |prompt: &[u32]| {
+            let input = QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(prompt)),
+                eligibility: None,
+                cache_read_fallback: None,
+            };
+            policy.recommend_program(&workers, input, None, None)
+        };
+        assert_eq!(recommend(&ids), Some(1));
+        let miss = &ids[2..];
+        assert_eq!(recommend(miss), Some(0));
+        assert_eq!(workers[0].load(), 0);
+        assert_eq!(workers[1].load(), 1);
+
+        // With no reusable prefix, prefill work only breaks request-count ties.
+        let slots = policy.slot_manager().unwrap();
+        slots.begin_prefill(&policy.target_for_worker(workers[0].as_ref()), 1000);
+        assert_eq!(recommend(miss), Some(1));
+        workers[1].increment_load();
+        assert_eq!(recommend(miss), Some(0));
+        // A single matched final block must still be recomputed for logits.
+        assert_eq!(recommend(&ids[..2]), Some(0));
     }
 
     #[test]

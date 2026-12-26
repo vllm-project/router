@@ -2,16 +2,31 @@
 //! A Program target is authoritative. Its only policy operation is the KV
 //! observation on that one worker. It must never fall through to native routing.
 use super::Router;
-use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
+use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::policies::{
     kv_aware_ops,
     regular::{LegacyText, RegularRequest, SelectedWorker},
-    AffinityKey, LoadBalancingPolicy,
+    AffinityKey, KvRequestTokens, LoadBalancingPolicy,
 };
+use crate::program_core::binding::ProgramTargetEligibility;
 use crate::request_identity::StableIdentity;
 use crate::session_affinity::{pin_key, SessionAffinity};
 use axum::http::HeaderMap;
 use std::{borrow::Cow, sync::Arc};
+
+#[derive(Debug)]
+pub(super) struct RegularEligibility {
+    pub registry: Arc<WorkerRegistry>,
+    pub model: Option<String>,
+}
+
+impl ProgramTargetEligibility for RegularEligibility {
+    fn allows(&self, target: &str) -> bool {
+        self.registry.get_by_url(target).is_some_and(|worker| {
+            Router::eligible_program_worker(worker.as_ref(), self.model.as_deref())
+        })
+    }
+}
 
 pub(super) struct PlacementKeys {
     pub kv: Option<AffinityKey>,
@@ -22,6 +37,7 @@ pub(super) enum Destination<'a> {
     Program {
         target: &'a str,
         expected_model: Option<&'a str>,
+        prepared_workers: &'a [Arc<dyn Worker>],
     },
     Native {
         workers: &'a [Arc<dyn Worker>],
@@ -71,6 +87,37 @@ impl Router {
             Some(model) => self.policy_registry.get_policy_or_default(model),
             None => self.policy_registry.get_default_policy(),
         }
+    }
+
+    pub(super) fn kv_program_policy(&self, model_id: Option<&str>) -> Arc<dyn LoadBalancingPolicy> {
+        let policy = self.policy_for_model(model_id);
+        if kv_aware_ops(policy.as_ref()).is_some() {
+            policy
+        } else {
+            // Model hints can override native routing. Membership also registers
+            // each rank with the default KV policy used by Program binding.
+            self.policy_registry.get_default_policy()
+        }
+    }
+
+    /// Recheck the resolved registry pool before sending a prompt. Worker URLs
+    /// may be reused by another model while a Program waits for capacity.
+    pub(super) fn program_worker(
+        &self,
+        target: &str,
+        registry_model: Option<&str>,
+    ) -> Option<Arc<dyn Worker>> {
+        self.worker_registry
+            .get_by_url(target)
+            .filter(|worker| Self::eligible_program_worker(worker.as_ref(), registry_model))
+    }
+
+    fn eligible_program_worker(worker: &dyn Worker, registry_model: Option<&str>) -> bool {
+        worker.worker_type() == WorkerType::Regular
+            && worker.is_available()
+            && registry_model.is_none_or(|model| {
+                worker.model_id() == model || Self::serves_program_alias(worker, model)
+            })
     }
 
     pub(super) fn available_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
@@ -142,7 +189,7 @@ impl Router {
 
     pub(super) fn place<'a>(
         &self,
-        request: RegularRequest<'_>,
+        mut request: RegularRequest<'_>,
         destination: Destination<'_>,
         declared_model: Option<&str>,
         headers: Option<&HeaderMap>,
@@ -162,18 +209,21 @@ impl Router {
             Destination::Program {
                 target,
                 expected_model,
+                prepared_workers,
             } => {
                 // A tokenization RPC can outlive a worker. Check the current
                 // registration and its availability immediately before dispatch.
-                let worker = self.worker_registry.get_by_url(target)?;
-                if !worker.is_available()
-                    || expected_model.is_some_and(|model| {
-                        worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
-                    })
-                {
-                    return None;
-                }
+                let worker = self.program_worker(target, expected_model)?;
                 let mask = eligibility(std::slice::from_ref(&worker));
+                // A replacement during the final render can serve the turn,
+                // but it must not inherit the previous registration's KV input.
+                if matches!(request.tokens, KvRequestTokens::PerWorker(_))
+                    && !prepared_workers
+                        .iter()
+                        .any(|prepared| Arc::ptr_eq(prepared, &worker))
+                {
+                    request.tokens = KvRequestTokens::Shared(None);
+                }
                 Some(request.bound(worker, mask.as_deref()))
             }
             Destination::Native {
@@ -187,9 +237,13 @@ impl Router {
                 excluded,
                 pin,
                 session,
-                |text| {
+                |kind| {
+                    let text = match kind {
+                        LegacyText::Request if !request.policy.needs_request_text() => None,
+                        _ => legacy_text(kind),
+                    };
                     (
-                        legacy_text(text),
+                        text,
                         Self::apply_session_key(
                             Self::headers_to_request_headers(headers),
                             body_session_key,

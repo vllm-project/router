@@ -34,7 +34,6 @@ use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
 use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use probe::worker_serves_base_model;
 use probe::{
     base_model_names, fetch_kv_event_sources, fetch_native_sources, fetch_source_report,

@@ -84,6 +84,17 @@ New bindings compete with feasible resumes for the same rank using request
 priority, force-resume and segment yield, then the arrival time of each Program's head turn.
 Set `capacity_first_binding` to `false` and use a legacy strategy to restore binding before queuing.
 
+For KV-based initial placement, set `capacity_first_binding` to `true`,
+`binding_strategy` to `kv_aware` and the regular worker policy to `kv_aware`.
+If no eligible rank can reuse any tokens, the Router chooses the rank with
+the fewest in-flight requests, breaking ties by remaining Prefill tokens.
+The gRPC frontend supplies the exact
+post-truncation IDs that dispatch will send. HTTP reuses the per-worker input
+preparation result. A recommendation takes no worker load and fails closed
+if the scoring snapshot contains a replaced worker. Changing the transport
+preserves the Program key and both scheduling switches.
+
+
 ```bash
 curl -fsS http://127.0.0.1:3001/health
 curl -fsS http://127.0.0.1:3001/scheduling/diagnostics | python -m json.tool
@@ -107,7 +118,7 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `resume_order` | `mru` | Orders ordinary Rank-local resume candidates within the same force-resume, request-priority, and segment-yield tier. Supported values are `mru` and `fcfs`; cross-Rank resume is always FCFS. |
 | `cross_rank_headroom_ratio` | `1.2` | Controls cross-Rank migration conservatism. A destination must have at least the source Rank's free capacity plus this multiple of the Program's complete estimated context. It has no effect when `global_queue` is `false`. |
 | `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
-| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, and `cache_aware`; it does not replace admission or resume decisions. |
+| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, and `kv_aware`. The last option requires `capacity_first_binding` and prepared KV inputs for KV scoring. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |
 | `token_count_mode` | `exact` | Apply available prepared counts after matching Engine settlements, otherwise estimate. `estimated` is a supported compatibility override, not deprecated. `shadow` is an advanced diagnostic that keeps estimated decisions and records prepared counterfactuals even after verification. See [Input-token facts](#input-token-facts). |
