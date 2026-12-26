@@ -1,3 +1,4 @@
+use super::request_metrics;
 // vLLM PD (Prefill-Decode) Router Implementation
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::completion_route::reject_full_report;
@@ -2244,6 +2245,7 @@ impl RouterTrait for VllmPDRouter {
             return response;
         }
         if !self.runtime.use_discovery && self.uses_grpc_pools() {
+            request_metrics::disable();
             return self.route_grpc_chat(headers, body).await;
         }
         if self.program_turn_enabled(headers, &body.other) {
@@ -2301,6 +2303,7 @@ impl RouterTrait for VllmPDRouter {
         }
         match serde_json::to_value(body) {
             Ok(request_json) if !self.runtime.use_discovery && self.uses_grpc_pools() => {
+                request_metrics::disable();
                 self.route_grpc_completion(headers, body, request_json)
                     .await
             }

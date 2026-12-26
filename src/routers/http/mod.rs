@@ -16,6 +16,7 @@ pub mod pd_types;
 mod pd_warm_remote;
 mod producer_stream;
 mod program_adapter;
+pub(crate) mod request_metrics;
 mod response_usage;
 pub mod router;
 mod sse;

@@ -26,6 +26,7 @@ impl PdRuntime {
         let Some(decode_worker) = self.program_decode_worker(&target_id) else {
             return program_unavailable(&completion, "Program decode target left the pool");
         };
+        request_metrics::worker(decode_worker.as_ref());
         // Snapshot once per turn: upstream returns a Result now, and the
         // cold fallback below reuses the selection made from this snapshot.
         let prefill_candidates = match self.program_prefill_candidates() {
