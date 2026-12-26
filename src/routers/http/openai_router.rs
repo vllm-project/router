@@ -279,6 +279,12 @@ impl super::super::RouterTrait for OpenAIRouter {
             ] {
                 obj.remove(key);
             }
+            if let Some(options) = obj
+                .get_mut("stream_options")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                options.remove("continuous_usage_stats");
+            }
         }
 
         let url = format!("{}/v1/chat/completions", self.base_url);

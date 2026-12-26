@@ -8573,8 +8573,8 @@ async fn injected_usage_preserves_content_deltas_and_client_usage_opt_in() {
     for exact in [false, true] {
         for client_usage in [false, true] {
             let mut router = router_pointing_at(address);
-            // Raw completion forwarding is the KV-aware path; ordinary
-            // typed forwarding intentionally drops unknown stream options.
+            // The KV-aware policy selects raw completion forwarding, the path
+            // this test covers.
             router.policy_registry = create_test_kv_router().policy_registry.clone();
             if exact {
                 router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
