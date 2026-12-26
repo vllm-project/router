@@ -513,22 +513,138 @@ fn rejected_target_and_cancelled_head_do_not_change_the_ledger() {
 }
 
 #[test]
-fn unbound_heads_do_not_force_an_idle_program_to_yield() {
-    for global_queue in [false, true] {
+fn only_global_waiters_needing_the_seat_trigger_segment_yield() {
+    for (global, spare, output, priority, yields) in [
+        (false, false, 100, 0, false),
+        (true, true, 100, 0, false),
+        (true, false, 20_000, 0, false),
+        (true, false, 100, -1, false),
+        (true, false, 100, 0, true),
+    ] {
         let mut ledger = ledger();
-        ledger.config.global_queue = global_queue;
+        ledger.config.global_queue = global;
         ledger.config.progress_ttl.max_segment_rounds = 1;
         let dispatch = run_owner(&ledger, 100);
-        let cold = retain(&ledger, Some(100));
+        if spare {
+            add_second_rank(&ledger);
+        }
+        let id = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"cold","priority":priority,"expected_output_length":output
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        let cold = ledger.arrive(id, 100.into(), None).register(None).unwrap();
         ledger.complete(&dispatch, true, false, Some(100), None);
         assert_eq!(
             ledger.state.lock().decisions[dispatch.program()].last_pause_reason,
-            None
+            yields
+                .then_some(crate::admission::scheduler_state::ProgramPauseReason::MaxSegmentYield)
         );
-        assert!(cold.binding_task().unwrap().is_none());
-        add_second_rank(&ledger);
-        let task = cold.binding_task().unwrap().unwrap();
-        assert!(ledger.transaction().commit_binding(&task, "rank-1"));
+        if yields {
+            let task = cold.binding_task().unwrap().unwrap();
+            // Even if the owner returns while first placement is being scored,
+            // the existing one-shot yield order still applies.
+            let returning = queue_named(&ledger, "owner", None);
+            assert!(claim(&ledger, &returning).is_none());
+            assert!(ledger.transaction().commit_binding(&task, "rank-0"));
+            drop(cold);
+            assert!(claim(&ledger, &returning).is_some());
+        } else if spare {
+            let task = cold.binding_task().unwrap().unwrap();
+            assert!(ledger.transaction().commit_binding(&task, "rank-1"));
+        } else {
+            assert!(cold.binding_task().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn placement_uses_only_fresh_running_counts_in_worker_order() {
+    let ledger = ledger();
+    add_second_rank(&ledger);
+    let mut stale = observation(0., 21);
+    stale.target_id = "rank-1".into();
+    stale.dp_rank = Some(1);
+    stale.observed_at -= ledger.config.metrics_interval * 4;
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0), target(1)]),
+        [observation(0., 20), stale],
+    );
+    assert_eq!(
+        ledger.running_requests(["rank-1", "rank-0", "missing"].into_iter()),
+        [0, 20, 0]
+    );
+}
+
+#[test]
+fn unbound_heads_use_the_existing_force_deadline_for_growth_only() {
+    for pd_mode in [false, true] {
+        for global in [false, true] {
+            let mut config = ProgramSchedulerConfig {
+                capacity_first_binding: true,
+                global_queue: global,
+                pd_mode,
+                admission_waiting_request_threshold: 2,
+                ..Default::default()
+            };
+            config.progress_ttl.token_capacity = Some(10_000);
+            config.progress_ttl.stats_window_size = 1;
+            let ledger = Admission::new(config);
+            install(&ledger, "model");
+            let observe = |waiting| {
+                let mut raw = observation(0., 0);
+                raw.waiting_requests = Some(waiting);
+                ledger.apply_observations(ledger.begin_observation(&[target(0)]), [raw]);
+            };
+            observe(0);
+            ledger
+                .state
+                .lock()
+                .rank_factors
+                .get_mut("rank-0")
+                .unwrap()
+                .push_request(
+                    crate::admission::RequestSample {
+                        prompt_tokens: 8_100,
+                        completion_tokens: 10,
+                        cached_prompt_tokens: 4_100,
+                        context_growth_tokens: Some(4_000),
+                        e2e_seconds: 1.,
+                        decode_seconds: Some(1.),
+                        queue_seconds: 0.,
+                        rounds_since_ttl_pause: 2,
+                        finished_at: Instant::now(),
+                    },
+                    1,
+                );
+            let ordinary = retain(&ledger, Some(10));
+            assert!(ordinary.binding_task().unwrap().is_none());
+            let expired = |name, output| {
+                let id = ProgramIdentity::from_request(
+                    None,
+                    Some(&json!({"vllm_xargs":{"agentic_context":{
+                        "program_id":name,"deadline_seconds":0,"expected_output_length":output
+                    }}})),
+                    Some("model"),
+                )
+                .unwrap()
+                .unwrap();
+                ledger.arrive(id, 100.into(), None).register(None).unwrap()
+            };
+            let cold = expired("cold", 10);
+            let oversized = expired("oversized", 20_000);
+            assert!(oversized.binding_task().unwrap().is_none());
+            let task = cold.binding_task().unwrap().unwrap();
+            observe(2);
+            assert!(!ledger.transaction().commit_binding(&task, "rank-0"));
+            observe(0);
+            assert!(ledger.transaction().commit_binding(&task, "rank-0"));
+            assert!(claim(&ledger, &cold).is_some());
+        }
     }
 }
 

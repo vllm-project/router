@@ -2524,6 +2524,7 @@ impl KvAwarePolicy {
         input: QualifiedKvInput<'_>,
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
+        running: &[usize],
     ) -> Option<usize> {
         let identity = SelectionIdentity {
             lora_name,
@@ -2536,6 +2537,11 @@ impl KvAwarePolicy {
         let mut pins = Vec::new();
         let mut has_credit = false;
         for (position, view) in views.iter_mut().enumerate() {
+            // The prepared plan can exclude workers. Reports use original worker indices.
+            view.load.active_requests = view
+                .load
+                .active_requests
+                .max(*running.get(plan.healthy[position])?);
             let params = CostParams {
                 block_size: plan.bindings[position].block_size,
                 ..self.params
@@ -5899,14 +5905,17 @@ mod tests {
             Arc::new(BasicWorker::new("grpc://warm".into(), WorkerType::Regular)),
         ];
         workers[1].increment_load();
-        let recommend = |prompt: &[u32]| {
+        let reported = |prompt: &[u32], running: &[usize]| {
             let input = QualifiedKvInput {
                 tokens: KvRequestTokens::Shared(Some(prompt)),
                 eligibility: None,
                 cache_read_fallback: None,
             };
-            policy.recommend_program(&workers, input, None, None)
+            policy.recommend_program(&workers, input, None, None, running)
         };
+        let recommend = |prompt: &[u32]| reported(prompt, &[0, 0]);
+        assert_eq!(reported(&ids, &[0, 20]), Some(0));
+        assert_eq!(reported(&ids[2..], &[20, 1]), Some(1));
         assert_eq!(recommend(&ids), Some(1));
         let miss = &ids[2..];
         assert_eq!(recommend(miss), Some(0));

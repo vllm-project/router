@@ -101,6 +101,25 @@ impl Admission {
         self.state.lock().dispatch_is_current(dispatch)
     }
 
+    /// Snapshot worker-reported concurrency after any asynchronous input preparation.
+    pub(crate) fn running_requests<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Vec<usize> {
+        let state = self.state.lock();
+        let now = Instant::now();
+        targets
+            .map(|id| {
+                state
+                    .observations
+                    .get(id)
+                    .filter(|sample| self.observation_is_fresh(sample, now))
+                    .and_then(|sample| sample.running_requests)
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
     /// Fresh rank load for a calibrated PD decision; never grants capacity.
     pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
         let state = self.state.lock();

@@ -172,7 +172,13 @@ impl SessionRankScorer for ProgramPlacement<'_> {
             .router
             .kv_program_policy(self.model_pool.routing_model());
         let kv = kv_aware_policy(policy.as_ref()).ok_or(ScheduleError::NoTargets)?;
-        let index = kv.recommend_program(&workers, input, lora, self.cache_salt);
+        let running = self
+            .router
+            .program_scheduler
+            .as_ref()
+            .ok_or(ScheduleError::NoTargets)?
+            .running_requests(workers.iter().map(|worker| worker.url()));
+        let index = kv.recommend_program(&workers, input, lora, self.cache_salt, &running);
         // An HTTP render can outlive its worker. Reusing a URL does not
         // make the replacement's tokenizer or KV evidence interchangeable.
         if workers

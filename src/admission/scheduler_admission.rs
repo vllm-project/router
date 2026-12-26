@@ -432,7 +432,12 @@ impl WaitingTurn<'_> {
                     .and_then(|decision| decision.force_resume_deadline)
                     .filter(|force| *force > now);
                 match force {
-                    Some(at) if !ledger.config.pd_mode => at.min(self.deadline),
+                    Some(at)
+                        if !ledger.config.pd_mode
+                            && !state.capacity_waiters.contains(handle.program()) =>
+                    {
+                        at.min(self.deadline)
+                    }
                     Some(at) => at.min(refresh),
                     None => refresh,
                 }
@@ -738,25 +743,24 @@ impl Admission {
         right: &ProgramRef,
         now: Instant,
     ) -> Ordering {
-        let left_state = &state.decisions[left];
-        let right_state = &state.decisions[right];
-        let left_forced = left_state
+        self.resume_tier(state, right, now)
+            .cmp(&self.resume_tier(state, left, now))
+    }
+
+    pub(super) fn resume_tier(
+        &self,
+        state: &ProgramSchedulerState,
+        program: &ProgramRef,
+        now: Instant,
+    ) -> (bool, i64) {
+        let forced = state.decisions[program]
             .force_resume_deadline
             .is_some_and(|deadline| deadline <= now);
-        let right_forced = right_state
-            .force_resume_deadline
-            .is_some_and(|deadline| deadline <= now);
-        let left_priority = state
+        let priority = state
             .runtime
-            .front_request_hints(left)
+            .front_request_hints(program)
             .map_or(0, |hints| hints.priority);
-        let right_priority = state
-            .runtime
-            .front_request_hints(right)
-            .map_or(0, |hints| hints.priority);
-        right_forced
-            .cmp(&left_forced)
-            .then_with(|| right_priority.cmp(&left_priority))
+        (forced, priority)
     }
 
     fn segment_yield_cmp(
@@ -2696,7 +2700,13 @@ mod tests {
         assert!(next.binding_task().unwrap().is_some());
         let state = scheduler.test_ledger().state.lock();
         let successor = next.handle().program();
-        assert_eq!(state.decisions[successor].force_resume_deadline, None);
+        assert_eq!(
+            state.decisions[successor].force_resume_deadline,
+            state
+                .runtime
+                .front_arrived_at(successor)
+                .map(|at| at + scheduler.test_ledger().config.queue_timeout)
+        );
         assert_eq!(
             state.decisions[successor].queued_at,
             state.runtime.front_arrived_at(successor)

@@ -615,7 +615,7 @@ impl Admission {
             self.release_program(&mut state, dispatch.program(), now);
         }
         if !self.config.binding_only {
-            self.yield_completed_segment(&mut state, dispatch.program(), now);
+            self.yield_completed_segment(&mut state, dispatch, now);
             state.runtime.notify_front(dispatch.program());
         }
         self.run_periodic_decisions(&mut state, now);

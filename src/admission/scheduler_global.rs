@@ -5,7 +5,7 @@
 
 use super::scheduler::Admission;
 use super::scheduler_admission::RankAdmissionPlan;
-use super::scheduler_state::ProgramSchedulerState;
+use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{ProgramRef, ProgramState};
 use std::time::Instant;
 
@@ -20,11 +20,28 @@ impl Admission {
         for model_pool in model_pools {
             loop {
                 let queued = self.ordered_waiters(state, state.global_queues.get(&model_pool), now);
-                let Some((program, target_id, plan)) = queued.into_iter().find_map(|program| {
-                    let target_id = state.decisions.get(program)?.last_target.as_ref()?;
-                    self.rank_admission_plan(state, program, target_id, now)
-                        .map(|plan| (program.clone(), target_id.clone(), plan))
-                }) else {
+                let Some((program, target_id, plan)) =
+                    queued.iter().enumerate().find_map(|(i, &program)| {
+                        let decision = state.decisions.get(program)?;
+                        let target_id = decision.last_target.as_ref()?;
+                        let plan = self.rank_admission_plan(state, program, target_id, now)?;
+                        // Scoring runs outside the lock. A returning owner must
+                        // still respect the existing one-shot yield order.
+                        if !self.config.pd_mode
+                            && decision.last_pause_reason
+                                == Some(ProgramPauseReason::MaxSegmentYield)
+                            && queued[..i].iter().any(|&head| {
+                                state.decisions[head].last_target.is_none()
+                                    && self
+                                        .rank_admission_plan(state, head, target_id, now)
+                                        .is_some()
+                            })
+                        {
+                            return None;
+                        }
+                        Some((program.clone(), target_id.clone(), plan))
+                    })
+                else {
                     break;
                 };
                 self.commit_admission(state, &program, &target_id, plan, now);

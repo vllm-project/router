@@ -39,29 +39,33 @@ impl Admission {
             .expect("retained Program");
         decision.queued_at = Some(arrived_at);
         decision.force_resume_deadline = None;
-        let estimate = if let Some(target) = decision.last_target.clone() {
-            let queue = if self.config.global_queue {
-                state
-                    .global_queues
-                    .entry(candidate.model_pool().to_owned())
-                    .or_default()
-            } else {
-                state.rank_queues.entry(target.clone()).or_default()
-            };
+        let target = decision.last_target.clone();
+        if target.is_none() {
+            if !self.capacity_first() {
+                return;
+            }
+            state.capacity_waiters.insert(candidate.clone());
+        }
+        // Unbound heads still use the existing force deadline. Without one,
+        // a growth forecast can prevent the next sample on an idle rank.
+        let now = Instant::now();
+        let estimate = if self.config.global_queue {
+            let queue = state
+                .global_queues
+                .entry(candidate.model_pool().to_owned())
+                .or_default();
             if !queue.contains(candidate) {
                 queue.push_back(candidate.clone());
             }
-            let now = Instant::now();
-            if self.config.global_queue {
-                self.global_force_resume_timeout(state, candidate, now)
-            } else {
-                self.force_resume_timeout(state, &target, candidate, now)
+            self.global_force_resume_timeout(state, candidate, now)
+        } else if let Some(target) = target {
+            let queue = state.rank_queues.entry(target.clone()).or_default();
+            if !queue.contains(candidate) {
+                queue.push_back(candidate.clone());
             }
+            self.force_resume_timeout(state, &target, candidate, now)
         } else {
-            if self.capacity_first() {
-                state.capacity_waiters.insert(candidate.clone());
-            }
-            return;
+            ForceResumeEstimate::fallback(self.config.force_resume_timeout)
         };
         let timeout = state
             .runtime
@@ -196,13 +200,14 @@ impl Admission {
         }
     }
 
-    /// Yield an idle Program at the soft segment limit only for a local waiter.
+    /// Yield an idle seat at the soft segment limit to a waiting peer.
     pub(super) fn yield_completed_segment(
         &self,
         state: &mut ProgramSchedulerState,
-        program: &ProgramRef,
+        dispatch: &super::ProgramDispatch,
         now: Instant,
     ) -> bool {
+        let program = dispatch.program();
         let Some(runtime) = state.runtime.view(program) else {
             return false;
         };
@@ -227,11 +232,35 @@ impl Admission {
         let waiter_required = self
             .ordered_waiters(state, queue, now)
             .into_iter()
-            .filter_map(|waiter| state.decisions.get(waiter))
-            .find(|d| {
-                d.last_target.as_deref() == Some(&target_id) && d.target_is_eligible(&target_id)
-            })
-            .map(|decision| decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens));
+            .find_map(|waiter| {
+                let d = state.decisions.get(waiter)?;
+                if !d.target_is_eligible(&target_id) {
+                    return None;
+                }
+                if let Some(last) = &d.last_target {
+                    return (last == &target_id)
+                        .then(|| d.private_tokens(self.decode_buffer_tokens()));
+                }
+                // An unbound head can take any eligible seat. Only yield when
+                // replacing this seat makes an otherwise blocked head fit.
+                let targets = state.model_targets.get(waiter.model_pool())?;
+                if self.config.pd_mode
+                    || !targets.contains(&target_id)
+                    || self.resume_tier(state, waiter, now)
+                        < (false, dispatch.request_hints().priority)
+                {
+                    return None;
+                }
+                let demand = self.capacity_demand(state, waiter, d, None, now);
+                let plan = self.capacity_plan(state, program, &target_id, now, Some(demand))?;
+                if targets
+                    .iter()
+                    .any(|rank| self.rank_admission_plan(state, waiter, rank, now).is_some())
+                {
+                    return None;
+                }
+                Some(plan.required_tokens)
+            });
         let Some(waiter_required) = waiter_required else {
             return false;
         };

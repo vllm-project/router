@@ -133,10 +133,9 @@ fn pooled_prefilter_matches_independent_rank_checks() {
             expected.extend(["missing", "stale"]);
         }
         assert_eq!(accepted, expected);
-        // The experiment applies forced admission only to bound resumes.
         assert!(state.decisions[second.handle().program()]
             .force_resume_deadline
-            .is_none());
+            .is_some_and(|deadline| deadline > now));
         drop(state);
         assert!(!ledger.transaction().commit_binding(&task, "busy"));
         assert!(ledger.transaction().commit_binding(&task, "empty"));
