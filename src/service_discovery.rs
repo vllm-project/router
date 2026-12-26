@@ -1,6 +1,6 @@
 pub mod service_endpoints;
 
-use crate::routers::RouterTrait;
+use crate::routers::{http::vllm_pd_router::VllmPDRouter, RouterTrait};
 
 use futures::TryStreamExt;
 use k8s_openapi::api::core::v1::Pod;
@@ -33,6 +33,20 @@ pub struct ServiceDiscoveryConfig {
     pub decode_selector: HashMap<String, String>,
     // Bootstrap port annotation specific to mooncake implementation
     pub bootstrap_port_annotation: String,
+}
+
+impl ServiceDiscoveryConfig {
+    pub(crate) fn validate_for_router(&self, router_pd_mode: bool) -> Result<(), &'static str> {
+        if self.pd_mode != router_pd_mode {
+            return Err("Kubernetes discovery pd_mode must match the router's P/D mode");
+        }
+        crate::config::validate_discovery_selectors(
+            self.pd_mode,
+            &self.selector,
+            &self.prefill_selector,
+            &self.decode_selector,
+        )
+    }
 }
 
 impl Default for ServiceDiscoveryConfig {
@@ -109,9 +123,17 @@ impl PodInfo {
                 warn!("PD mode enabled but both prefill_selector and decode_selector are empty");
                 return false;
             }
-            // In PD mode, pod must match either prefill or decode selector
-            Self::matches_selector(pod, &config.prefill_selector)
-                || Self::matches_selector(pod, &config.decode_selector)
+            let prefill = Self::matches_selector(pod, &config.prefill_selector);
+            let decode = Self::matches_selector(pod, &config.decode_selector);
+            if prefill && decode {
+                warn!(
+                    namespace = pod.metadata.namespace.as_deref().unwrap_or_default(),
+                    pod = pod.metadata.name.as_deref().unwrap_or_default(),
+                    "Pod matches both prefill and decode selectors. Kubernetes discovery excludes it from both roles. Static or manual registrations may still serve traffic"
+                );
+                return false;
+            }
+            prefill || decode
         } else {
             // In regular mode, pod must match the general selector
             if config.selector.is_empty() {
@@ -129,19 +151,15 @@ impl PodInfo {
 
     /// Check if a pod event should be allowed through the watcher stream firewall.
     /// Returns true if the pod matches the selector or is currently in the tracked set.
-    fn should_allow_event<T>(
-        pod: &Pod,
-        config: &ServiceDiscoveryConfig,
-        tracked_pods: &HashMap<String, T>,
-    ) -> bool {
-        let pod_key = Self::pod_key_from_meta(
-            pod.metadata.namespace.as_deref(),
-            pod.metadata.name.as_deref(),
-        );
-        Self::should_include(pod, config) || tracked_pods.contains_key(&pod_key)
+    fn should_allow_event<T>(pod: &Pod, included: bool, tracked_pods: &HashMap<String, T>) -> bool {
+        included
+            || tracked_pods.contains_key(&Self::pod_key_from_meta(
+                pod.metadata.namespace.as_deref(),
+                pod.metadata.name.as_deref(),
+            ))
     }
 
-    /// Unified PodInfo creation with optional PD configuration
+    /// Parse Pod metadata. Use [`Self::should_include`] to check discovery eligibility.
     pub fn from_pod(pod: &Pod, config: Option<&ServiceDiscoveryConfig>) -> Option<Self> {
         let name = pod.metadata.name.clone()?;
         let status = pod.status.clone()?;
@@ -224,19 +242,53 @@ impl PodInfo {
     }
 }
 
+// Non-empty equality selectors can both match unless a shared key requires different values.
+fn selectors_may_overlap(
+    prefill: &HashMap<String, String>,
+    decode: &HashMap<String, String>,
+) -> bool {
+    !prefill.is_empty()
+        && !decode.is_empty()
+        && prefill
+            .iter()
+            .all(|(key, value)| decode.get(key).is_none_or(|other| other == value))
+}
+
 pub async fn start_service_discovery(
     config: ServiceDiscoveryConfig,
     router: Arc<dyn RouterTrait>,
 ) -> Result<task::JoinHandle<()>, kube::Error> {
-    // Don't initialize anything if service discovery is disabled
-    if !config.enabled {
-        // Return a generic error when service discovery is disabled
-        return Err(kube::Error::Api(kube::error::ErrorResponse {
-            status: "Disabled".to_string(),
-            message: "Service discovery is disabled".to_string(),
+    let config_error = |status: &str, message: &str| {
+        kube::Error::Api(kube::error::ErrorResponse {
+            status: status.into(),
+            message: message.into(),
             reason: "ConfigurationError".to_string(),
             code: 400,
-        }));
+        })
+    };
+    if !config.enabled {
+        return Err(config_error("Disabled", "Service discovery is disabled"));
+    }
+
+    // Direct Rust callers can attach a watcher to an already constructed router.
+    let pd_router = router.as_any().downcast_ref::<VllmPDRouter>();
+    if pd_router.is_some_and(VllmPDRouter::uses_zmq_discovery) {
+        return Err(config_error(
+            "Failure",
+            crate::config::MIXED_PD_DISCOVERY_ERROR,
+        ));
+    }
+
+    // Match the same concrete router used by handle_pod_event for P/D adds.
+    config
+        .validate_for_router(pd_router.is_some())
+        .map_err(|message| config_error("Failure", message))?;
+    if config.pd_mode {
+        let prefill = &config.prefill_selector;
+        let decode = &config.decode_selector;
+        if selectors_may_overlap(prefill, decode) {
+            warn!("Prefill and decode selectors may overlap. Kubernetes discovery excludes Pods matching both selectors from both roles. Use distinct values for a shared label such as role");
+        }
     }
 
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -503,7 +555,7 @@ async fn process_watch_event(
         Event::Init => membership.snapshot = PodSnapshot::default(),
         Event::InitApply(pod) => {
             let terminating = pod.metadata.deletion_timestamp.is_some();
-            if !terminating && PodInfo::should_include(&pod, config) {
+            if PodInfo::should_include(&pod, config) && !terminating {
                 if let Some(info) =
                     PodInfo::from_pod(&pod, Some(config)).filter(PodInfo::is_healthy)
                 {
@@ -541,7 +593,9 @@ async fn process_watch_event(
             membership.snapshot.exclusions.clear();
         }
         Event::Apply(pod) => {
-            if !PodInfo::should_allow_event(&pod, config, &membership.claims.pods) {
+            // Diagnose ambiguous labels even if the Pod is unready or has no usable IP.
+            let included = PodInfo::should_include(&pod, config);
+            if !PodInfo::should_allow_event(&pod, included, &membership.claims.pods) {
                 return;
             }
             if pod.metadata.deletion_timestamp.is_some() {
@@ -550,8 +604,8 @@ async fn process_watch_event(
                         .reconcile([ip], "terminating", config, tracked, router)
                         .await;
                 }
-            } else if let Some(info) = PodInfo::from_pod(&pod, Some(config))
-                .filter(|info| info.is_healthy() && PodInfo::should_include(&pod, config))
+            } else if let Some(info) =
+                PodInfo::from_pod(&pod, Some(config)).filter(|info| included && info.is_healthy())
             {
                 let ip = info.ip;
                 let old = membership.claims.insert(info).filter(|old| *old != ip);
@@ -656,8 +710,6 @@ async fn handle_pod_event(
 
             // Handle PD mode with specific pod types
             let result = if pd_mode && pod_info.pod_type.is_some() {
-                use crate::routers::http::vllm_pd_router::VllmPDRouter;
-
                 if let Some(vllm_pd_router) = router.as_any().downcast_ref::<VllmPDRouter>() {
                     // Support --vllm-pd-disaggregation mode with K8s service discovery
                     match &pod_info.pod_type {
@@ -764,8 +816,6 @@ async fn remove_worker_from_router(
     pd_mode: bool,
 ) {
     if pd_mode {
-        use crate::routers::http::vllm_pd_router::VllmPDRouter;
-
         if let Some(vllm_pd_router) = router.as_any().downcast_ref::<VllmPDRouter>() {
             // Support --vllm-pd-disaggregation mode with K8s service discovery
             match pod_type {
@@ -796,6 +846,7 @@ async fn remove_worker_from_router(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    mod lifecycle;
     mod watcher;
 
     use super::*;
@@ -1936,6 +1987,20 @@ mod tests {
     }
 
     #[test]
+    fn selector_overlap_requires_compatible_nonempty_constraints() {
+        let config = create_pd_config();
+        let prefill = &config.prefill_selector;
+        let broad = HashMap::from([("app".into(), "vllm".into())]);
+        let independent = HashMap::from([("decode".into(), "yes".into())]);
+        assert!(selectors_may_overlap(prefill, &broad));
+        assert!(selectors_may_overlap(&broad, prefill));
+        assert!(selectors_may_overlap(prefill, &independent));
+        assert!(!selectors_may_overlap(prefill, &config.decode_selector));
+        assert!(!selectors_may_overlap(prefill, &HashMap::new()));
+        assert!(!selectors_may_overlap(&HashMap::new(), prefill));
+    }
+
+    #[test]
     fn test_filter_firewall_logic() {
         let mut tracked_pods = HashMap::new();
         tracked_pods.insert(
@@ -1962,7 +2027,7 @@ mod tests {
         );
         assert!(!PodInfo::should_allow_event(
             &unrelated_pod,
-            &config,
+            PodInfo::should_include(&unrelated_pod, &config),
             &tracked_pods
         ));
 
@@ -1979,7 +2044,7 @@ mod tests {
         new_worker_pod.metadata.labels = Some(labels);
         assert!(PodInfo::should_allow_event(
             &new_worker_pod,
-            &config,
+            PodInfo::should_include(&new_worker_pod, &config),
             &tracked_pods
         ));
 
@@ -1994,7 +2059,7 @@ mod tests {
         // Labels empty or canary -> mismatched selector, but pod is tracked
         assert!(PodInfo::should_allow_event(
             &tracked_pod_mutated,
-            &config,
+            PodInfo::should_include(&tracked_pod_mutated, &config),
             &tracked_pods
         ));
     }
@@ -2590,7 +2655,7 @@ mod tests {
         assert_eq!(info_custom.pod_type, Some(PodType::Prefill));
         assert_eq!(info_custom.bootstrap_port, Some(7777));
 
-        // 3. Pod matching BOTH prefill and decode selectors: Prefill takes precedence
+        // 3. Preserve the parser's prefill precedence, but reject ambiguous membership.
         let mut ambig_config = ServiceDiscoveryConfig {
             enabled: true,
             pd_mode: true,
@@ -2614,6 +2679,7 @@ mod tests {
         ambig_labels.insert("tier".to_string(), "llm".to_string());
         ambig_pod.metadata.labels = Some(ambig_labels);
 
+        assert!(!PodInfo::should_include(&ambig_pod, &ambig_config));
         let info_ambig = PodInfo::from_pod(&ambig_pod, Some(&ambig_config)).unwrap();
         assert_eq!(
             info_ambig.pod_type,

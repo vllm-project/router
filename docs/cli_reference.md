@@ -152,7 +152,9 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
-discovery. When `--api-key` is set, initial and periodic HTTP health probes
+discovery. In P/D mode, setting both `--service-discovery` and
+`--vllm-discovery-address` prevents startup. Choose one discovery source.
+When `--api-key` is set, initial and periodic HTTP health probes
 send the shared bearer token to static and Kubernetes-registered P/D workers.
 Restrict the Kubernetes namespace and pod selectors to trusted workers.
 With native vLLM ZMQ discovery, `/health` checks the counts of registered
@@ -216,6 +218,14 @@ Selectors are converted to maps. An omitted selector is empty in both CLIs;
 when the same key appears more than once, the last value wins. In PD mode,
 use `--prefill-selector` and `--decode-selector` for the two worker roles.
 The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
+With Kubernetes P/D discovery enabled, identical non-empty selectors prevent
+startup. Other selectors that can overlap trigger a startup warning.
+Kubernetes discovery excludes Pods matching both selectors from both roles.
+Keep static `--prefill` and `--decode` URLs and manually registered endpoints
+separate from discovered Pod addresses, including all ranks of each base URL.
+An existing base URL or rank blocks the P/D Pod registration and can continue
+to serve traffic after Pod exclusion. See the
+[Pod discovery contract and upgrade guide](kubernetes/worker-discovery.md).
 
 ## Retries
 

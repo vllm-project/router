@@ -564,8 +564,8 @@ class RouterArgs:
             f"--{prefix}vllm-discovery-address",
             type=str,
             default=None,
-            help="ZMQ service discovery address for vLLM PD mode (e.g., '0.0.0.0:30001'). "
-            "Workers register their HTTP and ZMQ addresses here.",
+            help="Set this address for vLLM ZMQ registration (e.g., '0.0.0.0:30001'). "
+            f"In P/D mode it cannot be combined with --{prefix}service-discovery.",
         )
         parser.add_argument(
             f"--{prefix}kv-connector",
