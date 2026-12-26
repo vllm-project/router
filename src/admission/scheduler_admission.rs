@@ -465,7 +465,7 @@ impl Admission {
         let now = Instant::now();
         let mut state = self.state.lock();
         if !self.config.pd_mode
-            || !state.runtime.is_live_attempt(old)
+            || !state.dispatch_is_current(old)
             || !state.targets.contains_key(&old.target_id)
         {
             return None;
@@ -1423,6 +1423,12 @@ impl AdmissionTransaction<'_> {
         // now the Program's active turn, and later admission must account for
         // its real prompt rather than the previous front's smaller one.
         if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
+            if config.pd_mode {
+                decision.dispatch_source = state
+                    .observations
+                    .get(&dispatch.target_id)
+                    .and_then(|sample| sample.source.clone());
+            }
             decision.overlapping_turns = live;
             if dispatch.context_tokens() >= decision.queued_prompt_tokens {
                 decision.queued_prompt_tokens = 0;
@@ -2988,8 +2994,18 @@ mod tests {
     }
 
     fn pd_observe(scheduler: &ProgramScheduler, usage: f64) {
+        pd_observe_from(scheduler, usage, None);
+    }
+
+    fn pd_observe_from(scheduler: &ProgramScheduler, usage: f64, owner: Option<&Arc<()>>) {
         let targets = scheduler.all_targets();
-        let epoch = scheduler.begin_observation(&targets);
+        let mut epoch = scheduler.begin_observation(&targets);
+        if let Some(owner) = owner {
+            epoch.guard_sources(|_| {
+                let registration = Arc::downgrade(owner);
+                Some(move || registration.strong_count() > 0)
+            });
+        }
         scheduler.apply_observations(
             epoch,
             targets
@@ -3004,6 +3020,31 @@ mod tests {
                     observed_at: Instant::now(),
                 }),
         );
+    }
+
+    #[tokio::test]
+    async fn pd_dispatch_cannot_inherit_a_replacement_registration_sample() {
+        let mut scheduler = pd_scheduler(1_000);
+        scheduler.test_ledger_mut().config.metrics_interval = Duration::from_secs(10);
+        let original = Arc::new(());
+        pd_observe_from(&scheduler, 0.0, Some(&original));
+        let dispatch = scheduler
+            .acquire(identity("session"), 100, &[target()], None)
+            .await
+            .unwrap();
+        pd_observe_from(&scheduler, 0.1, Some(&original));
+        assert!(scheduler.dispatch_is_current(&dispatch));
+
+        drop(original);
+        let replacement = Arc::new(());
+        pd_observe_from(&scheduler, 0.2, Some(&replacement));
+        assert_eq!(scheduler.pd_rank_kv_usage("rank-0"), Some(0.2));
+        assert!(!scheduler.dispatch_is_current(&dispatch));
+        assert!(scheduler.restart_pd_attempt(&dispatch).is_none());
+        let settle =
+            || scheduler.settle_attempt(&dispatch, false, true, Default::default(), None, None);
+        assert!(settle());
+        assert!(!settle());
     }
 
     #[tokio::test]

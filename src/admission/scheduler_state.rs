@@ -57,6 +57,8 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) home_target: Option<String>,
     pub(crate) last_target: Option<String>,
     pub(super) target_eligibility: Option<Arc<dyn ProgramTargetEligibility>>,
+    /// Decode registration that authorized the serial PD turn and its retries.
+    pub(super) dispatch_source: Option<ObservationSource>,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     /// Extra prompt room granted to queued legacy turns at placement. This
@@ -130,6 +132,7 @@ impl ProgramDecisionState {
             step_id: 0,
             last_target: home_target.clone(),
             target_eligibility: None,
+            dispatch_source: None,
             home_target,
             context,
             queued_prompt_tokens: 0,
@@ -226,9 +229,21 @@ impl ProgramDecisionState {
     }
 }
 
+/// A backend can be replaced without changing a target ID or the topology.
+/// The transport supplies a synchronous check that retains no worker or permit.
+#[derive(Clone)]
+pub(super) struct ObservationSource(pub(super) Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ObservationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObservationSource")
+    }
+}
+
 /// Most recent raw backend observation plus Router epoch accounting.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankObservationState {
+    pub(super) source: Option<ObservationSource>,
     pub(crate) kv_cache_usage: Option<f64>,
     pub(crate) running_requests: Option<usize>,
     pub(crate) waiting_requests: Option<usize>,
@@ -244,6 +259,11 @@ pub(crate) struct RankObservationState {
 }
 
 impl RankObservationState {
+    pub(super) fn current_sample_at(&self) -> Option<Instant> {
+        self.observed_at
+            .filter(|_| self.source.as_ref().is_none_or(|source| (source.0)()))
+    }
+
     // A successor or overlap replaces a logical reservation, even when
     // only part of it appears in measured KV. Fence pending scrapes too.
     pub(super) fn mark_reservation_change(&mut self) {
@@ -344,6 +364,17 @@ pub(crate) struct PrefillTargetObservation {
 }
 
 impl ProgramSchedulerState {
+    /// A fresh sample from a replacement cannot authorize an older dispatch.
+    /// Settlement still uses the live attempt alone to release its resources.
+    pub(super) fn dispatch_is_current(&self, dispatch: &super::ProgramDispatch) -> bool {
+        self.runtime.is_live_attempt(dispatch)
+            && self
+                .decisions
+                .get(dispatch.program())
+                .and_then(|decision| decision.dispatch_source.as_ref())
+                .is_none_or(|source| (source.0)())
+    }
+
     pub(super) fn dequeue_bound(&mut self, program: &ProgramRef) {
         for queue in self
             .rank_queues

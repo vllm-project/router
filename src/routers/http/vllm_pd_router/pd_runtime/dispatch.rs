@@ -3,15 +3,18 @@ use super::*;
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
-    program: Option<&ProgramPrefill>,
+    program: Option<&ProgramPrefill<'_>>,
     prepare: impl Future<Output = T>,
 ) -> Result<T, PdRequestError> {
     let Some(program) = program else {
         return Ok(prepare.await);
     };
-    pd_program_adapter::within_queue_deadline(program.deadline, prepare)
+    let prepared = pd_program_adapter::within_queue_deadline(program.deadline, prepare)
         .await
-        .map_err(|_| PdRequestError::ProgramQueueTimeout)
+        .map_err(|_| PdRequestError::ProgramQueueTimeout)?;
+    (program.current)()
+        .then_some(prepared)
+        .ok_or(PdRequestError::ProgramTargetChanged)
 }
 
 impl PdRuntime {
@@ -29,7 +32,7 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
         attempt: PdAttempt,
-        program_prefill: Option<ProgramPrefill>,
+        program_prefill: Option<ProgramPrefill<'_>>,
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PdRequestError> {
         if program_prefill.is_none() {
@@ -58,7 +61,9 @@ impl PdRuntime {
             .await;
         if let Some(observer) = attempt.kv_observation() {
             match &result {
-                Err(PdDispatchError::Classified(PdRequestError::ProgramQueueTimeout)) => {}
+                Err(PdDispatchError::Classified(
+                    PdRequestError::ProgramQueueTimeout | PdRequestError::ProgramTargetChanged,
+                )) => {}
                 Err(PdDispatchError::Http { response, .. }) => observe_unavailable(
                     observer,
                     response.status(),
@@ -117,7 +122,7 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
         attempt: PdAttempt,
-        program_prefill: Option<ProgramPrefill>,
+        program_prefill: Option<ProgramPrefill<'_>>,
         commit: Option<&DecodeCommitInput>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
@@ -315,6 +320,7 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
+        let current = program_prefill.as_ref().map(|program| program.current);
         let prefill_bytes = self
             .finish_prefill_response(
                 prefill_response,
@@ -374,9 +380,11 @@ impl PdRuntime {
             transfers.disarm();
         }
 
-        // Stop profiling on prefill server after its work is done
-
-        // P work is complete. D remains pending until its HTTP dispatch.
+        // The handoff can populate the NIXL identity cache. Never publish
+        // a completed Prefill's identity under a replacement registration.
+        if current.is_some_and(|check| !check()) {
+            return Err(PdRequestError::ProgramTargetChanged.into());
+        }
 
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
 
@@ -428,6 +436,11 @@ impl PdRuntime {
         // Start profiling on decode server
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
+        // Prefill consumed its permit and queue budget. A replaced Decode
+        // must never receive this turn's KV handoff, even at the same URL.
+        if current.is_some_and(|check| !check()) {
+            return Err(PdRequestError::ProgramTargetChanged.into());
+        }
         attempt.begin_decode();
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
@@ -541,7 +554,7 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
         mut ec_transfers: Option<crate::routers::http::epd::EcTransferGuard>,
         attempt: PdAttempt,
-        program_prefill: Option<ProgramPrefill>,
+        program_prefill: Option<ProgramPrefill<'_>>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
@@ -619,6 +632,7 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
+        let current = program_prefill.as_ref().map(|program| program.current);
         let prefill_permit = program_prefill.map(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
@@ -661,7 +675,10 @@ impl PdRuntime {
             RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         }
         let (prefill_response_json, decode_response) = result?;
-        if let Some(json) = prefill_response_json.as_ref() {
+        if let Some(json) = prefill_response_json
+            .as_ref()
+            .filter(|_| current.is_none_or(|check| check()))
+        {
             self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
         }
 

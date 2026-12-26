@@ -86,7 +86,7 @@ impl ProgramBindingPolicy for ConsistentHashBinding {
 }
 
 #[derive(Debug, Default)]
-struct RoundRobinBinding {
+pub(super) struct RoundRobinBinding {
     next_by_model: HashMap<String, usize>,
 }
 

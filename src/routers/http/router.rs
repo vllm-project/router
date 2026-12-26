@@ -785,7 +785,12 @@ impl Router {
                     if targets.is_empty() {
                         continue;
                     }
-                    let epoch = scheduler.begin_observation(&targets);
+                    let mut epoch = scheduler.begin_observation(&targets);
+                    super::program_adapter::guard_registered_samples(
+                        &mut epoch,
+                        &worker_registry,
+                        WorkerType::Regular,
+                    );
                     let (observations, failures) = provider.observe(&targets).await;
                     let failed_now = failures
                         .iter()

@@ -910,6 +910,27 @@ pub(super) async fn query_model_list(
         .ok()
 }
 
+pub(crate) async fn probe_base_models(
+    client: &reqwest::Client,
+    worker_url: &str,
+    api_key: Option<&str>,
+    dp_rank: Option<usize>,
+) -> Result<Option<HashSet<String>>, reqwest::Error> {
+    let url = format!("{}/v1/models", worker_url.trim_end_matches('/'));
+    let mut probe = worker_get(client, &url, api_key).timeout(Duration::from_secs(2));
+    if let Some(rank) = dp_rank {
+        probe = probe.header("X-data-parallel-rank", rank.to_string());
+    }
+    let response = send_request(probe).await?;
+    // Some legacy HTTP engines don't implement model listing.
+    if matches!(response.status().as_u16(), 404 | 405 | 501) {
+        return Ok(None);
+    }
+    let mut models = base_model_names(&response.error_for_status()?.json().await?);
+    models.retain(|name| !name.contains(','));
+    Ok(Some(models))
+}
+
 /// Base-model names used to distinguish served aliases from LoRA names.
 /// Probe `/v1/models` only when no model-list snapshot was supplied.
 pub(crate) async fn served_model_labels(
@@ -924,27 +945,15 @@ pub(crate) async fn served_model_labels(
         return labels;
     }
     let timeout = Duration::from_secs(2);
-    let mut aliases: Vec<String> = if let Some(models) = base_models {
-        models.into_iter().collect()
-    } else {
-        let url = format!("{}/v1/models", worker_url.trim_end_matches('/'));
-        let mut probe = worker_get(client, &url, api_key).timeout(timeout);
-        if let Some(rank) = dp_rank {
-            probe = probe.header("X-data-parallel-rank", rank.to_string());
-        }
-        let served = match send_request(probe).await {
-            Ok(response) if response.status().is_success() => {
-                response.json::<serde_json::Value>().await.ok()
-            }
-            _ => None,
-        };
-        served
-            .as_ref()
-            .into_iter()
-            .flat_map(served_base_model_ids)
-            .map(str::to_owned)
-            .collect()
+    let models = match base_models {
+        Some(models) => models,
+        None => probe_base_models(client, worker_url, api_key, dp_rank)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
     };
+    let mut aliases: Vec<String> = models.into_iter().collect();
     if let Ok(Ok((info, _))) = tokio::time::timeout(
         timeout,
         query_worker_control_metadata(client, worker_url, api_key),
@@ -953,6 +962,8 @@ pub(crate) async fn served_model_labels(
     {
         aliases.extend(info.served_model_aliases);
     }
+    // A comma in a served name must not create two eligible models.
+    aliases.retain(|name| !name.contains(',') && !name.trim().is_empty());
     if !aliases.is_empty() {
         aliases.sort_unstable();
         aliases.dedup();
@@ -974,15 +985,17 @@ fn served_base_model_ids(body: &serde_json::Value) -> impl Iterator<Item = &str>
 
 /// Names this worker serves as base models: the model it registered plus
 /// the `--served-model-name` aliases the engine reported, when known.
-fn worker_base_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
-    std::iter::once(worker.model_id()).chain(
-        worker
-            .metadata()
-            .labels
-            .get("served_model_aliases")
-            .into_iter()
-            .flat_map(|aliases| aliases.split(',').filter(|alias| !alias.is_empty())),
-    )
+pub(crate) fn worker_base_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
+    std::iter::once(worker.model_id())
+        .filter(|name| !name.is_empty() && *name != UNLABELED_WORKER_MODEL_ID)
+        .chain(
+            worker
+                .metadata()
+                .labels
+                .get("served_model_aliases")
+                .into_iter()
+                .flat_map(|aliases| aliases.split(',').filter(|alias| !alias.is_empty())),
+        )
 }
 
 /// Whether `name` selects this worker's base model rather than one of its
@@ -1005,7 +1018,7 @@ pub(crate) fn inferred_lora_name<'a>(
                 if name == requested {
                     return false;
                 }
-                known_base |= !name.is_empty() && name != UNLABELED_WORKER_MODEL_ID;
+                known_base = true;
             }
             known_base
         }))

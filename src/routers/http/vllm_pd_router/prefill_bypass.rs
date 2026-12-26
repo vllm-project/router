@@ -174,18 +174,8 @@ impl PrefillBypass {
         if load_aware && tokio::runtime::Handle::try_current().is_err() {
             return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
-        let state = pd.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
+        pd.track_discovered_decodes()?;
         let services = pd.use_discovery.then(|| pd.service_registry.clone());
-        if let Some(registry) = services.clone() {
-            use ServiceType::Decode;
-            let dp = pd.intra_node_data_parallel_size;
-            state.track_zmq_decodes(Box::new(move |registrations| {
-                let instances = registry.registrations(Decode);
-                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
-                    registrations.insert(url.to_owned(), owner.clone());
-                })
-            }));
-        }
         let feature = Arc::new(self);
         pd.prefill_bypass
             .set(feature.clone())

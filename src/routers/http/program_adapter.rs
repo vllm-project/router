@@ -24,6 +24,23 @@ use std::time::Instant;
 
 pub(super) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
+/// A scrape and its cached result belong to one registration, not the URL.
+pub(super) fn guard_registered_samples(
+    epoch: &mut crate::admission::BackendObservationEpoch,
+    registry: &Arc<crate::core::WorkerRegistry>,
+    role: crate::core::WorkerType,
+) {
+    epoch.guard_sources(|id| {
+        let worker = registry.get_by_url(id)?;
+        if worker.worker_type() != role {
+            return None;
+        }
+        let owner = Arc::downgrade(&worker);
+        let registry = registry.clone();
+        Some(move || owner.upgrade().is_some_and(|w| registry.is_current(&w)))
+    });
+}
+
 /// Terminal marker required to count an HTTP stream as successful.
 #[derive(Clone, Copy)]
 pub(super) enum StreamEnd {
@@ -630,6 +647,53 @@ fn first_u64(value: &serde_json::Value, fields: &[&str]) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::backend::outcome::EngineUsage;
+
+    #[test]
+    fn regular_samples_follow_the_registration_even_when_the_url_is_reused() {
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+        use crate::program_scheduling::BackendObservation;
+        let registry = Arc::new(WorkerRegistry::new());
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let url = "http://a";
+        let replace =
+            || registry.register(Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)));
+        replace();
+        let ranks = [ProgramTarget {
+            id: url.into(),
+            base_url: url.into(),
+            dp_rank: None,
+        }];
+        scheduler.sync_targets("m", &ranks);
+        let begin = || {
+            let mut epoch = scheduler.begin_observation(&ranks);
+            guard_registered_samples(&mut epoch, &registry, WorkerType::Regular);
+            epoch
+        };
+        let apply = |epoch| {
+            scheduler.apply_observations(
+                epoch,
+                [BackendObservation {
+                    target_id: url.into(),
+                    base_url: url.into(),
+                    dp_rank: None,
+                    kv_cache_usage: Some(0.9),
+                    running_requests: Some(1),
+                    waiting_requests: Some(4),
+                    observed_at: Instant::now(),
+                }],
+            )
+        };
+        let fresh = || scheduler.diagnostics().ranks[0].observation_fresh;
+        apply(begin());
+        assert!(fresh());
+        let pending = begin();
+        replace();
+        assert!(!fresh());
+        apply(pending);
+        assert!(!fresh());
+        apply(begin());
+        assert!(fresh());
+    }
 
     #[test]
     fn sse_usage_stripper_only_drops_the_final_usage_only_frame() {

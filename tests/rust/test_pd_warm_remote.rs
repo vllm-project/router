@@ -287,7 +287,14 @@ async fn engine_with_cold_metadata(
     };
     let app=Router::new().route("/health",get(||async{"ok"}))
         .route("/get_server_info",get(||async{Json(json!({"model_id":"test","data_parallel_size":1}))}))
-        .route("/v1/models",get(||async{Json(json!({"data":[{"id":"test"}]}))}))
+        .route("/v1/models",get(|State(s):State<StateData>,headers:HeaderMap|async move{
+            if s.auth_gate.load(Ordering::SeqCst)
+                && headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some("Bearer op-key")
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            Ok(Json(json!({"data":[{"id":"test"}]})))
+        }))
         .route("/metrics",get(|State(s):State<StateData>|async move{
             let kv = s.metrics_kv_milli.load(Ordering::SeqCst) as f64 / 1000.0;
             let running = s.metrics_running.load(Ordering::SeqCst);
@@ -808,8 +815,7 @@ async fn capability_probe_uses_operator_key_when_configured() {
     std::env::set_var("OPENAI_API_KEY", "op-key");
     let p = engine(true, false, false).await;
     let d = engine(false, false, false).await;
-    // The engine now requires the operator key on the capability endpoint,
-    // exactly like real operator-key deployments.
+    // Both registration and capability probes require the inference credential.
     p.state.auth_gate.store(true, Ordering::SeqCst);
     let r = router(&p, &d).await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
@@ -828,13 +834,24 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
     let d = engine(false, false, false).await;
     // Only the automatic TTL is requested: the executor is needed for seat
     // sizing, but no candidate can ever be consumed.
-    let r = router_with_warm_remote(
-        &p,
+    let policy = PolicyConfig::RoundRobin;
+    let (mut cfg, urls) = warm_router_config(
+        &[&p],
         &d,
-        false,
-        json!({"warm_remote": false, "automatic_ttl": true, "ttl_online": true}),
-    )
-    .await;
+        &policy,
+        true,
+        json!({"warm_remote": false, "automatic_ttl": true, "progress_ttl": true,
+               "ttl_online": false, "explicit_ttl": false}),
+    );
+    let schedule = cfg.program_scheduling.as_mut().unwrap();
+    schedule.pd.local_append = false;
+    // Progress TTL has a positive fit before the automatic solver has enough samples.
+    schedule.stats_window_size = 1;
+    schedule.prefill_cost_model.intercept_seconds = 10.0;
+    let ctx = Arc::new(AppContext::new(cfg, reqwest::Client::new(), 64, None, vec![]).unwrap());
+    let select =
+        PolicyFactory::create_from_config(&policy, Some(&ctx.policy_registry.kv_affinity_table()));
+    let r = router_with_selection(&ctx, select, urls, &d).await;
     assert_eq!(call(&r, vec![1, 2, 3], false).await.0, StatusCode::OK);
     assert_eq!(call(&r, next_prompt(), false).await.0, StatusCode::OK);
     let response = r.get_worker_loads().await;
@@ -847,6 +864,9 @@ async fn automatic_ttl_without_warm_reads_publishes_no_candidates() {
         .expect("warm-remote diagnostics");
     assert!(counters.get("candidate_published").is_none());
     assert!(counters.get("candidate_claimed").is_none());
+    assert_eq!(counters["automatic_ttl_zero"], 2);
+    let rank = &value["program_scheduling"]["scheduler"]["ranks"][0];
+    assert_eq!(rank["programs"][0]["state"], "paused", "{rank}");
 }
 
 #[tokio::test]
