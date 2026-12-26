@@ -458,6 +458,54 @@ def test_unknown_speculative_tail_policy_requires_runtime_evidence():
     assert engine_layout._tail_drop_groups(scheduler, coordinator, []) == []
 
 
+@pytest.mark.parametrize("lookahead", [0, 2])
+@pytest.mark.asyncio
+async def test_speculative_layout_without_legacy_eagle_flag(
+    runtime_engine, monkeypatch, lookahead
+):
+    engine = runtime_engine
+    scheduler = engine.scheduler
+    scheduler.vllm_config = engine.vllm_config
+    engine.vllm_config.num_scheduled_spec_tokens = scheduler.num_spec_tokens
+    engine.vllm_config.num_hash_lookahead_tokens = lookahead
+    scheduler.num_hash_lookahead_tokens = lookahead
+    pool = SimpleNamespace(num_hash_lookahead_tokens=lookahead)
+    scheduler.kv_cache_manager.coordinator = SimpleNamespace(block_pool=pool)
+
+    layout = engine_layout._engine_routing_report(engine)["layout"]
+    assert layout is not None
+    response = await fetch_capabilities(monkeypatch, [engine.engine_index], [layout])
+    assert response.status_code == 200
+    rank = response.json()["ranks"][0]
+    assert rank["speculative_tokens"] == 3
+    assert rank["hash_lookahead_tokens"] == lookahead
+    assert rank["tail_drop_groups"] == []
+
+    pool.num_hash_lookahead_tokens += 1
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+
+
+def test_speculative_layout_rejects_ambiguous_tail_policies(runtime_engine):
+    scheduler = runtime_engine.scheduler
+    scheduler.vllm_config = SimpleNamespace(num_scheduled_spec_tokens=3)
+    scheduler.num_hash_lookahead_tokens = 1
+    pool = SimpleNamespace(num_hash_lookahead_tokens=1)
+    coordinator = SimpleNamespace(block_pool=pool)
+    tail_drop = engine_layout._tail_drop_groups
+    coordinator.drop_eagle_group_ids = {0}
+    assert tail_drop(scheduler, coordinator, []) is None
+    del coordinator.drop_eagle_group_ids
+    scheduler.vllm_config.num_scheduled_spec_tokens = 2
+    assert tail_drop(scheduler, coordinator, []) is None
+    scheduler.vllm_config.num_scheduled_spec_tokens = 3
+    scheduler.use_eagle_block_drop = True
+    coordinator.skips_eagle_block_drop = True
+    assert tail_drop(scheduler, coordinator, []) is None
+    scheduler.use_eagle_block_drop = False
+    scheduler.num_spec_tokens = 0
+    assert tail_drop(scheduler, coordinator, []) is None
+
+
 def rank_report(rank, block_size):
     return {
         "rank": rank,

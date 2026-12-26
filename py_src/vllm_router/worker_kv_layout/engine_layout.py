@@ -181,14 +181,28 @@ def _runtime_group_capability(
 def _tail_drop_groups(
     scheduler: Any, coordinator: Any, groups: list[dict[str, Any]]
 ) -> list[int] | None:
+    lookahead = getattr(scheduler, "num_hash_lookahead_tokens", None)
     if not scheduler.num_spec_tokens:
+        return None if lookahead else []
+    if not lookahead and getattr(coordinator, "skips_eagle_block_drop", False):
         return []
-    if getattr(coordinator, "skips_eagle_block_drop", False):
+    if not hasattr(scheduler, "use_eagle_block_drop"):
+        # vLLM 0.35+ bounds reuse by hash lookahead without dropping an
+        # extra block. Require the new scheduler and cache pool to agree.
+        config = getattr(scheduler, "vllm_config", None)
+        pool = getattr(coordinator, "block_pool", None)
+        if (
+            getattr(config, "num_scheduled_spec_tokens", None)
+            == scheduler.num_spec_tokens
+            and lookahead is not None
+            and getattr(pool, "num_hash_lookahead_tokens", None) == lookahead
+            and not hasattr(coordinator, "drop_eagle_group_ids")
+        ):
+            return []
+        return None
+    if scheduler.use_eagle_block_drop is False:
         return []
-    use_eagle_block_drop = getattr(scheduler, "use_eagle_block_drop", None)
-    if use_eagle_block_drop is False:
-        return []
-    if use_eagle_block_drop is not True:
+    if scheduler.use_eagle_block_drop is not True or lookahead:
         return None
     # Ascend can merge and filter groups before cache lookup. The model's
     # raw EAGLE group IDs do not describe the effective tail drop.
@@ -274,13 +288,6 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         or hash_lookahead_tokens != configured_lookahead
         or getattr(scheduler, "hash_lookahead_tokens", 0)
         not in (0, hash_lookahead_tokens)
-        or (
-            hash_lookahead_tokens
-            and (
-                not scheduler.num_spec_tokens
-                or getattr(scheduler, "use_eagle_block_drop", True)
-            )
-        )
         or not isinstance(NONE_HASH, bytes)
         or len(NONE_HASH) != 32
     ):
