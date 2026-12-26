@@ -1,6 +1,6 @@
 # Hybrid KV-aware acceptance
 
-Use vLLM **0.30.0**, a router binary built from the revision under test, and
+To match ready CI, use vLLM **0.36.0**, a router binary built from the revision under test, and
 the checkpoint named by each case in `cases/hybrid_model/`. Each case's
 `local_model_env` can point to an existing local checkpoint.
 

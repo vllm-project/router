@@ -197,7 +197,7 @@ steps:
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 60
         mirror_hardwares: l4_4
-        # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
+        # vLLM 0.36.0, NIXL, lm-eval, and vllm-router are in the CI image.
         env:
           RUN_LM_EVAL: "1"
           LOG_DIR: /tmp/vllm-router-grpc-pd

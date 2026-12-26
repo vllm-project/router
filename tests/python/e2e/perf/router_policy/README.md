@@ -287,7 +287,7 @@ merged cases use `max_model_len=32768`, while PD cases use
 `max_model_len=65536` and `max_num_seqs=8`. Both jobs run on four L4 GPUs. No
 case uses CPU offload.
 
-The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
+The CI image supplies `agentinfer==0.2.0`, vLLM 0.36.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
 28 requests). The three PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
 source sessions, 34 source requests) with `trace_type=agentX`, `/v1/completions`,

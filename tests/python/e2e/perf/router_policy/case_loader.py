@@ -66,7 +66,7 @@ def _vllm_rs_bin() -> str:
     except ImportError as exc:
         raise RuntimeError(
             "vllm is not installed in this Python env; "
-            "the CI image installs vllm==0.30.0"
+            "the CI image installs vllm==0.36.0"
         ) from exc
     candidate = Path(vllm.__file__).resolve().parent / "vllm-rs"
     if not candidate.is_file():
