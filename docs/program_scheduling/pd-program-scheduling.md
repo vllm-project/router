@@ -108,8 +108,10 @@ configuration keeps binding before admission and queue reservations disabled.
 For capacity-first KV placement set `capacity_first_binding` to `true`,
 `binding_strategy` to `kv_aware`, and the effective Decode policy to
 `kv_aware`. Admission supplies the eligible ranks. The policy compares
-projected token counts when every rank has a price and falls back to request
-counts for the entire pool when any price is missing. Tied Decode ranks
+projected token counts using logical Program reservations, native pending and
+active Decode context, and the new request's uncached tokens. Each Program
+counts once. The whole pool falls back to request counts when any price or
+native context length is missing. Tied Decode ranks
 rotate within the model pool on successful multi-rank bindings. The Router
 selects Prefill independently on each turn. A hybrid layout also requires static NIXL workers,
 a KV-aware Prefill policy and an explicit `--pd-pair` allowlist covering
@@ -123,6 +125,8 @@ the Router falls back to request counts until it has current prices.
 
 ### Queue accounting and local prefill
 
+Static HTTP and gRPC pools use verified Prefill KV prices even at the default
+recompute weight with queue reservations disabled.
 With static P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
 work waiting for D or P permits. vLLM service discovery requires this option
 to be disabled. Before gRPC dispatch, the Router rechecks the selected P's
@@ -140,7 +144,8 @@ dropping a response stream can release its permit while the worker's abort
 is still in progress. Set
 `pd.max_decode_requests_per_target` to cap execution requests on each D
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
-Decode cost ordering. Once an eligible request reaches that age, the gate
+Decode cost ordering. Age starts at the original Router arrival, including
+time spent waiting for Program admission. At the threshold, the gate
 gives precedence to the oldest eligible request. Decode and Prefill waits
 share the deadline measured from the request's original arrival, including
 any guarded retry. `pd.progress_ttl` separately enables the existing
@@ -152,6 +157,8 @@ Use static NIXL pull workers with KV-aware Decode and a Decode worker build
 that advertises `nixl_pull_local_prefill` for its live KV layout. Decode must
 report its KV publishers through gRPC discovery. A manual Decode
 `pd_kv_event_sources` override is rejected when guarded local prefill is enabled.
+A gRPC Program chat can include assistant tool calls and text tool results
+when the frontend has already rendered them into the verified token IDs.
 After normal Program admission, the Router checks its P/D ledger for other
 pending or active requests on the selected D rank. Worker running and waiting
 counts can lag behind this ledger. The Router rechecks occupancy, the publisher,

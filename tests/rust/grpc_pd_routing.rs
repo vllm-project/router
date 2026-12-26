@@ -2399,6 +2399,32 @@ async fn grpc_program_guarded_prefill_uses_ledger_despite_lagging_worker_load() 
 }
 
 #[tokio::test]
+async fn grpc_program_guarded_prefill_accepts_rendered_tool_history() {
+    let fixture = guarded_prefill(1, false, false, (0, 0)).await;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [
+            {"role":"user","content":"weather?"},
+            {"role":"assistant","content":null,"tool_calls":[{
+                "id":"call-1","type":"function","function":{"name":"weather","arguments":"{}"}
+            }]},
+            {"role":"tool","tool_call_id":"call-1","content":"sunny"}
+        ],
+        "max_tokens":8, "stream":true,
+        "vllm_xargs":{"agentic_context":{"program_id":"weather"}}
+    }))
+    .unwrap();
+    drain_success(fixture.router.route_chat(None, &request, None).await).await;
+    assert!(fixture.prefill.captured().is_empty());
+    let calls = fixture.decode.captured();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+        false
+    );
+}
+
+#[tokio::test]
 async fn grpc_program_guarded_prefill_rejects_busy_ledger_until_body_drains() {
     let fixture = guarded_prefill(1, false, false, (0, 0)).await;
     // A native stream occupies D without taking a Program permit.

@@ -448,7 +448,12 @@ impl PdProgramExecution {
             self.decode_priority_chunk_tokens,
         );
         self.decode_gates
-            .acquire(&dispatch.target_id, cost, None, remaining)
+            .acquire(
+                &dispatch.target_id,
+                cost,
+                Some(dispatch.request_arrived_at()),
+                remaining,
+            )
             .await
             .map(|permit| Some(Arc::new(permit)))
     }
@@ -1240,11 +1245,8 @@ mod tests {
         assert_eq!(decode_instance_size(None, 0), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
-        let (scheduler, turn) = completion().await;
-        let gate = Arc::new(Semaphore::new(1));
-        let runtime = PdProgramExecution {
+    fn execution(scheduler: Arc<ProgramScheduler>, gate: Arc<Semaphore>) -> PdProgramExecution {
+        PdProgramExecution {
             observations: PdObservations(scheduler),
             warm_remote: None,
             worker_registry: Arc::new(WorkerRegistry::new()),
@@ -1259,7 +1261,54 @@ mod tests {
             decode_priority_chunk_tokens: 0,
             prefill_limit: 1,
             queue_timeout: Duration::from_secs(100),
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_priority_includes_admission_wait_before_permit_queue() {
+        let (scheduler, turn) = completion().await;
+        let runtime = execution(scheduler, Arc::new(Semaphore::new(1)));
+        let fresh = turn.dispatch();
+        let old = ProgramDispatch::new(
+            fresh.attempt_id(),
+            fresh.program().clone(),
+            fresh.target_id.clone(),
+            fresh.placement_epoch(),
+            fresh.request_arrived_at() - Duration::from_secs(2),
+            fresh.dispatched_at(),
+            fresh.context_facts(),
+            true,
+            None,
+            fresh.request_hints().clone(),
+        );
+        let work = |n| ProgramWork {
+            missing_tokens: Some(n),
+            context_tokens: Some(n),
         };
+        let held = runtime
+            .reserve_decode(fresh, work(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut short = Box::pin(runtime.reserve_decode(fresh, work(1)));
+        let mut long = Box::pin(runtime.reserve_decode(&old, work(10_000)));
+        assert!(futures::poll!(&mut short).is_pending());
+        assert!(futures::poll!(&mut long).is_pending());
+        drop(held);
+        assert!(futures::poll!(&mut short).is_pending());
+        assert!(matches!(
+            futures::poll!(&mut long),
+            Poll::Ready(Ok(Some(_)))
+        ));
+        drop(short.await.unwrap());
+        turn.finish(false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
+        let (scheduler, turn) = completion().await;
+        let gate = Arc::new(Semaphore::new(1));
+        let runtime = execution(scheduler, gate.clone());
         let work = ProgramWork {
             missing_tokens: Some(5),
             context_tokens: Some(10),

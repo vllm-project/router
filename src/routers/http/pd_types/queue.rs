@@ -26,9 +26,17 @@ impl Waiting {
     }
 }
 
+/// Subset of pending + active Decode already counted by Program admission.
+#[derive(Default, Debug)]
+pub(super) struct ProgramDecodeCharge {
+    pub tokens: u64,
+    pub unknown: usize,
+}
+
 #[derive(Default, Debug)]
 pub(in crate::routers::http) struct Loads {
     pub(super) active: ActiveLoads,
+    pub(super) program_decode: HashMap<PdEndpoint, ProgramDecodeCharge>,
     queued: HashMap<PdEndpoint, Waiting>,
 }
 

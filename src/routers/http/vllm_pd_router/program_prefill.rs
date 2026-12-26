@@ -2,6 +2,7 @@
 //! synchronous; no rendering, registry discovery or permit waits under lock.
 use super::{cache_aware_prefill_tokens, pd_program_adapter, PdRuntime, ProgramPrefillCandidate};
 use crate::core::Worker;
+use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage, KvDecisionTrace};
 use crate::policies::{kv_aware_ops, pd};
 use crate::program_core::ProgramRef;
 use crate::routers::http::pd_types::{Loads, ProgramWork, QueuedPrefill};
@@ -14,7 +15,7 @@ pub(super) struct ProgramPrefillPlan {
     pub worker: Arc<dyn Worker>,
     pub work: ProgramWork,
     pub reservation: Option<QueuedPrefill>,
-    pub trace: Option<crate::kv_decision::KvDecisionTrace>,
+    pub trace: Option<KvDecisionTrace>,
 }
 
 impl PdRuntime {
@@ -39,15 +40,15 @@ impl PdRuntime {
             pd_program_adapter::explicit_completion_tokens(request, path).map(|n| n as u64)
         });
         let kv_aware = kv_aware_ops(policy.as_ref()).is_some();
-        let needs_pricing = runtime.reserve_prefill_work
+        let needs_work = runtime.reserve_prefill_work
             || prompts.is_some()
             || runtime.needs_decode_priority_cost
             || (runtime.prefill_recompute_weight != 1 && kv_aware);
-        let (pick, reservation, trace) = if self.use_discovery || !needs_pricing {
+        let unpriced = || {
             // Legacy HTTP: sample once, then run the policy outside the lock.
             let (index, trace) =
                 self.select_program_prefill_index(&workers, request, path, headers)?;
-            (
+            Some((
                 pd::ProgramPick {
                     index,
                     missing_tokens: direct,
@@ -55,7 +56,10 @@ impl PdRuntime {
                 },
                 None,
                 trace,
-            )
+            ))
+        };
+        let (pick, reservation, trace) = if self.use_discovery || (!needs_work && !kv_aware) {
+            unpriced()?
         } else {
             let (inputs, prices) =
                 if let Some(state) = self.pd_router.kv_state.as_ref().filter(|_| kv_aware) {
@@ -117,6 +121,7 @@ impl PdRuntime {
                 cache: cache.as_ref(),
                 prompt_lengths: &lengths,
                 recompute_weight: runtime.prefill_recompute_weight,
+                priced_only: !needs_work,
             };
             let mut validated = None;
             let select = |loads: &Loads| {
@@ -128,8 +133,28 @@ impl PdRuntime {
                 let (pick, lease) =
                     ledger.reserve_prefill(&workers, &self.pd_router.worker_registry, select)?;
                 (pick, Some(lease), None)
-            } else {
+            } else if !input.priced_only {
                 (ledger.read_loads(select)?, None, None)
+            } else {
+                let started = std::time::Instant::now();
+                if let Some(pick) = ledger.read_loads(select) {
+                    let credit = pick
+                        .context_tokens
+                        .zip(pick.missing_tokens)
+                        .map(|(total, missing)| total.saturating_sub(missing));
+                    let trace = KvDecisionTrace::new(KvDecisionReceipt::new(
+                        KvDecisionStage::Prefill,
+                        KvDecisionOutcome::PrefixCost.with_prefix_match(credit.unwrap_or(0) > 0),
+                        pick.index,
+                        credit,
+                        pick.missing_tokens,
+                        started,
+                    ));
+                    (pick, None, Some(trace))
+                } else {
+                    drop(validated);
+                    unpriced()?
+                }
             }
         };
         let (id, worker) = candidates.get(pick.index)?;

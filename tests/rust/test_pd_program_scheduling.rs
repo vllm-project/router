@@ -709,6 +709,7 @@ async fn http_program_rechecks_unlabeled_workers_after_decode_wait() {
 #[tokio::test]
 async fn http_program_never_renders_or_dispatches_to_another_models_prefill() {
     check_prefill_model_filter(true, 1).await;
+    check_prefill_model_filter(false, 1).await;
     check_prefill_model_filter(false, 8).await;
 }
 

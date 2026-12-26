@@ -4332,8 +4332,23 @@ mod admission_tests {
             cache: None,
             prompt_lengths: &[Some(33), Some(33)],
             recompute_weight: 8,
+            priced_only: false,
         };
         let mut loads = Loads::new();
+        // Default HTTP uses verified prices even without a queue reservation.
+        let http = ProgramPrefillInput {
+            key: None,
+            recompute_weight: 1,
+            priced_only: true,
+            ..input
+        };
+        assert_eq!(
+            http.select(&policy, &loads, Some(&validated))
+                .unwrap()
+                .index,
+            1
+        );
+        assert!(http.select(&policy, &loads, None).is_none());
         let key = (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref()));
         loads.insert(
             key.clone(),
@@ -4583,6 +4598,7 @@ mod admission_tests {
         assert_eq!(attempt.decode_endpoint(), Some(decision.endpoint.clone()));
         let pending = sample(&manager, Stage::Decode, &decision.endpoint);
         // The placeholder had no known prompt length.
+        assert_eq!(manager.program_decode_loads(&d)[1].tokens, None);
         assert_eq!(
             (
                 pending.pending_decode_requests,
@@ -4657,6 +4673,31 @@ mod admission_tests {
             assert_eq!(pending.pending_decode_requests, 1);
             assert_eq!(pending.decode_tokens(), Some(33));
             assert_eq!(pending.unknown_decode_requests, 0);
+            // Keep native context through both stages, without counting
+            // a co-located Program's logical context twice.
+            let i = decision.worker_index;
+            for context_tokens in [Some(100), None] {
+                let program = manager
+                    .admit_program(
+                        p[0].clone(),
+                        d[i].clone(),
+                        false,
+                        None,
+                        None,
+                        super::super::pd_types::ProgramWork {
+                            context_tokens,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(33));
+                program.begin_decode();
+                let mixed = manager.program_decode_loads(&d)[i];
+                assert_eq!(mixed.requests, 2);
+                assert_eq!(mixed.tokens, Some(33));
+                drop(program);
+            }
+
             assert!(manager
                 .commit_decode(&attempt, |loads| {
                     select_decode(loads, &d, &policy, &context)
@@ -4666,6 +4707,7 @@ mod admission_tests {
             let active = sample(&manager, Stage::Decode, &decision.endpoint);
             assert_eq!(active.pending_decode_tokens, 0);
             assert_eq!(active.active_decode_tokens, 33);
+            assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(33));
             assert!(Arc::ptr_eq(&observation, attempt.kv_observation().unwrap()));
             observation.record_once(Ok(32));
             attempt.finish_decode();
@@ -4673,6 +4715,7 @@ mod admission_tests {
             drop(attempt);
             drop(observation);
             assert!(manager.snapshot().is_empty());
+            assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(0));
         });
         assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
         assert!(

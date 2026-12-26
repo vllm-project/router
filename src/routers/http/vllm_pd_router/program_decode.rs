@@ -164,7 +164,7 @@ impl SessionRankScorer for ProgramDecode<'_> {
                 self.runtime
                     .pd_router
                     .pd_load
-                    .request_counts(Stage::Decode, &workers)
+                    .program_decode_loads(&workers)
             });
         let registry = self.runtime.pd_router.worker_registry.clone();
         // Discovery holds the only strong reference until replacement. Check

@@ -239,6 +239,34 @@ impl PdLoadManager {
         read(&self.loads.lock())
     }
 
+    /// Program placement already has logical Program charges. Add only
+    /// native pending/active context, retaining total counts for fallback.
+    pub(super) fn program_decode_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<StageLoad> {
+        let loads = self.loads.lock();
+        workers
+            .iter()
+            .map(|worker| {
+                let endpoint = PdEndpoint::for_worker(worker.as_ref());
+                let sample = loads
+                    .get(&(Stage::Decode, endpoint.clone()))
+                    .copied()
+                    .unwrap_or_default();
+                let program = loads.program_decode.get(&endpoint);
+                let unknown = program.map_or(0, |p| p.unknown);
+                let known = program.map_or(0, |p| p.tokens);
+                StageLoad {
+                    requests: sample.occupancy(Stage::Decode),
+                    tokens: (sample.unknown_decode_requests == unknown).then(|| {
+                        sample
+                            .pending_decode_tokens
+                            .saturating_add(sample.active_decode_tokens)
+                            .saturating_sub(known)
+                    }),
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
         self.request_counts(Stage::Prefill, workers)
     }
@@ -329,6 +357,7 @@ impl PdLoadManager {
             prefill_trace: selection.prefill_trace.clone(),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             decode_prompt_tokens: prompt,
+            program: false,
             state: Mutex::new(AttemptState {
                 program_decode_permit: None,
                 draining_prefill: false,
@@ -491,6 +520,11 @@ impl PdLoadManager {
                 None => d.unknown_decode_requests += 1,
             }
             d.publish(Stage::Decode, &decode);
+            let program = loads.program_decode.entry(decode.clone()).or_default();
+            match decode_prompt_tokens {
+                Some(tokens) => program.tokens += tokens,
+                None => program.unknown += 1,
+            }
             prefill_tokens
         };
         drop(guard);
@@ -501,6 +535,7 @@ impl PdLoadManager {
             prefill_trace,
             observation: None,
             decode_prompt_tokens,
+            program: true,
             state: Mutex::new(AttemptState {
                 program_decode_permit: None,
                 draining_prefill: false,
@@ -562,6 +597,7 @@ struct AttemptInner {
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
     /// never measured.
     decode_prompt_tokens: Option<u64>,
+    program: bool,
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
@@ -672,6 +708,17 @@ impl AttemptInner {
             load.publish(Stage::Decode, &endpoint);
             if load.idle() {
                 loads.active.remove(&key);
+            }
+        }
+        if self.program {
+            if let Some(program) = loads.program_decode.get_mut(&endpoint) {
+                match self.decode_prompt_tokens {
+                    Some(tokens) => program.tokens -= tokens,
+                    None => program.unknown -= 1,
+                }
+                if program.tokens == 0 && program.unknown == 0 {
+                    loads.program_decode.remove(&endpoint);
+                }
             }
         }
         if let Some(worker) = state.decode_worker.as_ref() {

@@ -16,34 +16,30 @@ use std::sync::Arc;
 pub(crate) fn recommend_program_decode(
     eligible: &[(&ProgramBindingCandidate, Arc<dyn Worker>)],
     prices: Option<&std::collections::HashMap<String, u64>>,
-    requests: impl FnOnce() -> Vec<usize>,
+    loads: impl FnOnce() -> Vec<StageLoad>,
 ) -> Vec<String> {
     if let [(rank, _)] = eligible {
         return vec![rank.target_id.clone()];
     }
-    let complete = prices.filter(|prices| {
+    let loads = loads();
+    let priced: Option<Vec<_>> = eligible
+        .iter()
+        .zip(&loads)
+        .map(|((rank, worker), load)| {
+            let marginal = *prices?.get(worker.url())?;
+            let projected = (rank.accounted_tokens as u64)
+                .saturating_add(load.tokens?)
+                .saturating_add(marginal);
+            Some((projected, marginal))
+        })
+        .collect();
+    let scores = priced.unwrap_or_else(|| {
         eligible
             .iter()
-            .all(|(_, worker)| prices.contains_key(worker.url()))
+            .zip(&loads)
+            .map(|((rank, _), load)| (rank.accounted_programs.max(load.requests) as u64, 0))
+            .collect()
     });
-    let scores: Vec<_> = if let Some(prices) = complete {
-        eligible
-            .iter()
-            .map(|(rank, worker)| {
-                let marginal = prices[worker.url()];
-                (
-                    (rank.accounted_tokens as u64).saturating_add(marginal),
-                    marginal,
-                )
-            })
-            .collect()
-    } else {
-        eligible
-            .iter()
-            .zip(requests())
-            .map(|((rank, _), n)| (rank.accounted_programs.max(n) as u64, 0))
-            .collect()
-    };
     // Preserve candidate order. Concurrent recommendations rotate only when
     // admission confirms a new binding, never during asynchronous scoring.
     let Some(best) = scores.iter().min() else {
@@ -74,6 +70,8 @@ pub(crate) struct ProgramPrefillInput<'a> {
     pub cache: Option<&'a PreparedCacheSelection>,
     pub prompt_lengths: &'a [Option<u64>],
     pub recompute_weight: u32,
+    /// Leave an unpriced HTTP selection to the configured policy outside the load lock.
+    pub priced_only: bool,
 }
 
 impl ProgramPrefillInput<'_> {
@@ -113,6 +111,9 @@ impl ProgramPrefillInput<'_> {
                 })
             });
             let index = priced.or_else(|| {
+                if self.priced_only {
+                    return None;
+                }
                 let loads: Vec<_> = requests.iter().copied().enumerate().collect();
                 crate::policies::least_by_load(&loads)
             })?;
@@ -197,18 +198,36 @@ mod tests {
             (warm.target_id.clone(), 0),
             (idle.target_id.clone(), 64),
         ]);
+        let loads = |native| {
+            vec![
+                StageLoad {
+                    requests: 1,
+                    tokens: native,
+                },
+                StageLoad {
+                    requests: 0,
+                    tokens: Some(0),
+                },
+            ]
+        };
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), || unreachable!()),
+            recommend_program_decode(&pool, Some(&prices), || loads(Some(0))),
             ["grpc://warm"]
         );
+        for native in [Some(60_000), None] {
+            assert_eq!(
+                recommend_program_decode(&pool, Some(&prices), || loads(native)),
+                ["grpc://idle"]
+            );
+        }
         prices.insert(idle.target_id.clone(), 0);
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), || unreachable!()),
+            recommend_program_decode(&pool, Some(&prices), || loads(Some(0))),
             ["grpc://warm", "grpc://idle"]
         );
         prices.remove(&idle.target_id);
         assert_eq!(
-            recommend_program_decode(&pool, Some(&prices), || vec![0, 0]),
+            recommend_program_decode(&pool, Some(&prices), || loads(Some(0))),
             [idle.target_id]
         );
     }
