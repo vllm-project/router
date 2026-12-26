@@ -145,8 +145,11 @@ def _runtime_group_capability(
         issubclass(group.manager_cls, MambaManager)
         and group.manager_config.params.enable_prefix_caching is True
     )
-    entries = []
-    for spec in group.distinct_specs:
+    specs = getattr(group, "distinct_specs", None)
+    if specs is None:
+        specs = group.kv_cache_specs.values()
+    entries: list[dict[str, Any]] = []
+    for spec in specs:
         entry = _group_capability(
             metadata,
             spec,
@@ -156,16 +159,22 @@ def _runtime_group_capability(
         )
         if entry is None:
             return None
+        # IndexCache leaders and followers can have different layer specs
+        # but identical routing fields. Only a sparse/indexer pair may differ.
+        if entry in entries:
+            continue
+        if len(entries) == 2:
+            return None
         entries.append(entry)
     if not entries:
         return None
     first = entries[0]
-    if all(entry == first for entry in entries[1:]):
+    if len(entries) == 1:
         return first
 
     # A shared MLA group with uncompressed sparse KV observes the compressed
     # indexer's resume boundary when both specs use the same cache policy.
-    if len(entries) != 2 or first["kind"] != "mla_attention":
+    if first["kind"] != "mla_attention":
         return None
     by_role = {entry.get("cache_role"): entry for entry in entries}
     indexer = by_role.get("indexer")
