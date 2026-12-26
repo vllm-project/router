@@ -12,6 +12,7 @@ pub use crate::policies::pd::{
 };
 use crate::policies::pd::{PdReadLoad, StageLoad};
 use crate::policies::AffinityRecord;
+use crate::routers::header_utils;
 use axum::body::Body;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -484,11 +485,18 @@ struct AttemptState {
     held_kv: HeldKvState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeOutcome {
+    Success,
+    Failure,
+    Unobservable,
+}
+
 /// Independent of load accounting: releasing a charge says nothing about engine blocks.
 #[derive(Debug, Default)]
 struct HeldKvState {
     mode: Option<PdHeldKvMode>,
-    decode_outcome: Option<bool>,
+    decode_outcome: Option<DecodeOutcome>,
     recorded: bool,
     external_decode_outcome: bool,
     producer_succeeded: bool,
@@ -496,23 +504,25 @@ struct HeldKvState {
 }
 
 impl HeldKvState {
-    fn record_abandonment(&mut self) {
-        if self.recorded || self.decode_outcome != Some(false) {
+    fn record_outcome(&mut self, outcome: DecodeOutcome) {
+        self.decode_outcome.get_or_insert(outcome);
+        self.report_outcome();
+    }
+
+    fn report_outcome(&mut self) {
+        if self.recorded {
             return;
         }
         let Some(mode) = self.mode else { return };
-        let result = if mode == PdHeldKvMode::Transferred {
-            "not_held"
-        } else {
-            "unsupported"
+        let result = match self.decode_outcome {
+            None | Some(DecodeOutcome::Success) => return,
+            Some(DecodeOutcome::Unobservable) => "unobservable",
+            Some(DecodeOutcome::Failure) if mode == PdHeldKvMode::Transferred => "not_held",
+            Some(DecodeOutcome::Failure) => "unsupported",
         };
         self.recorded = true;
         RouterMetrics::record_pd_held_kv(result);
-        tracing::debug!(
-            ?mode,
-            result,
-            "Completed Prefill abandoned; engine reclamation unavailable"
-        );
+        tracing::debug!(?mode, result, "Held KV outcome after completed Prefill");
     }
 }
 
@@ -543,19 +553,25 @@ impl AttemptInner {
                 return;
             }
         }
-        state.held_kv.decode_outcome.get_or_insert(success);
-        state.held_kv.record_abandonment();
+        state.held_kv.record_outcome(if success {
+            DecodeOutcome::Success
+        } else {
+            DecodeOutcome::Failure
+        });
     }
 
-    fn decode_body_eof(&self) {
-        let success = {
-            let mut state = self.state.lock();
-            state.held_kv.body_eof = true;
-            !state.held_kv.external_decode_outcome || state.held_kv.producer_succeeded
-        };
-        if success {
-            self.record_decode_outcome(true);
+    fn decode_body_eof(&self, sse: &SseTracking) {
+        let mut state = self.state.lock();
+        let held = &mut state.held_kv;
+        held.body_eof = true;
+        if held.external_decode_outcome && !held.producer_succeeded {
+            return;
         }
+        // Only a clean EOF is ambiguous. A body error or early drop is a failure.
+        held.record_outcome(match sse {
+            SseTracking::Encoded => DecodeOutcome::Unobservable,
+            _ => DecodeOutcome::Success,
+        });
     }
 
     /// Tokens this attempt charged to a Decode engine, derived from the prompt length it
@@ -712,12 +728,18 @@ impl std::fmt::Debug for PdAttempt {
     }
 }
 
+enum SseTracking {
+    Disabled,
+    Observe(super::sse::ErrorObserver),
+    Encoded,
+}
+
 /// Body ownership releases D even when a producer still holds another clone
 /// of the attempt handle. The last attempt clone separately cleans up P.
 struct DecodeBodyGuard {
     attempt: PdAttempt,
     eof: bool,
-    sse_errors: Option<super::sse::ErrorObserver>,
+    sse: SseTracking,
 }
 
 impl Drop for DecodeBodyGuard {
@@ -766,8 +788,7 @@ impl PdAttempt {
     /// An internal cold retry abandons the preceding backend Prefill hold.
     pub(super) fn restart_prefill_hold(&self) {
         let mut state = self.0.state.lock();
-        state.held_kv.decode_outcome.get_or_insert(false);
-        state.held_kv.record_abandonment();
+        state.held_kv.record_outcome(DecodeOutcome::Failure);
         state.held_kv = HeldKvState::default();
     }
 
@@ -775,7 +796,7 @@ impl PdAttempt {
     pub(super) fn prefill_completed(&self, mode: PdHeldKvMode) {
         let mut state = self.0.state.lock();
         state.held_kv.mode = Some(mode);
-        state.held_kv.record_abandonment();
+        state.held_kv.report_outcome();
     }
 
     pub(super) fn has_unreclaimable_hold(&self) -> bool {
@@ -784,7 +805,7 @@ impl PdAttempt {
             .held_kv
             .mode
             .is_some_and(|mode| mode != PdHeldKvMode::Transferred)
-            && state.held_kv.decode_outcome != Some(true)
+            && state.held_kv.decode_outcome != Some(DecodeOutcome::Success)
     }
 
     pub(super) fn record_decode_outcome(&self, success: bool) {
@@ -932,68 +953,52 @@ impl PdAttempt {
         if !response.status().is_success() {
             self.record_decode_outcome(false);
         }
-        let track_decode = {
+        let (track_decode, track_http_outcome) = {
             let state = self.0.state.lock();
-            state.decode == DecodeState::Active && !state.draining_decode
+            (
+                state.decode == DecodeState::Active && !state.draining_decode,
+                state.held_kv.mode.is_some() && !state.held_kv.external_decode_outcome,
+            )
         };
         if !track_decode {
             self.release();
             return response;
         }
-        let observe_sse = {
-            let state = self.0.state.lock();
-            state.held_kv.mode.is_some() && !state.held_kv.external_decode_outcome
-        } && response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("text/event-stream")
-            })
-            && response
-                .headers()
-                .get_all(axum::http::header::CONTENT_ENCODING)
-                .iter()
-                .all(|value| {
-                    value
-                        .to_str()
-                        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
-                });
         let (parts, body) = response.into_parts();
-        axum::response::Response::from_parts(parts, self.track_body_inner(body, observe_sse))
+        let sse = if !track_http_outcome || !header_utils::response_is_sse(&parts.headers) {
+            SseTracking::Disabled
+        } else if header_utils::response_is_encoded(&parts.headers) {
+            SseTracking::Encoded
+        } else {
+            SseTracking::Observe(Default::default())
+        };
+        axum::response::Response::from_parts(parts, self.track_body_inner(body, sse))
     }
 
     /// Own occupancy through EOF, stream failure, or early client body drop.
     /// Capturing the guard in unfold's state also covers an unpolled body.
     pub fn track_body(self, body: Body) -> Body {
-        self.track_body_inner(body, false)
+        self.track_body_inner(body, SseTracking::Disabled)
     }
 
-    fn track_body_inner(self, body: Body, observe_sse: bool) -> Body {
+    fn track_body_inner(self, body: Body, sse: SseTracking) -> Body {
         let stream = futures_util::stream::unfold(
             (
                 body.into_data_stream(),
                 DecodeBodyGuard {
                     attempt: self,
                     eof: false,
-                    sse_errors: observe_sse.then(super::sse::ErrorObserver::default),
+                    sse,
                 },
             ),
             |(mut stream, mut guard)| async move {
                 match stream.next().await {
                     Some(Ok(bytes)) => {
-                        if guard
-                            .sse_errors
-                            .as_mut()
-                            .is_some_and(|observer| observer.observe(&bytes))
-                        {
-                            guard.attempt.record_decode_outcome(false);
-                            guard.sse_errors = None;
+                        if let SseTracking::Observe(observer) = &mut guard.sse {
+                            if observer.observe(&bytes) {
+                                guard.attempt.record_decode_outcome(false);
+                                guard.sse = SseTracking::Disabled;
+                            }
                         }
                         Some((Ok(bytes), (stream, guard)))
                     }
@@ -1003,7 +1008,7 @@ impl PdAttempt {
                         Some((Err(error), (stream, guard)))
                     }
                     None => {
-                        guard.attempt.0.decode_body_eof();
+                        guard.attempt.0.decode_body_eof(&guard.sse);
                         guard.eof = true;
                         guard.attempt.finish_decode();
                         None
@@ -1123,11 +1128,50 @@ mod held_kv_tests {
     }
 
     #[tokio::test]
+    async fn encoded_sse_eof_is_unobservable_and_preserves_the_response() {
+        // gzip of "event: error\ndata: {}\n\n"
+        const ENCODED: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 75, 45, 75, 205, 43, 177, 82, 72, 45, 42, 202, 47,
+            226, 74, 73, 44, 73, 180, 82, 168, 174, 229, 226, 2, 0, 66, 11, 184, 156, 23, 0, 0, 0,
+        ];
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let manager = PdLoadManager::default();
+        let attempt = admit(&manager);
+        attempt.prefill_completed(PdHeldKvMode::Prefill);
+        attempt.finish_prefill();
+        attempt.begin_decode();
+        let response = axum::response::Response::builder()
+            .header("content-type", "text/event-stream; charset=utf-8")
+            .header("content-encoding", "gzip")
+            .body(Body::from(ENCODED))
+            .unwrap();
+        let response = attempt.clone().track_response(response);
+        assert_eq!(response.headers()["content-encoding"], "gzip");
+        assert_eq!(count(&handle, "unobservable"), 0);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), ENCODED);
+        assert!(manager.snapshot().is_empty());
+        assert_eq!(
+            attempt.0.state.lock().held_kv.decode_outcome,
+            Some(DecodeOutcome::Unobservable)
+        );
+        drop(attempt);
+        assert_eq!(count(&handle, "unobservable"), 1);
+        assert_eq!(count(&handle, "unsupported"), 0);
+    }
+
+    #[tokio::test]
     async fn held_kv_tracks_eof_failure_and_unpolled_body_drop() {
         for terminal in [
             "success",
             "drop",
             "error",
+            "encoded_drop",
+            "encoded_error",
             "http_error",
             "grpc_failure",
             "grpc_success",
@@ -1149,9 +1193,12 @@ mod held_kv_tests {
                     attempt.record_decode_outcome(true);
                 }
             }
-            let response = match terminal {
+            let mut response = match terminal {
                 "sse_abort" => (
-                    [("content-type", "text/event-stream")],
+                    [
+                        ("content-type", "text/event-stream"),
+                        ("content-encoding", "identity"),
+                    ],
                     "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\ndata: [DONE]\n\n",
                 )
                     .into_response(),
@@ -1166,19 +1213,29 @@ mod held_kv_tests {
                     )),
                 )
                     .into_response(),
-                "error" => Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
-                    std::io::Error::other("broken decode"),
-                )]))
-                .into_response(),
+                "error" | "encoded_error" => {
+                    Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+                        std::io::Error::other("broken decode"),
+                    )]))
+                    .into_response()
+                }
                 "http_error" => (axum::http::StatusCode::BAD_GATEWAY, "failed").into_response(),
                 _ => "done".into_response(),
             };
+            if terminal.starts_with("encoded_") {
+                let headers = response.headers_mut();
+                headers.insert("content-type", "text/event-stream".parse().unwrap());
+                headers.insert("content-encoding", "gzip".parse().unwrap());
+            }
             let response = attempt.clone().track_response(response);
-            if terminal == "drop" || terminal == "grpc_drop" {
+            if terminal.ends_with("drop") {
                 drop(response);
             } else {
                 let result = axum::body::to_bytes(response.into_body(), usize::MAX).await;
-                assert_eq!(result.is_err(), terminal == "error");
+                assert_eq!(
+                    result.is_err(),
+                    matches!(terminal, "error" | "encoded_error")
+                );
             }
             if terminal == "grpc_failure" {
                 // Transport EOF cannot mask a producer-reported error.
@@ -1186,6 +1243,7 @@ mod held_kv_tests {
                 attempt.record_decode_outcome(false);
             }
             drop(attempt);
+            assert_eq!(count(&handle, "unobservable"), 0, "{terminal}");
             assert_eq!(
                 count(&handle, "unsupported"),
                 usize::from(terminal != "success" && terminal != "grpc_success"),

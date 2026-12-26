@@ -593,14 +593,10 @@ fn finalize_decode_stream(
     observation: Option<&Arc<KvRouteAttempt>>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
-    let is_encoded = response_is_encoded(decode_response.headers());
+    let is_encoded = header_utils::response_is_encoded(decode_response.headers());
     let mut headers = header_utils::preserve_response_headers(decode_response.headers());
     headers.remove(http::header::CONTENT_LENGTH);
-    let is_sse = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
+    let is_sse = header_utils::response_is_sse(&headers);
     let stream = decode_stream(decode_response.bytes_stream());
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
@@ -645,17 +641,6 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
     .collect()
 }
 
-fn response_is_encoded(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-        })
-}
-
 fn finalize_decode_body(
     status: StatusCode,
     headers: HeaderMap,
@@ -665,7 +650,7 @@ fn finalize_decode_body(
     needs_logprobs: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
 ) -> Result<Response, PdRequestError> {
-    let is_encoded = response_is_encoded(&headers);
+    let is_encoded = header_utils::response_is_encoded(&headers);
     let mut headers = header_utils::preserve_response_headers(&headers);
     headers.remove(http::header::CONTENT_LENGTH);
     let reconcile_cache = usage_stream::is_supported_path(path);
