@@ -4,7 +4,7 @@ mod policy;
 mod selector;
 mod table;
 pub(crate) use policy::initial_policy;
-pub(crate) use selector::BindingSelector;
+pub(crate) use selector::{BindingSelector, Recommendation};
 pub(crate) use table::BindingTable;
 
 use crate::program_core::ProgramIdentity;
@@ -26,6 +26,13 @@ pub enum ProgramBindingStrategy {
     ReasoningTokenBalance,
     /// Combine request-text prefix affinity with current KV headroom.
     CacheAware,
+    /// Prefer KV residency using prepared request inputs when available.
+    KvAware,
+}
+
+/// Live, synchronous transport constraints for a Program's target.
+pub(crate) trait ProgramTargetEligibility: Debug + Send + Sync {
+    fn allows(&self, target: &str) -> bool;
 }
 
 /// Program-level load snapshot used only for initial binding.
@@ -58,7 +65,32 @@ pub trait ProgramBindingPolicy: Send + Sync + Debug {
         routing_text: Option<&str>,
     ) -> Option<String>;
 
+    /// Propose without advancing a cursor. Stateful implementations override
+    /// this method and advance only on confirm. Legacy select stays unchanged.
+    fn recommend(
+        &mut self,
+        identity: &ProgramIdentity,
+        candidates: &[ProgramBindingCandidate],
+        routing_text: Option<&str>,
+    ) -> Option<String> {
+        self.select(identity, candidates, routing_text)
+    }
+
+    fn cursor(&self, _model_pool: &str) -> usize {
+        0
+    }
+    fn confirm(&mut self, _model_pool: &str) {}
+
     fn commit_placement(&self, _model_pool: &str, _text: &str, _target_id: &str) {}
 
     fn remove_target(&self, _model_pool: &str, _target_id: &str) {}
+}
+
+/// Asynchronous ranking of an immutable candidate set, with no execution charge.
+#[async_trait::async_trait]
+pub(crate) trait SessionRankScorer: Sync {
+    async fn recommend(
+        &self,
+        candidates: &[ProgramBindingCandidate],
+    ) -> Result<Option<String>, super::ScheduleError>;
 }

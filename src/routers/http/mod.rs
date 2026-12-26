@@ -11,6 +11,7 @@ mod pd_kv_state;
 mod pd_profiling;
 mod pd_program_adapter;
 mod pd_request_error;
+mod pd_request_gate;
 pub mod pd_router;
 pub mod pd_types;
 mod pd_warm_remote;

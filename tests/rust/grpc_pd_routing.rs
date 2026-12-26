@@ -18,12 +18,14 @@ mod kv_fixture;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use common::create_test_context;
 use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
 use kv_fixture::KvPublisher;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::{json, Value};
+use tokio::time::timeout;
 use vllm_router_rs::backend::EngineFrontend;
 use vllm_router_rs::config::{
     KvConnector, PdKvEventSources, PolicyConfig, RouterConfig, RoutingMode,
@@ -167,6 +169,794 @@ fn completion(prompt: Value, stream: bool) -> CompletionRequest {
         "stream": stream,
     }))
     .unwrap()
+}
+
+async fn program_metrics() -> (String, tokio::task::JoinHandle<()>) {
+    let body =
+        "vllm:kv_cache_usage_perc 0.0\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n";
+    let app =
+        axum::Router::new().route("/metrics", axum::routing::get(move || async move { body }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (metrics_url, server)
+}
+
+async fn program_prefill(hold: Option<HoldGate>) -> MockVllmRsServer {
+    MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold,
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn wait_for_prefill(server: &MockVllmRsServer) {
+    timeout(Duration::from_secs(2), async {
+        while server.captured().is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("Prefill was not dispatched");
+}
+
+async fn expect_held_prefill(
+    server: &MockVllmRsServer,
+    request: impl std::future::Future<Output = axum::response::Response>,
+) {
+    tokio::select! {
+        response = request => panic!("Prefill should still be held, got {}", response.status()),
+        () = wait_for_prefill(server) => {}
+    }
+}
+
+async fn program_round_robin(
+    prefills: &[&MockVllmRsServer],
+    decode: &MockVllmRsServer,
+    dp_size: usize,
+    config: RouterConfig,
+) -> VllmPDRouter {
+    pd_router_with_kv_sources(
+        prefills,
+        decode,
+        dp_size,
+        PolicyConfig::RoundRobin,
+        HashMap::new(),
+        config,
+        None,
+    )
+    .await
+}
+
+async fn drain_success(response: axum::response::Response) {
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn grpc_program_reuses_prepared_ids_and_settles_two_turns_on_the_bound_decode() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(prefill_kv()),
+        served_model_name: "primary".into(),
+        served_model_aliases: vec!["another-alias".into(), "test-model".into()],
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_name: "primary".into(),
+        served_model_aliases: vec!["test-model".into()],
+        ..Default::default()
+    })
+    .await;
+    let (metrics_url, metrics) = program_metrics().await;
+
+    let mut config = grpc_program_config(&[&prefill], &decode, 4, &metrics_url);
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.decode_buffer_tokens = 8;
+    program.pd.explicit_ttl = true;
+    program.pd.progress_ttl = true;
+    program.pd.max_decode_requests_per_target = 1;
+    let router = program_round_robin(&[&prefill], &decode, 1, config).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+
+    for (ids, stream) in [(vec![3, 4, 5], false), (vec![3, 4, 5, 6], true)] {
+        let mut request = completion(json!(ids), stream);
+        request.other.insert(
+            "vllm_xargs".into(),
+            json!({
+                "agentic_context": {
+                    "program_id": "agent-task", "expected_resume": true,
+                    "kv_retention_ttl_seconds": 2.0,
+                }
+            }),
+        );
+        let result = router.route_completion(None, &request, None).await;
+        drain_success(result).await;
+    }
+    let p = prefill.captured();
+    let d = decode.captured();
+    assert_eq!((p.len(), d.len()), (2, 2));
+    for ((p, d), expected) in p.iter().zip(&d).zip([vec![3, 4, 5], vec![3, 4, 5, 6]]) {
+        assert_eq!(p.token_ids, expected);
+        assert_eq!(d.token_ids, expected);
+        assert_eq!(p.request_id, d.request_id);
+    }
+    assert_ne!(p[0].request_id, p[1].request_id);
+    metrics.abort();
+}
+
+#[tokio::test]
+async fn grpc_program_reprices_prefill_after_waiting_for_decode() {
+    let gate = HoldGate::new(1);
+    let prefill = program_prefill(Some(gate.clone())).await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let mut config = grpc_program_config(&[&prefill], &decode, 2, &metrics_url);
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.pd.max_decode_requests_per_target = 1;
+    let publisher = KvPublisher::bind();
+    let router = pd_router_with_kv_sources(
+        &[&prefill],
+        &decode,
+        1,
+        serde_json::from_value(json!({"type": "kv_aware"})).unwrap(),
+        HashMap::from([(prefill.grpc_url.clone(), prefill_source(&publisher))]),
+        config,
+        None,
+    )
+    .await;
+    let prompt: Vec<u32> = (0..33).collect();
+    router.pin_test_token_ids(prompt.clone());
+    let active = worker_change_turn("active-body", &prompt, true);
+    let held = router.route_completion(None, &active, None).await;
+    assert!(held.status().is_success());
+    let waiting = worker_change_turn("waiting-for-decode", &prompt, true);
+    let mut next = Box::pin(router.route_completion(None, &waiting, None));
+    // Observe this turn's P selection before publishing the newly cached blocks.
+    {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+        while !handle.render().lines().any(|line| {
+            line.starts_with("vllm_router_prefix_routing_decisions_total{")
+                && line.contains(r#"stage="prefill""#)
+        }) {
+            tokio::select! {
+                _ = &mut next => panic!("first response still holds D"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    publisher.restore(&prompt[..32], 16).await;
+    assert_eq!(prefill.captured().len(), 1);
+    drop(held);
+    tokio::select! {
+        _ = &mut next => panic!("second Prefill should be blocked"),
+        _ = wait_gauge(&prefill, 1.0) => {}
+    }
+    gate.release();
+    drain_success(next.await).await;
+    assert_eq!(prefill.captured()[1].token_ids, prompt);
+    wait_gauge(&prefill, 0.0).await;
+    metrics.abort();
+}
+
+fn program_settings<'a>(
+    urls: impl Iterator<Item = &'a String>,
+    max_active: usize,
+    metrics_url: &str,
+) -> Value {
+    let metrics_urls = urls
+        .map(|url| (url, metrics_url))
+        .collect::<HashMap<_, _>>();
+    json!({
+        "capacity_first_binding": true,
+        "token_capacity_per_dp_rank": 1024,
+        "enable_batch_gain_admission": false,
+        "max_active_programs_per_target": max_active,
+        "metrics_interval_seconds": 0.02,
+        "queue_timeout_seconds": 4,
+        "force_resume_timeout_seconds": 4,
+        "metrics_base_urls": metrics_urls,
+    })
+}
+
+fn grpc_program_config(
+    prefills: &[&MockVllmRsServer],
+    decode: &MockVllmRsServer,
+    max_active: usize,
+    metrics_url: &str,
+) -> RouterConfig {
+    let urls = prefills
+        .iter()
+        .map(|p| &p.grpc_url)
+        .chain([&decode.grpc_url]);
+    let mut program = program_settings(urls, max_active, metrics_url);
+    program["pd"] = json!({"reserve_prefill_work": true, "max_prefill_requests_per_target": 1});
+    RouterConfig {
+        kv_connector: KvConnector::Nixl,
+        disable_circuit_breaker: true,
+        program_scheduling: Some(serde_json::from_value(program).unwrap()),
+        ..RouterConfig::default()
+    }
+}
+
+async fn worker_change_router(
+    prefills: &[&MockVllmRsServer],
+    decode: &MockVllmRsServer,
+    max_active: usize,
+    metrics_url: &str,
+) -> VllmPDRouter {
+    let config = grpc_program_config(prefills, decode, max_active, metrics_url);
+    let router = program_round_robin(prefills, decode, 1, config).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    router
+}
+
+fn worker_change_turn(name: &str, ids: &[u32], stream: bool) -> CompletionRequest {
+    let mut request = completion(json!(ids), stream);
+    request.model = Some("mock-model".into());
+    request.other.insert(
+        "vllm_xargs".into(),
+        json!({
+            "agentic_context":{"program_id":name, "expected_resume":false}
+        }),
+    );
+    request
+}
+
+#[tokio::test]
+async fn igw_grpc_program_checks_control_and_metrics_even_with_a_model_id() {
+    let good = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_aliases: vec!["alias".into()],
+        authorization: AuthorizationCheck::Absent,
+        ..Default::default()
+    })
+    .await;
+    let bad = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        supports_token_ids_input: false,
+        ..Default::default()
+    })
+    .await;
+    let unmapped = MockVllmRsServer::spawn().await;
+    let mut config = grpc_program_config(&[&bad], &good, 1, "http://metrics");
+    config.enable_igw = true;
+    config.api_key = Some("worker-secret".into());
+    config.validate().unwrap();
+    let ctx = create_test_context(config.clone());
+    let manager = vllm_router_rs::routers::router_manager::RouterManager::new(
+        config,
+        ctx.client.clone(),
+        ctx.worker_registry.clone(),
+        ctx.policy_registry.clone(),
+    );
+    let add = |url: &str, name: &str| {
+        manager.add_worker(
+            serde_json::from_value(json!({
+                "url":url, "model_id":name, "worker_type":"decode",
+                "labels":{"served_model_aliases":"spoofed"}
+            }))
+            .unwrap(),
+        )
+    };
+    for (worker, reason) in [
+        (&bad, "token IDs"),
+        (&unmapped, "metrics_base_urls"),
+        (&good, "does not serve"),
+    ] {
+        assert!(add(&worker.grpc_url, "spoofed")
+            .await
+            .unwrap_err()
+            .error
+            .contains(reason));
+        assert!(ctx.worker_registry.get_all().is_empty());
+    }
+    let worker = add(&good.grpc_url, "alias").await.unwrap().worker.unwrap();
+    assert_eq!(worker.model_id, "alias");
+    assert_eq!(worker.metadata["served_model_aliases"], "mock-model");
+    add(&good.grpc_url, "alias").await.unwrap();
+    assert!(add(&format!("{}@0", good.grpc_url), "alias")
+        .await
+        .unwrap_err()
+        .error
+        .contains("Duplicate Program worker rank"));
+    assert!(add("http://other", "mock-model")
+        .await
+        .unwrap_err()
+        .error
+        .contains("mixed worker schemes"));
+    assert_eq!(ctx.worker_registry.get_all().len(), 1);
+}
+
+#[tokio::test]
+async fn grpc_program_validates_workers_and_labels_every_rank_on_add() {
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_name: "primary".into(),
+        served_model_aliases: vec!["alias".into()],
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let config = grpc_program_config(&[&prefill], &decode, 2, &metrics_url);
+    let router = program_round_robin(&[&prefill], &decode, 2, config).await;
+    let registry = router.worker_registry();
+    let check_labels = || {
+        assert_eq!(registry.get_all().len(), 4);
+        for rank in 0..2 {
+            let p = registry
+                .get_by_url(&format!("{}@{rank}", prefill.grpc_url))
+                .unwrap();
+            let d = registry
+                .get_by_url(&format!("{}@{rank}", decode.grpc_url))
+                .unwrap();
+            assert_eq!(p.model_id(), "primary");
+            assert_eq!(p.metadata().labels["served_model_aliases"], "alias");
+            assert_eq!(d.model_id(), "mock-model");
+        }
+    };
+    check_labels();
+    router
+        .remove_prefill_server(&prefill.grpc_url)
+        .await
+        .unwrap();
+    let incompatible = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        supports_token_ids_input: false,
+        ..Default::default()
+    })
+    .await;
+    let error = router
+        .add_prefill_server(incompatible.grpc_url.clone(), None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("does not support token IDs"));
+    assert!(registry.get_prefill_workers().is_empty());
+    for (version, reason) in [
+        ("0.29.0", "requires vLLM 0.30.0"),
+        ("unknown", "requires vLLM 0.30.0"),
+        ("0.30.0", "metrics_base_urls"),
+    ] {
+        let mut state = MockVllmRs::default();
+        state.server_info.engine_version = version.into();
+        let worker = MockVllmRsServer::spawn_with_state(state).await;
+        let error = router
+            .add_decode_server(worker.grpc_url.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(registry.get_decode_workers().len(), 2);
+    }
+    router
+        .add_prefill_server(prefill.grpc_url.clone(), None)
+        .await
+        .unwrap();
+    check_labels();
+    metrics.abort();
+}
+
+#[tokio::test]
+async fn grpc_program_holds_prefill_permit_until_abort_retries_finish() {
+    for concurrent in [false, true] {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let hold_p = HoldGate::hold_all();
+        let hold_d = HoldGate::hold_all();
+        let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            hold: Some(hold_p.clone()),
+            abort_gate: Some(gate.clone()),
+            finish_kv_transfer_params: Some(prefill_kv()),
+            ..Default::default()
+        })
+        .await;
+        let decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            hold: concurrent.then(|| hold_d.clone()),
+            ..Default::default()
+        })
+        .await;
+        let (metrics_url, metrics) = program_metrics().await;
+        let router = if concurrent {
+            decode
+                .state
+                .stream_failures_remaining
+                .store(1, Ordering::Relaxed);
+            let config = grpc_program_config(&[&prefill], &decode, 2, &metrics_url);
+            mooncake_router_with_config(&prefill, &decode, config)
+                .await
+                .0
+        } else {
+            worker_change_router(&[&prefill], &decode, 2, &metrics_url).await
+        };
+        let first = worker_change_turn("cancel", &[1, 2, 3], false);
+        let mut started = Box::pin(router.route_completion(None, &first, None));
+        expect_held_prefill(&prefill, &mut started).await;
+        if concurrent {
+            // The Decode stream fails while Prefill is still running.
+            hold_d.release();
+            let result = timeout(Duration::from_secs(2), started).await.unwrap();
+            assert!(!result.status().is_success());
+        } else {
+            // A sequential NIXL request can be cancelled before Prefill replies.
+            drop(started);
+        }
+
+        let id = prefill.captured()[0].request_id.clone();
+        let worker = router
+            .worker_registry()
+            .get_by_url(&prefill.grpc_url)
+            .unwrap();
+        let next = worker_change_turn("next", &[4, 5, 6], false);
+        let mut waiting = Box::pin(router.route_completion(None, &next, None));
+        for count in 1..=2 {
+            wait_for_aborts(&prefill, &id, count).await;
+            assert_eq!(worker.load(), 1);
+            assert!(timeout(Duration::from_millis(80), &mut waiting)
+                .await
+                .is_err());
+            assert_eq!(prefill.captured().len(), 1);
+            gate.add_permits(1);
+        }
+        hold_p.release();
+        let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(prefill.captured()[1].token_ids, vec![4, 5, 6]);
+        metrics.abort();
+    }
+}
+
+#[tokio::test]
+async fn sequential_grpc_program_releases_unused_decode_while_prefill_aborts() {
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let hold = HoldGate::hold_all();
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(hold.clone()),
+        abort_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let spare = program_prefill(None).await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let prefills = [&prefill, &spare];
+    let mut config = grpc_program_config(&prefills, &decode, 2, &metrics_url);
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.pd.max_decode_requests_per_target = 1;
+    let router = program_round_robin(&prefills, &decode, 1, config).await;
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    let registry = router.worker_registry();
+    let p = registry.get_by_url(&prefill.grpc_url).unwrap();
+    let other = registry.get_by_url(&spare.grpc_url).unwrap();
+    let d = registry.get_by_url(&decode.grpc_url).unwrap();
+    other.set_healthy(false);
+
+    let first = worker_change_turn("cancel", &[1, 2, 3], false);
+    let mut started = Box::pin(router.route_completion(None, &first, None));
+    expect_held_prefill(&prefill, &mut started).await;
+    assert_eq!(d.load(), 1);
+    drop(started);
+    wait_for_abort(&prefill, &prefill.captured()[0].request_id).await;
+    assert_eq!((p.load(), d.load()), (1, 0));
+    assert!(decode.captured().is_empty());
+
+    // While the cancelled Prefill waits for Abort, another Prefill must be
+    // able to use the same Decode rank's only execution permit.
+    p.set_healthy(false);
+    other.set_healthy(true);
+    let next = worker_change_turn("next", &[4, 5, 6], false);
+    let response = timeout(
+        Duration::from_secs(2),
+        router.route_completion(None, &next, None),
+    )
+    .await
+    .expect("the unused Decode permit was retained by Prefill cleanup");
+    assert!(response.status().is_success());
+    assert_eq!(decode.captured()[0].token_ids, vec![4, 5, 6]);
+    assert_eq!(p.load(), 1);
+    gate.add_permits(2);
+    hold.release();
+    wait_for_idle(p.as_ref()).await;
+    metrics.abort();
+}
+
+async fn replace_grpc_prefill(router: &VllmPDRouter, prefill: &MockVllmRsServer) {
+    router
+        .remove_prefill_server(&prefill.grpc_url)
+        .await
+        .unwrap();
+    router
+        .add_prefill_server(prefill.grpc_url.clone(), None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sequential_grpc_program_does_not_send_decode_to_a_drained_registration() {
+    for replace_prefill in [false, true] {
+        let gate = HoldGate::hold_all();
+        let prefill = program_prefill(Some(gate.clone())).await;
+        let decode = MockVllmRsServer::spawn().await;
+        let (metrics_url, metrics) = program_metrics().await;
+        let router = worker_change_router(&[&prefill], &decode, 1, &metrics_url).await;
+        let request = worker_change_turn("draining", &[1, 2, 3], false);
+        let turn = router.route_completion(None, &request, None);
+        let drain = async {
+            wait_for_prefill(&prefill).await;
+            if replace_prefill {
+                replace_grpc_prefill(&router, &prefill).await;
+            } else {
+                router.remove_decode_server(&decode.grpc_url).await.unwrap();
+            }
+            gate.release();
+        };
+        let (response, ()) = tokio::join!(turn, drain);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(decode.captured().is_empty());
+        metrics.abort();
+    }
+}
+
+#[tokio::test]
+async fn concurrent_grpc_program_does_not_restore_stale_push_identity() {
+    for native in [false, true] {
+        check_push_replacement(native).await;
+    }
+}
+
+async fn check_push_replacement(native: bool) {
+    let second = HoldGate::new(1);
+    let third = HoldGate::new(2);
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(push_kv()),
+        hold: Some(third.clone()),
+        progress_gate: Some(second.clone()),
+        ..Default::default()
+    })
+    .await;
+    let decode = MockVllmRsServer::spawn().await;
+    let (metrics_url, metrics) = program_metrics().await;
+    let router = worker_change_router(&[&prefill], &decode, 1, &metrics_url).await;
+    let request = worker_change_turn("seed", &[1, 2, 3], false);
+    drain_success(router.route_completion(None, &request, None).await).await;
+    prefill.state.captured.lock().unwrap().clear();
+    decode.state.captured.lock().unwrap().clear();
+
+    // Both legs have started using the original Prefill's push identity.
+    let mut request = worker_change_turn("overlap", &[1, 2, 3], false);
+    if native {
+        request.other.remove("vllm_xargs");
+    }
+    let mut turn = Box::pin(router.route_completion(None, &request, None));
+    expect_held_prefill(&prefill, &mut turn).await;
+    expect_held_prefill(&decode, &mut turn).await;
+    replace_grpc_prefill(&router, &prefill).await;
+    second.release();
+    drain_success(turn.await).await;
+
+    // The replacement must teach the router its identity before Decode starts.
+    prefill.state.captured.lock().unwrap().clear();
+    let request = worker_change_turn("replacement", &[1, 2, 3], false);
+    let mut turn = Box::pin(router.route_completion(None, &request, None));
+    expect_held_prefill(&prefill, &mut turn).await;
+    assert!(timeout(Duration::from_millis(80), &mut turn).await.is_err());
+    assert_eq!(decode.captured().len(), 1);
+    third.release();
+    drain_success(turn.await).await;
+    metrics.abort();
+}
+
+#[tokio::test]
+async fn grpc_program_replans_prefill_after_worker_loss_while_waiting() {
+    // Exercise the wait at both the scheduler's D capacity and the P execution gate.
+    for max_active in [1, 2] {
+        let unused_prefill = program_prefill(None).await;
+        let hold = HoldGate::hold_all();
+        let old_prefill = program_prefill((max_active == 2).then(|| hold.clone())).await;
+        let decode = MockVllmRsServer::spawn().await;
+        let (metrics_url, metrics) = program_metrics().await;
+        let router = worker_change_router(
+            &[&old_prefill, &unused_prefill],
+            &decode,
+            max_active,
+            &metrics_url,
+        )
+        .await;
+        let registry = router.worker_registry();
+        let old = registry.get_by_url(&old_prefill.grpc_url).unwrap();
+        let replacement = registry.get_by_url(&unused_prefill.grpc_url).unwrap();
+        replacement.set_healthy(false);
+
+        let first = worker_change_turn("first", &[1, 2, 3], true);
+        let second = worker_change_turn("second", &[4, 5, 6], false);
+        let mut in_flight = Box::pin(router.route_completion(None, &first, None));
+        let mut waiting = Box::pin(router.route_completion(None, &second, None));
+        let held = if max_active == 1 {
+            let response = timeout(Duration::from_secs(2), &mut in_flight)
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            Some(response)
+        } else {
+            expect_held_prefill(&old_prefill, &mut in_flight).await;
+            None
+        };
+        assert!(timeout(Duration::from_millis(80), &mut waiting)
+            .await
+            .is_err());
+        assert_eq!(old_prefill.captured().len(), 1);
+        replacement.set_healthy(true);
+        old.set_healthy(false);
+        drop(held);
+
+        let next = timeout(Duration::from_secs(2), &mut waiting);
+        let response = if max_active == 1 {
+            next.await.unwrap()
+        } else {
+            tokio::select! {
+                _ = &mut in_flight => panic!("old P must still hold its execution permit"),
+                result = next => result.unwrap(),
+            }
+        };
+        drain_success(response).await;
+        assert_eq!(old_prefill.captured().len(), 1);
+        assert_eq!(unused_prefill.captured()[0].token_ids, vec![4, 5, 6]);
+        assert_eq!(decode.captured().last().unwrap().token_ids, vec![4, 5, 6]);
+        drop(in_flight);
+        hold.release();
+        metrics.abort();
+    }
+}
+
+struct PairedProgramWorkers {
+    router: VllmPDRouter,
+    prefill: MockVllmRsServer,
+    paired_decode: MockVllmRsServer,
+    unpaired_decode: MockVllmRsServer,
+    _other_model_prefill: MockVllmRsServer,
+    metrics: tokio::task::JoinHandle<()>,
+}
+
+impl PairedProgramWorkers {
+    async fn spawn(hold: Option<HoldGate>) -> Self {
+        let prefill = program_prefill(hold).await;
+        let other_model_prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            served_model_name: "other-model".into(),
+            ..Default::default()
+        })
+        .await;
+        let paired_decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            served_model_name: "decode-primary".into(),
+            served_model_aliases: vec!["mock-model".into()],
+            ..Default::default()
+        })
+        .await;
+        let unpaired_decode = MockVllmRsServer::spawn().await;
+        let (metrics_url, metrics) = program_metrics().await;
+        let prefill_urls = vec![
+            (prefill.grpc_url.clone(), None),
+            (other_model_prefill.grpc_url.clone(), None),
+        ];
+        let decode_urls = vec![
+            paired_decode.grpc_url.clone(),
+            unpaired_decode.grpc_url.clone(),
+        ];
+        let urls = prefill_urls.iter().map(|(url, _)| url).chain(&decode_urls);
+        let mut program = program_settings(urls, 1, &metrics_url);
+        program["binding_strategy"] = json!("kv_aware");
+        let policy: PolicyConfig = serde_json::from_value(json!({"type": "kv_aware"})).unwrap();
+        let config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: prefill_urls.clone(),
+                decode_urls: decode_urls.clone(),
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: policy.clone(),
+            kv_connector: KvConnector::Nixl,
+            pd_worker_pairs: HashMap::from([
+                (
+                    prefill.grpc_url.clone(),
+                    vec![paired_decode.grpc_url.clone()],
+                ),
+                (
+                    other_model_prefill.grpc_url.clone(),
+                    vec![unpaired_decode.grpc_url.clone()],
+                ),
+            ]),
+            program_scheduling: Some(serde_json::from_value(program).unwrap()),
+            worker_startup_timeout_secs: 5,
+            ..RouterConfig::default()
+        };
+        config.validate().unwrap();
+        let context = create_test_context(config);
+        let policies = &context.policy_registry;
+        let affinity = policies.kv_affinity_table();
+        policies.set_prefill_policy(PolicyFactory::create_from_config(&policy, Some(&affinity)));
+        policies.set_decode_policy(PolicyFactory::create_from_config(&policy, Some(&affinity)));
+        let router = VllmPDRouter::new(prefill_urls, decode_urls, None, &context)
+            .await
+            .unwrap();
+        router.pin_test_token_ids(vec![1, 2, 3]);
+        Self {
+            router,
+            prefill,
+            paired_decode,
+            unpaired_decode,
+            _other_model_prefill: other_model_prefill,
+            metrics,
+        }
+    }
+}
+
+impl Drop for PairedProgramWorkers {
+    fn drop(&mut self) {
+        self.metrics.abort();
+    }
+}
+
+#[tokio::test]
+async fn grpc_program_pair_eligibility_survives_observer_refresh() {
+    let fixture = PairedProgramWorkers::spawn(None).await;
+    let initial = worker_change_turn("hold-paired-decode", &[1, 2, 3], true);
+    let held = fixture.router.route_completion(None, &initial, None).await;
+    assert!(held.status().is_success());
+    let mut next = worker_change_turn("wait-for-paired-decode", &[4, 5, 6], false);
+    // Even without an explicit model, the free Decode cannot consume a
+    // different model's Prefill. The matching pair must still work later.
+    next.model = None;
+    let mut waiting = Box::pin(fixture.router.route_completion(None, &next, None));
+    // The observer refreshes every 20 ms. The idle Decode paired only
+    // with a different model's Prefill must never win this turn.
+    if let Ok(response) = timeout(Duration::from_millis(150), &mut waiting).await {
+        panic!(
+            "a Program must wait for an eligible Decode rank, returned {}",
+            response.status()
+        );
+    }
+    assert_eq!(fixture.prefill.captured().len(), 1);
+    drop(held);
+
+    let response = timeout(Duration::from_secs(2), waiting).await.unwrap();
+    drain_success(response).await;
+    assert_eq!(fixture.paired_decode.captured().len(), 2);
+    assert!(fixture.unpaired_decode.captured().is_empty());
+}
+
+#[tokio::test]
+async fn grpc_program_pair_rejection_preserves_live_decode_dispatch() {
+    let hold = HoldGate::hold_all();
+    let fixture = PairedProgramWorkers::spawn(Some(hold.clone())).await;
+    let initial = worker_change_turn("live-paired-decode", &[1, 2, 3], false);
+    let mut live = Box::pin(fixture.router.route_completion(None, &initial, None));
+    expect_held_prefill(&fixture.prefill, &mut live).await;
+    let worker = fixture
+        .router
+        .worker_registry()
+        .get_by_url(&fixture.prefill.grpc_url)
+        .unwrap();
+    worker.set_healthy(false);
+    let rejected = worker_change_turn("no-compatible-prefill", &[4, 5, 6], false);
+    let response = fixture.router.route_completion(None, &rejected, None).await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    worker.set_healthy(true);
+    hold.release();
+
+    let response = timeout(Duration::from_secs(2), live).await.unwrap();
+    drain_success(response).await;
+    assert_eq!(fixture.paired_decode.captured().len(), 1);
+    assert!(fixture.unpaired_decode.captured().is_empty());
 }
 
 /// Replay harnesses send token ids, so the router must accept them without a
@@ -1059,6 +1849,16 @@ async fn grpc_pd_power_of_two_uses_local_prefill_load() {
     drop(held);
 }
 
+fn prefill_source(publisher: &KvPublisher) -> PdKvEventSources {
+    PdKvEventSources {
+        endpoints: vec![publisher.endpoint.clone()],
+        replay_endpoints: Some(vec![publisher.replay_endpoint.clone()]),
+        block_size: 16,
+        model: Some("mock-model".into()),
+        hybrid: Some(publisher.layout("mock-model", 16)),
+    }
+}
+
 /// kv_aware on `grpc://` prefills scores the router's own token ids against
 /// each prefill's KV events, and sends a request to the prefill that already
 /// holds its prefix. The sources use the full-attention SHA256/CBOR contract.
@@ -1083,18 +1883,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
         let sources = prefills
             .iter()
             .zip(&publishers)
-            .map(|(prefill, publisher)| {
-                (
-                    prefill.grpc_url.clone(),
-                    PdKvEventSources {
-                        endpoints: vec![publisher.endpoint.clone()],
-                        replay_endpoints: Some(vec![publisher.replay_endpoint.clone()]),
-                        block_size: 16,
-                        model: Some("mock-model".into()),
-                        hybrid: Some(publisher.layout("mock-model", 16)),
-                    },
-                )
-            })
+            .map(|(prefill, publisher)| (prefill.grpc_url.clone(), prefill_source(publisher)))
             .collect();
         let policy = PolicyConfig::KvAware {
             router_temperature: 0.0,
@@ -1339,6 +2128,172 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
     assert!(metrics()
         .render()
         .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_retries_only_a_marked_opening_refusal() {
+    check_guarded_prefill(1, false).await;
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_requires_an_unambiguous_rank() {
+    check_guarded_prefill(2, false).await;
+    check_guarded_prefill(2, true).await;
+}
+
+async fn check_guarded_prefill(ranks: usize, pinned: bool) {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_name: "test-model".into(),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let publishers: Vec<_> = (0..ranks).map(|_| KvPublisher::bind()).collect();
+    let mut layout = publishers[0].layout("test-model", 16);
+    if ranks > 1 {
+        let mut extra = layout.ranks[0].clone();
+        extra.rank = 1;
+        layout.ranks.push(extra);
+    }
+    let mut layout = serde_json::to_value(layout).unwrap();
+    layout["nixl_pull_local_prefill"] = json!(true);
+    let sources = KvEventSourcesResponse {
+        sources: publishers
+            .iter()
+            .enumerate()
+            .map(|(rank, publisher)| pb::KvEventSource {
+                transport: "zmq".into(),
+                endpoint: publisher.endpoint.clone(),
+                replay_endpoint: publisher.replay_endpoint.clone(),
+                topic: kv_fixture::TOPIC.into(),
+                data_parallel_rank: Some(rank as _),
+                ..Default::default()
+            })
+            .collect(),
+        kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
+    };
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
+    let decode_url = format!("{}{}", decode.grpc_url, if pinned { "@0" } else { "" });
+    let (metrics_url, metrics) = program_metrics().await;
+    let config = RouterConfig {
+        program_scheduling: Some(serde_json::from_value(json!({
+            "capacity_first_binding": true,
+            "token_capacity_per_dp_rank": 1024,
+            "enable_batch_gain_admission": false,
+            "queue_timeout_seconds": 5,
+            "force_resume_timeout_seconds": 5,
+            "metrics_interval_seconds": 0.1,
+            "metrics_base_urls": {(prefill.grpc_url.clone()): metrics_url, (decode.grpc_url.clone()): metrics_url},
+            "pd": {
+                "guarded_local_prefill": true,
+                "max_decode_requests_per_target": 1,
+                "reserve_prefill_work": true
+            }
+        })).unwrap()),
+        ..bypass_config(&prefill.grpc_url, &decode_url)
+    };
+    let feature = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
+        max_tokens: 8,
+        max_ratio: 0.25,
+        ..Default::default()
+    }
+    .prepare(&config)
+    .unwrap()
+    .unwrap();
+    let router = RouterFactory::create_router(&create_test_context(config))
+        .await
+        .unwrap();
+    feature.install(router.as_ref()).unwrap();
+    let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+    let prompt: Vec<u32> = (0..33).collect();
+    publishers[0].restore(&prompt[..32], 16).await;
+    router.pin_test_token_ids(prompt.clone());
+
+    let mut refusal = tonic::Status::failed_precondition("local prefill budget exceeded");
+    refusal.metadata_mut().insert(
+        "x-vllm-error-code",
+        "local_prefill_limit_exceeded".parse().unwrap(),
+    );
+    let late_refusal = Ok(vec![
+        Ok(pb::GenerateResponse {
+            prompt_info: Some(Default::default()),
+            ..Default::default()
+        }),
+        Err(refusal.clone()),
+    ]);
+    let cases = [
+        (None, 200, 0),
+        (Some(Err(refusal.clone())), 502, 1),
+        (Some(Err(refusal.clone())), 200, 1),
+        (Some(Ok(vec![Err(refusal)])), 200, 1),
+        (
+            Some(Err(tonic::Status::failed_precondition("other condition"))),
+            400,
+            0,
+        ),
+        (Some(late_refusal), 200, 0),
+    ];
+    for (case, (reply, status, retries)) in cases.into_iter().enumerate() {
+        let p = prefill.captured().len();
+        let d = decode.captured().len();
+        *decode.state.next_generate.lock().unwrap() = reply;
+        if status == 502 {
+            *prefill.state.next_generate.lock().unwrap() =
+                Some(Ok(vec![Ok(pb::GenerateResponse {
+                    outputs: Some(pb::SequenceOutput {
+                        finish_info: Some(pb::FinishInfo {
+                            finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })]));
+        }
+        let mut req = completion(json!(prompt), true);
+        req.other.insert(
+            "vllm_xargs".into(),
+            json!({"agentic_context": {
+                "program_id": format!("guard-{case}"), "expected_resume": true
+            }}),
+        );
+        let response = router.route_completion(None, &req, None).await;
+        let actual = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
+        let pcalls = prefill.captured();
+        let dcalls = decode.captured();
+        if ranks > 1 {
+            assert_eq!(pcalls.len(), usize::from(!pinned));
+            assert_eq!(dcalls.len(), 1);
+            assert_eq!(dcalls[0].dp_rank.as_deref(), pinned.then_some("0"));
+            assert_eq!(
+                dcalls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+                !pinned
+            );
+            break;
+        }
+        assert_eq!(pcalls.len(), p + retries, "case {case}");
+        if status == 502 {
+            assert_eq!(dcalls.len(), d + 1);
+            continue;
+        }
+        assert_eq!(dcalls.len(), d + 1 + retries, "case {case}");
+        let handoff = dcalls[d].kv_transfer_params.as_ref().unwrap();
+        assert_eq!(handoff["do_remote_prefill"], false);
+        assert_eq!(handoff["max_local_prefill_tokens"], 7);
+        if retries == 1 {
+            assert_eq!(pcalls[p].request_id, dcalls[d + 1].request_id);
+            assert_ne!(dcalls[d].request_id, dcalls[d + 1].request_id);
+        }
+    }
+    metrics.abort();
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.
@@ -1795,7 +2750,7 @@ async fn grpc_pd_info_endpoints_use_grpc_control() {
     let model_info = json_body(router.get_model_info(get("/get_model_info")).await).await;
     assert_eq!(model_info["model_id"], "mock-model");
     let server_info = json_body(router.get_server_info(get("/get_server_info")).await).await;
-    assert_eq!(server_info["engine_version"], "mock");
+    assert_eq!(server_info["engine_version"], "0.30.0");
 
     let health_generate = router.health_generate(get("/health_generate")).await;
     assert_eq!(

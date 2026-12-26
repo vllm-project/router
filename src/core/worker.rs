@@ -519,6 +519,8 @@ pub struct WorkerLoad {
     // Keep concurrent status publishers ordered without serializing counters.
     status: parking_lot::Mutex<()>,
     discovery_load_key: Option<metrics::Key>,
+    // Per-request discovery workers share one registration across heartbeats.
+    pub(crate) discovery_owner: Option<std::sync::Weak<[u8]>>,
 }
 
 impl WorkerLoad {
@@ -658,8 +660,9 @@ impl BasicWorker {
     }
 
     /// Engine-discovered P/D workers are built per request outside WorkerRegistry.
-    pub(crate) fn with_discovery_metrics(mut self) -> Self {
+    pub(crate) fn with_discovery(mut self, owner: std::sync::Weak<[u8]>) -> Self {
         self.load = Arc::new(WorkerLoad {
+            discovery_owner: Some(owner),
             discovery_load_key: Some(RouterMetrics::worker_load_key(self.url())),
             ..WorkerLoad::default()
         });
@@ -886,8 +889,8 @@ impl DPAwareWorker {
         }
     }
 
-    pub(crate) fn with_discovery_metrics(mut self) -> Self {
-        self.base_worker = self.base_worker.with_discovery_metrics();
+    pub(crate) fn with_discovery(mut self, owner: std::sync::Weak<[u8]>) -> Self {
+        self.base_worker = self.base_worker.with_discovery(owner);
         self
     }
 

@@ -4,14 +4,13 @@
 
 mod api;
 
-use crate::admission::{Admission, ProgramRequestHandle, WaitingTurn};
-use crate::program_core::binding::BindingSelector;
-
+use crate::admission::{Admission, BindingTask, ProgramRequestHandle, WaitingTurn};
+use crate::program_core::binding::{BindingSelector, ProgramTargetEligibility, Recommendation};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::program_core::ProgramBindingPolicy;
 use crate::program_core::{
     ContextTokens, ProgramBindingCandidate, ProgramBindingStrategy, ProgramDispatch,
-    ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
+    ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError, SessionRankScorer,
 };
 use std::sync::Arc;
 
@@ -42,6 +41,14 @@ impl ProgramScheduler {
         self.strategy == ProgramBindingStrategy::CacheAware
     }
 
+    pub(crate) fn capacity_first(&self) -> bool {
+        self.admission.capacity_first()
+    }
+
+    pub fn uses_kv_aware_binding(&self) -> bool {
+        self.capacity_first() && self.strategy == ProgramBindingStrategy::KvAware
+    }
+
     /// Synchronize one model pool's concrete backend and internal-DP targets.
     pub fn sync_targets(&self, model_pool: &str, targets: &[ProgramTarget]) {
         self.sync_target_snapshot(model_pool, Arc::from(targets));
@@ -67,8 +74,11 @@ impl ProgramScheduler {
             }
             for item in change.affected {
                 tx.detach(&item, &change.removed);
-                let replacement =
-                    self.select_legacy(&item.identity, &tx.legacy_candidates(&item.identity), None);
+                let replacement = if self.admission.capacity_first() {
+                    None
+                } else {
+                    self.select_legacy(&item.identity, &tx.legacy_candidates(&item.identity), None)
+                };
                 tx.requeue(item, replacement);
             }
         }
@@ -83,7 +93,7 @@ impl ProgramScheduler {
         routing_text: Option<String>,
     ) -> Result<ProgramDispatch, ScheduleError> {
         self.sync_targets(identity.model_pool(), targets);
-        self.acquire_synced(identity, context.into(), targets, routing_text)
+        self.acquire_with_scorer(identity, context.into(), targets, routing_text, None, None)
             .await
     }
 
@@ -96,23 +106,32 @@ impl ProgramScheduler {
         routing_text: Option<String>,
     ) -> Result<ProgramDispatch, ScheduleError> {
         self.sync_target_snapshot(identity.model_pool(), targets.clone());
-        self.acquire_synced(identity, context, targets.as_ref(), routing_text)
-            .await
+        self.acquire_with_scorer(
+            identity,
+            context,
+            targets.as_ref(),
+            routing_text,
+            None,
+            None,
+        )
+        .await
     }
 
     /// The calling router has already synchronized its target snapshot.
-    pub(crate) async fn acquire_synced(
+    pub(crate) async fn acquire_with_scorer(
         &self,
         identity: ProgramIdentity,
         context: ContextTokens,
         targets: &[ProgramTarget],
         routing_text: Option<String>,
+        scorer: Option<&dyn SessionRankScorer>,
+        target_eligibility: Option<Arc<dyn ProgramTargetEligibility>>,
     ) -> Result<ProgramDispatch, ScheduleError> {
         if targets.is_empty() {
             return Err(ScheduleError::NoTargets);
         }
-        let turn = self.register(identity, context, routing_text)?;
-        self.wait_dispatch(turn).await
+        let turn = self.register(identity, context, routing_text, target_eligibility)?;
+        self.wait_dispatch(turn, scorer).await
     }
 
     pub(crate) fn register(
@@ -120,8 +139,12 @@ impl ProgramScheduler {
         identity: ProgramIdentity,
         context: ContextTokens,
         routing_text: Option<String>,
+        target_eligibility: Option<Arc<dyn ProgramTargetEligibility>>,
     ) -> Result<WaitingTurn<'_>, ScheduleError> {
-        let arrival = self.admission.arrive(identity, context, routing_text);
+        let arrival = self
+            .admission
+            .arrive(identity, context, routing_text)
+            .with_target_eligibility(target_eligibility);
         let home = arrival
             .initial_placement()
             .and_then(|(identity, candidates, text)| {
@@ -139,6 +162,36 @@ impl ProgramScheduler {
         self.selector.select_legacy(identity, candidates, text)
     }
 
+    pub(crate) async fn recommend(
+        &self,
+        task: &BindingTask,
+        text: Option<&str>,
+        scorer: Option<&dyn SessionRankScorer>,
+    ) -> Result<Option<Recommendation>, ScheduleError> {
+        if let Some(scorer) = scorer.filter(|_| self.uses_kv_aware_binding()) {
+            let target = tokio::time::timeout_at(
+                task.deadline().into(),
+                scorer.recommend(task.candidates()),
+            )
+            .await
+            .map_err(|_| ScheduleError::QueueTimeout)??;
+            return Ok(target.map(Recommendation::external));
+        }
+        Ok(self
+            .selector
+            .recommend(task.identity(), task.candidates(), text))
+    }
+
+    pub(crate) fn commit_binding(&self, task: &BindingTask, proposal: Recommendation) -> bool {
+        // Synchronous operations always take the same order. Neither guard
+        // can survive a wait for KV input, capacity or an execution permit.
+        let mut tx = self.admission.transaction();
+        self.selector
+            .commit_if(task.identity().model_pool(), proposal, |target| {
+                tx.commit_binding(task, target)
+            })
+    }
+
     pub(crate) fn claim_dispatch(&self, handle: &ProgramRequestHandle) -> Option<ProgramDispatch> {
         let mut tx = self.admission.transaction();
         let dispatch = tx.claim_dispatch(handle)?;
@@ -152,12 +205,45 @@ impl ProgramScheduler {
     pub(crate) async fn wait_dispatch(
         &self,
         turn: WaitingTurn<'_>,
+        scorer: Option<&dyn SessionRankScorer>,
     ) -> Result<ProgramDispatch, ScheduleError> {
+        let capacity_first = self.admission.capacity_first();
+        let mut refreshed = false;
         loop {
             turn.check_deadline()?;
             if let Some(dispatch) = self.claim_dispatch(turn.handle()) {
                 return Ok(turn.finish(dispatch));
             }
+            if capacity_first {
+                if let Some(task) = turn.binding_task()? {
+                    let proposal = self.recommend(&task, turn.text(), scorer).await?;
+                    let had_proposal = proposal.is_some();
+                    if proposal.is_some_and(|proposal| self.commit_binding(&task, proposal)) {
+                        if let Some(dispatch) = self.claim_dispatch(turn.handle()) {
+                            return Ok(turn.finish(dispatch));
+                        }
+                    } else {
+                        self.admission.finish_scoring(&task);
+                        if had_proposal && !refreshed {
+                            // At most one immediate retry per wakeup.
+                            refreshed = true;
+                            continue;
+                        }
+                    }
+                }
+            // Prefill can recover without changing Decode topology, so a
+            // detached legacy head needs to retry under its original deadline.
+            } else if turn.has_target_eligibility()
+                && self
+                    .admission
+                    .transaction()
+                    .restore_legacy_binding(turn.handle(), |identity, candidates| {
+                        self.select_legacy(identity, candidates, None)
+                    })
+            {
+                continue;
+            }
+            refreshed = false;
             turn.wait_for_change().await?;
         }
     }
@@ -175,5 +261,11 @@ impl ProgramScheduler {
 
     pub(crate) fn install_test_policy(&self, policy: Box<dyn ProgramBindingPolicy>) {
         self.selector.install_test_policy(policy);
+    }
+    pub(crate) fn cursor(&self, pool: &str) -> usize {
+        self.selector.cursor(pool)
+    }
+    pub(crate) fn use_test_strategy(&mut self, strategy: ProgramBindingStrategy) {
+        self.strategy = strategy;
     }
 }

@@ -8,7 +8,7 @@ use super::{
     ContextTokens, ProgramDispatch, ProgramIdentity, ProgramRef, ProgramRequestHandle,
     ProgramRequestHints, ProgramState, ProgramStatus, ProgramUsageObservation,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Mutable protocol-neutral Program runtime owned by ProgramScheduler.
@@ -68,7 +68,7 @@ impl ProgramRuntime {
                     placement_start_request_pending: false,
                     context,
                     in_flight_requests: 0,
-                    active_attempts: HashSet::new(),
+                    active_attempts: HashMap::new(),
                 },
             );
             reference
@@ -135,7 +135,9 @@ impl ProgramRuntime {
             .next_attempt_id
             .checked_add(1)
             .expect("Program attempt ID exhausted");
-        program.active_attempts.insert(self.next_attempt_id);
+        program
+            .active_attempts
+            .insert(self.next_attempt_id, request.hints.expected_output_tokens);
         program.in_flight_requests = program.in_flight_requests.saturating_add(1);
         Some(ProgramDispatch::new(
             self.next_attempt_id,
@@ -163,8 +165,8 @@ impl ProgramRuntime {
         }
         self.next_attempt_id = self.next_attempt_id.checked_add(1)?;
         let program = self.programs.get_mut(&RuntimeKey::from(old.program()))?;
-        program.active_attempts.remove(&old.attempt_id());
-        program.active_attempts.insert(self.next_attempt_id);
+        let budget = program.active_attempts.remove(&old.attempt_id())?;
+        program.active_attempts.insert(self.next_attempt_id, budget);
         let mut replacement = ProgramDispatch::new(
             self.next_attempt_id,
             old.program().clone(),
@@ -185,6 +187,22 @@ impl ProgramRuntime {
         Some(replacement)
     }
 
+    pub(super) fn active_output_budget(
+        &self,
+        program: &ProgramRef,
+        default: usize,
+    ) -> Option<usize> {
+        let active = self.programs.get(&RuntimeKey::from(program))?;
+        if active.reference != *program {
+            return None;
+        }
+        active
+            .active_attempts
+            .values()
+            .map(|budget| budget.unwrap_or(default))
+            .max()
+    }
+
     /// Test an exact live attempt before accepting PD metadata.
     pub fn is_live_attempt(&self, dispatch: &ProgramDispatch) -> bool {
         self.programs
@@ -193,7 +211,7 @@ impl ProgramRuntime {
                 p.reference == *dispatch.program()
                     && p.placement.as_deref() == Some(dispatch.target_id.as_str())
                     && p.placement_epoch == dispatch.placement_epoch()
-                    && p.active_attempts.contains(&dispatch.attempt_id())
+                    && p.active_attempts.contains_key(&dispatch.attempt_id())
             })
     }
 
@@ -210,7 +228,10 @@ impl ProgramRuntime {
         if &program.reference != dispatch.program()
             || program.placement_epoch != dispatch.placement_epoch()
             || program.in_flight_requests == 0
-            || !program.active_attempts.remove(&dispatch.attempt_id())
+            || program
+                .active_attempts
+                .remove(&dispatch.attempt_id())
+                .is_none()
         {
             return false;
         }
@@ -406,7 +427,11 @@ impl ProgramRuntime {
 
     /// Prompt estimate belonging to the Program's front retained turn.
     pub(crate) fn front_request_context(&self, program_ref: &ProgramRef) -> Option<usize> {
-        self.request_pool.front_context_tokens(program_ref)
+        self.front_context_facts(program_ref).map(|c| c.tokens())
+    }
+
+    pub(super) fn front_context_facts(&self, program_ref: &ProgramRef) -> Option<ContextTokens> {
+        self.request_pool.front_context(program_ref)
     }
 
     pub(crate) fn update_retained_contexts(
@@ -514,7 +539,7 @@ struct RuntimeProgram {
     placement_start_request_pending: bool,
     context: ContextTokens,
     in_flight_requests: usize,
-    active_attempts: HashSet<u64>,
+    active_attempts: HashMap<u64, Option<usize>>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

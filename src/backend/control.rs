@@ -3,8 +3,11 @@
 //! vLLM Rust exposes model/server discovery through the Control service, while
 //! OpenAI-compatible HTTP routes still need their own response shapes.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{json, Value};
 use tonic::service::{interceptor::InterceptedService, Interceptor};
 use tonic::transport::Channel;
@@ -96,25 +99,80 @@ pub fn model_info_json(info: &ModelInfo) -> Value {
     })
 }
 
-/// True when `version` is a dotted release older than 0.30.0.
-/// Values that are not a release, such as the test mock's `"mock"`, are false.
+// Keep unrecognized builds distinct from known old releases. Native P/D
+// only warns about old releases, but Program P/D requires a verified floor.
+fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
+    static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^v?(\d+)\.(\d+)\.(\d+)((?:a|b|rc|\.dev)\d+)?(?:\.post\d+(?:\.dev\d+)?)?(?:\+[a-z0-9._-]+)?$").unwrap()
+    });
+    let parts = RELEASE.captures(version.trim())?;
+    let number = |i: usize| parts[i].parse::<u64>().ok();
+    let release = (number(1)?, number(2)?, number(3)?);
+    Some(release > (0, 30, 0) || (release == (0, 30, 0) && parts.get(4).is_none()))
+}
+
 pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
-    let raw = version.trim().trim_start_matches(['v', 'V']);
-    if !raw.starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
-    }
-    let mut numbers = raw
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<u64>().unwrap_or(0));
-    let major = numbers.next().unwrap_or(0);
-    let minor = numbers.next().unwrap_or(0);
-    let patch = numbers.next().unwrap_or(0);
-    (major, minor, patch) < (0, 30, 0)
+    supports_grpc_kv_transfer(version) == Some(false)
 }
 
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
     warn_old_grpc_pd_workers_with_auth(urls, &super::WorkerAuth::default()).await;
+}
+
+/// A healthy gRPC endpoint can still reject prepared token IDs or corrupt
+/// connector metadata. Keep the served names from this same probe so every
+/// registered rank can be checked against the requested model.
+pub(crate) async fn validate_grpc_program_worker(
+    url: &str,
+    api_key: Option<&str>,
+    requested: Option<&str>,
+) -> Result<HashMap<String, String>, String> {
+    let timeout = Duration::from_secs(2);
+    let (model, server) = tokio::try_join!(
+        get_grpc_model_info_with_auth(url, api_key, timeout),
+        get_grpc_server_info_with_auth(url, api_key, timeout),
+    )
+    .map_err(|error| format!("cannot validate gRPC Program worker {url}: {error}"))?;
+    if !model.supports_token_ids_input {
+        return Err(format!(
+            "gRPC Program worker {url} does not support token IDs"
+        ));
+    }
+    if supports_grpc_kv_transfer(&server.engine_version) != Some(true) {
+        return Err(format!(
+            "gRPC Program worker {url} requires vLLM 0.30.0 or newer for KV transfer"
+        ));
+    }
+    let mut primary = served_model_name(&model).to_owned();
+    let mut aliases = model.served_model_aliases;
+    let usable = |name: &str| {
+        !name.trim().is_empty() && name != crate::core::worker::UNLABELED_WORKER_MODEL_ID
+    };
+    if !usable(&primary) {
+        return Err(format!(
+            "gRPC Program worker {url} has no usable model name"
+        ));
+    }
+    // IGW indexes the requested name. Keep the primary name as an alias if swapped.
+    if let Some(name) = requested.filter(|n| *n != primary) {
+        let alias = aliases
+            .iter_mut()
+            .find(|a| a.as_str() == name && usable(name) && !name.contains(','))
+            .ok_or_else(|| format!("gRPC Program worker {url} does not serve {name}"))?;
+        std::mem::swap(&mut primary, alias);
+    }
+    let mut labels = HashMap::from([("model_id".to_string(), primary)]);
+    if !aliases.is_empty() {
+        // The shared worker label stores aliases as a comma-separated list.
+        // Never turn a single reported name into two eligible models.
+        if aliases.iter().any(|name| name.contains(',')) {
+            return Err(format!(
+                "gRPC Program worker {url} has a comma in a model alias"
+            ));
+        }
+        labels.insert("served_model_aliases".to_string(), aliases.join(","));
+    }
+    Ok(labels)
 }
 
 /// Log when a gRPC P/D worker will abort every decode. Health checks pass on
@@ -182,14 +240,17 @@ pub fn server_info_json(info: &ServerInfo) -> Value {
     })
 }
 
-pub fn openai_models_json(info: &ModelInfo) -> Value {
-    let primary = if info.served_model_name.is_empty() {
+fn served_model_name(info: &ModelInfo) -> &str {
+    if info.served_model_name.is_empty() {
         &info.model_id
     } else {
         &info.served_model_name
-    };
-    let ids = std::iter::once(primary)
-        .chain(info.served_model_aliases.iter())
+    }
+}
+
+pub fn openai_models_json(info: &ModelInfo) -> Value {
+    let ids = std::iter::once(served_model_name(info))
+        .chain(info.served_model_aliases.iter().map(String::as_str))
         .filter(|id| !id.is_empty());
     let data: Vec<_> = ids
         .map(|id| {
@@ -287,6 +348,14 @@ mod tests {
         assert!(grpc_engine_version_older_than_0_30("0.29.0"));
         assert!(grpc_engine_version_older_than_0_30("v0.29.1"));
         assert!(grpc_engine_version_older_than_0_30("0.29.0+cu129"));
+        assert!(grpc_engine_version_older_than_0_30("0.30.0rc1"));
+        assert!(grpc_engine_version_older_than_0_30("0.30.0.dev1"));
+        assert_eq!(supports_grpc_kv_transfer("v0.30.0+cu129"), Some(true));
+        assert_eq!(
+            supports_grpc_kv_transfer("0.30.0.post1.dev2+gabc"),
+            Some(true)
+        );
+        assert_eq!(supports_grpc_kv_transfer("vllm-0.29.0"), None);
         assert!(!grpc_engine_version_older_than_0_30("0.30.0"));
         assert!(!grpc_engine_version_older_than_0_30("0.32.0"));
         assert!(!grpc_engine_version_older_than_0_30("mock"));

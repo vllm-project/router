@@ -1041,10 +1041,9 @@ impl PdResponseContext {
                     self.runtime.count("automatic_ttl_online");
                 }
             }
-            let usable = chosen.min(budget.max(0.0));
-            if usable > 0.0 {
-                completion.set_pd_ttl(bounded_pd_duration(usable));
-            }
+            // Zero releases the seat. None would re-enable the cold-turn fit.
+            let usable = chosen.min(budget);
+            completion.set_pd_ttl(bounded_pd_duration(usable));
             self.runtime.count(if usable > 0.0 {
                 "automatic_ttl_positive"
             } else {

@@ -19,9 +19,10 @@ pub(super) struct AuthorizedTurn<'a> {
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.
-pub(super) struct ProgramPrefill {
+pub(super) struct ProgramPrefill<'a> {
     permit: OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
+    current: &'a (dyn Fn() -> bool + Sync),
 }
 
 pub(super) enum PdStart<'a> {
@@ -29,6 +30,7 @@ pub(super) enum PdStart<'a> {
     Grpc {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
+        prompts: Arc<[Vec<u32>]>,
     },
     Program(AuthorizedTurn<'a>),
 }
@@ -43,8 +45,12 @@ impl PdRuntime {
     ) -> Response {
         match start {
             PdStart::Http => self.native_http(request, path, headers).await,
-            PdStart::Grpc { prepared, workers } => {
-                self.native_grpc(headers, request, path, prepared, workers)
+            PdStart::Grpc {
+                prepared,
+                workers,
+                prompts,
+            } => {
+                self.native_grpc(headers, request, path, prepared, workers, prompts)
                     .await
             }
             PdStart::Program(turn) => self.program(request, path, headers, turn).await,

@@ -1,5 +1,6 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod program_placement_cases;
 mod replacement;
 
 use super::runtime::hold_request_load_with_output_frame;
@@ -6495,8 +6496,16 @@ fn select_for_test(
         None,
         headers,
         None,
-        |_| Some(Cow::Borrowed(r#"{"prompt": "test"}"#)),
+        |_| {
+            assert!(policy.needs_request_text());
+            Some(Cow::Borrowed(r#"{"prompt": "test"}"#))
+        },
     )
+}
+
+#[test]
+fn round_robin_skips_request_text() {
+    assert!(select_for_test(&create_test_regular_router(), None, &[]).is_some());
 }
 
 #[test]
@@ -6518,6 +6527,7 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
             Destination::Program {
                 target,
                 expected_model: None,
+                prepared_workers: &[],
             },
             None,
             None,
@@ -8287,6 +8297,263 @@ async fn grpc_token_verification_uses_only_engine_prompt_info() {
             prompt_info == Some(10)
         );
     }
+}
+
+#[tokio::test]
+async fn typed_http_program_shares_rank_scorer_inputs_with_dispatch() {
+    for render_available in [true, false] {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let mut fixture =
+            http_kv_fixture([vec![ids.clone()], vec![ids]], 0, render_available).await;
+        fixture.router.program_scheduler =
+            Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+                capacity_first_binding: true,
+                binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+                ..Default::default()
+            })));
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "model", "messages": [{"role":"user","content":"hello"}],
+            "vllm_xargs": {"agentic_context": {"program_id":"p","expected_resume":false}}
+        }))
+        .unwrap();
+        selected_http_worker(fixture.router.route_chat(None, &request, None).await).await;
+        let calls = fixture.calls.lock();
+        for worker in 0..2 {
+            let count = |path: &str| {
+                calls
+                    .iter()
+                    .filter(|(index, call, _)| *index == worker && call == path)
+                    .count()
+            };
+            assert_eq!(count("/v1/chat/completions/render"), 1, "{calls:?}");
+            assert_eq!(
+                count("/tokenize"),
+                usize::from(!render_available),
+                "{calls:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_http_program_reuses_origin_render_when_a_sibling_rank_is_full() {
+    let ids = vec![1, 2, 3, 4, 5, 6];
+    let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+    let base = fixture.workers[0].base_url().to_owned();
+    for worker in &fixture.workers {
+        fixture
+            .router
+            .worker_registry
+            .remove_by_url(worker.url())
+            .unwrap();
+    }
+    let ranks: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|rank| {
+            Arc::new(
+                crate::core::DPAwareWorker::new(base.clone(), rank, 2, WorkerType::Regular)
+                    .with_labels(std::collections::HashMap::from([(
+                        "model_id".into(),
+                        "model".into(),
+                    )])),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    let policy = fixture.router.policy_registry.get_default_policy();
+    let kv = kv_aware_ops(policy.as_ref()).unwrap();
+    for rank in &ranks {
+        fixture.router.worker_registry.register(rank.clone());
+        kv.register_worker(rank.as_ref(), None, None);
+    }
+    fixture.router.intra_node_data_parallel_size = 2;
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        max_active_programs_per_target: 1,
+        ..Default::default()
+    }));
+    let pool = fixture.router.resolved_program_model_pool(Some("model"));
+    let holder_identity = ProgramIdentity::from_request(
+        None,
+        Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{"program_id":"rank-0-holder"}}})),
+        Some(&pool.scheduler_key),
+    )
+    .unwrap()
+    .unwrap();
+    let holder = scheduler
+        .acquire(
+            holder_identity,
+            16,
+            &Router::program_targets(&ranks[..1]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(holder.target_id, ranks[0].url());
+    fixture.router.program_scheduler = Some(scheduler.clone());
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "model", "messages": [{"role":"user","content":"hello"}],
+        "vllm_xargs": {"agentic_context": {"program_id":"p","expected_resume":false}}
+    }))
+    .unwrap();
+
+    let response = fixture
+        .router
+        .route_chat(None, &request, Some("model"))
+        .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let calls = fixture.calls.lock();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, path, _)| path.ends_with("/render"))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    scheduler.complete(&holder, true, true, None, None);
+}
+
+#[tokio::test]
+async fn transparent_program_refreshes_replaced_and_new_workers_after_capacity_wait() {
+    for replace in [true, false] {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+        let router = &mut fixture.router;
+        let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+            capacity_first_binding: true,
+            binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        }));
+        router.program_scheduler = Some(scheduler.clone());
+        let model = fixture.workers[0].model_id();
+        router
+            .policy_registry
+            .on_worker_added(model, Some("kv_aware"));
+        let pool = router
+            .resolved_program_model_pool(Some(model))
+            .scheduler_key;
+        let url = fixture.workers[1].url();
+        if !replace {
+            router.worker_registry.remove_by_url(url).unwrap();
+        }
+        let mut holders = Vec::new();
+        for rank in 0..=usize::from(replace) {
+            let identity = ProgramIdentity::from_request(None, Some(&serde_json::json!({
+                "vllm_xargs":{"agentic_context":{"program_id":format!("hold-{rank}"),"expected_resume":false}}
+            })), Some(&pool)).unwrap().unwrap();
+            holders.push(
+                scheduler
+                    .acquire(
+                        identity,
+                        16,
+                        &Router::program_targets(&fixture.workers[..=rank]),
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let body = serde_json::json!({
+            "model":model,"messages":[{"role":"user","content":"hello"}],
+            "vllm_xargs":{"agentic_context":{"program_id":"queued","expected_resume":false}}
+        });
+        let pending = router.route_transparent(None, "/v1/chat/completions", &Method::POST, body);
+        tokio::pin!(pending);
+        let renders = |worker| {
+            fixture
+                .calls
+                .lock()
+                .iter()
+                .filter(|(i, path, _)| *i == worker && path.ends_with("/render"))
+                .count()
+        };
+        let retained = scheduler.diagnostics().retained_requests;
+        tokio::select! {
+            response = &mut pending => panic!("early dispatch: {}", response.status()),
+            result = tokio::time::timeout(Duration::from_secs(2), async {
+                while scheduler.diagnostics().retained_requests == retained {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }) => result.expect("transparent turn should wait for capacity"),
+        }
+        assert_eq!(
+            (renders(0), renders(1)),
+            (0, 0),
+            "full ranks should not render"
+        );
+        router.policy_registry.on_worker_removed(model);
+        router.policy_registry.on_worker_added(model, None);
+
+        let fresh: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular));
+        router.worker_registry.register(fresh.clone());
+        let policy = router.policy_registry.get_default_policy();
+        kv_aware_ops(policy.as_ref())
+            .unwrap()
+            .register_worker(fresh.as_ref(), None, None);
+        scheduler.sync_targets(
+            &pool,
+            &Router::program_targets(&[fixture.workers[0].clone(), fresh]),
+        );
+        if replace {
+            scheduler.complete(&holders[1], true, true, None, None);
+        }
+        let response = tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap();
+        assert_eq!(selected_http_worker(response).await, 1);
+        assert_eq!((renders(0), renders(1)), (0, 1));
+        assert_eq!(
+            fixture.loads.lock()[0].1.active_prefill_tokens,
+            6,
+            "dispatch must charge the new policy"
+        );
+        scheduler.complete(&holders[0], true, true, None, None);
+    }
+}
+
+#[tokio::test]
+async fn program_http_input_cache_refreshes_a_replaced_worker() {
+    use super::program_placement::HttpPlacementInputs;
+    use super::typed_placement::TypedPlacement;
+
+    let ids = vec![1, 2, 3, 4, 5, 6];
+    let fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "model", "messages": [{"role":"user","content":"hello"}],
+    }))
+    .unwrap();
+    let pool = fixture.router.resolved_program_model_pool(Some("model"));
+    let placement = TypedPlacement::new(
+        &fixture.router,
+        &request,
+        None,
+        "/v1/chat/completions",
+        &pool,
+        None,
+        None,
+    );
+    assert!(placement.for_workers(&fixture.workers).await.is_some());
+
+    let url = fixture.workers[0].url();
+    let replacement: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular));
+    fixture.router.worker_registry.register(replacement.clone());
+    let workers = [replacement, fixture.workers[1].clone()];
+    assert!(placement.for_workers(&workers).await.is_some());
+    let calls = fixture.calls.lock();
+    let count = |worker: usize| {
+        calls
+            .iter()
+            .filter(|(index, path, _)| *index == worker && path.ends_with("/render"))
+            .count()
+    };
+    assert_eq!((count(0), count(1)), (2, 1), "{calls:?}");
 }
 
 #[tokio::test]

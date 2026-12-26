@@ -18,6 +18,7 @@ async fn grpc_prefix_selection_uses_the_ids_actually_dispatched() {
     use vllm_router_rs::config::{PolicyConfig, RouterConfig, StaticKvEventSources};
     use vllm_router_rs::protocols::spec::ChatCompletionRequest;
     use vllm_router_rs::routers::http::router::Router;
+    use vllm_router_rs::routers::RouterTrait;
     let model = fixture::model_fixture();
     let warm = common::mock_vllm_rs::MockVllmRsServer::spawn().await;
     let cold = common::mock_vllm_rs::MockVllmRsServer::spawn().await;
@@ -31,6 +32,8 @@ async fn grpc_prefix_selection_uses_the_ids_actually_dispatched() {
     for mut body in bodies.into_iter().chain(
         [
             json!({"prompt":[1,2,3,4,5,6,7,8],"truncate_prompt_tokens":6}),
+            json!({"prompt":[1,2,3,4,5,6,7,8],"truncate_prompt_tokens":6,
+                "vllm_xargs":{"agentic_context":{"program_id":"prefix","expected_resume":true}}}),
             json!({"prompt": "hello prefix"}),
             json!({"prompt": "a longer text to truncate", "truncate_prompt_tokens": 6}),
         ]
@@ -55,7 +58,14 @@ async fn grpc_prefix_selection_uses_the_ids_actually_dispatched() {
             assert_eq!(expected.len(), 6);
         }
         let publisher = KvPublisher::bind();
+        let program = body.get("vllm_xargs").is_some();
         let config = RouterConfig {
+            program_scheduling: program.then(|| {
+                serde_json::from_value(json!({
+                    "capacity_first_binding":true, "binding_strategy":"kv_aware"
+                }))
+                .unwrap()
+            }),
             policy: PolicyConfig::KvAware {
                 router_temperature: 0.0,
                 kv_penalty_host: 0.8,
@@ -104,6 +114,14 @@ async fn grpc_prefix_selection_uses_the_ids_actually_dispatched() {
         assert!(cold.captured().is_empty());
         assert_eq!(warm.captured().last().unwrap().token_ids, expected.as_ref());
         assert_eq!(warm_worker.load(), 1);
+        if program {
+            assert_eq!(expected.as_ref(), &[3, 4, 5, 6, 7, 8]);
+            let snapshot = router.scheduling_diagnostics().unwrap();
+            assert!(snapshot["ranks"].as_array().unwrap().iter().any(|rank| {
+                rank["target_id"] == warm.grpc_url
+                    && rank["programs"][0]["segment_served_rounds"] == 1
+            }));
+        }
     }
 }
 

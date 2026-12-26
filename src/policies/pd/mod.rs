@@ -4,10 +4,12 @@
 //! dispatch and rollback. Scoring may advance policy state and emit policy
 //! metrics even for a stage pick that admission later discards. Run each
 //! actual decision once.
+mod program;
 mod stage;
 mod types;
 mod worker;
 
+pub(crate) use program::{recommend_program_decode, ProgramPick, ProgramPrefillInput};
 pub(crate) use types::{
     ObservedPdSelection, ObservedStageDecision, PdReadLoad, Stage, StageLoad, StagePricing,
 };
@@ -221,7 +223,10 @@ pub(crate) fn select_decode(
 /// does not depend on live load. Selection and pricing both use it, so a worker that cannot
 /// be chosen cannot deny credit to the ones that can.
 pub(crate) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> bool {
-    model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
+    model_id.is_none_or(|model| {
+        worker.model_id() == crate::core::worker::UNLABELED_WORKER_MODEL_ID
+            || crate::kv_index::discovery::worker_serves_base_model(worker, model)
+    })
 }
 
 /// Keep only workers the commitment may dispatch to: live, available,

@@ -198,7 +198,9 @@ impl RouterManager {
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
         // This entry point builds BasicWorker, which never expands HTTP ranks.
-        if !matches!(config.worker_type.as_deref(), Some("prefill" | "decode")) {
+        let role = config.worker_type.as_deref();
+        let pd = matches!(role, Some("prefill" | "decode"));
+        if !pd {
             crate::routers::router::validate_http_rank(&config.url, 1).map_err(|error| {
                 WorkerErrorResponse {
                     error,
@@ -206,12 +208,33 @@ impl RouterManager {
                 }
             })?;
         }
-        // Build labels from configuration
-        let mut labels = config.labels.clone();
+        let mut labels = config.labels;
+        let program = self.config.program_scheduling.as_ref().filter(|_| pd);
+        let invalid = |error| WorkerErrorResponse {
+            error,
+            code: "INVALID_PD_WORKER".into(),
+        };
+        if let Some(program) = program {
+            program.validate_pd_admission().map_err(invalid)?;
+            program
+                .validate_pd_metrics_url(&config.url, role == Some("prefill"))
+                .map_err(invalid)?;
+        }
 
-        // Discover the model through the backend's standard model API if the
-        // caller did not provide it.
-        let model_id = if let Some(model_id) = config.model_id {
+        let verified = program.is_some() && crate::backend::is_grpc_url(&config.url);
+        let model_id = if verified {
+            // IGW endpoints are dynamic. Never send a configured worker key.
+            let reported = crate::backend::control::validate_grpc_program_worker(
+                &config.url,
+                None,
+                config.model_id.as_deref(),
+            )
+            .await
+            .map_err(invalid)?;
+            labels.remove("served_model_aliases");
+            labels.extend(reported);
+            labels["model_id"].clone()
+        } else if let Some(model_id) = config.model_id {
             model_id
         } else {
             match self.query_model_id(&config.url).await {
@@ -236,7 +259,7 @@ impl RouterManager {
                 .as_ref()
                 .is_some_and(|policy| kv_aware_ops(policy.as_ref()).is_some())
             || labels.get("policy").is_some_and(|hint| hint == "kv_aware");
-        if uses_kv && !labels.contains_key("served_model_aliases") {
+        if uses_kv && !verified && !labels.contains_key("served_model_aliases") {
             labels.extend(
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
@@ -297,7 +320,13 @@ impl RouterManager {
                 .register_managed_worker(&worker_arc, policy_hint)
                 .await
         } else {
-            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let worker_id = if program.is_some() {
+                self.worker_registry
+                    .register_igw_pd(worker_arc.clone())
+                    .map_err(invalid)?
+            } else {
+                self.worker_registry.register(worker_arc.clone())
+            };
             let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
             if worker_arc.worker_type() == WorkerType::Regular {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {

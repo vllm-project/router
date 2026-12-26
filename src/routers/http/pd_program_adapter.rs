@@ -1,10 +1,13 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
+use super::pd_request_gate::{gate_key, Cost, Permit, RequestGates};
+use super::pd_types::ProgramWork;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
+use crate::program_core::binding::ProgramTargetEligibility;
 use crate::program_core::{
     max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramDispatch,
     ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
@@ -53,6 +56,13 @@ pub(super) struct PdProgramExecution {
     pub discovery: bool,
     prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     prefill_limit: usize,
+    decode_gates: RequestGates,
+    decode_priority_chunk_tokens: u32,
+    pub needs_decode_priority_cost: bool,
+    pub worker_check_interval: Duration,
+    pub reserve_prefill_work: bool,
+    pub prefill_recompute_weight: u32,
+    pub guarded_local_prefill: bool,
     queue_timeout: Duration,
 }
 
@@ -68,6 +78,10 @@ impl PdObservations {
 
     pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
         self.0.pd_rank_load(target)
+    }
+
+    pub fn pd_decode_is_idle(&self, target: &str) -> bool {
+        self.0.pd_decode_is_idle(target)
     }
 
     pub fn pd_prefill_load(&self, target: &str) -> Option<usize> {
@@ -117,7 +131,8 @@ impl PdProgramRuntime {
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(scheduler.metrics_base_urls());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -185,6 +200,7 @@ impl PdProgramRuntime {
         let pressure_workers = workers.clone();
         let pressure_services = services.clone();
         let pressure_client = ctx.client.clone();
+        let pressure_urls = scheduler.metrics_base_urls();
         let pressure_scheduler = scheduler.clone();
         let pressure_interval =
             Duration::from_secs_f64(config.pd.prefill_kv_window_seconds.max(1.0));
@@ -200,7 +216,8 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let metrics_url = pressure_urls.get(&url).unwrap_or(&url);
+                            let endpoint = format!("{}/metrics", metrics_url.trim_end_matches('/'));
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -261,13 +278,13 @@ impl PdProgramRuntime {
                     services
                         .get_prefill_instances()
                         .iter()
-                        .map(|(url, _)| discovered_target(url).id)
+                        .map(|(url, _)| gate_key(&discovered_target(url).id))
                         .collect()
                 } else {
                     workers
                         .get_prefill_workers()
                         .iter()
-                        .map(|w| w.url().to_string())
+                        .map(|w| gate_key(w.url()))
                         .collect()
                 };
                 observer_gates.lock().retain(|id, gate| {
@@ -286,6 +303,16 @@ impl PdProgramRuntime {
                 discovery,
                 prefill_gates,
                 prefill_limit: config.pd.max_prefill_requests_per_target,
+                decode_gates: RequestGates::new(
+                    config.pd.max_decode_requests_per_target,
+                    config.pd.decode_priority_max_wait_seconds,
+                ),
+                decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                guarded_local_prefill: config.pd.guarded_local_prefill,
+                worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
+                needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
+                reserve_prefill_work: config.pd.reserve_prefill_work,
+                prefill_recompute_weight: config.pd.prefill_recompute_weight,
                 queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             },
             scheduler,
@@ -301,9 +328,11 @@ impl PdProgramRuntime {
         headers: Option<&HeaderMap>,
         request: &Value,
         path: &str,
-        targets: &[ProgramTarget],
+        (targets, eligibility): (&[ProgramTarget], Option<Arc<dyn ProgramTargetEligibility>>),
+        prepared_prompts: Option<&[Vec<u32>]>,
+        scorer: Option<&dyn crate::program_scheduling::SessionRankScorer>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
-        let pool = model_pool(headers, request);
+        let pool = model_pool(headers, request, eligibility.is_some());
         let Some(mut identity) = ProgramIdentity::from_request_with_enable_key(
             headers,
             Some(request),
@@ -313,11 +342,20 @@ impl PdProgramRuntime {
         else {
             return Ok(None);
         };
+        if eligibility
+            .as_ref()
+            .is_some_and(|eligibility| !targets.iter().any(|target| eligibility.allows(&target.id)))
+        {
+            return Err(ScheduleError::NoTargets);
+        }
         // The whole request includes templates, tools and multimodal envelopes.
         // HTTP token estimation is advisory; engine physical limits remain authoritative.
-        let (tokens, calibration) = if let Some(tokens) = explicit_completion_tokens(request, path)
+        let prepared_tokens = prepared_prompts.map(|batch| batch.iter().map(Vec::len).sum());
+        let (tokens, calibration) = if let Some(tokens) =
+            prepared_tokens.or_else(|| explicit_completion_tokens(request, path))
         {
-            // A flat token-ID prompt is already tokenized. Counting its JSON
+            // gRPC has already truncated the prompt to the dispatched IDs.
+            // A flat HTTP token-ID prompt is also tokenized. Counting its JSON
             // digits over-reserves admission and can strand first-turn waiters.
             // Empty calibration input keeps this exact count from changing the
             // byte estimator used for text/chat requests in the same pool.
@@ -332,13 +370,20 @@ impl PdProgramRuntime {
         };
         let default_output = self.scheduler.decode_buffer_tokens();
         reserve_output_budget(&mut identity, request, path, default_output);
+        let routing_text = self
+            .scheduler
+            .uses_cache_aware_binding()
+            .then(|| program_prefix(request, path, prepared_prompts));
+        self.scheduler.sync_targets(identity.model_pool(), targets);
         let dispatch = self
             .scheduler
-            .acquire(
+            .acquire_with_scorer(
                 identity,
                 crate::program_core::ContextTokens::estimated(tokens),
                 targets,
-                None,
+                routing_text,
+                scorer,
+                eligibility,
             )
             .await?;
         Ok(Some(ProgramCompletion::new(
@@ -366,6 +411,33 @@ impl PdProgramExecution {
         check_queue_deadline(self.queue_deadline(dispatch))
     }
 
+    pub async fn reserve_decode(
+        &self,
+        dispatch: &ProgramDispatch,
+        work: ProgramWork,
+    ) -> Result<Option<Arc<Permit>>, ScheduleError> {
+        if !self.decode_gates.enabled() {
+            return Ok(None);
+        }
+        let remaining = self
+            .queue_deadline(dispatch)
+            .saturating_duration_since(tokio::time::Instant::now());
+        // Reuse admission's estimate for ordering when HTTP text has no measured cost.
+        let context = work.context_tokens.or_else(|| {
+            self.needs_decode_priority_cost
+                .then(|| dispatch.context_tokens() as u64)
+        });
+        let cost = Cost::new(
+            work.missing_tokens.or(context),
+            context,
+            self.decode_priority_chunk_tokens,
+        );
+        self.decode_gates
+            .acquire(&dispatch.target_id, cost, None, remaining)
+            .await
+            .map(|permit| Some(Arc::new(permit)))
+    }
+
     pub async fn reserve_prefill(
         &self,
         worker_id: &str,
@@ -373,10 +445,11 @@ impl PdProgramExecution {
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
         self.check_queue_budget(dispatch)?;
         let deadline = self.queue_deadline(dispatch);
+        let key = gate_key(worker_id);
         let gate = self
             .prefill_gates
             .lock()
-            .entry(worker_id.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
         within_queue_deadline(deadline, gate.acquire_owned())
@@ -430,7 +503,7 @@ async fn refresh_kv_workers(
     *previous = urls;
 }
 
-fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
+pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
     if path != "/v1/completions" {
         return None;
     }
@@ -526,21 +599,40 @@ impl Drop for PdProgramRuntime {
     }
 }
 
-pub(super) fn model_pool(headers: Option<&HeaderMap>, request: &Value) -> String {
+/// HTTP uses the protocol's content key, ignoring generation options. Prepared
+/// requests must use exactly the post-truncation token sequence sent to the Engine.
+pub(super) fn program_prefix(request: &Value, path: &str, prepared: Option<&[Vec<u32>]>) -> String {
+    use crate::protocols::spec::cache_routing;
+    match prepared {
+        None => cache_routing::for_route(request, path),
+        Some(batch) => batch
+            .first()
+            .map_or_else(String::new, |ids| cache_routing::token_ids(ids)),
+    }
+}
+
+fn model_pool(
+    headers: Option<&HeaderMap>,
+    request: &Value,
+    distinguish_missing_model: bool,
+) -> String {
     // Isolate credentials without retaining or logging them. With gateway auth,
     // deploy one authoritative Router shard per authenticated tenant/pool.
     let principal = headers
         .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let model = request.get("model").and_then(Value::as_str);
     let mut digest = Sha256::new();
     digest.update((principal.len() as u64).to_le_bytes());
     digest.update(principal);
-    digest.update(model.as_bytes());
+    // Model-aware admission can use any worker when no model is named. Its
+    // eligibility differs from an explicit model named "default".
+    digest.update(match model {
+        Some(model) => model.as_bytes(),
+        None if distinguish_missing_model => &[0xff],
+        None => b"default",
+    });
     format!("pd:{:x}", digest.finalize())
 }
 
@@ -572,10 +664,13 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    decode_instance_entries(services, configured_dp)
-        .into_iter()
-        .map(|(address, zmq, _)| (address, zmq))
-        .collect()
+    decode_instance_entries(
+        services.get_instance_snapshots(ServiceType::Decode),
+        configured_dp,
+    )
+    .into_iter()
+    .map(|(address, zmq, _)| (address, zmq))
+    .collect()
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -585,9 +680,10 @@ pub(super) fn discovered_decode_worker(
     configured_dp: usize,
     target_id: &str,
 ) -> Option<Arc<dyn Worker>> {
-    let (address, _, size) = decode_instance_entries(services, configured_dp)
-        .into_iter()
-        .find(|(url, _, _)| discovered_target(url).id == target_id)?;
+    let (address, owner, size) =
+        decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
+            .into_iter()
+            .find(|(url, _, _)| discovered_target(url).id == target_id)?;
     let (base, rank) = dp_utils::parse_worker_url(&address);
     let url = if base.starts_with("http://") || base.starts_with("https://") {
         base.clone()
@@ -597,25 +693,36 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(
-            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
-        ),
+        Some(rank) => {
+            Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery(owner))
+        }
         None => Arc::new(
             BasicWorker::new(url, WorkerType::Decode)
                 .with_dp_size(size)
-                .with_discovery_metrics(),
+                .with_discovery(owner),
         ),
     })
 }
 
-/// Registered decode endpoints expanded to one entry per schedulable DP rank,
-/// carrying the DP size the scheduler will bind against.
-fn decode_instance_entries(
+/// The actual discovery registration, shared by its expanded DP ranks.
+pub(super) fn decode_registration_owners(
     services: &ServiceRegistry,
     configured_dp: usize,
-) -> Vec<(String, String, usize)> {
+) -> HashMap<String, std::sync::Weak<[u8]>> {
+    decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
+        .into_iter()
+        .map(|(address, owner, _)| (discovered_target(&address).id, owner))
+        .collect()
+}
+
+/// Registered decode endpoints expanded to one entry per schedulable DP rank,
+/// carrying the DP size the scheduler will bind against.
+fn decode_instance_entries<T: Clone>(
+    snapshots: Vec<(String, T, Option<usize>)>,
+    configured_dp: usize,
+) -> Vec<(String, T, usize)> {
     let mut entries = Vec::new();
-    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
+    for (address, zmq, reported_dp) in snapshots {
         let size = decode_instance_size(reported_dp, configured_dp);
         let ranks = match dp_utils::expand_dp_ranks(&address, size) {
             Ok(ranks) => ranks,
@@ -639,20 +746,20 @@ fn decode_instance_entries(
     entries
 }
 
-fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
+pub(super) fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
     // An explicit registration wins even when it is smaller than the router
     // configuration; the configured value is only a fallback for engines that
     // did not report a DP size.
     reported_dp.unwrap_or(configured_dp).max(1)
 }
 
-fn decode_targets(
+pub(super) fn decode_targets(
     workers: &WorkerRegistry,
     services: &ServiceRegistry,
     discovery: bool,
     dp_size: usize,
 ) -> Vec<ProgramTarget> {
-    if discovery {
+    let mut targets: Vec<_> = if discovery {
         discovered_decode_instances(services, dp_size)
             .iter()
             .map(|(url, _)| discovered_target(url))
@@ -664,7 +771,18 @@ fn decode_targets(
             .filter(|w| w.is_available())
             .map(worker_target)
             .collect()
+    };
+    // IGW and service discovery can bypass static registration checks.
+    // Exclude the entire conflicting endpoint until the ambiguity is gone.
+    let conflicts = crate::core::worker_registry::overlapping_ranks(
+        targets.iter().map(|t| (t.base_url.as_str(), t.dp_rank)),
+    );
+    if !conflicts.is_empty() {
+        targets.retain(|t| {
+            !conflicts.contains(&crate::core::worker_registry::pd_base_url(&t.base_url))
+        });
     }
+    targets
 }
 
 fn prefill_base_urls(
@@ -917,6 +1035,30 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn overlapping_decode_registrations_do_not_create_independent_targets() {
+        let workers = WorkerRegistry::new();
+        let services = ServiceRegistry::new();
+        for url in ["http://d", "http://d@0", "http://ok@0", "http://ok@1"] {
+            workers.register(Arc::new(BasicWorker::new(url.into(), WorkerType::Decode)));
+            services.register_test_instance(
+                url.into(),
+                "zmq".into(),
+                ServiceType::Decode,
+                1,
+                Some(if url.starts_with("http://ok") { 2 } else { 1 }),
+            );
+        }
+        for discovery in [false, true] {
+            let mut ids: Vec<_> = decode_targets(&workers, &services, discovery, 1)
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            ids.sort();
+            assert_eq!(ids, ["http://ok@0", "http://ok@1"]);
+        }
+    }
+
+    #[test]
     fn decode_target_is_resolved_from_live_discovery_after_admission() {
         let services = ServiceRegistry::new();
         services.register_test_instance(
@@ -1125,8 +1267,8 @@ mod tests {
         assert_eq!(decode_instance_size(None, 0), 1);
     }
 
-    #[tokio::test]
-    async fn prefill_inherits_arrival_and_rejects_a_late_ready_permit() {
+    #[tokio::test(start_paused = true)]
+    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
         let (scheduler, turn) = completion().await;
         let gate = Arc::new(Semaphore::new(1));
         let runtime = PdProgramExecution {
@@ -1135,15 +1277,35 @@ mod tests {
             worker_registry: Arc::new(WorkerRegistry::new()),
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            guarded_local_prefill: false,
+            needs_decode_priority_cost: false,
+            worker_check_interval: Duration::from_millis(10),
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
+            decode_gates: RequestGates::new(1, 1),
+            decode_priority_chunk_tokens: 0,
             prefill_limit: 1,
-            queue_timeout: Duration::from_millis(40),
+            queue_timeout: Duration::from_secs(100),
         };
-        let held = gate.clone().acquire_owned().await.unwrap();
+        let work = ProgramWork {
+            missing_tokens: Some(5),
+            context_tokens: Some(10),
+        };
+        let acquire_decode = || runtime.reserve_decode(turn.dispatch(), work);
+        let first_decode = acquire_decode().await.unwrap().unwrap();
+        let held_prefill = gate.clone().acquire_owned().await.unwrap();
+        let mut waiting_decode = Box::pin(acquire_decode());
+        assert!(futures::poll!(&mut waiting_decode).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        drop(first_decode);
+        let waiting_decode = waiting_decode.await.unwrap().unwrap();
+
         let mut pending = Box::pin(runtime.reserve_prefill("P", turn.dispatch()));
         assert!(futures::poll!(&mut pending).is_pending());
-        // Do not poll until *both* the deadline and the permit are ready.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(held);
+        // Prefill has 40 seconds left from the original arrival, including
+        // the wait before Decode granted its permit.
+        tokio::time::advance(Duration::from_secs(41)).await;
+        drop(held_prefill);
         assert!(matches!(pending.await, Err(ScheduleError::QueueTimeout)));
         // A retry with the original registration gets no new time, even at an idle P.
         assert!(matches!(
@@ -1151,6 +1313,7 @@ mod tests {
             Err(ScheduleError::QueueTimeout)
         ));
         assert_eq!(gate.available_permits(), 1);
+        drop(waiting_decode);
         turn.finish(false);
     }
 
@@ -1179,20 +1342,47 @@ mod tests {
     }
 
     #[test]
+    fn program_prefix_tracks_the_http_route_or_prepared_grpc_sequence() {
+        use crate::protocols::spec::cache_routing;
+        let completion = "/v1/completions";
+        let chat = "/v1/chat/completions";
+        let body =
+            json!({"model":"m","prompt":[1,2,3], "messages":[{"role":"user","content":"hello"}]});
+        let key = program_prefix(&body, completion, None);
+        assert_eq!(key, cache_routing::token_ids(&[1, 2, 3]));
+        assert_eq!(
+            key,
+            program_prefix(&json!({"prompt":[1,2,3],"max_tokens":77}), completion, None)
+        );
+        let chat_key = program_prefix(&body, chat, None);
+        assert!(!chat_key.is_empty());
+        assert_ne!(chat_key, key);
+        assert_eq!(
+            program_prefix(&body, completion, Some(&[vec![2, 3]])),
+            cache_routing::token_ids(&[2, 3])
+        );
+        assert!(program_prefix(&body, completion, Some(&[])).is_empty());
+    }
+
+    #[test]
     fn model_and_credentials_isolate_identical_program_ids() {
         let mut a = HeaderMap::new();
         a.insert("authorization", "Bearer tenant-a".parse().unwrap());
         let mut b = HeaderMap::new();
         b.insert("authorization", "Bearer tenant-b".parse().unwrap());
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&b), &json!({"model":"m"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&b), &json!({"model":"m"}), false)
         );
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&a), &json!({"model":"m2"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&a), &json!({"model":"m2"}), false)
         );
-        assert!(!model_pool(Some(&a), &json!({"model":"m"})).contains("tenant-a"));
+        assert!(!model_pool(Some(&a), &json!({"model":"m"}), false).contains("tenant-a"));
+        assert_ne!(
+            model_pool(None, &json!({}), true),
+            model_pool(None, &json!({"model":"default"}), true)
+        );
     }
 
     #[tokio::test]

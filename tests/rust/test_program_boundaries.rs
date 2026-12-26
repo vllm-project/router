@@ -41,6 +41,63 @@ fn targets() -> [ProgramTarget; 2] {
     })
 }
 
+#[tokio::test]
+async fn cancellation_distinguishes_legacy_selection_from_capacity_first_confirmation() {
+    for (capacity_first_binding, expected) in [(false, "b"), (true, "a")] {
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+            binding_strategy: ProgramBindingStrategy::ProgramRoundRobin,
+            capacity_first_binding,
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        });
+        let ranks = targets();
+        let first = scheduler
+            .acquire(
+                identity("model", "one"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        let second = scheduler
+            .acquire(
+                identity("model", "two"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (first.target_id.as_str(), second.target_id.as_str()),
+            ("a", "b")
+        );
+        let mut blocked = Box::pin(scheduler.acquire(
+            identity("model", "blocked"),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        ));
+        assert!(futures::poll!(&mut blocked).is_pending());
+        drop(blocked);
+        scheduler.complete(&first, true, true, Some(100), None);
+        scheduler.complete(&second, true, true, Some(100), None);
+        // Only legacy selection consumed a position for the cancelled waiter.
+        let next = scheduler
+            .acquire(
+                identity("model", "next"),
+                ContextTokens::estimated(100),
+                &ranks,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(next.target_id, expected);
+        scheduler.complete(&next, true, true, Some(100), None);
+    }
+}
+
 #[test]
 fn standalone_bindings_keep_legacy_imports_and_model_scoped_cursors() {
     let mut bindings = ProgramBindings::new(ProgramBindingStrategy::ProgramRoundRobin, 160);
@@ -904,6 +961,12 @@ async fn overlapping_turns_with_different_budgets_keep_attempt_fences() {
 
 #[tokio::test]
 async fn settling_overlapping_turns_after_sample_preserves_other_program_usage() {
+    for (running, kv_usage, reverse) in [(0, 0.0, false), (3, 0.07, false), (3, 0.07, true)] {
+        check_overlap_sample(running, kv_usage, reverse).await;
+    }
+}
+
+async fn check_overlap_sample(running: usize, kv_usage: f64, reverse: bool) {
     let mut config = ProgramSchedulerConfig::default();
     config.progress_ttl.token_capacity = Some(10_000);
     let scheduler = ProgramScheduler::new(config);
@@ -926,27 +989,59 @@ async fn settling_overlapping_turns_after_sample_preserves_other_program_usage()
             None,
         )
     };
+    let sample = |running, kv_usage| BackendObservation {
+        target_id: ranks[0].id.clone(),
+        base_url: ranks[0].base_url.clone(),
+        dp_rank: ranks[0].dp_rank,
+        kv_cache_usage: Some(kv_usage),
+        running_requests: Some(running),
+        waiting_requests: Some(0),
+        observed_at: Instant::now(),
+    };
     let first = turn(900).await.unwrap();
-    let second = turn(10).await.unwrap();
+    // Single turns still use measured KV, even with a large output budget.
+    scheduler.apply_observations(scheduler.begin_observation(&ranks), [sample(2, 0.07)]);
+    assert_eq!(usage(&scheduler), 700);
 
-    // If the engine has not yet started the requests, the legacy sample
-    // estimator uses their current private budgets (500 + 110).
+    // A rejected overlap must neither spend the unobserved reservation
+    // nor change the measured single-turn estimate.
+    let mut too_large = Box::pin(turn(9_500));
+    assert!(futures::poll!(&mut too_large).is_pending());
+    drop(too_large);
+    assert_eq!(usage(&scheduler), 700);
+
+    // An overlap can start after the last sample or during the next scrape.
     let epoch = scheduler.begin_observation(&ranks);
+    let second = turn(10).await.unwrap();
+    assert_eq!(usage(&scheduler), 1_500);
+    scheduler.apply_observations(epoch, [sample(3, 0.07)]);
+    assert_eq!(usage(&scheduler), 1_500);
+
+    // A fresh sample must retain the largest live budget (500 + 1,000).
     scheduler.apply_observations(
-        epoch,
-        [BackendObservation {
-            target_id: ranks[0].id.clone(),
-            base_url: ranks[0].base_url.clone(),
-            dp_rank: ranks[0].dp_rank,
-            kv_cache_usage: Some(0.0),
-            running_requests: Some(0),
-            waiting_requests: Some(0),
-            observed_at: Instant::now(),
-        }],
+        scheduler.begin_observation(&ranks),
+        [sample(running, kv_usage)],
     );
-    assert_eq!(usage(&scheduler), 610);
-    scheduler.complete(&first, true, false, Some(100), None);
-    scheduler.complete(&second, true, true, Some(100), None);
+    assert_eq!(usage(&scheduler), 1_500);
+    let mut contender = Box::pin(scheduler.acquire(
+        legacy_identity("contender", false),
+        ContextTokens::estimated(9_000),
+        &ranks,
+        None,
+    ));
+    assert!(futures::poll!(&mut contender).is_pending());
+    drop(contender);
+    let (done, live) = if reverse {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    scheduler.complete(&done, true, false, Some(100), None);
+    if reverse {
+        scheduler.apply_observations(scheduler.begin_observation(&ranks), [sample(2, 0.07)]);
+    }
+    assert_eq!(usage(&scheduler), if reverse { 1_500 } else { 610 });
+    scheduler.complete(&live, true, true, Some(100), None);
     assert_eq!(usage(&scheduler), 500);
 
     let mut competitor = Box::pin(scheduler.acquire(
