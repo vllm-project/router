@@ -89,6 +89,20 @@ impl ConfigValidator {
     }
 
     fn validate_program_scheduling(config: &ProgramSchedulingConfig) -> ConfigResult<()> {
+        ProgramSchedulingConfig::validate_token_count_config(config)?;
+        if config.capacity_first_binding && config.binding_only {
+            return Err(ConfigError::ValidationFailed {
+                reason: "capacity_first_binding requires admission, incompatible with binding_only"
+                    .into(),
+            });
+        }
+        if !config.capacity_first_binding
+            && config.binding_strategy == ProgramBindingStrategy::KvAware
+        {
+            return Err(ConfigError::ValidationFailed {
+                reason: "kv_aware Program binding requires capacity_first_binding".into(),
+            });
+        }
         if config.binding_strategy == ProgramBindingStrategy::ReasoningTokenBalance
             && config.token_capacity_per_dp_rank.is_none()
         {
@@ -1090,6 +1104,21 @@ mod tests {
             config.prefix_preparation_timeout_ms = ms;
             assert!(ConfigValidator::validate(&config).is_err(), "{ms}");
         }
+    }
+
+    #[test]
+    fn capacity_first_requires_admission_and_explicit_kv_binding() {
+        let mut program: ProgramSchedulingConfig =
+            serde_json::from_str(r#"{"capacity_first_binding":true}"#).unwrap();
+        assert!(ConfigValidator::validate_program_scheduling(&program).is_ok());
+        assert!(!ProgramSchedulingConfig::default().capacity_first_binding);
+        program.binding_only = true;
+        assert!(ConfigValidator::validate_program_scheduling(&program).is_err());
+        program.binding_only = false;
+        program.binding_strategy = ProgramBindingStrategy::KvAware;
+        assert!(ConfigValidator::validate_program_scheduling(&program).is_ok());
+        program.capacity_first_binding = false;
+        assert!(ConfigValidator::validate_program_scheduling(&program).is_err());
     }
 
     #[test]

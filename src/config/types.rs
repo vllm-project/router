@@ -463,6 +463,8 @@ pub struct ProgramSchedulingConfig {
     pub enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     pub binding_only: bool,
+    /// Defer new home bindings until a target passes the full admission gate.
+    pub capacity_first_binding: bool,
     #[serde(default)]
     pub global_queue: bool,
     #[serde(default)]
@@ -610,7 +612,7 @@ impl ProgramSchedulingConfig {
     }
 
     /// Validate the token-count knobs before they can silently degrade.
-    fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
+    pub(super) fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
         const TEXT_ENDPOINTS: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
         for endpoint in &config.exact_text_endpoints {
             if !TEXT_ENDPOINTS.contains(&endpoint.as_str()) {
@@ -689,6 +691,7 @@ impl Default for ProgramSchedulingConfig {
             pd: PdProgramSchedulingConfig::default(),
             enable_key: ProgramSchedulingEnableKey::default(),
             binding_only: false,
+            capacity_first_binding: false,
             global_queue: false,
             resume_order: ProgramResumeOrder::default(),
             cross_rank_headroom_ratio: default_program_cross_rank_headroom_ratio(),
@@ -739,6 +742,8 @@ struct ProgramSchedulingConfigInput {
     enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     binding_only: bool,
+    #[serde(default)]
+    capacity_first_binding: bool,
     #[serde(default)]
     global_queue: bool,
     #[serde(default)]
@@ -884,6 +889,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             pd: input.pd,
             enable_key: input.enable_key,
             binding_only: input.binding_only,
+            capacity_first_binding: input.capacity_first_binding,
             global_queue: input.global_queue,
             resume_order: input.resume_order,
             cross_rank_headroom_ratio: input.cross_rank_headroom_ratio,

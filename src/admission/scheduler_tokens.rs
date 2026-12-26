@@ -5,7 +5,7 @@
 //! Resolution is intentionally cheap: one lock, no tokenizer work, and no
 //! additional encoding. Prepared counts arrive with the request.
 
-use super::scheduler::Admission;
+use super::scheduler::{Admission, CandidateScope};
 use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
 use super::{ArrivalTokenFacts, ContextTokens, ProgramRef, TokenCountMode, TokenizerFingerprint};
 use crate::metrics::RouterMetrics;
@@ -116,27 +116,7 @@ impl Admission {
             if !self.config.binding_only
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
-                if let Some(target) = state
-                    .decisions
-                    .get(&program)
-                    .and_then(|decision| decision.last_target.clone())
-                {
-                    let queue = if self.config.global_queue {
-                        state
-                            .global_queues
-                            .entry(program.model_pool().to_string())
-                            .or_default()
-                    } else {
-                        state.rank_queues.entry(target.clone()).or_default()
-                    };
-                    if !queue.contains(&program) {
-                        queue.push_back(program.clone());
-                    }
-                    if let Some(decision) = state.decisions.get_mut(&program) {
-                        decision.queued_at.get_or_insert(now);
-                    }
-                    self.set_force_resume_deadline(state, &target, &program, now);
-                }
+                self.queue_head(state, &program);
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {
@@ -202,27 +182,59 @@ impl Admission {
         )
     }
 
-    /// Record one arrival-time shadow admission counterfactual.
-    ///
-    /// The sample answers a single, reproducible question: with the current
-    /// ledger on the Program's chosen rank, would the prepared count have been
-    /// admitted by the same capacity and Program-count checks that the applied
-    /// count uses? It never changes the decision.
+    /// Record one arrival-time comparison per candidate rank. A cold head
+    /// has no home yet, including when its estimate fits nowhere. Scoring
+    /// retries must not add samples.
     pub(super) fn record_shadow_admission(
         &self,
         state: &ProgramSchedulerState,
+        identity: &super::ProgramIdentity,
         program: &ProgramRef,
-        target_id: &str,
         now: Instant,
         shadow_tokens: usize,
     ) {
-        if self.config.token_count_mode != TokenCountMode::Shadow {
+        if self.config.token_count_mode != TokenCountMode::Shadow
+            || self.config.pd_mode
+            || shadow_tokens == 0
+        {
             return;
         }
-        if let Some(outcome) =
-            self.shadow_admission_outcome(state, program, target_id, now, shadow_tokens)
+        let decision = &state.decisions[program];
+        if let Some(target_id) = decision.last_target.as_deref() {
+            if let Some(outcome) =
+                self.shadow_admission_outcome(state, program, target_id, now, shadow_tokens)
+            {
+                RouterMetrics::record_agent_aware_context_token_shadow(target_id, outcome);
+            }
+        } else if state.capacity_waiters.contains(program)
+            && state
+                .runtime
+                .view(program)
+                .is_some_and(|head| head.waiting_requests == 1)
         {
-            RouterMetrics::record_agent_aware_context_token_shadow(target_id, outcome);
+            // Use the pooled prefilter for each demand. Scanning the entire
+            // runtime once per target would multiply work under the lock.
+            let candidates = |context| {
+                let demand = self.capacity_demand(state, program, decision, context, now);
+                self.binding_candidates_for(state, identity, now, CandidateScope::Eligible(&demand))
+                    .into_iter()
+                    .map(|candidate| candidate.target_id)
+                    .collect::<std::collections::HashSet<_>>()
+            };
+            let applied = candidates(None);
+            let shadow = candidates(Some(shadow_tokens));
+            for target in state
+                .model_targets
+                .get(program.model_pool())
+                .into_iter()
+                .flatten()
+            {
+                if decision.target_is_eligible(target) {
+                    let outcome =
+                        Self::shadow_outcome(applied.contains(target), shadow.contains(target));
+                    RouterMetrics::record_agent_aware_context_token_shadow(target, outcome);
+                }
+            }
         }
     }
 
@@ -260,12 +272,16 @@ impl Admission {
         let shadow_fits = self
             .rank_admission_plan_for_context(state, program, target_id, now, Some(shadow_tokens))
             .is_some();
-        Some(match (applied_fits, shadow_fits) {
+        Some(Self::shadow_outcome(applied_fits, shadow_fits))
+    }
+
+    fn shadow_outcome(applied_fits: bool, shadow_fits: bool) -> &'static str {
+        match (applied_fits, shadow_fits) {
             (true, true) => "both_admit",
             (false, false) => "both_deny",
             (true, false) => "estimate_admits_exact_denies",
             (false, true) => "estimate_denies_exact_admits",
-        })
+        }
     }
 
     /// Record one matching Engine settlement for a fingerprint.
@@ -657,6 +673,51 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn cold_shadow_samples_each_rank_once_even_when_the_estimate_fits_nowhere() {
+        let mut config = config(TokenCountMode::Shadow, 40_000);
+        config.capacity_first_binding = true;
+        config.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(config);
+        let other = ProgramTarget {
+            id: "rank-1".into(),
+            base_url: "http://rank-1".into(),
+            dp_rank: Some(1),
+        };
+        scheduler.sync_targets("model", &[target(), other]);
+        let fingerprint = TokenizerFingerprint::from_parts(&["model", "cold"]);
+        let context = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(
+                45_000,
+                Some(TokenFacts::prepared_token_ids(30_000, fingerprint)),
+            ),
+        );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            let head = scheduler
+                .register(identity("p"), context, None, None)
+                .unwrap();
+            let _tail = scheduler
+                .register(identity("p"), context, None, None)
+                .unwrap();
+            for _ in 0..2 {
+                assert!(head.binding_task().unwrap().is_none());
+            }
+        });
+        let rendered = recorder.handle().render();
+        let samples = rendered
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_agent_aware_context_token_shadow_total{"))
+            .collect::<Vec<_>>();
+        assert_eq!(samples.len(), 2);
+        for rank in ["rank-0", "rank-1"] {
+            assert!(samples.iter().any(|sample| sample.contains(rank)
+                && sample.contains("estimate_denies_exact_admits")
+                && sample.ends_with(" 1")));
+        }
     }
 
     #[test]

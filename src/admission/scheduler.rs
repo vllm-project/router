@@ -3,6 +3,8 @@
 //! Rank-local and global decision algorithms live in sibling modules. This
 //! file owns atomic state access, target discovery, and observation rebasing.
 
+use super::runtime::RuntimeProgramViewRef;
+use super::scheduler_admission::CapacityDemand;
 use super::scheduler_state::{
     CapacityAccountingSource, PrefillPressure, ProgramDecisionState, ProgramSchedulerState,
     RankObservationState,
@@ -13,7 +15,7 @@ use super::{
 };
 use crate::config::types::PredictionMode;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -54,6 +56,10 @@ impl Admission {
             policy,
             state: Mutex::new(state),
         }
+    }
+
+    pub(crate) fn capacity_first(&self) -> bool {
+        self.config.capacity_first_binding
     }
 
     /// Immutable, bounded rank factors used by the PD keep/drop solver.
@@ -217,14 +223,12 @@ impl Admission {
         let mut checkpoints = targets
             .iter()
             .map(|target| {
-                let ledger_checkpoint = state
-                    .observations
-                    .get(&target.id)
-                    .map_or(0.0, |observation| observation.active_program_token_delta);
+                let observed = state.observations.get(&target.id);
                 (
                     target.id.clone(),
                     ObservationCheckpoint {
-                        ledger_checkpoint,
+                        ledger_checkpoint: observed.map_or(0.0, |o| o.active_program_token_delta),
+                        reservation_revision: observed.map_or(0, |o| o.reservation_revision),
                         ..ObservationCheckpoint::default()
                     },
                 )
@@ -240,15 +244,29 @@ impl Admission {
             let Some(checkpoint) = checkpoints.get_mut(target_id) else {
                 continue;
             };
-            let private_tokens = state.decisions.get(program.reference).map(|decision| {
+            let decision = state.decisions.get(program.reference);
+            let private_tokens = decision.map(|decision| {
                 decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens)
             });
             match program.status {
                 ProgramStatus::Reasoning => {
                     checkpoint.active_reasoning_programs += 1;
                     checkpoint.active_reasoning_requests += program.in_flight_requests;
+                    // An unclaimed head has not reached the backend yet.
+                    checkpoint.protect_reservations |= program.in_flight_requests == 0
+                        || decision.is_some_and(|d| d.overlapping_turns);
                     if let Some(private_tokens) = private_tokens {
                         checkpoint.active_reasoning_private_tokens += private_tokens;
+                    }
+                    if let Some(d) = decision {
+                        let live = d.context.tokens().max(d.shared_prefix_tokens);
+                        if d.queued_prompt_tokens > live {
+                            checkpoint.queued_prompts.push((
+                                program.reference.clone(),
+                                live,
+                                d.queued_prompt_tokens,
+                            ));
+                        }
                     }
                 }
                 ProgramStatus::Acting => {
@@ -301,8 +319,24 @@ impl Admission {
             let estimated_reasoning_tokens = native_used_tokens.map(|native_used| {
                 let running = raw.running_requests.unwrap_or(0);
                 if running > 0 {
+                    // A queued prompt is absent from native KV. Preserve its
+                    // charge across I/O until the same Program claims it. A
+                    // cancellation then reverses only this reservation, never
+                    // the measured load or another Program's concurrent growth.
+                    let queued = checkpoint
+                        .queued_prompts
+                        .iter()
+                        .map(|(program, base, prompt)| {
+                            let live = state
+                                .decisions
+                                .get(program)
+                                .map_or(*base, |d| d.context.tokens().max(*base));
+                            prompt.saturating_sub(live) as f64
+                        })
+                        .sum::<f64>();
                     native_used * checkpoint.active_reasoning_programs.max(running) as f64
                         / running as f64
+                        + queued
                 } else if checkpoint.active_reasoning_programs > 0 {
                     checkpoint.active_reasoning_private_tokens
                 } else {
@@ -332,7 +366,15 @@ impl Admission {
             observation.router_active_reasoning_requests = checkpoint.active_reasoning_requests;
             observation.estimated_active_reasoning_tokens = estimated_reasoning_tokens;
             observation.estimated_active_program_tokens = estimated_active_program_tokens;
+            observation.reserved_at_sample = checkpoint.active_reasoning_private_tokens
+                + checkpoint.active_acting_private_tokens;
+            if checkpoint.protect_reservations
+                || checkpoint.reservation_revision != observation.reservation_revision
+            {
+                observation.protect_reservations();
+            }
             observation.observed_at = Some(raw.observed_at);
+            let estimated_active_program_tokens = observation.estimated_active_program_tokens;
             let active_program_token_delta = observation.active_program_token_delta;
             let estimated_total_tokens = self.target_usage(&state, &target_id, raw.observed_at);
             debug!(
@@ -353,6 +395,7 @@ impl Admission {
                 "Program scheduling diagnostic"
             );
         }
+        self.wake_capacity_waiters(&state);
     }
 
     pub(super) fn binding_candidates(
@@ -364,20 +407,27 @@ impl Admission {
         self.binding_candidates_for(state, identity, now, CandidateScope::Existing)
     }
 
+    /// A capacity-first request can reuse the placement scan for the exact
+    /// admission gate. Legacy callers only need the aggregate counters.
     pub(super) fn binding_candidates_for(
         &self,
         state: &ProgramSchedulerState,
         identity: &ProgramIdentity,
         now: Instant,
-        scope: CandidateScope,
+        scope: CandidateScope<'_>,
     ) -> Vec<ProgramBindingCandidate> {
-        let mut estimated_context_tokens = match scope {
-            CandidateScope::New(tokens) => tokens,
-            CandidateScope::Existing => 0,
+        let (mut estimated_context_tokens, demand) = match scope {
+            CandidateScope::New(tokens) => (tokens, None),
+            CandidateScope::Existing => (0, None),
+            CandidateScope::Eligible(demand) => (0, Some(demand)),
         };
         let Some(target_ids) = state.model_targets.get(identity.model_pool()) else {
             return Vec::new();
         };
+        let decision = state
+            .runtime
+            .current(identity)
+            .and_then(|program| state.decisions.get(program));
         let mut summaries = target_ids
             .iter()
             .map(|target_id| (target_id.as_str(), BindingRuntimeSummary::default()))
@@ -395,6 +445,9 @@ impl Admission {
                     .and_then(|target_id| summaries.get_mut(target_id))
                 {
                     summary.active_programs += 1;
+                    if demand.is_some() {
+                        summary.active.push(program);
+                    }
                     if let Some(decision) = state.decisions.get(program.reference) {
                         summary.router_usage +=
                             decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
@@ -431,18 +484,28 @@ impl Admission {
         let capacity = self.config.progress_ttl.token_capacity;
         target_ids
             .iter()
-            .map(|target_id| {
+            .filter_map(|target_id| {
+                if decision.is_some_and(|decision| !decision.target_is_eligible(target_id))
+                    || (demand.is_some() && !self.rank_observations_allow(state, target_id, now))
+                {
+                    return None;
+                }
                 let summary = &summaries[target_id.as_str()];
                 let target_usage = self
                     .observed_usage_with(state, target_id, now, || summary.router_usage)
                     .unwrap_or(summary.router_usage);
-                let immediately_admissible = summary.active_programs.saturating_add(1)
-                    <= self.config.max_active_programs_per_target
-                    && capacity.is_none_or(|capacity| {
-                        target_usage + required_tokens
-                            <= capacity as f64 * self.config.progress_ttl.low_watermark_ratio
-                    });
-                ProgramBindingCandidate {
+                let immediately_admissible = if let Some(demand) = demand {
+                    self.plan_for_rank(state, target_id, demand, &summary.active, target_usage)?;
+                    true
+                } else {
+                    summary.active_programs.saturating_add(1)
+                        <= self.config.max_active_programs_per_target
+                        && capacity.is_none_or(|capacity| {
+                            target_usage + required_tokens
+                                <= capacity as f64 * self.config.progress_ttl.low_watermark_ratio
+                        })
+                };
+                Some(ProgramBindingCandidate {
                     target_id: target_id.clone(),
                     accounted_programs: summary.accounted_programs,
                     accounted_tokens: summary.accounted_tokens,
@@ -456,7 +519,7 @@ impl Admission {
                         }
                     }),
                     immediately_admissible,
-                }
+                })
             })
             .collect()
     }
@@ -477,59 +540,56 @@ impl Admission {
             identity.parent_program_id(),
             identity.root_program_id(),
         );
-        let preserve_front = self.config.pd_mode
-            && state.runtime.view(&reference).is_some_and(|p| {
-                // A newly retained tail request must not change the current
-                // front or in-flight turn's budget or context scope in either
-                // direction.
-                p.in_flight_requests > 0 || p.waiting_requests > 1
+        let request_scoped = self.config.pd_mode || self.capacity_first();
+        let runtime = state.runtime.view(&reference);
+        // Colocated turns pay for growth when the FIFO head claims its seat.
+        let preserve_budget = !self.config.binding_only
+            && runtime.is_some_and(|p| {
+                p.waiting_requests > 1
+                    || p.in_flight_requests > 0
+                    || (!self.config.pd_mode && p.state == ProgramState::Active)
             });
-        if let Some(decision) = state.decisions.get_mut(&reference) {
-            if !preserve_front {
-                if self.config.pd_mode {
-                    // A new PD front turn uses its own context even when it is
-                    // smaller than the previous turn.
-                    decision.context = context;
-                    decision.context_shrink_observations = 0;
-                } else {
-                    let current_tokens = decision.context.tokens();
-                    decision.context = decision.context.max_with(context);
-                    // A shrink confirmation must survive arrivals that demand
-                    // *less* context: only growth (or an equal arrival) proves
-                    // the Program is still at the larger size.
-                    if context.tokens() >= current_tokens {
-                        decision.context_shrink_observations = 0;
-                    }
-                }
-            }
-            decision.task_id = identity.task_id().map(str::to_string);
-            decision.session_id = identity.session_id().map(str::to_string);
-            decision.agent_id = identity.agent_id().map(str::to_string);
-            decision.parent_program_id = identity.parent_program_id().map(str::to_string);
-            decision.blocks_parent = identity.blocks_parent();
-            decision.expected_resume = identity.expected_resume();
-            decision.agent_role = identity.agent_role().map(str::to_string);
-            decision.spawn_reason = identity.spawn_reason().map(str::to_string);
-            decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
-            decision.profile_version = identity.profile_version().map(str::to_string);
-            if !preserve_front {
-                decision.output_token_reservation = identity.request_hints().expected_output_tokens;
-            }
-            decision.step_id = identity
-                .step_id()
-                .unwrap_or_else(|| decision.step_id.saturating_add(1));
-            return;
-        }
         if let Some(target) = home_target.as_deref() {
             state.bindings.commit(identity, target);
         }
-        let mut decision = ProgramDecisionState::new(
-            identity.placement_key().to_string(),
-            identity.placement_hash_key().to_string(),
-            home_target,
-            context,
-            now,
-        );
+        let decision = match state.decisions.entry(reference) {
+            Entry::Occupied(entry) => {
+                let decision = entry.into_mut();
+                if let Some(target) = home_target {
+                    decision.last_target = Some(target.clone());
+                    decision.home_target = Some(target);
+                }
+                if !preserve_budget {
+                    // Only growth or an equal arrival invalidates a pending shrink.
+                    if request_scoped || context.tokens() >= decision.context.tokens() {
+                        decision.context_shrink_observations = 0;
+                    }
+                    decision.context = if request_scoped {
+                        context
+                    } else {
+                        decision.context.max_with(context)
+                    };
+                    decision.output_token_reservation =
+                        identity.request_hints().expected_output_tokens;
+                }
+                decision.step_id = identity
+                    .step_id()
+                    .unwrap_or_else(|| decision.step_id.saturating_add(1));
+                decision
+            }
+            Entry::Vacant(entry) => {
+                let mut decision = ProgramDecisionState::new(
+                    identity.placement_key().to_string(),
+                    identity.placement_hash_key().to_string(),
+                    home_target,
+                    context,
+                    now,
+                );
+                decision.output_token_reservation = identity.request_hints().expected_output_tokens;
+                decision.step_id = identity.step_id().unwrap_or(0);
+                entry.insert(decision)
+            }
+        };
         decision.task_id = identity.task_id().map(str::to_string);
         decision.session_id = identity.session_id().map(str::to_string);
         decision.agent_id = identity.agent_id().map(str::to_string);
@@ -540,9 +600,6 @@ impl Admission {
         decision.spawn_reason = identity.spawn_reason().map(str::to_string);
         decision.workflow_profile_id = identity.workflow_profile_id().map(str::to_string);
         decision.profile_version = identity.profile_version().map(str::to_string);
-        decision.output_token_reservation = identity.request_hints().expected_output_tokens;
-        decision.step_id = identity.step_id().unwrap_or(0);
-        state.decisions.insert(reference, decision);
     }
 
     pub(crate) fn observation_is_fresh(
@@ -764,10 +821,14 @@ impl Admission {
             return;
         }
         let mut state = self.state.lock();
+        let previous_cap = self.effective_active_cap(&state);
         state.prefill_pressure = Some(PrefillPressure {
             kv_usage: kv_usage.clamp(0.0, 1.0),
             observed_at: Instant::now(),
         });
+        if self.effective_active_cap(&state) > previous_cap {
+            self.wake_capacity_waiters(&state);
+        }
     }
 
     /// Whether P KV pressure currently exceeds the configured watermark.
@@ -800,6 +861,15 @@ impl Admission {
         self.config.max_active_programs_per_target
     }
 
+    /// A partial prefill sample cannot fund a successor's reservation change.
+    pub(super) fn protect_successor(&self, state: &mut ProgramSchedulerState, target: &str) {
+        if !self.config.pd_mode {
+            if let Some(sample) = state.observations.get_mut(target) {
+                sample.mark_reservation_change();
+            }
+        }
+    }
+
     pub(super) fn adjust_usage(
         state: &mut ProgramSchedulerState,
         target_id: &str,
@@ -814,14 +884,16 @@ impl Admission {
 }
 
 /// A new legacy arrival has no runtime record yet. Rebinding uses an
-/// existing generation.
-pub(super) enum CandidateScope {
+/// existing generation. F1 instead prices the exact retained FIFO head.
+pub(super) enum CandidateScope<'a> {
     New(usize),
     Existing,
+    Eligible(&'a CapacityDemand),
 }
 
 #[derive(Debug, Default)]
-struct BindingRuntimeSummary {
+struct BindingRuntimeSummary<'a> {
+    active: Vec<RuntimeProgramViewRef<'a>>,
     accounted_programs: usize,
     accounted_tokens: f64,
     pending_new_program_tokens: f64,
@@ -839,10 +911,14 @@ pub struct BackendObservationEpoch {
 #[derive(Debug, Clone, Default)]
 struct ObservationCheckpoint {
     ledger_checkpoint: f64,
+    reservation_revision: u64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,
+    protect_reservations: bool,
     active_reasoning_private_tokens: f64,
     active_acting_private_tokens: f64,
+    /// Program, live prompt floor and shared queue reservation at scrape start.
+    queued_prompts: Vec<(ProgramRef, usize, usize)>,
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

@@ -36,6 +36,8 @@ pub struct ProgramSchedulerConfig {
     pub enable_key: ProgramSchedulingEnableKey,
     /// Preserve Program identity and binding but bypass Router admission.
     pub binding_only: bool,
+    /// Defer new home bindings until a target passes the full admission gate.
+    pub capacity_first_binding: bool,
     /// Permit paused reasoning Programs to resume on another target.
     pub global_queue: bool,
     /// Ordinary resume order after force-resume, priority, and one-shot yield.
@@ -89,6 +91,7 @@ impl Default for ProgramSchedulerConfig {
             pd_prefill_kv_window: Duration::from_secs(10),
             enable_key: ProgramSchedulingEnableKey::default(),
             binding_only: false,
+            capacity_first_binding: false,
             global_queue: false,
             resume_order: ProgramResumeOrder::default(),
             cross_rank_headroom_ratio: 1.2,
@@ -166,6 +169,7 @@ impl ProgramSchedulerConfig {
             pd_prefill_kv_window: Duration::from_secs_f64(config.pd.prefill_kv_window_seconds),
             enable_key: config.enable_key,
             binding_only: config.binding_only,
+            capacity_first_binding: config.capacity_first_binding,
             global_queue: config.global_queue,
             resume_order: config.resume_order,
             cross_rank_headroom_ratio: config.cross_rank_headroom_ratio,
