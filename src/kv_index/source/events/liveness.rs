@@ -127,6 +127,7 @@ mod tests {
                 matches!(
                     name,
                     "vllm_router_kv_events_total"
+                        | "vllm_router_kv_index_errors_total"
                         | "vllm_router_kv_batch_rejections_total"
                         | "vllm_router_kv_event_warnings_total"
                         | "vllm_router_kv_source_last_event_age_seconds"
@@ -144,6 +145,8 @@ mod tests {
         let handle = recorder.handle();
         let mut subscriptions = Vec::new();
         let mut expected: BTreeSet<String> = [
+            r#"vllm_router_kv_index_errors_total{kind="hash_contract"}"#,
+            r#"vllm_router_kv_events_total{event_type="stored",status="invalid_block"}"#,
             "vllm_router_kv_events_total{event_type=\"stored\",status=\"ok\"}",
             "vllm_router_kv_events_total{event_type=\"removed\",status=\"ok\"}",
             "vllm_router_kv_event_warnings_total{kind=\"unknown_remove\"}",
@@ -181,12 +184,19 @@ mod tests {
             );
             index.begin_empty(0);
             let store = full_store(&[1, 2, 3, 4], 4, Some((&adapter, &adapter)));
+            let mut bad = store.clone();
+            bad.block_hashes[0] = crate::kv_index::wire::ExternalBlockHash::Int(i);
+            assert_eq!(
+                index.apply_batch(0, &event_batch(vec![KVEvent::BlockStored(bad)])),
+                Err(crate::kv_index::SourceError::IntBlockHashes)
+            );
+            index.begin_empty(0);
             let remove = gpu_remove(Some(0), store.block_hashes.clone());
             index
                 .apply_batch(0, &event_batch(vec![remove, KVEvent::BlockStored(store)]))
                 .unwrap();
         }
-        assert_eq!(expected.len(), 2503);
+        assert_eq!(expected.len(), 2505);
         assert_eq!(ingestion_series(&handle.render()), expected);
     }
 

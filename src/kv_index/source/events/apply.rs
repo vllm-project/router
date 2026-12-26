@@ -269,6 +269,15 @@ impl SourceBinding {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err((kind, rejection)) => {
+                if matches!(
+                    rejection.cause,
+                    SourceError::IntBlockHashes | SourceError::RootHashMismatch
+                ) {
+                    self.control
+                        .hash_contract_failed
+                        .store(true, Ordering::Relaxed);
+                    RouterMetrics::record_kv_hash_contract_error();
+                }
                 RouterMetrics::record_kv_events(kind.label(), rejection.status, 1);
                 return Self::fail(state, tx, &self.owner, rejection.cause);
             }
@@ -277,7 +286,11 @@ impl SourceBinding {
         let mut duplicate_stores = 0;
         let mut unknown_removes = 0;
         let mut proved_root = false;
+        let mut saw_store_hash = false;
         for event in prepared {
+            // Sparse checkpoints can be valid stores without publishing any hash.
+            saw_store_hash |=
+                matches!(&event, PreparedEvent::Store { hashes, .. } if !hashes.is_empty());
             // Keep observations before the root proof under the same source
             // barrier. Removes and clears must still apply while it is hidden.
             if !state.root_verified
@@ -346,6 +359,15 @@ impl SourceBinding {
             if count > 0 {
                 RouterMetrics::record_kv_event_warning(kind, count);
             }
+        }
+        // Clear only after the whole batch succeeded, including later writes.
+        if saw_store_hash
+            && (!self.requires_root_proof || state.root_verified)
+            && self.control.hash_contract_failed.load(Ordering::Relaxed)
+        {
+            self.control
+                .hash_contract_failed
+                .store(false, Ordering::Relaxed);
         }
         state.next_seq = Some(seq + 1);
         if proved_root && state.phase == StreamPhase::Live && !state.visible() {
