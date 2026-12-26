@@ -39,6 +39,26 @@ def _leaf_steps(steps):
             yield step
 
 
+def test_queue_compiles_rust_tests_before_merge_upload():
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    steps = {step["key"]: step for step in bootstrap["steps"]}
+    assert steps["upload-merge-pipeline"]["depends_on"] == "build"
+    (compile_tests,) = [
+        step
+        for step in steps["build"]["steps"]
+        if step.get("key") == "queue-rust-tests"
+    ]
+    assert compile_tests["if"].strip() == (
+        "build.merge_queue.base_branch == pipeline.default_branch"
+    )
+    (plugin,) = compile_tests["plugins"]
+    (docker,) = plugin.values()
+    command = docker["command"][-1]
+    assert "cargo test --no-run --features cpu,ready --lib --bins --tests" in command
+
+
 @pytest.fixture
 def upload_test_steps(monkeypatch, upload_pipeline):
     bootstrap = yaml.safe_load(

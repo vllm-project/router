@@ -528,6 +528,12 @@ Cargo's `Compiling` lines against a cold build.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
 
+For the default branch's merge queue, the build group also compiles Rust unit
+and integration tests on the candidate SHA with the Ready features (`cpu,ready`).
+This catches incompatible changes in test code before the GPU jobs are uploaded.
+The step runs in parallel with the release builds and does not execute tests.
+The existing docs-only check runs before this group.
+
 ### Tests
 Comprehensive test suite:
 - Rust unit tests
