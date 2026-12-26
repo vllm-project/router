@@ -31,7 +31,6 @@ class ReplayValidator(Protocol):
     ) -> dict[str, Any]: ...
 
 
-METRIC = re.compile(r"^([a-zA-Z0-9_:]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$")
 PROM_SAMPLE = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+\S+)?")
 PROM_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 PREFILL_COUNTERS = {
@@ -155,16 +154,34 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name):
-    total = 0.0
+def sum_metric(path, name, *, before_replay=False):
+    total = None
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    # vLLM declares its counter before creating the first finish-reason series.
+    if (
+        before_replay
+        and name == "vllm:request_success_total"
+        and "# TYPE vllm:request_success counter" in lines
+    ):
+        total = 0.0
     for line in lines:
-        match = METRIC.match(line)
-        if match and match.group(1) == name:
-            total += float(match.group(3))
+        match = PROM_SAMPLE.fullmatch(line.strip())
+        if not match or match[1] != name:
+            continue
+        if name == "smg_servicer_requests_total":
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if labels.get("finish_reason") not in {"stop", "length"}:
+                continue
+        try:
+            value = float(match[3])
+        except ValueError:
+            return None
+        total = (total or 0.0) + value
+        if value < 0 or not math.isfinite(total):
+            return None
     return total
 
 
@@ -384,8 +401,10 @@ def pct(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
-def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
-    """Replay window: max(finished_at) - min(started_at) over successful requests."""
+def _makespan_seconds(
+    ok_rows: list[dict[str, Any]], *, controls: list[dict[str, Any]] | None = None
+) -> float | None:
+    """Time from the first generation start through the last included response."""
 
     starts: list[datetime] = []
     ends: list[datetime] = []
@@ -395,13 +414,20 @@ def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
         if not started or not finished:
             continue
         try:
-            starts.append(datetime.fromisoformat(str(started)))
-            ends.append(datetime.fromisoformat(str(finished)))
+            start = datetime.fromisoformat(str(started))
+            end = datetime.fromisoformat(str(finished))
         except ValueError:
             continue
+        starts.append(start)
+        ends.append(end)
     if not starts:
         return None
-    span = (max(ends) - min(starts)).total_seconds()
+    try:
+        for control in controls or ():
+            ends.append(datetime.fromisoformat(control["finished_at"]))
+        span = (max(ends) - min(starts)).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
     if span <= 0:
         return None
     return span
@@ -561,6 +587,12 @@ def write_calibration(
                 tpot_ms.append(sample)
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
     makespan = _makespan_seconds(ok)
+    gateway = getattr(case, "router", {}).get("gateway")
+    request_counter = (
+        "smg_servicer_requests_total"
+        if gateway == "smg"
+        else "vllm:request_success_total"
+    )
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
@@ -568,10 +600,12 @@ def write_calibration(
             run.out / "before" / f"engine{i}.prom",
             run.out / "after" / f"engine{i}.prom",
         )
-        start = sum_metric(before, "vllm:request_success_total")
-        end = sum_metric(after, "vllm:request_success_total")
+        start = sum_metric(before, request_counter, before_replay=True)
+        end = sum_metric(after, request_counter)
         worker_requests.append(
-            end - start if start is not None and end is not None else None
+            end - start
+            if start is not None and end is not None and end >= start
+            else None
         )
         cache_hits.append(sum_metric(after, "vllm:prefix_cache_hits_total"))
         cache_queries.append(sum_metric(after, "vllm:prefix_cache_queries_total"))
@@ -656,8 +690,28 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
-    if gateway := getattr(case, "router", {}).get("gateway"):
+    if gateway:
+        control_count, replay_seconds = 0, makespan
+        if gateway == "dynamo":
+            log = run.out / "dynamo-session-final.jsonl"
+            try:
+                controls = [
+                    json.loads(line)
+                    for line in log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+            except (OSError, ValueError):
+                controls = []
+            control_count = len(controls) or None
+            replay_seconds = (
+                _makespan_seconds(ok, controls=controls) if controls else None
+            )
         stats.update(
+            control_requests=control_count,
+            replay_seconds=replay_seconds,
+            replay_throughput_tok_s=output_tokens / replay_seconds
+            if replay_seconds
+            else None,
             gateway=gateway,
             model=case.model,
             trace_sha256=case.trace_sha256,

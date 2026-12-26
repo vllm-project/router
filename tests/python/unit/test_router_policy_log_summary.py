@@ -1347,7 +1347,7 @@ def test_gateway_publishes_its_own_valid_cell(
         prefill_count=0,
         concurrency=8,
         task_num=1,
-        worker_count=0,
+        worker_count=1,
         model="model",
         trace_sha256="digest",
         sample_seed=4773,
@@ -1355,10 +1355,30 @@ def test_gateway_publishes_its_own_valid_cell(
         max_inflight=1,
         per_worker={"block_size": 16},
     )
+    (run.out / "before").mkdir()
+    before = run.out / "before/engine0.prom"
+    after = run.out / "after/engine0.prom"
+    if gateway == "smg":
+        before.write_text('smg_servicer_requests_total{finish_reason="stop"} 2\n')
+        after.write_text(
+            'smg_servicer_requests_total{rank="0",finish_reason="stop"} 2\n'
+            'smg_servicer_requests_total{finish_reason="length",rank="0"} 1\n'
+            'smg_servicer_requests_total{finish_reason="abort"} 3\n'
+            'smg_servicer_requests_total{finish_reason="error"} 4\n'
+            'smg_servicer_requests_total{finish_reason="cut"} 5\n'
+        )
+    else:
+        before.write_text("# TYPE vllm:request_success counter\n")
+        after.write_text('vllm:request_success_total{finished_reason="length"} 2\n')
+        (run.out / "dynamo-session-final.jsonl").write_text(
+            '{"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
+        )
     row = dict(
         request_id="req",
         session_id="s",
         status="success",
+        started_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:00:01+00:00",
         ttft_seconds=0.1,
         latency_seconds=0.5,
         output_tokens=3,
@@ -1387,3 +1407,31 @@ def test_gateway_publishes_its_own_valid_cell(
     assert stats["gateway"] == gateway
     assert stats["trace_sha256"] == "digest"
     assert stats["topology"] == "pd_merged"
+    assert stats["worker_requests"] == ([1] if gateway == "smg" else [2])
+    assert stats["throughput_tok_s"] == 3
+    assert stats["control_requests"] == (0 if gateway == "smg" else 1)
+    assert stats["replay_seconds"] == (1 if gateway == "smg" else 2)
+    assert stats["replay_throughput_tok_s"] == (3 if gateway == "smg" else 1.5)
+
+    after.write_text("unrelated_counter 1\n")
+    if gateway == "dynamo":
+        (run.out / "dynamo-session-final.jsonl").unlink()
+    publish()
+    stats = json.loads(dest.read_text())
+    assert stats["worker_requests"] == [None]
+    if gateway == "dynamo":
+        assert stats["throughput_tok_s"] == 3
+        assert stats["control_requests"] is None
+        assert stats["replay_throughput_tok_s"] is None
+
+
+def test_session_final_timing_uses_latest_response():
+    rows = [
+        {"started_at": "2026-01-01T00:00:00", "finished_at": "2026-01-01T00:00:01"},
+        {"started_at": "2026-01-01T00:00:04", "finished_at": "2026-01-01T00:00:06"},
+    ]
+    controls = [{"finished_at": "2026-01-01T00:00:04"}]
+    assert log_summary._makespan_seconds(rows, controls=controls) == 6
+    controls.append({"finished_at": "2026-01-01T00:00:08"})
+    assert log_summary._makespan_seconds(rows, controls=controls) == 8
+    assert log_summary._makespan_seconds(rows, controls=[{}]) is None

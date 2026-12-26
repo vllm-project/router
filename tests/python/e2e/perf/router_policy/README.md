@@ -351,8 +351,17 @@ the dashboard policy label for the selected gateway.
 
 Both run two waves of eight sessions. SMG uses its vLLM gRPC servicer and
 native generation API. Dynamo attaches sidecars to the usual vLLM Rust workers.
-Its extra session-final control requests are logged separately and can affect
-elapsed time.
+The result reports two rates with the same numerator, generated trace tokens.
+`throughput_tok_s` uses the window from the first generation start to the
+last generation response. This includes time spent waiting between waves.
+`replay_throughput_tok_s` uses `replay_seconds`, extending the window through
+the last Dynamo session-final response. `control_requests` counts those extra
+calls. SMG sends none, so its two rates match. Missing Dynamo timing evidence
+leaves the full replay rate null.
+
+`worker_requests` measures successful completions at each worker, including
+control traffic and retries that reached the engine. SMG counts only `stop`
+and `length` finishes. A missing counter yields null for that worker.
 
 Each successful cell publishes its own JSON to
 `tests/python/e2e/results/perf/router_policy/`. Compare the series on the

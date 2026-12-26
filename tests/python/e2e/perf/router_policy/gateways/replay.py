@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -122,6 +123,7 @@ def install() -> None:
             },
         )
         response.raise_for_status()
+        finished_at = datetime.now(timezone.utc).isoformat()
         usage = response.json().get("usage") or {}
         if usage.get("prompt_tokens") != 1 or usage.get("completion_tokens") not in (
             0,
@@ -133,6 +135,7 @@ def install() -> None:
                 json.dumps(
                     {
                         "program_id": ":".join(key),
+                        "finished_at": finished_at,
                         "status": response.status_code,
                         "prompt_tokens": usage["prompt_tokens"],
                         "completion_tokens": usage["completion_tokens"],
