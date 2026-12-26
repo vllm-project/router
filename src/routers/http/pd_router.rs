@@ -3747,7 +3747,8 @@ mod admission_tests {
                 prefill_requests: 1,
                 active_prefill_tokens: 40,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let selection = select_pair(&loads, &p, &d, &policy, &policy, &context, true).unwrap();
         assert_eq!(selection.prefill.worker_index, 0); // Token backlog outweighs warm residency.
@@ -3767,6 +3768,56 @@ mod admission_tests {
             None,
         )
         .unwrap()
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[tokio::test(start_paused = true)]
+    async fn hot_rank_feedback_only_yields_to_a_compatible_sibling_and_expires() {
+        let p = prefill_ranks();
+        let d = pool("d", 1);
+        let tokens: Vec<_> = (0..33).collect();
+        let policy = resident_prefix_policy(&p, &tokens);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
+        let ctx = PdRequestContext {
+            prefill_inputs: Some(&inputs),
+            prefill_pricing: Some(StagePricing::Validated(&validated)),
+            ..context()
+        };
+        let manager = PdLoadManager::default();
+        let admit = |ctx: &PdRequestContext<'_>| {
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, ctx, true))
+                .unwrap()
+        };
+        let (warm, first) = admit(&ctx);
+        assert_eq!(warm.prefill.worker_index, 1);
+        admit(&ctx).1.reject_prefill();
+        let (cold, sibling) = admit(&ctx);
+        assert_eq!(cold.prefill.worker_index, 0);
+
+        let pairs = HashSet::from([(warm.prefill.endpoint.clone(), warm.decode.endpoint.clone())]);
+        let bound = PdRequestContext {
+            worker_pairs: Some(&pairs),
+            ..ctx.clone()
+        };
+        let (only, bound_attempt) = admit(&bound);
+        assert_eq!(only.prefill.worker_index, 1);
+        bound_attempt.reject_prefill();
+        // When both ranks report a rejection, retain the original KV choice.
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        let (other, refused) = admit(&ctx);
+        assert_eq!(other.prefill.worker_index, 0);
+        refused.reject_prefill();
+        let (fallback, last) = admit(&ctx);
+        assert_eq!(fallback.prefill.worker_index, 1);
+        last.reject_prefill();
+        sibling.finish_prefill();
+        assert_eq!(admit(&ctx).0.prefill.worker_index, 0);
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        assert_eq!(admit(&ctx).0.prefill.worker_index, 1);
+        drop((first, sibling, bound_attempt, refused, last));
+        assert!(manager.snapshot().is_empty());
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -3830,7 +3881,8 @@ mod admission_tests {
             PdLoadSample {
                 prefill_requests: 2,
                 ..Default::default()
-            },
+            }
+            .into(),
         )]);
         let pick = |ctx: &PdRequestContext<'_>| {
             let policy = RoundRobinPolicy::default();
@@ -3904,7 +3956,8 @@ mod admission_tests {
             PdLoadSample {
                 active_decode_tokens: 10,
                 ..Default::default()
-            },
+            }
+            .into(),
         )]);
         let select_decode = |prices: &crate::policies::ValidatedWorkPrices<'_>| {
             let decode_context = PdRequestContext {
@@ -4209,14 +4262,16 @@ mod admission_tests {
             PdLoadSample {
                 prefill_requests: 3,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         loads.insert(
             (Stage::Decode, PdEndpoint::for_worker(d[1].as_ref())),
             PdLoadSample {
                 pending_decode_requests: 1,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let before = loads.clone();
         let policy = crate::policies::LeastLoadPolicy::new();
@@ -4346,7 +4401,7 @@ mod admission_tests {
     }
 
     fn sample(manager: &PdLoadManager, stage: Stage, endpoint: &PdEndpoint) -> PdLoadSample {
-        manager
+        *manager
             .snapshot()
             .get(&(stage, endpoint.clone()))
             .copied()

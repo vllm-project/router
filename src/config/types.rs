@@ -44,7 +44,7 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
-    /// Prefer native P/D Prefill ranks below this local in-flight count. Zero disables it.
+    /// Prefer ranks below this local Prefill count. Zero uses KV-aware HTTP 429 feedback.
     #[serde(default)]
     pub pd_prefill_max_inflight_per_rank: usize,
     /// Opt in to hiding KV placement until a complete authoritative recovery.

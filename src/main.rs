@@ -159,7 +159,8 @@ struct CliArgs {
     pd_pair: Vec<String>,
 
     /// Prefer native P/D Prefill ranks below this router-local in-flight request count.
-    /// Zero disables the preference. If all eligible ranks reach it, use the original pool.
+    /// Zero uses automatic HTTP 429 feedback for KV-aware Prefill. If all ranks reach
+    /// a positive threshold, use the original pool.
     #[arg(long, default_value_t = 0)]
     pd_prefill_max_inflight_per_rank: usize,
 

@@ -195,17 +195,24 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 
 #### Prefill rank admission
 
-If a hot prefix keeps attracting requests to a full Prefill rank, set
-`--pd-prefill-max-inflight-per-rank` to the number of concurrent Prefill
-requests you want this router to send to each DP rank. For example, with
-`--pd-prefill-max-inflight-per-rank 8`, a rank with eight live Prefill
-reservations yields to an eligible sibling with fewer than eight.
-The router checks pair compatibility first and keeps unranked workers eligible.
+By default, native HTTP P/D with `kv_aware` Prefill responds to a hot rank
+without a configured limit. If a Prefill rank returns HTTP 429 while another
+Prefill is still in flight on that rank, the router temporarily skips it for
+new requests when the same worker has a compatible sibling without a recent
+429. The preference ends at the next release on the affected rank or after
+100 ms, whichever comes first. If every sibling has reported a 429, normal
+KV scoring continues.
 
-The default is `0` (disabled). This preference applies to native P/D routing.
-It counts only this router's reservations and cannot see traffic from other
-routers. If every eligible rank is at the threshold, the configured policy
-chooses from the original pool and the engine can still return HTTP 429.
+The router forwards the original error without adding a retry. This feedback
+cannot prevent the first rejection or free up a shared frontend quota.
+Decode errors, HTTP 503 and unranked workers do not trigger the preference.
+
+For deployments with known independent rank limits, a positive
+`--pd-prefill-max-inflight-per-rank` overrides automatic feedback. With a
+value of `8`, a rank with eight live Prefill reservations yields to eligible
+targets below eight before dispatch. This counts only this router's requests.
+Unranked workers stay eligible. If all compatible ranks reach the threshold,
+the configured policy scores the original pool.
 
 #### Prefill bypass
 

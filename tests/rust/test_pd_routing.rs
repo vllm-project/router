@@ -101,6 +101,14 @@ mod test_pd_routing {
         app: Router,
         bypass: Option<(&Case, &KvPublisher)>,
     ) -> (Box<dyn RouterTrait>, PdFixture) {
+        start_pd_with(app, bypass, |_, _| {}).await
+    }
+
+    async fn start_pd_with(
+        app: Router,
+        bypass: Option<(&Case, &KvPublisher)>,
+        configure: impl FnOnce(&mut RouterConfig, &str),
+    ) -> (Box<dyn RouterTrait>, PdFixture) {
         let case = bypass.map(|(case, _)| case);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -147,6 +155,7 @@ mod test_pd_routing {
             .unwrap()
             .pd;
         }
+        configure(&mut config, &base);
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(5))
@@ -155,6 +164,135 @@ mod test_pd_routing {
         let context = Arc::new(AppContext::new(config, client, 64, None, vec![]).unwrap());
         let router = RouterFactory::create_router(&context).await.unwrap();
         (router, (context, server, base))
+    }
+
+    // #610. A 32-token prefix hit keeps rank 1 cheaper than cold rank 0
+    // even while a previous request holds its only Prefill slot.
+    #[tokio::test]
+    async fn http_pd_hot_rank_429_guides_only_future_prefills_until_release() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Engine {
+            arrivals: Mutex<Vec<usize>>,
+            rank_one: tokio::sync::Mutex<()>,
+            hold_next: AtomicBool,
+            entered: Notify,
+            release: Notify,
+        }
+
+        async fn prefill(
+            Extension(engine): Extension<Arc<Engine>>,
+            headers: HeaderMap,
+        ) -> Response {
+            let rank = headers["x-data-parallel-rank"]
+                .to_str()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            engine.arrivals.lock().push(rank);
+            if rank == 1 {
+                let Ok(_slot) = engine.rank_one.try_lock() else {
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                };
+                if engine.hold_next.swap(false, Ordering::Relaxed) {
+                    engine.entered.notify_one();
+                    engine.release.notified().await;
+                }
+            }
+            Json(json!({"kv_transfer_params": {"remote_engine_id":"P", "do_remote_prefill":true}}))
+                .into_response()
+        }
+
+        let engine = Arc::new(Engine::default());
+        let cold = KvPublisher::bind_with_seed("vllm-none-hash");
+        let warm = KvPublisher::bind_with_seed("vllm-none-hash");
+        let app = Router::new()
+            .route("/p/health", get("ok"))
+            .route("/d/health", get("ok"))
+            .route("/p/metrics", get(concat!(
+                "vllm:cache_config_info{engine=\"0\",block_size=\"16\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n",
+                "vllm:cache_config_info{engine=\"1\",block_size=\"16\",prefix_caching_hash_algo=\"sha256_cbor\"} 1\n"
+            )))
+            .route("/p/v1/models", get(Json(json!({"data":[{"id":"mock-model"}]}))))
+            .route("/p/v1/completions", post(prefill))
+            .route("/d/v1/completions", post(|| async { Json(json!({"choices":[]})) }))
+            .layer(Extension(engine.clone()));
+        let (router, (_context, server, _)) = start_pd_with(app, None, |config, base| {
+            let RoutingMode::VllmPrefillDecode { prefill_policy, .. } = &mut config.mode else {
+                unreachable!()
+            };
+            *prefill_policy = Some(serde_json::from_value(json!({"type":"kv_aware"})).unwrap());
+            let p = format!("{base}/p");
+            config.pd_kv_event_sources = vllm_router_rs::config::KvSourceOptions {
+                layout: None,
+                publishers: &[],
+                pd_publishers: &[format!("{p}={},{}", cold.endpoint, warm.endpoint)],
+                replay: &[format!(
+                    "{p}={},{}",
+                    cold.replay_endpoint, warm.replay_endpoint
+                )],
+                topics: &[format!("{p}={TOPIC},{TOPIC}")],
+                model: Some("mock-model"),
+                block_size: 16,
+            }
+            .load(&config.mode)
+            .unwrap()
+            .pd;
+        })
+        .await;
+        let prompt: Vec<u32> = (0..33).collect();
+        tokio::join!(
+            cold.restore(&[77; 16], 16),
+            warm.restore_rank(&prompt[..32], 16, 1)
+        );
+        let send = || {
+            router.route_transparent(
+                None,
+                "/v1/completions",
+                &Method::POST,
+                json!({"model":"mock-model", "prompt":prompt, "max_tokens":2}),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                assert_eq!(send().await.status(), StatusCode::OK);
+                let metrics = recorder.handle().render();
+                if metrics
+                    .lines()
+                    .any(|line| line == "vllm_router_pd_credited_prefix_tokens_total 32")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rank 1 must own 32 of the 33 prompt tokens");
+        engine.arrivals.lock().clear();
+        engine.hold_next.store(true, Ordering::Relaxed);
+        let mut hot = send();
+        tokio::select! {
+            _ = engine.entered.notified() => {},
+            response = &mut hot => panic!("Prefill not held: {}", response.status()),
+        }
+
+        // The first rejection reaches the caller once. Two identical requests
+        // must both avoid the busy rank, even after the first cold completion.
+        assert_eq!(send().await.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(*engine.arrivals.lock(), [1, 1]);
+        assert_eq!(send().await.status(), StatusCode::OK);
+        assert_eq!(send().await.status(), StatusCode::OK);
+        assert_eq!(*engine.arrivals.lock(), [1, 1, 0, 0]);
+        engine.release.notify_one();
+        assert_eq!(hot.await.status(), StatusCode::OK);
+        assert_eq!(send().await.status(), StatusCode::OK);
+        assert_eq!(*engine.arrivals.lock(), [1, 1, 0, 0, 1]);
+        server.abort();
     }
 
     #[derive(Default)]

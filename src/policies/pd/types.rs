@@ -50,7 +50,7 @@ pub(crate) enum StagePricing<'a> {
 #[derive(Clone)]
 pub struct PdRequestContext<'a> {
     pub worker_pairs: Option<&'a HashSet<(PdEndpoint, PdEndpoint)>>,
-    /// Prefer DP ranks below this many live Prefill reservations. Zero disables it.
+    /// Prefer ranks below this many live Prefills. Zero uses KV-aware HTTP 429 feedback.
     pub(crate) prefill_max_inflight_per_rank: usize,
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
@@ -146,6 +146,7 @@ pub struct PdSelection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StageLoad {
     pub requests: usize,
+    pub prefill_rejected: bool,
     pub tokens: Option<u64>,
 }
 

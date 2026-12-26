@@ -38,6 +38,21 @@ pub(super) fn select_stage(
         if candidates.iter().any(preferred) {
             candidates.retain(preferred);
         }
+    } else if stage == Stage::Prefill
+        && kv_aware
+        && !context.probe
+        && candidates.iter().any(|(_, load)| load.prefill_rejected)
+    {
+        // A 429 may cover a whole frontend. Only let an addressed rank
+        // yield when the same frontend has an eligible unmarked sibling.
+        let alternatives: std::collections::HashSet<_> = candidates
+            .iter()
+            .filter(|(i, load)| endpoints[*i].dp_rank.is_some() && !load.prefill_rejected)
+            .map(|(i, _)| endpoints[*i].http_url.as_str())
+            .collect();
+        candidates.retain(|(i, load)| {
+            !load.prefill_rejected || !alternatives.contains(endpoints[*i].http_url.as_str())
+        });
     }
     // The pool must compare like units, even if only one candidate has
     // unknown work. Sample once for both the fallback and token paths.

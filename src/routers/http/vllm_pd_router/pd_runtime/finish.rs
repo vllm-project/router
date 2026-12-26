@@ -66,6 +66,10 @@ impl PdRuntime {
         // Native errors retain their header-time release.
         if let (Err(PdDispatchError::Http { prefill, .. }), Some(permit)) = (&mut result, permit) {
             *prefill = Some(attempt.hold_prefill_body(permit));
+        } else if matches!(&result, Err(PdDispatchError::Http { response, .. })
+            if response.status() == StatusCode::TOO_MANY_REQUESTS)
+        {
+            attempt.reject_prefill();
         } else {
             attempt.finish_prefill();
         }

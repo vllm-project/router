@@ -242,8 +242,8 @@ class RouterArgs:
             type=int,
             default=RouterArgs.pd_prefill_max_inflight_per_rank,
             help="Prefer native P/D Prefill ranks below this router-local in-flight "
-            "request count. Zero disables the preference. If all eligible ranks "
-            "reach it, use the original pool.",
+            "request count. Zero uses automatic HTTP 429 feedback for KV-aware "
+            "Prefill. If all ranks reach a positive threshold, use the original pool.",
         )
 
         parser.add_argument(
