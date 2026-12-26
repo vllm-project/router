@@ -1889,6 +1889,59 @@ async fn completion_worker_errors_preserve_raw_and_release_only_current_load() {
 }
 
 #[tokio::test]
+async fn program_target_skips_only_native_cache_preparation() {
+    use axum::{extract::OriginalUri, routing::post};
+    use serde_json::json;
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let app = axum::Router::new().fallback(post(move |OriginalUri(uri): OriginalUri| {
+        captured.lock().push(uri.path().to_owned());
+        async move {
+            if uri.path().ends_with("/render") {
+                Json(json!([{"token_ids":[1,2,3]}]))
+            } else {
+                Json(json!({"choices":[]}))
+            }
+        }
+    }));
+    let (url, server) = spawn_mock_http_worker(app).await;
+    let route = "/v1/completions";
+    let render = "/v1/completions/render";
+    let cache = crate::config::PolicyConfig::CacheAware {
+        cache_threshold: 0.5,
+        balance_abs_threshold: 64,
+        balance_rel_threshold: 1.5,
+        eviction_interval_secs: 0,
+        max_tree_size: 1 << 20,
+    };
+    for (policy, bound, expected) in [
+        (cache.clone(), true, vec![route]),
+        (cache, false, vec![render, route]),
+        (test_kv_policy_config(), true, vec![render, route]),
+    ] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router
+            .worker_registry
+            .register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)));
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy));
+        router.program_scheduler = Some(Arc::new(ProgramScheduler::new(Default::default())));
+        let mut body = json!({"prompt":"hello"});
+        if bound {
+            body["vllm_xargs"] = json!({"agentic_context":{"program_id":"p"}});
+        }
+        let request: CompletionRequest = serde_json::from_value(body).unwrap();
+        let response = router
+            .route_typed_request(None, &request, route, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(std::mem::take(&mut *calls.lock()), expected);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn program_retry_settles_before_readmission_and_cancellation_frees_worker() {
     let mut fixture = completion_response_fixture().await;
     let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
