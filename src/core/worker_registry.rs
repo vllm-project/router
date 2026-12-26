@@ -7,12 +7,31 @@ use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
 };
 use uuid::Uuid;
+
+/// Aggregate and explicit DP registrations cannot independently claim
+/// the same endpoint. Distinct pinned ranks are independent.
+pub(crate) fn overlapping_ranks<'a>(
+    ranks: impl Iterator<Item = (&'a str, Option<usize>)>,
+) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    let mut pinned = HashMap::new();
+    let mut conflicts = HashSet::new();
+    for (url, rank) in ranks {
+        let base = url.trim_end_matches('/');
+        if !seen.insert((base, rank))
+            || *pinned.entry(base).or_insert(rank.is_some()) != rank.is_some()
+        {
+            conflicts.insert(base.to_owned());
+        }
+    }
+    conflicts
+}
 
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -140,7 +159,40 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.register_locked(worker, &mut self.mutation_lock.lock())
+    }
+
+    /// Check the entire registration under the same lock as publication.
+    /// A Program gate must have only one URL for each physical rank.
+    pub(crate) fn register_pd_batch(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        check_rank_overlap: bool,
+    ) -> Result<(), String> {
         let mut slots = self.mutation_lock.lock();
+        if check_rank_overlap && !workers.is_empty() {
+            let current = self.get_all();
+            let conflicts = overlapping_ranks(
+                current
+                    .iter()
+                    .chain(workers)
+                    .filter(|w| w.worker_type() != WorkerType::Regular)
+                    .map(|w| (w.base_url(), w.dp_rank())),
+            );
+            if let Some(worker) = workers
+                .iter()
+                .find(|w| conflicts.contains(w.base_url().trim_end_matches('/')))
+            {
+                return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+            }
+        }
+        for worker in workers {
+            self.register_locked(worker.clone(), &mut slots);
+        }
+        Ok(())
+    }
+
+    fn register_locked(&self, worker: Arc<dyn Worker>, slots: &mut WorkerLoadSlots) -> WorkerId {
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)

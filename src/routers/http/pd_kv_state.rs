@@ -34,6 +34,15 @@ struct TargetRegistration {
     discovery: Option<Weak<[u8]>>,
 }
 
+impl TargetRegistration {
+    fn matches_owner(&self, owner: Option<&Weak<[u8]>>) -> bool {
+        self.discovery
+            .as_ref()
+            .zip(owner)
+            .is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
+    }
+}
+
 pub(super) struct PdKvState {
     client: reqwest::Client,
     api_key: Option<String>,
@@ -157,20 +166,26 @@ impl PdKvState {
         }
     }
 
+    /// Program admission and native pair selection enforce the same allowlist.
+    pub(super) fn allows_pair(&self, prefill: &dyn Worker, decode: &dyn Worker) -> bool {
+        self.worker_pairs.as_ref().is_none_or(|pairs| {
+            pairs
+                .get(prefill.base_url())
+                .is_some_and(|decodes| decodes.contains(decode.base_url()))
+        })
+    }
+
     /// Match Prefill workers with their configured Decode workers.
     pub(super) fn allowed_worker_pairs(
         &self,
         prefill: &[Arc<dyn Worker>],
         decode: &[Arc<dyn Worker>],
     ) -> Option<HashSet<(PdEndpoint, PdEndpoint)>> {
-        let configured = self.worker_pairs.as_ref()?;
+        self.worker_pairs.as_ref()?;
         let mut allowed = HashSet::new();
         for p in prefill {
             for d in decode {
-                if configured
-                    .get(p.base_url())
-                    .is_some_and(|decodes| decodes.contains(d.base_url()))
-                {
+                if self.allows_pair(p.as_ref(), d.as_ref()) {
                     allowed.insert((
                         PdEndpoint::for_worker(p.as_ref()),
                         PdEndpoint::for_worker(d.as_ref()),
@@ -197,6 +212,22 @@ impl PdKvState {
 
     pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {
         self.discovered_decodes.get_or_init(|| source);
+    }
+
+    /// A replacement may reuse its predecessor's URL between refreshes.
+    pub(super) fn matches_discovered_decodes(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        owners: &DiscoveryHandles,
+    ) -> bool {
+        let Ok(targets) = self.targets.try_lock() else {
+            return false;
+        };
+        workers.iter().all(|worker| {
+            targets.get(worker.url()).is_some_and(|target| {
+                target.decode && target.matches_owner(owners.get(worker.url()))
+            })
+        })
     }
 
     async fn bind_refresh(&self) {
@@ -253,13 +284,9 @@ impl PdKvState {
         } else {
             bases.clone()
         };
-        let same_registration = |url: &str, old: &TargetRegistration| {
-            let pair = old.discovery.as_ref().zip(discovered.get(url));
-            pair.is_some_and(|(a, b)| a.ptr_eq(b) && a.strong_count() > 0)
-        };
         if decode.is_some() {
             for (url, old) in self.targets.lock().await.iter() {
-                if old.decode && !same_registration(url, old) {
+                if old.decode && !old.matches_owner(discovered.get(url)) {
                     self.supervisor.on_worker_removed(split_worker_rank(url).0);
                 }
             }
@@ -283,7 +310,9 @@ impl PdKvState {
             let (workers, policy) = pools[usize::from(target.decode)];
             if let Some(policy) = policy {
                 let still_registered = match &self.registry {
-                    _ if target.decode && decode.is_some() => same_registration(url, target),
+                    _ if target.decode && decode.is_some() => {
+                        target.matches_owner(discovered.get(url))
+                    }
                     Some(registry) => registry.get_by_url(url).is_some_and(|worker| {
                         if target.decode {
                             worker.worker_type() == crate::core::WorkerType::Decode
@@ -306,7 +335,11 @@ impl PdKvState {
         for (stage, (workers, policy)) in pools.into_iter().enumerate() {
             let Some(policy) = policy else { continue };
             for worker in workers.iter().filter(|worker| is_current(worker)) {
-                let registration = registrations.get(worker.base_url());
+                // An unpinned request can reach any publisher. Bind its KV
+                // index only while the registration proves a unique owner.
+                let registration = registrations.get(worker.base_url()).filter(|reg| {
+                    worker.dp_rank().is_some() || reg.provider.is_none() || reg.current.is_some()
+                });
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
@@ -336,7 +369,7 @@ impl PdKvState {
         }
     }
 
-    /// Each remaining Decode candidate needs both an eligible model and a
+    /// Each candidate needs both an eligible model and a
     /// registered index for its rank before any of them receive a KV price.
     fn all_priceable(
         &self,
@@ -656,7 +689,7 @@ impl PdKvState {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod kv_input_tests {
+pub(super) mod kv_input_tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
     use crate::policies::{kv_aware_ops, KvAwarePolicy, PromptHashes};
@@ -962,14 +995,14 @@ mod kv_input_tests {
         }
     }
 
-    struct TestPublisher {
+    pub(in crate::routers::http) struct TestPublisher {
         live: zmq::Socket,
         replay: zmq::Socket,
         topic: &'static str,
     }
 
     impl TestPublisher {
-        fn new(topic: &'static str) -> Self {
+        pub(in crate::routers::http) fn new(topic: &'static str) -> Self {
             let context = zmq::Context::new();
             let bound = |kind| {
                 let socket = context.socket(kind).unwrap();
@@ -1020,7 +1053,42 @@ mod kv_input_tests {
             }
         }
 
-        async fn replay_empty_and_publish(&self, rank: u32, events: &[crate::kv_index::KVEvent]) {
+        pub(in crate::routers::http) fn decode_service(&self) -> axum::Router {
+            use axum::{routing::get, Json, Router};
+            let (endpoint, replay_endpoint) = self.endpoints();
+            let sources = json!({"0": {
+                "publisher": "zmq", "endpoint": endpoint, "replay_endpoint": replay_endpoint,
+                "topic": self.topic, "enable_kv_cache_events": true
+            }});
+            let layout = self.layout("m");
+            Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data":[{"id":"m","parent":null}]})) }),
+                )
+                .route(
+                    "/server_info",
+                    get(|| async {
+                        Json(json!({"vllm_config":{
+                            "model_config":{"model":"m"}, "cache_config":{"block_size":16}
+                        }}))
+                    }),
+                )
+                .route(
+                    "/kv_event_sources",
+                    get(move || async move { Json(sources) }),
+                )
+                .route(
+                    "/kv_routing_capabilities",
+                    get(move || async move { Json(layout) }),
+                )
+        }
+
+        pub(in crate::routers::http) async fn replay_empty_and_publish(
+            &self,
+            rank: u32,
+            events: &[crate::kv_index::KVEvent],
+        ) {
             async fn receive(socket: &zmq::Socket) -> Vec<Vec<u8>> {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -1241,6 +1309,49 @@ mod kv_input_tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, task)
+    }
+
+    #[tokio::test]
+    async fn multi_publisher_price_requires_a_pinned_rank() {
+        let (base, server) = models_server().await;
+        let base = format!("{base}/d");
+        let a = TestPublisher::new("kv/a");
+        let b = TestPublisher::new("kv/b");
+        let mut source = a.static_source("m");
+        let (live, replay) = b.endpoints();
+        source.endpoints.push(live);
+        source.replay_endpoints.as_mut().unwrap().push(replay);
+        let mut rank = b.static_source("m").hybrid.unwrap().ranks.remove(0);
+        rank.rank = 1;
+        source.hybrid.as_mut().unwrap().ranks.push(rank);
+        let state =
+            PdKvState::new_with_statics(Client::new(), HashMap::from([(base.clone(), source)]));
+        let policy = KvAwarePolicy::default();
+        let workers: [Arc<dyn Worker>; 2] = [
+            Arc::new(BasicWorker::new(base.clone(), WorkerType::Decode)),
+            Arc::new(crate::core::DPAwareWorker::new(
+                base,
+                0,
+                2,
+                WorkerType::Decode,
+            )),
+        ];
+        state.bind(&workers, &policy).await;
+        for (worker, pinned) in workers.iter().zip([false, true]) {
+            let input = [(worker.as_ref(), &[vec![1, 2, 3]][..], true)];
+            assert_eq!(
+                policy
+                    .prepare_decode_prices(&input, &mut PromptHashes::new(), false)
+                    .is_some(),
+                pinned
+            );
+            assert_eq!(
+                policy.estimate_prefill_work(&input, &mut PromptHashes::new())[0]
+                    .placement_verified,
+                pinned
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]

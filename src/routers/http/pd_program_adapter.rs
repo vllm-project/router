@@ -5,6 +5,7 @@ use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
+use crate::program_core::binding::ProgramTargetEligibility;
 use crate::program_core::{
     max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramDispatch,
     ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
@@ -301,9 +302,11 @@ impl PdProgramRuntime {
         headers: Option<&HeaderMap>,
         request: &Value,
         path: &str,
-        targets: &[ProgramTarget],
+        (targets, eligibility): (&[ProgramTarget], Option<Arc<dyn ProgramTargetEligibility>>),
+        prepared_prompts: Option<&[Vec<u32>]>,
+        scorer: Option<&dyn crate::program_scheduling::SessionRankScorer>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
-        let pool = model_pool(headers, request);
+        let pool = model_pool(headers, request, eligibility.is_some());
         let Some(mut identity) = ProgramIdentity::from_request_with_enable_key(
             headers,
             Some(request),
@@ -313,11 +316,20 @@ impl PdProgramRuntime {
         else {
             return Ok(None);
         };
+        if eligibility
+            .as_ref()
+            .is_some_and(|eligibility| !targets.iter().any(|target| eligibility.allows(&target.id)))
+        {
+            return Err(ScheduleError::NoTargets);
+        }
         // The whole request includes templates, tools and multimodal envelopes.
         // HTTP token estimation is advisory; engine physical limits remain authoritative.
-        let (tokens, calibration) = if let Some(tokens) = explicit_completion_tokens(request, path)
+        let prepared_tokens = prepared_prompts.map(|batch| batch.iter().map(Vec::len).sum());
+        let (tokens, calibration) = if let Some(tokens) =
+            prepared_tokens.or_else(|| explicit_completion_tokens(request, path))
         {
-            // A flat token-ID prompt is already tokenized. Counting its JSON
+            // gRPC has already truncated the prompt to the dispatched IDs.
+            // A flat HTTP token-ID prompt is also tokenized. Counting its JSON
             // digits over-reserves admission and can strand first-turn waiters.
             // Empty calibration input keeps this exact count from changing the
             // byte estimator used for text/chat requests in the same pool.
@@ -332,13 +344,20 @@ impl PdProgramRuntime {
         };
         let default_output = self.scheduler.decode_buffer_tokens();
         reserve_output_budget(&mut identity, request, path, default_output);
+        let routing_text = self
+            .scheduler
+            .uses_cache_aware_binding()
+            .then(|| program_prefix(request, path, prepared_prompts));
+        self.scheduler.sync_targets(identity.model_pool(), targets);
         let dispatch = self
             .scheduler
-            .acquire(
+            .acquire_with_scorer(
                 identity,
                 crate::program_core::ContextTokens::estimated(tokens),
                 targets,
-                None,
+                routing_text,
+                scorer,
+                eligibility,
             )
             .await?;
         Ok(Some(ProgramCompletion::new(
@@ -430,7 +449,7 @@ async fn refresh_kv_workers(
     *previous = urls;
 }
 
-fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
+pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
     if path != "/v1/completions" {
         return None;
     }
@@ -526,21 +545,40 @@ impl Drop for PdProgramRuntime {
     }
 }
 
-pub(super) fn model_pool(headers: Option<&HeaderMap>, request: &Value) -> String {
+/// HTTP uses the protocol's content key, ignoring generation options. Prepared
+/// requests must use exactly the post-truncation token sequence sent to the Engine.
+pub(super) fn program_prefix(request: &Value, path: &str, prepared: Option<&[Vec<u32>]>) -> String {
+    use crate::protocols::spec::cache_routing;
+    match prepared {
+        None => cache_routing::for_route(request, path),
+        Some(batch) => batch
+            .first()
+            .map_or_else(String::new, |ids| cache_routing::token_ids(ids)),
+    }
+}
+
+fn model_pool(
+    headers: Option<&HeaderMap>,
+    request: &Value,
+    distinguish_missing_model: bool,
+) -> String {
     // Isolate credentials without retaining or logging them. With gateway auth,
     // deploy one authoritative Router shard per authenticated tenant/pool.
     let principal = headers
         .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let model = request.get("model").and_then(Value::as_str);
     let mut digest = Sha256::new();
     digest.update((principal.len() as u64).to_le_bytes());
     digest.update(principal);
-    digest.update(model.as_bytes());
+    // Model-aware admission can use any worker when no model is named. Its
+    // eligibility differs from an explicit model named "default".
+    digest.update(match model {
+        Some(model) => model.as_bytes(),
+        None if distinguish_missing_model => &[0xff],
+        None => b"default",
+    });
     format!("pd:{:x}", digest.finalize())
 }
 
@@ -572,10 +610,13 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    decode_instance_entries(services, configured_dp)
-        .into_iter()
-        .map(|(address, zmq, _)| (address, zmq))
-        .collect()
+    decode_instance_entries(
+        services.get_instance_snapshots(ServiceType::Decode),
+        configured_dp,
+    )
+    .into_iter()
+    .map(|(address, zmq, _)| (address, zmq))
+    .collect()
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -585,9 +626,12 @@ pub(super) fn discovered_decode_worker(
     configured_dp: usize,
     target_id: &str,
 ) -> Option<Arc<dyn Worker>> {
-    let (address, _, size) = decode_instance_entries(services, configured_dp)
-        .into_iter()
-        .find(|(url, _, _)| discovered_target(url).id == target_id)?;
+    let (address, _, size) = decode_instance_entries(
+        services.get_instance_snapshots(ServiceType::Decode),
+        configured_dp,
+    )
+    .into_iter()
+    .find(|(url, _, _)| discovered_target(url).id == target_id)?;
     let (base, rank) = dp_utils::parse_worker_url(&address);
     let url = if base.starts_with("http://") || base.starts_with("https://") {
         base.clone()
@@ -608,14 +652,25 @@ pub(super) fn discovered_decode_worker(
     })
 }
 
-/// Registered decode endpoints expanded to one entry per schedulable DP rank,
-/// carrying the DP size the scheduler will bind against.
-fn decode_instance_entries(
+/// The actual discovery registration, shared by its expanded DP ranks.
+pub(super) fn decode_registration_owners(
     services: &ServiceRegistry,
     configured_dp: usize,
-) -> Vec<(String, String, usize)> {
+) -> HashMap<String, std::sync::Weak<[u8]>> {
+    decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
+        .into_iter()
+        .map(|(address, owner, _)| (discovered_target(&address).id, owner))
+        .collect()
+}
+
+/// Registered decode endpoints expanded to one entry per schedulable DP rank,
+/// carrying the DP size the scheduler will bind against.
+fn decode_instance_entries<T: Clone>(
+    snapshots: Vec<(String, T, Option<usize>)>,
+    configured_dp: usize,
+) -> Vec<(String, T, usize)> {
     let mut entries = Vec::new();
-    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
+    for (address, zmq, reported_dp) in snapshots {
         let size = decode_instance_size(reported_dp, configured_dp);
         let ranks = match dp_utils::expand_dp_ranks(&address, size) {
             Ok(ranks) => ranks,
@@ -639,20 +694,20 @@ fn decode_instance_entries(
     entries
 }
 
-fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
+pub(super) fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
     // An explicit registration wins even when it is smaller than the router
     // configuration; the configured value is only a fallback for engines that
     // did not report a DP size.
     reported_dp.unwrap_or(configured_dp).max(1)
 }
 
-fn decode_targets(
+pub(super) fn decode_targets(
     workers: &WorkerRegistry,
     services: &ServiceRegistry,
     discovery: bool,
     dp_size: usize,
 ) -> Vec<ProgramTarget> {
-    if discovery {
+    let mut targets: Vec<_> = if discovery {
         discovered_decode_instances(services, dp_size)
             .iter()
             .map(|(url, _)| discovered_target(url))
@@ -664,7 +719,16 @@ fn decode_targets(
             .filter(|w| w.is_available())
             .map(worker_target)
             .collect()
+    };
+    // IGW and service discovery can bypass static registration checks.
+    // Exclude the entire conflicting endpoint until the ambiguity is gone.
+    let conflicts = crate::core::worker_registry::overlapping_ranks(
+        targets.iter().map(|t| (t.base_url.as_str(), t.dp_rank)),
+    );
+    if !conflicts.is_empty() {
+        targets.retain(|t| !conflicts.contains(t.base_url.trim_end_matches('/')));
     }
+    targets
 }
 
 fn prefill_base_urls(
@@ -915,6 +979,30 @@ mod tests {
     use crate::program_core::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn overlapping_decode_registrations_do_not_create_independent_targets() {
+        let workers = WorkerRegistry::new();
+        let services = ServiceRegistry::new();
+        for url in ["http://d", "http://d@0", "http://ok@0", "http://ok@1"] {
+            workers.register(Arc::new(BasicWorker::new(url.into(), WorkerType::Decode)));
+            services.register_test_instance(
+                url.into(),
+                "zmq".into(),
+                ServiceType::Decode,
+                1,
+                Some(if url.starts_with("http://ok") { 2 } else { 1 }),
+            );
+        }
+        for discovery in [false, true] {
+            let mut ids: Vec<_> = decode_targets(&workers, &services, discovery, 1)
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+            ids.sort();
+            assert_eq!(ids, ["http://ok@0", "http://ok@1"]);
+        }
+    }
 
     #[test]
     fn decode_target_is_resolved_from_live_discovery_after_admission() {
@@ -1179,20 +1267,47 @@ mod tests {
     }
 
     #[test]
+    fn program_prefix_tracks_the_http_route_or_prepared_grpc_sequence() {
+        use crate::protocols::spec::cache_routing;
+        let completion = "/v1/completions";
+        let chat = "/v1/chat/completions";
+        let body =
+            json!({"model":"m","prompt":[1,2,3], "messages":[{"role":"user","content":"hello"}]});
+        let key = program_prefix(&body, completion, None);
+        assert_eq!(key, cache_routing::token_ids(&[1, 2, 3]));
+        assert_eq!(
+            key,
+            program_prefix(&json!({"prompt":[1,2,3],"max_tokens":77}), completion, None)
+        );
+        let chat_key = program_prefix(&body, chat, None);
+        assert!(!chat_key.is_empty());
+        assert_ne!(chat_key, key);
+        assert_eq!(
+            program_prefix(&body, completion, Some(&[vec![2, 3]])),
+            cache_routing::token_ids(&[2, 3])
+        );
+        assert!(program_prefix(&body, completion, Some(&[])).is_empty());
+    }
+
+    #[test]
     fn model_and_credentials_isolate_identical_program_ids() {
         let mut a = HeaderMap::new();
         a.insert("authorization", "Bearer tenant-a".parse().unwrap());
         let mut b = HeaderMap::new();
         b.insert("authorization", "Bearer tenant-b".parse().unwrap());
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&b), &json!({"model":"m"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&b), &json!({"model":"m"}), false)
         );
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&a), &json!({"model":"m2"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&a), &json!({"model":"m2"}), false)
         );
-        assert!(!model_pool(Some(&a), &json!({"model":"m"})).contains("tenant-a"));
+        assert!(!model_pool(Some(&a), &json!({"model":"m"}), false).contains("tenant-a"));
+        assert_ne!(
+            model_pool(None, &json!({}), true),
+            model_pool(None, &json!({"model":"default"}), true)
+        );
     }
 
     #[tokio::test]

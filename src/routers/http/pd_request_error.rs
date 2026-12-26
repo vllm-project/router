@@ -88,6 +88,7 @@ pub(super) enum InternalErrorReason {
 #[derive(Debug)]
 pub(super) enum PdRequestError {
     ProgramQueueTimeout,
+    ProgramTargetChanged,
     UpstreamHttp(Box<UpstreamHttpError>),
     Transport(TransportError),
     Protocol { phase: PdPhase },
@@ -115,12 +116,13 @@ impl PdRequestError {
             Self::Protocol { phase }
             | Self::Internal(InternalErrorReason::RequestBuilder { phase }) => Some(*phase),
             Self::InvalidMooncakeHandoff => Some(PdPhase::Prefill),
-            Self::ProgramQueueTimeout | Self::Internal(_) => None,
+            Self::ProgramQueueTimeout | Self::ProgramTargetChanged | Self::Internal(_) => None,
         }
     }
     fn status(&self) -> StatusCode {
         match self {
             Self::ProgramQueueTimeout => StatusCode::TOO_MANY_REQUESTS,
+            Self::ProgramTargetChanged => StatusCode::SERVICE_UNAVAILABLE,
             Self::UpstreamHttp(error) => error.status,
             Self::Transport(TransportError {
                 kind: TransportErrorKind::Timeout,
@@ -134,6 +136,10 @@ impl PdRequestError {
     /// types are mapped independently when rendering the response.
     fn public_fields(&self) -> (&'static str, String) {
         match self {
+            Self::ProgramTargetChanged => (
+                "program_target_changed",
+                "PD target changed during dispatch".into(),
+            ),
             Self::ProgramQueueTimeout => (
                 "program_queue_timeout",
                 ScheduleError::QueueTimeout.to_string(),
@@ -193,7 +199,7 @@ impl fmt::Debug for UpstreamHttpError {
 /// metric classifications are independent of the public OpenAI error types.
 impl IntoResponse for PdRequestError {
     fn into_response(self) -> Response {
-        if matches!(self, Self::ProgramQueueTimeout) {
+        if matches!(self, Self::ProgramQueueTimeout | Self::ProgramTargetChanged) {
             return (self.status(), self.public_fields().1).into_response();
         }
         if self.status().is_client_error() {
@@ -207,7 +213,9 @@ impl IntoResponse for PdRequestError {
             Self::Transport(e) => e.phase.to_string(),
             Self::Protocol { phase } => phase.to_string(),
             Self::InvalidMooncakeHandoff => PdPhase::Prefill.to_string(),
-            Self::ProgramQueueTimeout | Self::Internal(_) => "router".to_owned(),
+            Self::ProgramQueueTimeout | Self::ProgramTargetChanged | Self::Internal(_) => {
+                "router".to_owned()
+            }
         };
         metrics::counter!("vllm_router_pd_phase_errors_total", "phase" => phase, "error_type" => kind).increment(1);
         let status = self.status();
@@ -495,7 +503,7 @@ impl PdDispatchError {
 // original exit contributes to the legacy counters.
 pub(super) fn records_legacy_request(error: &PdRequestError) -> bool {
     match error {
-        PdRequestError::ProgramQueueTimeout => false,
+        PdRequestError::ProgramQueueTimeout | PdRequestError::ProgramTargetChanged => false,
         PdRequestError::Internal(reason) => match reason {
             InternalErrorReason::MoriIoTransferModeMissing
             | InternalErrorReason::SerializeRequest => false,

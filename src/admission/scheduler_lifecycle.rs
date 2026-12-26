@@ -205,16 +205,15 @@ impl Admission {
             .kv_retention_ttl
             .unwrap_or(policy_acting_ttl);
         if self.config.pd_mode {
-            acting_ttl = if self.config.pd_explicit_ttl {
-                pd_ttl
-                    .or(dispatch.request_hints().kv_retention_ttl)
-                    .unwrap_or_default()
-                    .min(self.config.progress_ttl.max_acting_ttl)
-            } else {
-                pd_ttl
-                    .unwrap_or_default()
-                    .min(self.config.progress_ttl.max_acting_ttl)
-            };
+            let explicit = dispatch
+                .request_hints()
+                .kv_retention_ttl
+                .filter(|_| self.config.pd_explicit_ttl);
+            acting_ttl = pd_ttl
+                .or(explicit)
+                .or_else(|| self.config.pd_progress_ttl.then_some(policy_acting_ttl))
+                .unwrap_or_default()
+                .min(self.config.progress_ttl.max_acting_ttl);
         }
         let ttl_window_samples = state
             .rank_factors

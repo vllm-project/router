@@ -21,61 +21,68 @@ impl PdRuntime {
             object.remove("kv_transfer_params");
         }
         let target_id = completion.dispatch().target_id.clone();
+        let discovered = self
+            .use_discovery
+            .then(|| self.discovery_program_guard(&target_id));
         // Admission waits, so resolve the committed D against the live pool
         // instead of the candidate list used to propose targets before the wait.
-        let Some(decode_worker) = self.program_decode_worker(&target_id) else {
+        let eligibility = super::program_decode::ProgramEligibility::new(self, &request, false);
+        let Some(decode_worker) = self
+            .program_decode_worker(&target_id)
+            .filter(|worker| eligibility.allows_decode(worker.as_ref()))
+        else {
             return program_unavailable(&completion, "Program decode target left the pool");
         };
         // Snapshot once per turn: upstream returns a Result now, and the
         // cold fallback below reuses the selection made from this snapshot.
-        let prefill_candidates = match self.program_prefill_candidates() {
+        let mut prefill_candidates = match self.program_prefill_candidates() {
             Ok(candidates) => candidates,
             Err(error) => {
                 RouterMetrics::record_pd_error("server_selection");
                 return program_unavailable(&completion, &error);
             }
         };
-        // One selection per turn. The warm-remote attempt consumes this turn's
-        // selection, and a cold fallback dispatches the P it already chose
-        // instead of asking the policy a second time. The selection also takes
-        // the same request inputs as the cold path (prompt text or cache routing
-        // key, plus headers), so hash and cache-aware policies keep their
-        // affinity on the warm path too.
-        let mut selected = None;
+        // Pricing can send the prompt to every candidate's render endpoint.
+        // Restrict the pool before preparing inputs, including for warm fallback.
+        prefill_candidates.retain(|(_, worker)| {
+            eligibility.allows_prefill(worker.as_ref(), decode_worker.as_ref())
+        });
+        let workers: Vec<_> = prefill_candidates
+            .iter()
+            .map(|(_, worker)| worker.clone())
+            .collect();
+        let Some((index, prefill_trace)) =
+            self.select_program_prefill_index(&workers, &request, path, headers)
+        else {
+            RouterMetrics::record_pd_error("server_selection");
+            return program_unavailable(&completion, "No feasible registered P/D pair");
+        };
+        let (prefill_id, prefill_worker) = prefill_candidates.swap_remove(index);
         if let Some(warm_remote) = &runtime.warm_remote {
-            // The warm-remote protocol has no discovery incarnation fence, and
-            // execute() rejects discovery; keep discovery on the native PD path.
             if !self.use_discovery && matches!(self.kv_connector, KvConnector::Nixl) {
-                // Only the warm attempt consumes the bare worker list; the cold
-                // path derives its own from `prefill_candidates`.
-                let prefill_workers = prefill_candidates
-                    .iter()
-                    .map(|(_, worker)| worker.clone())
-                    .collect::<Vec<_>>();
-                if let Some((index, prefill_trace)) =
-                    self.select_program_prefill_index(&prefill_workers, &request, path, headers)
-                {
-                    let mut metrics = RequestMetrics::new(path);
-                    let outcome = pd_warm_remote::WarmRequest {
-                        client: &self.pd_router.client,
-                        request: &request,
-                        path,
-                        headers,
-                        prefill_worker: &prefill_candidates[index].1,
-                        decode_worker: &decode_worker,
-                        targets: &decode_targets,
-                        prefill_trace: prefill_trace.as_ref(),
-                    }
-                    .execute(
-                        runtime,
-                        warm_remote.clone(),
-                        &mut RunningTurn(&mut completion),
-                        &self.pd_router.pd_load,
-                    )
-                    .await;
-                    // Only a declined turn is counted by the cold path. A rejection
-                    // can happen even after a warm read has reached Prefill.
-                    let result = match outcome {
+                if !eligibility.allows_decode(decode_worker.as_ref()) {
+                    return program_unavailable(&completion, "Program decode eligibility changed");
+                }
+                let mut metrics = RequestMetrics::new(path);
+                let outcome = pd_warm_remote::WarmRequest {
+                    client: &self.pd_router.client,
+                    request: &request,
+                    path,
+                    headers,
+                    prefill_worker: &prefill_worker,
+                    decode_worker: &decode_worker,
+                    targets: &decode_targets,
+                    prefill_trace: prefill_trace.as_ref(),
+                }
+                .execute(
+                    runtime,
+                    warm_remote.clone(),
+                    &mut RunningTurn(&mut completion),
+                    &self.pd_router.pd_load,
+                )
+                .await;
+                let result =
+                    match outcome {
                         WarmOutcome::Declined => None,
                         WarmOutcome::Rejected(error) => {
                             Some(Err(pd_program_adapter::error_response(error)))
@@ -84,33 +91,21 @@ impl PdRuntime {
                             (StatusCode::SERVICE_UNAVAILABLE, error).into_response()
                         })),
                     };
-                    if let Some(result) = result {
-                        metrics.record();
-                        return match result {
-                            Ok((response, context)) => finish::program_response(
-                                response, completion, streaming, path, context,
-                            ),
-                            Err(response) => {
-                                RouterMetrics::record_pd_error("program_warm_remote");
-                                completion.finish(false);
-                                response
-                            }
-                        };
-                    }
-                    // execute() declined the warm/local protocol for this turn
-                    // (request shape, engine capability): the cold path reuses
-                    // the P selected above rather than consuming a second one.
-                    let (id, worker) = prefill_candidates[index].clone();
-                    selected = Some((id, worker, prefill_trace));
+                if let Some(result) = result {
+                    metrics.record();
+                    return match result {
+                        Ok((response, context)) => {
+                            finish::program_response(response, completion, streaming, path, context)
+                        }
+                        Err(response) => {
+                            RouterMetrics::record_pd_error("program_warm_remote");
+                            completion.finish(false);
+                            response
+                        }
+                    };
                 }
             }
         }
-        let Some((prefill_id, prefill_worker, prefill_trace)) = selected
-            .or_else(|| self.select_program_prefill(&prefill_candidates, &request, path, headers))
-        else {
-            RouterMetrics::record_pd_error("server_selection");
-            return program_unavailable(&completion, "No feasible registered P/D pair");
-        };
         let permit = match runtime
             .reserve_prefill(&prefill_id, completion.dispatch())
             .await
@@ -121,23 +116,26 @@ impl PdRuntime {
                 return pd_program_adapter::error_response(error);
             }
         };
-        if !runtime
-            .observations
-            .dispatch_is_current(completion.dispatch())
-        {
+        let current = || {
+            eligibility.allows_decode(decode_worker.as_ref())
+                && eligibility.allows_prefill(prefill_worker.as_ref(), decode_worker.as_ref())
+                && runtime
+                    .observations
+                    .dispatch_is_current(completion.dispatch())
+                && match &discovered {
+                    Some(check) => check(&prefill_id),
+                    None => {
+                        self.pd_router.worker_registry.is_current(&prefill_worker)
+                            && self.pd_router.worker_registry.is_current(&decode_worker)
+                    }
+                }
+        };
+        if !current() {
             return program_unavailable(
                 &completion,
                 "PD target changed while waiting for prefill capacity",
             );
         }
-        let Some((prefill_worker, decode_worker)) =
-            self.live_program_targets(&prefill_id, &target_id, &prefill_worker, &decode_worker)
-        else {
-            return program_unavailable(
-                &completion,
-                "PD target changed while waiting for prefill capacity",
-            );
-        };
         // Program turns bypass native selection, so charge their P and D
         // occupancy explicitly; otherwise they would be invisible to native
         // admission and to `/metrics`.
@@ -150,13 +148,14 @@ impl PdRuntime {
         let result = self
             .process_vllm_two_stage_request(
                 request,
-                prefill_worker,
-                decode_worker,
+                prefill_worker.clone(),
+                decode_worker.clone(),
                 path,
                 headers,
                 attempt.clone(),
                 Some(ProgramPrefill {
                     permit,
+                    current: &current,
                     deadline: runtime.queue_deadline(completion.dispatch()),
                 }),
                 None,

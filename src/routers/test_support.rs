@@ -59,6 +59,10 @@ async fn start_worker_auth_mock_server(
     let ok = || async { StatusCode::OK };
     let app = Router::new()
         .route("/health", get(ok))
+        .route(
+            "/v1/models",
+            get(Json(serde_json::json!({"data":[{"id":"test"}]}))),
+        )
         .route("/kv_event_sources", get(Json(serde_json::json!({}))))
         .route("/flush_cache", post(ok))
         .route(

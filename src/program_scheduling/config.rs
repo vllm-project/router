@@ -24,6 +24,7 @@ pub struct ProgramSchedulerConfig {
     /// PD enforces serial turns and immediate capacity even after force timeout.
     pub pd_mode: bool,
     pub pd_explicit_ttl: bool,
+    pub pd_progress_ttl: bool,
     /// PD treats native occupancy and Program reservations as overlapping KV.
     pub pd_exclusive_capacity_accounting: bool,
     /// Configured P prefill permits; also the tightened cap under P KV pressure.
@@ -85,6 +86,7 @@ impl Default for ProgramSchedulerConfig {
         Self {
             pd_mode: false,
             pd_explicit_ttl: false,
+            pd_progress_ttl: false,
             pd_exclusive_capacity_accounting: true,
             pd_prefill_permits: 1,
             pd_prefill_kv_high: 0.85,
@@ -163,6 +165,7 @@ impl ProgramSchedulerConfig {
         Self {
             pd_mode,
             pd_explicit_ttl: config.pd.explicit_ttl,
+            pd_progress_ttl: config.pd.progress_ttl,
             pd_exclusive_capacity_accounting: config.pd.exclusive_capacity_accounting,
             pd_prefill_permits: config.pd.max_prefill_requests_per_target.max(1),
             pd_prefill_kv_high: config.pd.prefill_kv_high_watermark,

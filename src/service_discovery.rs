@@ -660,16 +660,20 @@ async fn handle_pod_event(
 
                 if let Some(vllm_pd_router) = router.as_any().downcast_ref::<VllmPDRouter>() {
                     // Support --vllm-pd-disaggregation mode with K8s service discovery
-                    match &pod_info.pod_type {
-                        Some(PodType::Prefill) => vllm_pd_router
-                            .add_prefill_server(worker_url.clone(), pod_info.bootstrap_port)
+                    use crate::core::WorkerType;
+                    let role = match &pod_info.pod_type {
+                        Some(PodType::Prefill) => Some(WorkerType::Prefill {
+                            bootstrap_port: pod_info.bootstrap_port,
+                        }),
+                        Some(PodType::Decode) => Some(WorkerType::Decode),
+                        _ => None,
+                    };
+                    match role {
+                        Some(role) => vllm_pd_router
+                            .add_kubernetes_server(worker_url.clone(), role)
                             .await
                             .map_err(|e| e.to_string()),
-                        Some(PodType::Decode) => vllm_pd_router
-                            .add_decode_server(worker_url.clone())
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Some(PodType::Regular) | None => {
+                        None => {
                             // Fall back to regular add_worker for regular pods
                             router.add_worker(&worker_url).await
                         }

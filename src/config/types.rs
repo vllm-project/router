@@ -289,6 +289,8 @@ pub struct PdProgramSchedulingConfig {
     pub max_prefill_requests_per_target: usize,
     /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
     pub explicit_ttl: bool,
+    /// Continue to fit the existing Acting TTL for cold P/D turns.
+    pub progress_ttl: bool,
     /// Treat native D occupancy and Program reservations as overlapping
     /// observations of the same KV instead of adding them. Enabled by default
     /// so a Program's KV is not charged twice.
@@ -362,6 +364,7 @@ impl Default for PdProgramSchedulingConfig {
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
             explicit_ttl: false,
+            progress_ttl: false,
             exclusive_capacity_accounting: true,
             prefill_kv_high_watermark: 0.85,
             prefill_kv_window_seconds: 10.0,
