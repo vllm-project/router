@@ -241,7 +241,7 @@ Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
 Router command.
 
 - On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
-- On HTTP workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). We verified automatic discovery on Qwen3-0.6B and Qwen3.5-0.8B with vLLM 0.30.0 through 0.36.0 and speculative decoding disabled.
+- On HTTP workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). The plugin supports the Store configuration formats used by vLLM 0.30.0 and 0.34.0.
 - For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
 
 Automatic discovery covers base-model requests. On HTTP, check that each rank

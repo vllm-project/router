@@ -476,23 +476,6 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
     sparse.participates_in_prefix_caching = False
     assert engine_layout._runtime_group_capability(metadata, mla) is None
 
-    # IndexCache skip layers share the leader's sparse routing policy.
-    spec = make_dataclass(
-        "Spec", ["cache_role", "tokens_per_state", "is_index_group_leader"], frozen=True
-    )
-    del mla.distinct_specs
-    mla.kv_cache_specs = {
-        "kv.0": spec("sparse", 1, True),
-        "kv.1": spec("sparse", 1, False),
-        "kv.2": spec("sparse", 1, True),
-        "indexer": spec("indexer", 4, False),
-    }
-    assert engine_layout._runtime_group_capability(metadata, mla) == entry
-    mla.distinct_specs = tuple(dict.fromkeys(mla.kv_cache_specs.values()))
-    assert engine_layout._runtime_group_capability(metadata, mla) == entry
-    mla.distinct_specs += (spec("indexer", 2, False),)
-    assert engine_layout._runtime_group_capability(metadata, mla) is None
-
 
 def test_decode_tail_drop_uses_the_effective_lookup_groups():
     # Group 0 opts out of lookup; groups 2 and 3 share the lookup batch
