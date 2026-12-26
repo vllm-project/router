@@ -72,7 +72,7 @@ Stock HTTP vLLM 0.30.0 also needs [static event endpoints](#static-event-endpoin
 
 Upgrading from the Router plugin? Configure the layout before upgrading the
 worker environment. Remove `vllm-router-kv-aware` from `VLLM_PLUGINS`.
-If it was the only entry, run `unset VLLM_PLUGINS`.
+If it was the only entry, use `export VLLM_PLUGINS=''` to keep other plugins disabled.
 
 Restrict worker HTTP ports to Router's private network. The discovery endpoints are unauthenticated and outside the paths protected by vLLM's `--api-key`.
 
