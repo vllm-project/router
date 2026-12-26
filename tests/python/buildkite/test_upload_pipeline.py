@@ -210,6 +210,8 @@ PERF_JOBS = POLICY_JOBS | {"grpc-perf-e2e"}
 MORI_JOBS = {"pd-disagg-moriio-test", "pd-disagg-moriio-rdma-test"}
 POWER_OF_TWO_JOBS = {"pd-disagg-test", "grpc-pd-disagg-test"}
 PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
+PD_ROUTER_JOBS = PD_JOBS | {"router-policy-pd-disagg-perf-e2e"}
+PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
 
 
 @pytest.mark.parametrize(
@@ -234,16 +236,32 @@ PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
         (["src/kv_index/routing_provider.rs"], POLICY_JOBS),
         (["src/policies/cache_aware.rs"], PERF_JOBS),
         (["src/backend/grpc.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
-        (
-            ["src/routers/http/vllm_pd_router.rs"],
-            PD_JOBS | {"router-policy-pd-disagg-perf-e2e"},
-        ),
+        (["src/routers/factory.rs"], PERF_JOBS | PD_JOBS),
+        (["src/policies/registry.rs"], PERF_JOBS | PD_JOBS),
+        (["src/routers/http/dp_utils.rs"], PERF_JOBS | PD_JOBS),
+        (["src/policies/factory.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/vllm_pd_router.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/pd_request_error.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/producer_stream.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
+        (["src/routers/http/pd_kv_state.rs"], {"router-policy-pd-disagg-perf-e2e"}),
         (["src/routers/http/router.rs"], {"grpc-perf-e2e", "router-policy-perf-e2e"}),
         (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS),
         ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS),
         ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS),
-        (["tests/python/helpers/mark.py"], {"grpc-pd-disagg-test"}),
-        (["tests/python/helpers/ports.py"], PERF_JOBS),
+        (["pytest.ini"], PYTEST_GPU_JOBS),
+        (["conftest.py"], PYTEST_GPU_JOBS),
+        (["tests/python/conftest.py"], PYTEST_GPU_JOBS),
+        (["tests/python/integration/conftest.py"], {"grpc-pd-disagg-test"}),
+        (["tests/python/helpers/fixtures/hardware.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/worker_manager.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/client.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/mark.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/ports.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/process.py"], PYTEST_GPU_JOBS),
+        (
+            ["tests/python/helpers/completion_validation.py"],
+            PYTEST_GPU_JOBS | {"pd-disagg-moriio-rdma-test"},
+        ),
         (
             ["tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py"],
             POLICY_JOBS,

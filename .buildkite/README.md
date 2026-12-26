@@ -69,8 +69,9 @@ H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
 unresolved PR diff keep all jobs eligible.
 
 Each of the seven GPU jobs on a `nightly-test` PR declares its own inputs.
-Changes to `src/main.rs`, `.buildkite/test-nightly.yml`, the hardware preset
-file or `.buildkite/scripts/install_packages.sh` select all seven jobs.
+All seven jobs use `src/main.rs`, `src/routers/factory.rs`, `src/policies/registry.rs` and
+`src/routers/http/dp_utils.rs`. Changes to the nightly pipeline, the hardware
+preset file or `.buildkite/scripts/install_packages.sh` also select all seven.
 The five CUDA jobs also match `docker/Dockerfile.ci` and
 `.buildkite/ci_apt_packages.conf`. The lists target the routing paths, test
 harnesses and environments that each job exercises. Changes to indirect
@@ -79,6 +80,9 @@ coverage. CPU jobs keep their existing conditions.
 
 | Changed input alone | Eligible nightly GPU jobs |
 | --- | --- |
+| `src/policies/factory.rs` or `src/routers/http/pd_request_error.rs` | Four P/D accuracy jobs and disaggregated Router Policy |
+| `src/routers/http/pd_kv_state.rs` | Disaggregated Router Policy |
+| `src/routers/http/producer_stream.rs` | gRPC P/D accuracy and all three performance jobs |
 | `src/policies/power_of_two.rs` | HTTP and gRPC P/D accuracy |
 | `src/policies/consistent_hash.rs` | MoRI xGMI and RDMA |
 | `src/backend/grpc.rs` | gRPC P/D accuracy and all three performance jobs |
@@ -86,6 +90,12 @@ coverage. CPU jobs keep their existing conditions.
 | `src/policies/kv_aware.rs` | Both Router Policy jobs |
 | Router Policy case JSON or trace | The corresponding merged or disaggregated job |
 | `wit/router-middleware.wit` | None of these jobs enables a WASM plugin |
+
+The gRPC P/D accuracy job and three performance jobs load the same pytest
+plugins. They all match `pytest.ini`, `conftest.py`, `tests/python/conftest.py`
+and `tests/python/helpers/` so changes to plugin imports also run these jobs.
+Only gRPC P/D accuracy loads `tests/python/integration/conftest.py`.
+MoRI RDMA still uses `helpers/completion_validation.py` directly.
 
 Router Policy jobs match `pd_merge_*.json` and `pd_disagg_*.json` separately.
 List new trace files on the job that uses them. Update each job's inputs when its launcher, policy,
