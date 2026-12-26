@@ -679,7 +679,7 @@ impl PdRuntime {
             .as_ref()
             .filter(|_| current.is_none_or(|check| check()))
         {
-            self.maybe_cache_nixl_push_identity(&prefill_base_url, prefill_dp_rank, json);
+            self.cache_nixl_push_identity(prefill_worker.as_ref(), &json["kv_transfer_params"]);
         }
 
         // Mooncake previously used the sequential path's full URL labels.

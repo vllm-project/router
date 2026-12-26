@@ -6,7 +6,7 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{prepare_worker_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -142,10 +142,17 @@ async fn program_worker_labels(
     url: &str,
     api_key: Option<&str>,
     admin: &PdAdminAuth,
+    role: &WorkerType,
     program: Option<&ProgramSchedulingConfig>,
 ) -> Result<HashMap<String, String>, String> {
-    if program.is_none() || crate::backend::is_grpc_url(url) {
+    let Some(program) = program else {
         return Ok(HashMap::new());
+    };
+    if crate::backend::is_grpc_url(url) {
+        let labels =
+            crate::backend::control::validate_grpc_program_worker(url, api_key, None).await?;
+        program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
+        return Ok(labels);
     }
     // Keep the native HTTP model pool unchanged. Program admission checks
     // the served names, including the primary name, in the alias label.
@@ -273,27 +280,19 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        let bases = workers
-            .iter()
-            .map(|worker| worker.base_url().to_owned())
-            .collect::<Vec<_>>();
-        match router_prompts {
-            Some(prompts) => router_token_inputs(bases, request, prompts),
-            None => {
-                prepare_http_token_inputs(
-                    &self.client,
-                    bases,
-                    &|_| true,
-                    request,
-                    route,
-                    headers,
-                    self.api_key.as_deref(),
-                    self.prefix_preparation_timeout,
-                    false,
-                )
-                .await
-            }
-        }
+        prepare_worker_token_inputs(
+            &self.client,
+            Some(&self.worker_registry),
+            workers,
+            request,
+            route,
+            headers,
+            self.api_key.as_deref(),
+            self.prefix_preparation_timeout,
+            false,
+            router_prompts,
+        )
+        .await
     }
 
     /// Whether the shared KV state is needed at all: it exists for whichever
@@ -630,6 +629,7 @@ impl PdRouterBase {
                 self.probe_key(&url)
             },
             &self.admin_auth,
+            &worker_type,
             self.program_scheduling.as_deref(),
         )
         .await
@@ -968,6 +968,7 @@ impl PdRouterBase {
                         url,
                         key.as_deref(),
                         admin,
+                        &worker_type,
                         program_scheduling,
                     )
                     .await?;
@@ -1079,7 +1080,7 @@ impl PdRouterBase {
                         .is_some()
                         .then(|| decode_policy.clone()),
                     ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.program_scheduling.is_none(),
+                    ctx.router_config.allows_hybrid_pd_sources(),
                     ctx.router_config.epd.is_none(),
                 )
                 .await,

@@ -303,7 +303,9 @@ impl PdRuntime {
         }
         let auth = (None, self.pd_router.probe_key(base));
         let tokens = grpc.map(|(_, prompts)| prompts);
-        let inputs = state.tokenize(bases, request, path, auth, tokens).await;
+        let inputs = state
+            .tokenize(std::slice::from_ref(decode), request, path, auth, tokens)
+            .await;
         let prompts = &inputs.get(base)?.as_ref().ok()?.prompts;
         let [prompt] = prompts.as_ref() else {
             return skip_bypass("ineligible");

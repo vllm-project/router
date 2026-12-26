@@ -14,7 +14,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 | Warm remote KV reuse | A returning turn may read retained KV from the same D source (`WarmRemote`); every mismatch, expiry or read failure falls back to cold. | off (`pd.warm_remote=false`) |
 | Automatic Acting TTL | The Program keeps its logical seat across tool gaps; the TTL is fitted online or from a calibration table. | off (`pd.automatic_ttl=false`) |
 
-There is no second master switch: HTTP PD mode plus a `program_scheduling` block is the single source of truth. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
+A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
 
 Static HTTP pools use the base model names and aliases reported at registration.
 Once any P or D reports a name, only verified workers can serve Program turns.
@@ -28,8 +28,8 @@ What this feature does **not** claim:
 
 ## Prerequisites
 
-1. **HTTP PD mode.** The Router is started with `--vllm-pd-disaggregation`, at least one `--prefill` target and at least one `--decode` target, and `--kv-connector nixl`.
-2. **Matching vLLM build.** The warm path speaks `vllm-0.28.0-pd-feedback-v1`: the engine must expose `GET /pd_capabilities` and return `kv_transfer_params` / `pd_feedback` for completed requests. `pd.protocol_revision` must match that revision.
+1. **P/D mode.** The examples start the Router with `--vllm-pd-disaggregation`, at least one `--prefill` target and at least one `--decode` target, and `--kv-connector nixl`.
+2. **Matching vLLM build.** The HTTP warm path speaks `vllm-0.28.0-pd-feedback-v1`: the engine must expose `GET /pd_capabilities` and return `kv_transfer_params` / `pd_feedback` for completed requests. `pd.protocol_revision` must match that revision.
 3. **Per-DP-rank token capacity.** `token_capacity_per_dp_rank` must equal the KV token capacity of one decode rank (for example `--kv-cache-memory-bytes / bytes_per_token`).
 4. **Program identity in requests** (see [Program identity](#program-identity)).
 5. **Warm remote only:** decode engines must export reusable source blocks:
@@ -75,18 +75,68 @@ as health checks. Restrict the namespace and selectors to trusted workers.
 Register each P/D rank once. An unpinned endpoint and a pinned URL for
 the same rank cannot share separate Program concurrency limits.
 
+## Static gRPC P/D
+
+Use `grpc://` URLs for every Prefill and Decode worker. The Router checks that
+the workers accept token IDs and uses vLLM 0.30.0 or later for KV transfer.
+The same checks apply when adding workers at runtime. The Router records
+the served model name and aliases from the Control service on each rank.
+Both P and D must serve the requested model. If `model` is omitted, they must
+share a served name or alias. The Router filters P before rendering or execution.
+For a chat request, the frontend prepares the input once. A completion must
+carry a single flat token-ID array. KV pricing, the P and D calls and the
+admission count all use the same post-truncation IDs. P and D share an engine
+`request_id`. Each turn gets a fresh ID even when D stays fixed. The connector
+determines whether a separate `transfer_id` is needed.
+
+Map every D base URL to the corresponding HTTP metrics base. The P pressure
+guard also needs a mapping for each P unless `pd.prefill_kv_high_watermark`
+is zero. Omit `@rank` and `/metrics` in these mappings. The following
+configuration keeps binding before admission and queue reservations disabled.
+
+```json
+{
+  "token_capacity_per_dp_rank": 32768,
+  "enable_batch_gain_admission": false,
+  "metrics_base_urls": {
+    "grpc://p0:50051": "http://p0:8000",
+    "grpc://d0:50052": "http://d0:8000"
+  }
+}
+```
+
 For capacity-first KV placement set `capacity_first_binding` to `true`,
 `binding_strategy` to `kv_aware`, and the effective Decode policy to
 `kv_aware`. Admission supplies the eligible ranks. The policy compares
 projected token counts when every rank has a price and falls back to request
 counts for the entire pool when any price is missing. Prefill is selected
-independently on each turn.
+independently on each turn. A hybrid layout also requires static NIXL workers,
+a KV-aware Prefill policy and an explicit `--pd-pair` allowlist covering
+every P. The allowlist applies to first placement and subsequent turns.
 
+Service discovery, warm remote reads, LocalAppend and warm automatic TTL
+require HTTP P/D workers. The Router rejects incompatible configurations.
 With HTTP service discovery, KV-aware Program binding watches Decode KV events
 even when Prefill bypass is disabled. If a new registration reuses a URL,
 the Router falls back to request counts until it has current prices.
 
-Each Prefill rank grants execution permits in FIFO order. Set
+### Queue accounting
+
+With static P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
+work waiting for D or P permits. vLLM service discovery requires this option
+to be disabled. Before gRPC dispatch, the Router rechecks the selected P's
+KV index using the prepared token IDs and charges the updated estimate.
+Worker progress messages then correct the remaining work. When using KV-aware P
+routing on static workers, `pd.prefill_recompute_weight` scales the estimated
+uncached tokens for ranking even when queue reservations are disabled.
+The active ledger tracks the unweighted work, including remote fallback
+after a LocalAppend refusal.
+
+Each Prefill rank grants execution permits in FIFO order. A cancelled gRPC
+Prefill keeps its permit until abort cleanup finishes. Cancelling sequential
+Prefill immediately releases the unused Decode permit. Once Decode starts,
+dropping a response stream can release its permit while the worker's abort
+is still in progress. Set
 `pd.max_decode_requests_per_target` to cap execution requests on each D
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
 Decode cost ordering. Once an eligible request reaches that age, the gate

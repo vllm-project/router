@@ -59,6 +59,7 @@ pub(super) struct PdProgramExecution {
     decode_gates: RequestGates,
     decode_priority_chunk_tokens: u32,
     pub needs_decode_priority_cost: bool,
+    pub worker_check_interval: Duration,
     pub reserve_prefill_work: bool,
     pub prefill_recompute_weight: u32,
     queue_timeout: Duration,
@@ -125,7 +126,8 @@ impl PdProgramRuntime {
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(scheduler.metrics_base_urls());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -193,6 +195,7 @@ impl PdProgramRuntime {
         let pressure_workers = workers.clone();
         let pressure_services = services.clone();
         let pressure_client = ctx.client.clone();
+        let pressure_urls = scheduler.metrics_base_urls();
         let pressure_scheduler = scheduler.clone();
         let pressure_interval =
             Duration::from_secs_f64(config.pd.prefill_kv_window_seconds.max(1.0));
@@ -208,7 +211,8 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let metrics_url = pressure_urls.get(&url).unwrap_or(&url);
+                            let endpoint = format!("{}/metrics", metrics_url.trim_end_matches('/'));
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -299,6 +303,7 @@ impl PdProgramRuntime {
                     config.pd.decode_priority_max_wait_seconds,
                 ),
                 decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
                 needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
                 reserve_prefill_work: config.pd.reserve_prefill_work,
                 prefill_recompute_weight: config.pd.prefill_recompute_weight,
@@ -669,12 +674,10 @@ pub(super) fn discovered_decode_worker(
     configured_dp: usize,
     target_id: &str,
 ) -> Option<Arc<dyn Worker>> {
-    let (address, _, size) = decode_instance_entries(
-        services.get_instance_snapshots(ServiceType::Decode),
-        configured_dp,
-    )
-    .into_iter()
-    .find(|(url, _, _)| discovered_target(url).id == target_id)?;
+    let (address, owner, size) =
+        decode_instance_entries(services.registrations(ServiceType::Decode), configured_dp)
+            .into_iter()
+            .find(|(url, _, _)| discovered_target(url).id == target_id)?;
     let (base, rank) = dp_utils::parse_worker_url(&address);
     let url = if base.starts_with("http://") || base.starts_with("https://") {
         base.clone()
@@ -684,13 +687,13 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(
-            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
-        ),
+        Some(rank) => {
+            Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery(owner))
+        }
         None => Arc::new(
             BasicWorker::new(url, WorkerType::Decode)
                 .with_dp_size(size)
-                .with_discovery_metrics(),
+                .with_discovery(owner),
         ),
     })
 }
@@ -1269,6 +1272,7 @@ mod tests {
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
             needs_decode_priority_cost: false,
+            worker_check_interval: Duration::from_millis(10),
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,
             decode_gates: RequestGates::new(1, 1),
