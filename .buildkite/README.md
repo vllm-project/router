@@ -69,8 +69,10 @@ H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
 unresolved PR diff keep all jobs eligible.
 
 Each of the seven GPU jobs on a `nightly-test` PR declares its own inputs.
-Only `src/main.rs`, `.buildkite/test-nightly.yml` and the hardware preset file
-select all seven by themselves. The lists target the routing paths, test
+Changes to `src/main.rs`, `.buildkite/test-nightly.yml`, the hardware preset
+file or `.buildkite/scripts/install_packages.sh` select all seven jobs.
+The five CUDA jobs also match `docker/Dockerfile.ci` and
+`.buildkite/ci_apt_packages.conf`. The lists target the routing paths, test
 harnesses and environments that each job exercises. Changes to indirect
 dependencies such as logging alone rely on the scheduled suite for GPU
 coverage. CPU jobs keep their existing conditions.

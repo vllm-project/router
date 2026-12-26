@@ -240,6 +240,14 @@ PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
         ),
         (["src/routers/http/router.rs"], {"grpc-perf-e2e", "router-policy-perf-e2e"}),
         (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS),
+        ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS),
+        ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS),
+        (["tests/python/helpers/mark.py"], {"grpc-pd-disagg-test"}),
+        (["tests/python/helpers/ports.py"], PERF_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py"],
+            POLICY_JOBS,
+        ),
         (
             ["src/policies/consistent_hash.rs", "src/policies/kv_aware.rs"],
             MORI_JOBS | POLICY_JOBS,

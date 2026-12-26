@@ -179,7 +179,9 @@ steps:
           - .buildkite/test-nightly.yml
           - src/main.rs
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - src/routers/http/vllm_pd_router.rs
           - src/routers/http/vllm_pd_router/
           - src/routers/http/pd_router.rs
@@ -211,7 +213,9 @@ steps:
           - .buildkite/test-nightly.yml
           - src/main.rs
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - src/routers/http/vllm_pd_router.rs
           - src/routers/http/vllm_pd_router/
           - src/routers/http/pd_router.rs
@@ -220,6 +224,7 @@ steps:
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
           - src/backend/
           - tests/python/integration/test_grpc_pd_disagg.py
+          - tests/python/helpers/mark.py
           - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
           - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
         if: build.env("ROCM_ONLY") != "1"
@@ -247,11 +252,14 @@ steps:
           - .buildkite/test-nightly.yml
           - src/main.rs
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - src/backend/
           - src/policies/cache_aware.rs
           - src/tree.rs
           - tests/python/helpers/process.py
+          - tests/python/helpers/ports.py
           - tests/python/helpers/perf_job_retry.py
           - tests/python/e2e/perf/*.py
           - src/routers/http/router.rs
@@ -301,17 +309,21 @@ steps:
           - .buildkite/test-nightly.yml
           - src/main.rs
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - src/backend/
           - src/policies/cache_aware.rs
           - src/tree.rs
           - tests/python/helpers/process.py
+          - tests/python/helpers/ports.py
           - tests/python/helpers/perf_job_retry.py
           - tests/python/e2e/perf/*.py
           - src/policies/kv_aware.rs
           - src/policies/kv_aware/
           - src/kv_index/
           - tests/python/e2e/perf/router_policy/*.py
+          - tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py
           - src/routers/http/router.rs
           - src/routers/http/router/
           - src/policies/regular.rs
@@ -340,17 +352,21 @@ steps:
           - .buildkite/test-nightly.yml
           - src/main.rs
           - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - src/backend/
           - src/policies/cache_aware.rs
           - src/tree.rs
           - tests/python/helpers/process.py
+          - tests/python/helpers/ports.py
           - tests/python/helpers/perf_job_retry.py
           - tests/python/e2e/perf/*.py
           - src/policies/kv_aware.rs
           - src/policies/kv_aware/
           - src/kv_index/
           - tests/python/e2e/perf/router_policy/*.py
+          - tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py
           - src/routers/http/vllm_pd_router.rs
           - src/routers/http/vllm_pd_router/
           - src/routers/http/pd_router.rs
@@ -398,6 +414,7 @@ steps:
           - src/policies/consistent_hash.rs
           - src/routing_key/
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - .buildkite/requirements/lm-eval.txt
           - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
@@ -459,6 +476,7 @@ steps:
           - src/policies/consistent_hash.rs
           - src/routing_key/
           - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
           - .buildkite/requirements/lm-eval.txt
           - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
           - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
