@@ -108,7 +108,9 @@ Rules enforced by the Router:
    after the previous attempt settles.
 3. Select P once for the turn. Remote work waits for a P permit and
    releases it after the P body ends. A local D-only attempt skips the
-   P permit. A fallback reuses the selected P worker.
+   P permit. A fallback reuses the selected P worker. If that P is already
+   unavailable, a turn on the warm protocol returns HTTP 503 instead of
+   joining the permit queue. A turn declined to the cold path still waits.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before
    reuse. TTL retention keeps a Program seat independently of execution permits.

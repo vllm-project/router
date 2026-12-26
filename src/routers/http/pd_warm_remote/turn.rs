@@ -281,13 +281,25 @@ impl VerifiedPair<'_> {
         self.runtime.check_queue_budget(dispatch)
     }
 
+    /// The wait keeps the Program's D seat, so never start it for a P that is
+    /// already gone. P can still change meanwhile: `check_start` runs after it.
+    async fn reserve_prefill(
+        &self,
+        dispatch: &ProgramDispatch,
+    ) -> Result<OwnedSemaphorePermit, ScheduleError> {
+        if !self.registrations_live(false) {
+            return Err(ScheduleError::NoTargets);
+        }
+        self.runtime.reserve_prefill(&self.p.id, dispatch).await
+    }
+
     /// Local execution already owns D. Only a remote retry needs P.
     async fn activate_fallback(
         &self,
         dispatch: &ProgramDispatch,
         attempt: &PdAttempt,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
-        let permit = self.runtime.reserve_prefill(&self.p.id, dispatch).await?;
+        let permit = self.reserve_prefill(dispatch).await?;
         self.check_start(dispatch, false).await?;
         let activated = attempt.activate_local_fallback();
         if !activated {
@@ -498,7 +510,7 @@ impl WarmRequest<'_> {
         let mut permit = if local {
             None
         } else {
-            match runtime.reserve_prefill(&pair.p.id, &dispatch).await {
+            match pair.reserve_prefill(&dispatch).await {
                 Ok(slot) => Some(slot),
                 Err(error) => return WarmOutcome::Rejected(error),
             }
