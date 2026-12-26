@@ -951,6 +951,7 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
                 }}))
                 .unwrap(),
             ),
+            kv_index: None,
         },
         kv_event_strict_recovery: true,
         kv_aware_completion_history: history,
@@ -1416,6 +1417,7 @@ async fn check_pinned_adds(order: AddOrder) {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.3,
             static_kv_event_sources: Default::default(),
+            kv_index: None,
         },
         worker_startup_timeout_secs: 5,
         ..Default::default()
@@ -1598,6 +1600,7 @@ async fn discovered_http_sources_use_full_attention_admission_through_router_sta
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
@@ -2196,6 +2199,7 @@ async fn load_only_worker_serves_alias_after_one_model_list_request() {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.3,
             static_kv_event_sources: Default::default(),
+            kv_index: None,
         },
         worker_startup_timeout_secs: 5,
         ..Default::default()
@@ -2446,6 +2450,7 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }
         }));
         router.policy_registry.on_worker_added(
@@ -4256,6 +4261,7 @@ fn test_kv_policy_config() -> crate::config::PolicyConfig {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        kv_index: None,
     }
 }
 
@@ -4416,6 +4422,8 @@ fn create_test_regular_router() -> Router {
         _worker_loads: Arc::new(rx),
         _load_monitor_handle: None,
         kv_index_supervisor: None,
+        conductor: None,
+        _conductor_reconcile: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
@@ -4457,6 +4465,8 @@ fn create_test_grpc_router() -> Router {
         _worker_loads: Arc::new(rx),
         _load_monitor_handle: None,
         kv_index_supervisor: None,
+        conductor: None,
+        _conductor_reconcile: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
@@ -5091,6 +5101,7 @@ async fn unsupported_grpc_route_does_not_leak_tracked_load() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        kv_index: None,
     }));
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "messages": [{"role": "user", "content": "hello"}]
@@ -5137,6 +5148,7 @@ async fn cancelled_transparent_backend_header_wait_releases_worker_load() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        kv_index: None,
     }));
 
     let request = serde_json::json!({"messages": []});
@@ -6137,6 +6149,7 @@ async fn typed_request_cancellation_before_headers_or_during_body_releases_load(
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             }));
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}], "stream": streaming,
@@ -6205,6 +6218,7 @@ async fn typed_request_success_and_errors_release_only_the_current_attempt() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        kv_index: None,
     }));
     router.retry_config.max_retries = 0;
     worker.increment_load(); // An unrelated request must remain counted.
@@ -6415,6 +6429,8 @@ fn create_test_consistent_hash_router() -> Router {
         _worker_loads: Arc::new(rx),
         _load_monitor_handle: None,
         kv_index_supervisor: None,
+        conductor: None,
+        _conductor_reconcile: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
@@ -7317,6 +7333,7 @@ async fn streaming_response_pulls_from_the_worker_only_as_the_client_reads() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        kv_index: None,
     }));
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "messages": [{"role": "user", "content": "hello"}], "stream": true,
@@ -8823,3 +8840,111 @@ async fn test_health_waits_stop_at_startup_timeout() {
 
     silent_server.abort();
 }
+
+    /// Once the last regular target of a base URL is gone, the instance must be unregistered from the external index.
+    /// Conductor has no lease, so a source left behind keeps crediting a dead
+    /// target — this is the only thing that removes it.
+    #[tokio::test]
+    async fn removing_the_last_target_unregisters_the_instance() {
+        use crate::kv_index::provider::conductor::transport::{ScriptedTransport, TransportError};
+        use crate::kv_index::provider::conductor::{
+            build, test_support, ExternalRegistrations, Runtime,
+        };
+
+        let transport_responses: Vec<Result<Vec<u8>, TransportError>> =
+            vec![Ok(test_support::ok_body()), Ok(test_support::ok_body())];
+        let transport = ScriptedTransport::new(transport_responses);
+        let (placement, provider) = build(transport.clone(), test_support::config());
+        let registrations = Arc::new(ExternalRegistrations::new(Arc::new(Runtime {
+            placement: placement.clone(),
+            provider,
+            reconcile_interval: std::time::Duration::ZERO,
+        })));
+        let info = crate::kv_index::WorkerKvInfo {
+            instance_id: "inst-a".to_string(),
+            block_size: Some(16),
+            ranks: vec![0],
+            cache_key: Some(crate::kv_index::CacheKey {
+                model: std::sync::Arc::from("m"),
+                block_size: 16,
+            }),
+        };
+        assert!(registrations
+            .register(
+                "http://gone:8080",
+                &info,
+                &[("tcp://127.0.0.1:5557".to_string(), None)],
+                None,
+            )
+            .is_empty());
+
+        let mut router = create_test_regular_router();
+        router.conductor = Some(registrations);
+
+        let removed: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://gone:8080".to_string(),
+            WorkerType::Regular,
+        ));
+        router.worker_registry.register(removed);
+        router.remove_worker("http://gone:8080");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !placement.registered().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let paths: Vec<String> = transport
+            .requests()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/register".to_string(), "/unregister".to_string()],
+            "the instance must be unregistered exactly once"
+        );
+        assert!(placement.registered().is_empty());
+    }
+
+    /// A P/D document attached to a stage policy is found even when the
+    /// top-level `--policy` is not `kv_aware`.
+    #[test]
+    fn a_pd_stage_document_is_resolved_without_a_top_level_kv_aware_policy() {
+        use crate::kv_index::{
+            ConductorBackendConfig, ConductorHashSettings, KvIndexBackend, KvIndexConfig,
+        };
+        let document = KvIndexConfig {
+            backend: KvIndexBackend::Conductor,
+            conductor: Some(ConductorBackendConfig {
+                url: "http://127.0.0.1:13333".to_string(),
+                tenant_id: "default".to_string(),
+                heartbeat_secs: 10,
+                evidence_ttl_ms: 50,
+                hash: ConductorHashSettings {
+                    python_hash_seed: "0".to_string(),
+                },
+            }),
+        };
+        let stage = crate::config::PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+            kv_index: Some(Box::new(document)),
+        };
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::RoundRobin,
+            mode: crate::config::RoutingMode::VllmPrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: Some(stage),
+                decode_policy: None,
+                discovery_address: None,
+            },
+            ..Default::default()
+        };
+        assert!(super::conductor_runtime(&config)
+            .expect("runtime")
+            .is_some());
+    }

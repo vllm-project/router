@@ -71,6 +71,7 @@ pub(super) struct WorkerLifecycle {
     pub(super) external_hash: Option<String>,
     pub(super) active: Arc<AtomicBool>,
     layout: bool,
+    layout_freshness: bool,
     pub(super) state: Mutex<LifecycleState>,
 }
 
@@ -220,6 +221,7 @@ impl WorkerLifecycle {
             external_rank_verified: false,
             external_hash: None,
             layout,
+            layout_freshness: layout,
             state: Mutex::new(LifecycleState {
                 revision,
                 info: None,
@@ -241,8 +243,15 @@ impl WorkerLifecycle {
     pub(super) fn trusted_at(&self, state: &LifecycleState, now: impl FnOnce() -> Instant) -> bool {
         self.active.load(Ordering::Acquire)
             && state.trusted
-            && (!self.layout
+            && (!self.layout_freshness
                 || now().saturating_duration_since(state.verified_at) <= LAYOUT_FRESHNESS)
+    }
+
+    /// Keep layout-driven rank mapping while an external placement index owns
+    /// residency and nothing refreshes the local layout clock.
+    pub(super) fn without_layout_freshness(mut self) -> Self {
+        self.layout_freshness = false;
+        self
     }
     fn trusted(&self, state: &LifecycleState) -> bool {
         self.trusted_at(state, Instant::now)

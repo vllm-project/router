@@ -2,7 +2,8 @@
 //! belongs to the worker registry and operates independently of history.
 use super::{dp_utils, Router};
 use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
-use crate::kv_index::{discovery::WorkerRegistration, WorkerKvInfo};
+use crate::kv_index::provider::conductor::ExternalRegistrations;
+use crate::kv_index::{discovery::WorkerRegistration, KvIndexSupervisor, WorkerKvInfo};
 use crate::policies::{
     kv_aware_ops, register_kv_target_for_policy, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry,
 };
@@ -223,9 +224,27 @@ impl Router {
     // A completed probe only tells us which bases changed. Membership and the
     // provider may both have changed before we acquired the publication lock.
     pub(super) fn publish_kv_changes(
-        supervisor: &crate::kv_index::KvIndexSupervisor,
+        supervisor: &KvIndexSupervisor,
         workers: &WorkerRegistry,
         policies: &PolicyRegistry,
+        history: Option<HistoryPlugin>,
+        changed: impl Fn(&str) -> bool,
+    ) {
+        Self::publish_kv_changes_with_conductor(
+            supervisor,
+            workers,
+            policies,
+            None,
+            history,
+            changed,
+        );
+    }
+
+    pub(super) fn publish_kv_changes_with_conductor(
+        supervisor: &KvIndexSupervisor,
+        workers: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        conductor: Option<&Arc<ExternalRegistrations>>,
         history: Option<HistoryPlugin>,
         changed: impl Fn(&str) -> bool,
     ) {
@@ -235,7 +254,43 @@ impl Router {
                 continue;
             }
             if let Some(registration) = current.get(worker.base_url()) {
-                Self::attach_kv_provider(policies, &worker, Some(registration), None, history);
+                if let (Some(conductor), Some(info)) =
+                    (conductor, registration.info.as_ref())
+                {
+                    match supervisor.worker_event_sources(worker.base_url()) {
+                        Some(sources) => {
+                            let hash_seed = supervisor.worker_hash_seed(worker.base_url());
+                            Self::register_external_target(
+                                conductor,
+                                worker.base_url(),
+                                info,
+                                &sources,
+                                worker.url(),
+                                hash_seed.as_deref(),
+                            );
+                        }
+                        None => warn!(
+                            worker_url = worker.url(),
+                            "conductor mode needs this worker's event endpoints, but discovery \
+                             reported none and no --kv-event-source / --pd-kv-events is configured; \
+                             it will not be registered and cannot earn placement credit"
+                        ),
+                    }
+                }
+                let effective = Self::conductor_registration(
+                    Some(registration),
+                    None,
+                    conductor,
+                    Some(supervisor),
+                    worker.as_ref(),
+                );
+                Self::attach_kv_provider(
+                    policies,
+                    &worker,
+                    effective.as_ref(),
+                    None,
+                    history,
+                );
             }
         }
     }
@@ -247,6 +302,47 @@ impl Router {
             .kv_index_supervisor
             .as_ref()
             .and_then(|s| s.worker_registration_for_worker(worker.base_url()));
+        if let Some(conductor) = &self.conductor {
+            if let Some(info) = registration
+                .as_ref()
+                .and_then(|registration| registration.info.as_ref())
+                .or(info)
+            {
+                match self
+                    .kv_index_supervisor
+                    .as_ref()
+                    .and_then(|supervisor| supervisor.worker_event_sources(worker.base_url()))
+                {
+                    Some(sources) => {
+                        let hash_seed = self
+                            .kv_index_supervisor
+                            .as_ref()
+                            .and_then(|supervisor| supervisor.worker_hash_seed(worker.base_url()));
+                        Self::register_external_target(
+                            conductor,
+                            worker.base_url(),
+                            info,
+                            &sources,
+                            worker.url(),
+                            hash_seed.as_deref(),
+                        );
+                    }
+                    None => warn!(
+                        worker_url = worker.url(),
+                        "conductor mode needs this worker's event endpoints, but discovery \
+                         reported none and no --kv-event-source / --pd-kv-events is configured; \
+                         it will not be registered and cannot earn placement credit"
+                    ),
+                }
+            }
+        }
+        let registration = Self::conductor_registration(
+            registration.as_ref(),
+            info,
+            self.conductor.as_ref(),
+            self.kv_index_supervisor.as_deref(),
+            worker.as_ref(),
+        );
         Self::attach_kv_provider(
             &self.policy_registry,
             worker,
@@ -254,6 +350,90 @@ impl Router {
             info,
             self.completion_history,
         );
+    }
+
+    pub(super) fn conductor_registration(
+        registration: Option<&WorkerRegistration>,
+        fallback_info: Option<&WorkerKvInfo>,
+        conductor: Option<&Arc<ExternalRegistrations>>,
+        supervisor: Option<&KvIndexSupervisor>,
+        worker: &dyn Worker,
+    ) -> Option<WorkerRegistration> {
+        let Some(conductor) = conductor else {
+            return registration.cloned();
+        };
+        let local = worker.dp_rank().unwrap_or(0) as u32;
+        let mapped = supervisor.map_or(Some(local), |supervisor| {
+            supervisor.worker_index_rank(worker.base_url(), local)
+        });
+        let provider = conductor.provider_for_rank(local, mapped);
+        let mut effective = registration.cloned().unwrap_or(WorkerRegistration {
+            revision: 0,
+            info: fallback_info.cloned(),
+            provider: None,
+            current: None,
+        });
+        if effective.info.is_none() {
+            effective.info = fallback_info.cloned();
+        }
+        effective.provider = Some(provider);
+        Some(effective)
+    }
+
+    pub(super) fn register_external_target(
+        registrations: &Arc<ExternalRegistrations>,
+        base_url: &str,
+        info: &WorkerKvInfo,
+        sources: &[(String, Option<String>)],
+        worker_url: &str,
+        worker_hash_seed: Option<&str>,
+    ) {
+        let registrations = registrations.clone();
+        let base_url = base_url.to_owned();
+        let info = info.clone();
+        let sources = sources.to_vec();
+        let worker_url = worker_url.to_owned();
+        let worker_hash_seed = worker_hash_seed.map(str::to_owned);
+        let generation = registrations.reserve(&base_url, &info.instance_id);
+        let run = move || {
+            for error in registrations.register_reserved(
+                &base_url,
+                &info,
+                &sources,
+                worker_hash_seed.as_deref(),
+                generation,
+            ) {
+                warn!(%error, worker_url, "conductor registration failed");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _ = handle.spawn_blocking(run);
+            }
+            Err(_) => run(),
+        }
+    }
+
+    pub(super) fn remove_external_target(
+        registrations: &Arc<ExternalRegistrations>,
+        base: &str,
+    ) {
+        let Some((instance_id, generation)) = registrations.begin_remove(base) else {
+            return;
+        };
+        let registrations = registrations.clone();
+        let base = base.to_owned();
+        let run = move || {
+            for error in registrations.finish_remove(&base, &instance_id, generation) {
+                warn!(%error, base, "conductor unregister failed");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let _ = handle.spawn_blocking(run);
+            }
+            Err(_) => run(),
+        }
     }
 
     // Register the model first so its policy, not just the default, receives the binding.
@@ -287,6 +467,16 @@ impl Router {
     // Under kv_membership. An empty slot can still have a retiring source or
     // an in-flight probe. Other ranks sharing the base retain their publisher.
     pub(super) fn retire_unshared_source(&self, base: &str, outgoing: Option<&str>) {
+        let no_other_worker = !self
+            .worker_registry
+            .get_by_type(&WorkerType::Regular)
+            .iter()
+            .any(|worker| worker.base_url() == base && Some(worker.url()) != outgoing);
+        if no_other_worker {
+            if let Some(registrations) = &self.conductor {
+                Self::remove_external_target(registrations, base);
+            }
+        }
         let Some(supervisor) = &self.kv_index_supervisor else {
             return;
         };
@@ -294,12 +484,7 @@ impl Router {
         if supervisor.worker_admission(base).is_none() {
             return;
         }
-        if !self
-            .worker_registry
-            .get_by_type(&WorkerType::Regular)
-            .iter()
-            .any(|worker| worker.base_url() == base && Some(worker.url()) != outgoing)
-        {
+        if no_other_worker {
             if outgoing.is_some() {
                 supervisor.retire_for_replacement(base);
             } else {

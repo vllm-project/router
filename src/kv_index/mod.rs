@@ -1,7 +1,12 @@
 //! Multi-tier KV cache placement index, fed by engine events.
 
-pub(crate) mod config;
+pub mod config;
+pub mod provider;
 pub use config::apply_kv_layout_file;
+pub use config::backend::{
+    apply_kv_index_document, ConductorBackendConfig, ConductorHashSettings, KvIndexBackend,
+    KvIndexConfig,
+};
 pub(crate) mod observation;
 pub mod request_hash;
 mod routing_provider;
@@ -39,10 +44,10 @@ pub use layout::{
 pub use source::binding::SourceBinding;
 pub(crate) use source::endpoints::canonical_endpoint;
 pub use source::events::decode::decode_batch;
+pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::events::event_stream::{
     EventStream, EventSubscriberHandle, StreamError, StreamLease,
 };
-pub(crate) use source::events::mooncake_store::StoreDiskContinuation;
 pub use source::SourceError;
 pub use storage::KvBlockIndexer;
 pub use types::{

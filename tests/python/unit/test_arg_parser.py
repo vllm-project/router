@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("kv_index_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -273,7 +274,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("kv_index_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -285,8 +287,13 @@ class TestSessionAffinityArgs:
             > names.index("mooncake_store_events")
             > names.index("listen_backlog")
         )
+        assert names.index("kv_index_config") > names.index("kv_aware_completion_history")
+        assert names.index("kv_index_config") > names.index("kv_event_topic")
+        assert names.index("kv_index_config") > names.index("pd_pair")
+        assert names.index("kv_index_config") > names.index("session_affinity")
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
+        assert signature.parameters["kv_index_config"].default is None
 
         from vllm_router_rs import PolicyType
 

@@ -85,6 +85,7 @@ struct Router {
     kv_event_strict_recovery: bool,
     kv_hybrid_layout: Option<std::path::PathBuf>,
     mooncake_store_events: Option<String>,
+    kv_index_config: Option<std::path::PathBuf>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
@@ -187,6 +188,7 @@ impl Router {
                     kv_penalty_external: self.kv_penalty_external,
                     kv_penalty_disk: self.kv_penalty_disk,
                     static_kv_event_sources: Box::default(),
+                    kv_index: None,
                 },
                 PolicyType::PowerOfTwo => ConfigPolicyConfig::PowerOfTwo {
                     load_check_interval_secs: 5, // Default value
@@ -200,7 +202,7 @@ impl Router {
         };
 
         // Determine routing mode
-        let mode = if self.enable_igw {
+        let mut mode = if self.enable_igw {
             // IGW mode - routing mode is not used in IGW, but we need to provide a placeholder
             RoutingMode::Regular {
                 worker_urls: vec![],
@@ -242,6 +244,11 @@ impl Router {
                 reason: "--kv-event-source requires the kv_aware policy".to_string(),
             });
         }
+
+        // Placement-index document. Read here rather than in the CLI so the
+        // Python entry point and the binary share one code path.
+        let kv_index = crate::kv_index::KvIndexConfig::load(self.kv_index_config.as_deref())?;
+        (policy, mode) = crate::kv_index::apply_kv_index_document(kv_index, policy, mode)?;
 
         // Service discovery configuration
         let discovery = if self.service_discovery {
@@ -460,7 +467,8 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        kv_index_config = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,6 +564,7 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        kv_index_config: Option<std::path::PathBuf>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -616,6 +625,7 @@ impl Router {
             kv_event_strict_recovery,
             kv_hybrid_layout,
             mooncake_store_events,
+            kv_index_config,
             kv_event_topic,
             pd_pair,
             worker_startup_timeout_secs,
