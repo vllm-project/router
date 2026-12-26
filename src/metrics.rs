@@ -155,6 +155,14 @@ pub fn init_metrics() {
         "vllm_router_kv_batch_rejections_total",
         "KV batches rejected before event admission by reason"
     );
+    describe_gauge!(
+        "vllm_router_kv_index_sources",
+        "Registered worker/rank KV event sources by observed index visibility"
+    );
+    describe_gauge!(
+        "vllm_router_kv_index_ranks",
+        "Registered KV index ranks by routing role"
+    );
     describe_counter!(
         "vllm_router_kv_index_requests_total",
         "Completed index lookups by result, counting a shared miss once"
