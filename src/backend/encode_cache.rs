@@ -249,12 +249,19 @@ mod tests {
     }
 
     impl Tokenizer for CountingTokenizer {
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            added_tokens: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if text == "fail" {
-                return Err(TokenizerError("test failure".into()));
+                return Err(TokenizerError::Backend {
+                    message: "test failure".into(),
+                });
             }
-            let mut ids = self.inner.encode(text, special)?;
+            let mut ids = self.inner.encode_with(text, special, added_tokens)?;
             ids.extend([self.suffix, u32::from(special)]);
             Ok(ids)
         }

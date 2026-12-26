@@ -1,6 +1,6 @@
 """Compare Router KV credit with actual reuse on hybrid model workers.
 
-Set ROUTER_BIN to a binary that includes PR #493 and run with vLLM 0.30.0.
+Set ROUTER_BIN to a binary that includes PR #493 and use vLLM 0.36.0 for ready CI.
 Merge cases can use one worker for cache accounting or multiple workers to
 also check cache-holder selection. 1P1D requires two workers. GPUs per worker
 are set by tensor parallel size. Use `-k` to select a model, protocol, or variant.

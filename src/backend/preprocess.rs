@@ -27,10 +27,7 @@ use crate::protocols::spec::{
     ChatCompletionRequest, ChatMessage as SpecChatMessage, CompletionRequest, LoRAPath,
     PromptInput, ToolChoice as SpecToolChoice, ToolChoiceValue, UserMessageContent,
 };
-use vllm_chat::{
-    AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
-    ReasoningEffort as VllmReasoningEffort,
-};
+use vllm_chat::{AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice, EffortValue};
 
 /// HTTP routing uses the worker's own render contract, not the gRPC model
 /// frontend: HTTP workers can have different templates and tokenizer settings.
@@ -1413,6 +1410,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
                 strict: None,
+                defer_loading: None,
             })
         })
         .collect()
@@ -1441,7 +1439,7 @@ fn spec_tool_choice_to_upstream(choice: Option<&SpecToolChoice>) -> Result<Optio
         .transpose()
 }
 
-fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmReasoningEffort>> {
+fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<EffortValue>> {
     request
         .reasoning_effort
         .as_ref()
@@ -2498,8 +2496,8 @@ mod tests {
             session_id: None,
         })
         .unwrap();
-        assert_eq!(chat.tools().len(), 1);
-        assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.listed_tools().len(), 1);
+        assert_eq!(chat.listed_tools()[0].name, "weather");
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"

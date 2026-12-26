@@ -18,12 +18,9 @@ RUN uv venv --python 3.12 --seed /opt/vllm-router-ci/.venv
 ENV VIRTUAL_ENV=/opt/vllm-router-ci/.venv
 ENV PATH="/opt/vllm-router-ci/.venv/bin:/root/.local/bin:${PATH}"
 
-# Same packages the P/D jobs used to install on every run. L1 skips lm-eval
-# at runtime. vllm is pinned to the same release as the vLLM git tag in
-# Cargo.toml. An unpinned install stays cached until this file changes and can
-# still resolve a CUDA 12 torch wheel. The import below fails the image build
-# unless torch reports CUDA 13 and nixl loaded the cu13 extension.
-RUN uv pip install 'vllm==0.30.0' --torch-backend=cu130 \
+# Match the vLLM git tag in Cargo.toml. Use PyPI for the CUDA 13 wheels:
+# the cu130 index lacks torchaudio 2.11.1 and torchvision 0.29.2.
+RUN uv pip install 'vllm==0.36.0' \
     && uv pip install nixl-cu13 \
     && uv pip install nixl --no-deps \
     && uv pip install requests pytest 'psutil>=6.0' openai hf_transfer 'lm-eval[api]==0.4.12' 'agentinfer==0.2.0' \

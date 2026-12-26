@@ -178,7 +178,7 @@ steps:
     command: |
       bash <<'BASH'
       set -euo pipefail
-      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.36.0", version("vllm")'
       mkdir -p /tmp/kv-aware-hybrid
       python -m pytest -q -s -p no:cacheprovider \
         --confcutdir=tests/python/e2e/function/kv_aware \
@@ -220,7 +220,7 @@ steps:
       - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
       - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
     mirror_hardwares: l4_2
-    # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
+    # vLLM 0.36.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:
       LOG_DIR: "/tmp/vllm-router-grpc-pd"
       RUN_PREFILL_BYPASS_SMOKE: "1"
