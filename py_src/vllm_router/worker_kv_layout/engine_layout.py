@@ -181,14 +181,15 @@ def _runtime_group_capability(
 def _tail_drop_groups(
     scheduler: Any, coordinator: Any, groups: list[dict[str, Any]]
 ) -> list[int] | None:
+    lookahead = getattr(scheduler, "num_hash_lookahead_tokens", None)
     if not scheduler.num_spec_tokens:
-        return []
-    if getattr(coordinator, "skips_eagle_block_drop", False):
+        return None if lookahead else []
+    if not lookahead and getattr(coordinator, "skips_eagle_block_drop", False):
         return []
     use_eagle_block_drop = getattr(scheduler, "use_eagle_block_drop", None)
     if use_eagle_block_drop is False:
         return []
-    if use_eagle_block_drop is not True:
+    if use_eagle_block_drop is not True or lookahead:
         return None
     # Ascend can merge and filter groups before cache lookup. The model's
     # raw EAGLE group IDs do not describe the effective tail drop.
@@ -232,6 +233,32 @@ def _cache_group_metadata(engine: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _prefill_speculative_tokens(
+    config: Any, scheduler: Any, coordinator: Any
+) -> int | None:
+    # A vLLM 0.36 producer can skip target verification while retaining the
+    # configured drafter's KV layout and hash lookahead for the decoder.
+    speculative = getattr(config, "speculative_config", None)
+    transfer = getattr(config, "kv_transfer_config", None)
+    pool = getattr(coordinator, "block_pool", None)
+    tokens = getattr(config, "num_speculative_tokens", None)
+    if (
+        getattr(speculative, "prefill_skip_draft_verification", False) is not True
+        or getattr(transfer, "is_kv_producer", False) is not True
+        or getattr(scheduler, "vllm_config", None) is not config
+        or type(scheduler.num_spec_tokens) is not int
+        or getattr(config, "num_scheduled_spec_tokens", None) != 0
+        or getattr(pool, "num_hash_lookahead_tokens", None)
+        != scheduler.num_hash_lookahead_tokens
+        or hasattr(scheduler, "use_eagle_block_drop")
+        or hasattr(coordinator, "drop_eagle_group_ids")
+        or type(tokens) is not int
+        or not 0 < tokens <= 2**32 - 1
+    ):
+        return None
+    return tokens
+
+
 def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | None:
     from vllm import envs
     from vllm.v1.core.kv_cache_utils import NONE_HASH
@@ -263,24 +290,24 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         groups.append(entry)
 
     coordinator = scheduler.kv_cache_manager.coordinator
-    tail_drop_groups = _tail_drop_groups(scheduler, coordinator, groups)
     hash_lookahead_tokens = getattr(scheduler, "num_hash_lookahead_tokens", 0)
     configured_lookahead = getattr(config, "num_hash_lookahead_tokens", 0)
+    speculative_tokens = scheduler.num_spec_tokens
+    tail_drop_groups: list[int] | None
+    if hash_lookahead_tokens and speculative_tokens == 0:
+        speculative_tokens = _prefill_speculative_tokens(config, scheduler, coordinator)
+        tail_drop_groups = []
+    else:
+        tail_drop_groups = _tail_drop_groups(scheduler, coordinator, groups)
     if (
         not groups
+        or speculative_tokens is None
         or tail_drop_groups is None
         or type(hash_lookahead_tokens) is not int
         or hash_lookahead_tokens < 0
         or hash_lookahead_tokens != configured_lookahead
         or getattr(scheduler, "hash_lookahead_tokens", 0)
         not in (0, hash_lookahead_tokens)
-        or (
-            hash_lookahead_tokens
-            and (
-                not scheduler.num_spec_tokens
-                or getattr(scheduler, "use_eagle_block_drop", True)
-            )
-        )
         or not isinstance(NONE_HASH, bytes)
         or len(NONE_HASH) != 32
     ):
@@ -299,7 +326,7 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         "prefix_caching": True,
         "partial_hash_hits": getattr(coordinator, "enable_partial_hash_hits", False),
         "hash_lookahead_tokens": hash_lookahead_tokens,
-        "speculative_tokens": scheduler.num_spec_tokens,
+        "speculative_tokens": speculative_tokens,
         "tail_drop_groups": tail_drop_groups,
         "declared_groups": len(groups),
         "groups": groups,

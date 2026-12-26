@@ -572,6 +572,66 @@ async def fetch_capabilities(monkeypatch, source_ranks, reports, *, per_rank=Fal
     return result
 
 
+@pytest.fixture
+def prefill_without_verification(runtime_engine):
+    config = runtime_engine.vllm_config
+    config.speculative_config = SimpleNamespace(prefill_skip_draft_verification=True)
+    config.kv_transfer_config.is_kv_producer = True
+    config.num_speculative_tokens = 3
+    config.num_scheduled_spec_tokens = 0
+    config.num_hash_lookahead_tokens = 1
+    scheduler = runtime_engine.scheduler
+    scheduler.vllm_config = config
+    scheduler.num_spec_tokens = 0
+    scheduler.num_hash_lookahead_tokens = 1
+    scheduler.kv_cache_manager.coordinator = SimpleNamespace(
+        block_pool=SimpleNamespace(num_hash_lookahead_tokens=1)
+    )
+    return runtime_engine
+
+
+@pytest.mark.asyncio
+async def test_prefill_keeps_drafter_hash_contract(prefill_without_verification):
+    engine = prefill_without_verification
+    report = engine_layout._engine_routing_report(engine)
+    core = SimpleNamespace(call_utility_all_async=AsyncMock(return_value=[report]))
+    client = SimpleNamespace(engine_core=core)
+    async with _capabilities_client(client) as http:
+        response = await http.get("/kv_routing_capabilities")
+    assert response.status_code == 200
+    rank = response.json()["ranks"][0]
+    assert rank["speculative_tokens"] == 3
+    assert rank["hash_lookahead_tokens"] == 1
+    assert rank["tail_drop_groups"] == []
+
+
+@pytest.mark.parametrize("tokens", [None, 0, -1, True, 2**32])
+def test_prefill_needs_a_configured_drafter(prefill_without_verification, tokens):
+    engine = prefill_without_verification
+    engine.vllm_config.num_speculative_tokens = tokens
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+
+
+def test_prefill_rejects_inconsistent_draft_policy(prefill_without_verification):
+    engine = prefill_without_verification
+    config = engine.vllm_config
+    coordinator = engine.scheduler.kv_cache_manager.coordinator
+    config.speculative_config.prefill_skip_draft_verification = False
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+    config.speculative_config.prefill_skip_draft_verification = True
+    config.kv_transfer_config.is_kv_producer = False
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+    config.kv_transfer_config.is_kv_producer = True
+    config.num_scheduled_spec_tokens = 3
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+    config.num_scheduled_spec_tokens = 0
+    coordinator.block_pool.num_hash_lookahead_tokens = 0
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+    coordinator.block_pool.num_hash_lookahead_tokens = 1
+    coordinator.drop_eagle_group_ids = {0}
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("per_rank", "ranks"), [(True, (2, 3)), (False, (2, 3)), (False, (2,))]
