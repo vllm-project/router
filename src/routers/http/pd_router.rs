@@ -79,7 +79,7 @@ pub struct PdRouterBase {
     pub worker_loads: Arc<tokio::sync::watch::Receiver<HashMap<String, isize>>>,
     pub load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     pub client: Client,
-    api_key: Option<String>,
+    api_key: Option<crate::backend::RedactedWorkerKey>,
     admin_auth: PdAdminAuth,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
@@ -227,7 +227,7 @@ impl PdRouterBase {
                     request,
                     route,
                     headers,
-                    self.api_key.as_deref(),
+                    self.api_key.as_ref().map(|key| key.as_str()),
                     self.prefix_preparation_timeout,
                     false,
                 )
@@ -991,7 +991,7 @@ impl PdRouterBase {
             worker_loads,
             load_monitor_handle,
             client: ctx.client.clone(),
-            api_key: ctx.router_config.api_key.clone(),
+            api_key: ctx.router_config.api_key.clone().map(Into::into),
             admin_auth,
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
@@ -1524,6 +1524,16 @@ mod tests {
     use crate::routers::test_support::{
         start_admin_auth_mock_server, start_pd_admin_auth_mock_server,
     };
+
+    #[test]
+    fn pd_router_debug_redacts_worker_api_key() {
+        let mut router = create_test_pd_router();
+        router.api_key = Some("worker-secret".to_owned().into());
+
+        let debug = format!("{router:?}");
+        assert!(!debug.contains("worker-secret"));
+        assert!(debug.contains("api_key: Some([REDACTED])"));
+    }
 
     fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());

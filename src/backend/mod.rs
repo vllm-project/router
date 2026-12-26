@@ -18,7 +18,7 @@
 
 mod auth;
 use auth::set_bearer_auth;
-pub(crate) use auth::WorkerAuth;
+pub(crate) use auth::{RedactedWorkerKey, WorkerAuth};
 
 pub mod completion;
 pub mod control;

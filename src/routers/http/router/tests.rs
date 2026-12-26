@@ -20,6 +20,21 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+#[tokio::test]
+async fn router_debug_redacts_worker_api_key() {
+    let config = crate::config::RouterConfig {
+        api_key: Some("worker-secret".to_owned()),
+        ..Default::default()
+    };
+    let ctx =
+        Arc::new(crate::server::AppContext::new(config, Client::new(), 10, None, vec![]).unwrap());
+    let router = Router::new(vec![], &ctx).await.unwrap();
+
+    let debug = format!("{router:?}");
+    assert!(!debug.contains("worker-secret"));
+    assert!(debug.contains("api_key: Some([REDACTED])"));
+}
+
 #[test]
 fn discover_pinned_workers_once_per_origin() {
     assert!(super::validate_http_rank("http://host:8000@0", 1).is_err());

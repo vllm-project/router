@@ -11,6 +11,28 @@ use super::{is_grpc_url, strip_dp_suffix};
 #[derive(Clone, Default)]
 pub(crate) struct WorkerAuth(Option<Arc<Credential>>);
 
+/// Worker key kept in router state that can be safely included in `Debug` output.
+#[derive(Clone)]
+pub(crate) struct RedactedWorkerKey(String);
+
+impl RedactedWorkerKey {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedWorkerKey {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Debug for RedactedWorkerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 struct Credential {
     key: Arc<str>,
     grpc_workers: HashSet<String>,

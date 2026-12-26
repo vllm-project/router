@@ -3,6 +3,7 @@ use crate::config::validation::ConfigValidator;
 pub use crate::kv_index::config::{PdKvEventSources, StaticKvEventSources};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use crate::program_core::{
     CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
@@ -30,7 +31,7 @@ fn default_sse_forward_stall_timeout_secs() -> u64 {
 }
 
 /// Main router configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RouterConfig {
     /// Optional encoder orchestration for E+PD or E/P/D routing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +161,87 @@ pub struct RouterConfig {
     /// Optional Program-level admission and continuity scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scheduling: Option<ProgramSchedulingConfig>,
+}
+
+impl fmt::Debug for RouterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RouterConfig")
+            .field("epd", &self.epd)
+            .field("mode", &self.mode)
+            .field("pd_kv_event_sources", &self.pd_kv_event_sources)
+            .field("pd_worker_pairs", &self.pd_worker_pairs)
+            .field("kv_event_strict_recovery", &self.kv_event_strict_recovery)
+            .field("mooncake_store_events", &self.mooncake_store_events)
+            .field("connection_mode", &self.connection_mode)
+            .field("policy", &self.policy)
+            .field("prefill_policy", &self.prefill_policy)
+            .field("decode_policy", &self.decode_policy)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("max_payload_size", &self.max_payload_size)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field(
+                "sse_forward_stall_timeout_secs",
+                &self.sse_forward_stall_timeout_secs,
+            )
+            .field(
+                "worker_startup_timeout_secs",
+                &self.worker_startup_timeout_secs,
+            )
+            .field(
+                "worker_startup_check_interval_secs",
+                &self.worker_startup_check_interval_secs,
+            )
+            .field(
+                "intra_node_data_parallel_size",
+                &self.intra_node_data_parallel_size,
+            )
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "allow_plaintext_grpc_worker_auth",
+                &self.allow_plaintext_grpc_worker_auth,
+            )
+            .field("api_key_validation_urls", &self.api_key_validation_urls)
+            .field("discovery", &self.discovery)
+            .field("metrics", &self.metrics)
+            .field("log_dir", &self.log_dir)
+            .field("log_level", &self.log_level)
+            .field("request_id_headers", &self.request_id_headers)
+            .field("max_concurrent_requests", &self.max_concurrent_requests)
+            .field("queue_size", &self.queue_size)
+            .field("queue_timeout_secs", &self.queue_timeout_secs)
+            .field(
+                "rate_limit_tokens_per_second",
+                &self.rate_limit_tokens_per_second,
+            )
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("retry", &self.retry)
+            .field("circuit_breaker", &self.circuit_breaker)
+            .field("disable_retries", &self.disable_retries)
+            .field("disable_circuit_breaker", &self.disable_circuit_breaker)
+            .field(
+                "kv_aware_session_affinity_ttl_secs",
+                &self.kv_aware_session_affinity_ttl_secs,
+            )
+            .field(
+                "kv_aware_completion_history",
+                &self.kv_aware_completion_history,
+            )
+            .field("session_affinity", &self.session_affinity)
+            .field("session_affinity_ttl_secs", &self.session_affinity_ttl_secs)
+            .field(
+                "prefix_preparation_timeout_ms",
+                &self.prefix_preparation_timeout_ms,
+            )
+            .field("health_check", &self.health_check)
+            .field("enable_igw", &self.enable_igw)
+            .field("history_backend", &self.history_backend)
+            .field("enable_profiling", &self.enable_profiling)
+            .field("profile_timeout_secs", &self.profile_timeout_secs)
+            .field("kv_connector", &self.kv_connector)
+            .field("program_scheduling", &self.program_scheduling)
+            .finish()
+    }
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -1613,6 +1695,22 @@ mod tests {
     use super::*;
 
     // ============= RouterConfig Tests =============
+
+    #[test]
+    fn router_config_debug_redacts_worker_key_without_changing_serde() {
+        let config = RouterConfig {
+            api_key: Some("worker-secret".to_owned()),
+            ..Default::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("worker-secret"));
+        assert!(debug.contains("api_key: Some(\"[REDACTED]\")"));
+
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["api_key"], "worker-secret");
+        let restored: RouterConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.api_key.as_deref(), Some("worker-secret"));
+    }
 
     #[test]
     fn token_count_knobs_fail_fast_on_unmatchable_values() {
