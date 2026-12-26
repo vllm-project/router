@@ -7,7 +7,7 @@ mod typed_placement;
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
 use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
-use crate::backend::health::check_grpc_health_within;
+use crate::backend::health::{check_grpc_health_within, health_diagnostic_target};
 use crate::backend::preprocess::{http_cache_read_fallback, prepare_http_kv_inputs};
 use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
@@ -15,7 +15,8 @@ use crate::backend::token_count::{
 use crate::backend::{stream_output::OutputFrameProducer, PrepareError};
 use crate::config::types::RetryConfig;
 use crate::core::worker::{
-    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+    fetch_worker_load, flush_worker_cache, http_health_result, worker_get, worker_health_url,
+    UNLABELED_WORKER_MODEL_ID,
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
@@ -546,6 +547,7 @@ impl Router {
                 &worker_urls,
                 ctx.router_config.worker_startup_timeout_secs,
                 ctx.router_config.worker_startup_check_interval_secs,
+                &ctx.router_config.health_check.endpoint,
                 |url| worker_auth.key_for(url),
             )
             .await?;
@@ -575,13 +577,7 @@ impl Router {
 
         // Register workers in the registry
         // In IGW mode, we need to fetch model info from workers
-        let health_config = HealthConfig {
-            timeout_secs: ctx.router_config.health_check.timeout_secs,
-            check_interval_secs: ctx.router_config.health_check.check_interval_secs,
-            endpoint: ctx.router_config.health_check.endpoint.clone(),
-            failure_threshold: ctx.router_config.health_check.failure_threshold,
-            success_threshold: ctx.router_config.health_check.success_threshold,
-        };
+        let health_config = HealthConfig::from(&ctx.router_config.health_check);
         let mut kv_worker_info = HashMap::new();
         let kv_index_supervisor = if let Some((supervisor, signals)) = pending_kv_supervisor {
             drop(signals);
@@ -1298,6 +1294,7 @@ impl Router {
         worker_urls: &[String],
         worker_startup_timeout_secs: u64,
         worker_startup_check_interval_secs: u64,
+        health_endpoint: &str,
         api_key: Option<&str>,
     ) -> Result<(), String> {
         let api_key = api_key.map(Arc::<str>::from);
@@ -1305,6 +1302,7 @@ impl Router {
             worker_urls,
             worker_startup_timeout_secs,
             worker_startup_check_interval_secs,
+            health_endpoint,
             |_| api_key.clone(),
         )
         .await
@@ -1314,6 +1312,7 @@ impl Router {
         worker_urls: &[String],
         worker_startup_timeout_secs: u64,
         worker_startup_check_interval_secs: u64,
+        health_endpoint: &str,
         key_for: impl Fn(&str) -> Option<Arc<str>>,
     ) -> Result<(), String> {
         if worker_urls.is_empty() {
@@ -1321,6 +1320,7 @@ impl Router {
                 "Timeout waiting for workers to become healthy: no workers provided".to_string(),
             );
         }
+
         // Extract unique base URLs (hosts) for health checks
         // This deduplicates DP-aware URLs like http://host:8081@0, @1, @2, @3
         // to only check http://host:8081 once
@@ -1360,9 +1360,13 @@ impl Router {
 
         loop {
             if budget.remaining().is_zero() {
+                let hosts: Vec<_> = unique_hosts_vec
+                    .iter()
+                    .map(|url| health_diagnostic_target(url))
+                    .collect();
                 let message = format!(
-                    "Timeout {}s waiting for hosts {:?} to become healthy (last health check: {:?}). Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    worker_startup_timeout_secs, unique_hosts_vec, unhealthy_hosts
+                    "Timeout {}s waiting for hosts {:?} to become healthy (last health check: {:?}). Check the probe target and worker availability. To wait longer, increase --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router)",
+                    worker_startup_timeout_secs, hosts, unhealthy_hosts
                 );
                 error!("{}", message);
                 return Err(message);
@@ -1376,37 +1380,37 @@ impl Router {
             let mut health_checks = Vec::new();
             for base_url in &unique_hosts_vec {
                 let client_clone = client.clone();
-                let url_clone = base_url.clone();
                 let api_key = key_for(base_url);
+                let grpc = crate::backend::is_grpc_url(base_url);
+                let health_url = if grpc {
+                    base_url.clone()
+                } else {
+                    worker_health_url(base_url, health_endpoint)
+                };
 
                 let check_health = tokio::spawn(async move {
-                    if crate::backend::is_grpc_url(&url_clone) {
+                    if grpc {
                         match check_grpc_health_within(
-                            &url_clone,
+                            &health_url,
                             api_key.as_deref(),
                             probe_timeout,
                         )
                         .await
                         {
                             Ok(()) => None,
-                            Err(e) => Some((url_clone, e)),
+                            Err(e) => Some((health_diagnostic_target(&health_url), e)),
                         }
                     } else {
-                        let health_url = format!("{}/health", url_clone);
-                        match worker_get(&client_clone, &health_url, api_key.as_deref())
+                        let response = worker_get(&client_clone, &health_url, api_key.as_deref())
                             .timeout(probe_timeout)
                             .send()
-                            .await
-                        {
-                            Ok(res) => {
-                                if res.status().is_success() {
-                                    None
-                                } else {
-                                    Some((url_clone, format!("status: {}", res.status())))
-                                }
-                            }
-                            Err(_) => Some((url_clone, "not ready".to_string())),
-                        }
+                            .await;
+                        let reason = match response {
+                            Ok(res) if res.status().is_success() => return None,
+                            Ok(res) => format!("status: {}", res.status()),
+                            Err(_) => "not ready".to_string(),
+                        };
+                        Some((health_diagnostic_target(&health_url), reason))
                     }
                 });
 
@@ -1486,15 +1490,16 @@ impl Router {
     /// An HTTP check applies no timeout of its own and inherits the client's
     /// `--request-timeout-secs`. A gRPC check is limited to 2 s.
     pub async fn send_health_check(&self, worker_url: &str) -> Response {
-        let health_url = if self.intra_node_data_parallel_size > 1 {
+        let base_url = if self.intra_node_data_parallel_size > 1 {
             // Need to extract the URL from "http://host:port@dp_rank"
             match dp_utils::extract_dp_rank(worker_url) {
                 Ok((worker_url_prefix, _dp_rank)) => worker_url_prefix,
-                Err(e) => {
-                    error!("Failed to extract dp_rank for health check: {}", e);
+                Err(_) => {
+                    let target = health_diagnostic_target(worker_url);
+                    error!(worker_url = %target, "Failed to extract dp_rank for health check");
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to extract dp_rank: {}", e),
+                        format!("Failed to extract dp_rank for health check on {target}"),
                     )
                         .into_response();
                 }
@@ -1503,10 +1508,10 @@ impl Router {
             worker_url
         };
 
-        if crate::backend::is_grpc_url(health_url) {
+        if crate::backend::is_grpc_url(base_url) {
             return match check_grpc_health_within(
-                health_url,
-                self.frontend.worker_key(health_url).as_deref(),
+                base_url,
+                self.frontend.worker_key(base_url).as_deref(),
                 Duration::from_secs(2),
             )
             .await
@@ -1516,49 +1521,30 @@ impl Router {
             };
         }
 
-        let request_builder = worker_get(
-            &self.client,
-            &format!("{}/health", health_url),
-            self.api_key.as_deref(),
-        );
+        let health_url = worker_health_url(base_url, &self.health_config.endpoint);
+        let probe_error = |message: &str, error: reqwest::Error| {
+            let target = health_diagnostic_target(&health_url);
+            let error = error.without_url();
+            error!(worker_url = %target, %error, "{message}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{message} {target}: {error}"),
+            )
+                .into_response()
+        };
 
-        let response = match otel_http::send_request(request_builder).await {
+        let request = worker_get(&self.client, &health_url, self.api_key.as_deref());
+        match otel_http::send_request(request).await {
             Ok(res) => {
                 let status = StatusCode::from_u16(res.status().as_u16())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
                 match res.bytes().await {
                     Ok(body) => (status, body).into_response(),
-                    Err(e) => {
-                        error!(
-                            worker_url = %health_url,
-                            error = %e,
-                            "Failed to read health response body"
-                        );
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Failed to read response body: {}", e),
-                        )
-                            .into_response()
-                    }
+                    Err(error) => probe_error("Failed to read health response from", error),
                 }
             }
-            Err(e) => {
-                error!(
-                    worker_url = %health_url,
-                    error = %e,
-                    "Failed to send health request to worker"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to send request to worker {}: {}", health_url, e),
-                )
-                    .into_response()
-            }
-        };
-
-        // Don't record metrics for health checks
-        response
+            Err(error) => probe_error("Failed to send health request to", error),
+        }
     }
 
     // Helper method to proxy GET requests to the first available worker
@@ -2138,7 +2124,9 @@ impl Router {
             if budget.remaining().is_zero() {
                 let message = format!(
                     "Timeout {}s waiting for worker {} to become healthy (last health check: {}). Please set --router-worker-startup-timeout-secs (vllm_router.launch_server) or --worker-startup-timeout-secs (vllm_worker.router) to a larger value",
-                    self.worker_startup_timeout_secs, worker_url, last_health_error
+                    self.worker_startup_timeout_secs,
+                    health_diagnostic_target(&base),
+                    last_health_error
                 );
                 error!("{}", message);
                 return Err(message);
@@ -2154,14 +2142,10 @@ impl Router {
                 )
                 .await
             } else {
-                let health_url = format!("{base}/health");
+                let health_url = worker_health_url(&base, &self.health_config.endpoint);
                 let request = worker_get(&client, &health_url, self.api_key.as_deref())
                     .timeout(budget.probe(health_timeout));
-                match otel_http::send_request(request).await {
-                    Ok(res) if res.status().is_success() => Ok(()),
-                    Ok(res) => Err(format!("HTTP health status {}", res.status())),
-                    Err(error) => Err(error.to_string()),
-                }
+                http_health_result(&health_url, otel_http::send_request(request).await)
             };
 
             match health_result {

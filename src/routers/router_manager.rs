@@ -5,7 +5,7 @@
 //! - Multi-Router Mode (enable_igw=true): RouterManager coordinates everything
 
 use crate::config::RouterConfig;
-use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
+use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
 use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
@@ -257,29 +257,24 @@ impl RouterManager {
             labels.insert("cost".to_string(), cost.to_string());
         }
 
-        let worker = match config.worker_type.as_deref() {
-            Some("prefill") => WorkerFactory::create_prefill_with_labels(
-                config.url.clone(),
-                config.bootstrap_port,
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            Some("decode") => WorkerFactory::create_decode_with_labels(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-            ),
-            // IGW registers one endpoint per group. Keep its size so canaries
-            // skip unpinned multi-rank workers.
-            _ => WorkerFactory::create_regular_with_labels_and_dp_size(
-                config.url.clone(),
-                labels.clone(),
-                CircuitBreakerConfig::default(),
-                self.config.intra_node_data_parallel_size,
-            ),
+        let worker_type = match config.worker_type.as_deref() {
+            Some("prefill") => WorkerType::Prefill {
+                bootstrap_port: config.bootstrap_port,
+            },
+            Some("decode") => WorkerType::Decode,
+            _ => WorkerType::Regular,
         };
-
-        let worker_arc: Arc<dyn Worker> = Arc::from(worker);
+        let mut worker = BasicWorker::new(config.url.clone(), worker_type)
+            .with_labels(labels.clone())
+            .with_health_config((&self.config.health_check).into());
+        // IGW registers one endpoint per group. Keep its size so canaries
+        // skip unpinned multi-rank workers.
+        if worker.worker_type() == WorkerType::Regular
+            && self.config.intra_node_data_parallel_size > 1
+        {
+            worker = worker.with_dp_size(self.config.intra_node_data_parallel_size);
+        }
+        let worker_arc: Arc<dyn Worker> = Arc::new(worker);
         let policy_hint = labels.get("policy").map(String::as_str);
         let regular = if worker_arc.worker_type() == WorkerType::Regular {
             self.routers

@@ -249,6 +249,9 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
 | `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
+HTTP startup, registration, and runtime probes append `--health-check-endpoint`
+to the worker URL. gRPC workers use the standard gRPC Health service.
+
 ## Logging and metrics
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
@@ -295,9 +298,6 @@ Health checks for workers registered through `--enable-igw` remain anonymous.
 With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
 the token for health, inference and control RPCs.
 Clients authenticate to the router separately with `--api-key-validation-urls`.
-
-The startup wait and `add_worker` always probe `/health`, regardless of
-`--health-check-endpoint`.
 
 ## WASM middleware
 

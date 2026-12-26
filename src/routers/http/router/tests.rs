@@ -6362,19 +6362,42 @@ async fn grpc_stream_load_follows_producer_and_drop_cancels_it() {
 #[tokio::test]
 async fn test_wait_for_healthy_workers_empty_list() {
     // Empty list will return error immediately
-    let result = Router::wait_for_healthy_workers(&[], 1, 1, None).await;
+    let result = Router::wait_for_healthy_workers(&[], 1, 1, "/health", None).await;
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("no workers provided"));
 }
 
 #[tokio::test]
-async fn test_wait_for_healthy_workers_invalid_urls() {
-    // This test will timeout quickly since the URLs are invalid
-    let result =
-        Router::wait_for_healthy_workers(&["http://nonexistent:8080".to_string()], 1, 1, None)
-            .await;
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("Timeout"));
+async fn test_wait_for_healthy_workers_reports_failed_probe_endpoint() {
+    // Basic auth for the mock credentials "test-user:test-pass".
+    let (url, server) = start_health_auth_mock(
+        "/worker/missing",
+        Some("Basic dGVzdC11c2VyOnRlc3QtcGFzcw==".to_owned()),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let worker = format!("{url}/worker");
+    let credentialed_worker = worker.replacen("http://", "http://test-user:test-pass@", 1);
+    let error = Router::wait_for_healthy_workers(
+        &[credentialed_worker],
+        1,
+        1,
+        "/missing?probe=1#probe-fragment",
+        None,
+    )
+    .await
+    .unwrap_err();
+    for private in ["test-user", "test-pass", "probe=1", "probe-fragment"] {
+        assert!(
+            !error.contains(private),
+            "startup timeout includes a private URL component"
+        );
+    }
+    assert!(error.contains("Timeout"), "{error}");
+    assert!(error.contains("404 Not Found"), "{error}");
+    assert!(error.contains(&format!("hosts [\"{worker}\"]")), "{error}");
+    assert!(error.contains(&format!("{worker}/missing")), "{error}");
+    server.abort();
 }
 
 // =============================
@@ -7088,14 +7111,14 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
     assert_eq!(pick("b", &fresh), pinned);
 }
 
-/// Helper: start a minimal mock server that responds 200 on /health.
-async fn start_healthy_mock_server() -> (String, tokio::task::JoinHandle<()>) {
+/// Start a mock server that responds 200 on the given path.
+async fn start_healthy_mock_server(path: &str) -> (String, tokio::task::JoinHandle<()>) {
     use axum::{routing::get, Router as AxumRouter};
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = AxumRouter::new().route("/health", get(|| async { "ok" }));
+    let app = AxumRouter::new().route(path, get(|| async { "ok" }));
     let handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -7104,17 +7127,121 @@ async fn start_healthy_mock_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn test_wait_for_healthy_workers_all_healthy() {
-    let (url, _handle) = start_healthy_mock_server().await;
-    let result = Router::wait_for_healthy_workers(&[url], 5, 1, None).await;
-    assert!(result.is_ok());
+async fn custom_http_health_endpoint_for_regular_workers() {
+    use crate::config::{HealthCheckConfig, RouterConfig};
+
+    let (url, server) = start_healthy_mock_server("/{worker}/readyz").await;
+    let config = RouterConfig {
+        health_check: HealthCheckConfig {
+            endpoint: "/readyz".into(),
+            ..Default::default()
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    };
+    let startup = format!("{url}/startup");
+    let added = format!("{url}/added/");
+    let (router, ctx) = start_router(config, vec![startup]).await;
+    router.add_worker(&added).await.unwrap();
+    let worker = ctx.worker_registry.get_by_url(&added).unwrap();
+    worker.check_health_async().await.unwrap();
+    assert_eq!(
+        router.send_health_check(worker.url()).await.status(),
+        StatusCode::OK
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_health_error_redacts_private_url_components() {
+    let mut router = create_test_regular_router();
+    // Reject the HTTP request locally, before any network I/O.
+    router.client = Client::builder().https_only(true).build().unwrap();
+    router.health_config.endpoint = "/readyz?probe=private#details".into();
+    for (dp_size, suffix, expected_path) in [(1, "", "/prefix/readyz"), (2, "@bad", "/prefix@bad")]
+    {
+        router.intra_node_data_parallel_size = dp_size;
+        let worker = format!("http://probe-user:probe-pass@worker:8000/prefix{suffix}");
+        let response = router.send_health_check(&worker).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let message = std::str::from_utf8(&body).unwrap();
+        assert!(
+            message.contains(&format!("http://worker:8000{expected_path}")),
+            "{message}"
+        );
+        for private in ["probe-user", "probe-pass", "probe=private", "details"] {
+            assert!(!message.contains(private), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_http_health_endpoint_for_pd_and_igw_registration() {
+    use crate::config::{HealthCheckConfig, RouterConfig};
+    use crate::routers::http::pd_types::PDRouterError;
+    use crate::routers::{http::pd_router::PdRouterBase, router_manager::RouterManager};
+
+    let (url, server) = start_healthy_mock_server("/{worker}/readyz").await;
+    let config = RouterConfig {
+        health_check: HealthCheckConfig {
+            endpoint: "/readyz".into(),
+            ..Default::default()
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    };
+    let ctx =
+        Arc::new(crate::server::AppContext::new(config, Client::new(), 1, None, vec![]).unwrap());
+    let mut pd = PdRouterBase::new(vec![(format!("{url}/prefill"), None)], vec![], &ctx)
+        .await
+        .unwrap();
+    let decode = format!("{url}/decode");
+    pd.add_decode_server(decode.clone()).await.unwrap();
+    ctx.worker_registry
+        .get_by_url(&decode)
+        .unwrap()
+        .check_health_async()
+        .await
+        .unwrap();
+
+    // Fail before connecting to exercise the P/D registration error wrapper.
+    pd.worker_startup_timeout_secs = 0;
+    let error = pd
+        .add_decode_server("http://probe:secret@worker:8000/slot?private".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, PDRouterError::HealthCheckFailed { url } if url == "http://worker:8000/slot"),
+        "{error}"
+    );
+
+    let manager = RouterManager::new(
+        ctx.router_config.clone(),
+        ctx.client.clone(),
+        ctx.worker_registry.clone(),
+        ctx.policy_registry.clone(),
+    );
+    let igw = format!("{url}/igw");
+    let registration =
+        serde_json::from_value(serde_json::json!({"url": igw, "model_id": "test"})).unwrap();
+    manager.add_worker(registration).await.unwrap();
+    ctx.worker_registry
+        .get_by_url(&igw)
+        .unwrap()
+        .check_health_async()
+        .await
+        .unwrap();
+    server.abort();
 }
 
 #[tokio::test]
 async fn test_wait_for_healthy_workers_preserves_host_after_userinfo() {
-    let (url, server) = start_healthy_mock_server().await;
+    let (url, server) = start_healthy_mock_server("/readyz").await;
     let url = url.replacen("http://", "http://@", 1);
-    Router::wait_for_healthy_workers(&[url], 5, 1, None)
+    Router::wait_for_healthy_workers(&[url], 5, 1, "/readyz", None)
         .await
         .unwrap();
     server.abort();
@@ -7124,11 +7251,12 @@ async fn test_wait_for_healthy_workers_preserves_host_after_userinfo() {
 async fn test_wait_for_healthy_workers_partial_health() {
     // One healthy server + one unreachable URL.
     // The new behaviour succeeds when at least one host is healthy.
-    let (healthy_url, _handle) = start_healthy_mock_server().await;
+    let (healthy_url, _handle) = start_healthy_mock_server("/health").await;
     let unreachable_url = "http://127.0.0.1:1".to_string(); // port 1 is unreachable
 
     let result =
-        Router::wait_for_healthy_workers(&[healthy_url, unreachable_url], 5, 1, None).await;
+        Router::wait_for_healthy_workers(&[healthy_url, unreachable_url], 5, 1, "/health", None)
+            .await;
     assert!(result.is_ok());
 }
 
@@ -7178,15 +7306,16 @@ async fn start_delayed_healthy_mock_server(
 
 #[tokio::test]
 async fn test_wait_for_healthy_workers_dp_aware_dedup() {
-    // DP-aware URLs like http://host:port@0, @1, @2 should be deduplicated
-    // to a single /health check on http://host:port.
-    let (base_url, _handle) = start_healthy_mock_server().await;
+    // All ranks share the same HTTP probe, including the numeric path suffix.
+    let (url, server) = start_healthy_mock_server("/prefix@42/readyz").await;
     let dp_urls: Vec<String> = (0..4)
-        .map(|rank| format!("{}@{}", base_url, rank))
+        .map(|rank| format!("{url}/prefix@42@{rank}"))
         .collect();
 
-    let result = Router::wait_for_healthy_workers(&dp_urls, 5, 1, None).await;
-    assert!(result.is_ok());
+    Router::wait_for_healthy_workers(&dp_urls, 5, 1, "/readyz", None)
+        .await
+        .expect("the startup probe must preserve /prefix@42");
+    server.abort();
 }
 
 #[tokio::test]
@@ -7195,7 +7324,7 @@ async fn test_delayed_worker_becomes_routable_via_health_checker() {
     use std::sync::Arc;
 
     // Two workers: one immediately healthy, one delayed (503 for 2s, then 200).
-    let (healthy_url, _h1) = start_healthy_mock_server().await;
+    let (healthy_url, _h1) = start_healthy_mock_server("/health").await;
     let (delayed_url, _h2) =
         start_delayed_healthy_mock_server(std::time::Duration::from_secs(2)).await;
 
@@ -7211,9 +7340,14 @@ async fn test_delayed_worker_becomes_routable_via_health_checker() {
     // ── Step 1: wait_for_healthy_workers (mirrors PdRouterBase::new startup) ──
     // This succeeds because the healthy worker responds immediately,
     // even though the delayed worker is still returning 503.
-    let result =
-        Router::wait_for_healthy_workers(&[healthy_url.clone(), delayed_url.clone()], 10, 1, None)
-            .await;
+    let result = Router::wait_for_healthy_workers(
+        &[healthy_url.clone(), delayed_url.clone()],
+        10,
+        1,
+        "/health",
+        None,
+    )
+    .await;
     assert!(
         result.is_ok(),
         "Startup should succeed with at least one healthy worker"
@@ -7817,6 +7951,35 @@ async fn failed_http_token_preparation_does_not_inject_or_filter_usage() {
     server.abort();
 }
 
+/// Serve `accepted_status` at `path` only when the Authorization header
+/// matches `expected`, including an absent header.
+async fn start_health_auth_mock(
+    path: &str,
+    expected: Option<String>,
+    accepted_status: StatusCode,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{http::header::AUTHORIZATION, routing::get, Router as AxumRouter};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = AxumRouter::new().route(
+        path,
+        get(move |headers: HeaderMap| async move {
+            let sent = headers.get(AUTHORIZATION).map(|value| value.as_bytes());
+            if sent == expected.as_deref().map(str::as_bytes) {
+                accepted_status
+            } else {
+                StatusCode::UNAUTHORIZED
+            }
+        }),
+    );
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{}", addr), handle)
+}
+
 /// Helper: start a server that accepts connections and never answers.
 /// Also returns the number of connections it has accepted.
 async fn start_silent_mock_server() -> (
@@ -7913,10 +8076,15 @@ async fn test_wait_for_healthy_workers_reports_rejected_api_key() {
 
     let (url, server, _) = start_admin_auth_mock_server(Some("worker-key")).await;
 
-    let error =
-        Router::wait_for_healthy_workers(std::slice::from_ref(&url), 5, 1, Some("other-key"))
-            .await
-            .unwrap_err();
+    let error = Router::wait_for_healthy_workers(
+        std::slice::from_ref(&url),
+        5,
+        1,
+        "/health",
+        Some("other-key"),
+    )
+    .await
+    .unwrap_err();
     assert!(error.contains("401"), "{error}");
 
     // add_worker reports the rejected key the same way.
@@ -8758,7 +8926,7 @@ async fn test_add_worker_probes_at_health_check_timeout() {
     use crate::config::{HealthCheckConfig, RouterConfig};
     use std::sync::atomic::Ordering;
 
-    let (startup_url, startup_server) = start_healthy_mock_server().await;
+    let (startup_url, startup_server) = start_healthy_mock_server("/health").await;
     let (silent_url, probes, silent_server) = start_silent_mock_server().await;
     let config = RouterConfig {
         worker_startup_timeout_secs: 30,
@@ -8799,7 +8967,7 @@ async fn test_health_waits_stop_at_startup_timeout() {
     // Startup wait: the check interval exceeds the startup timeout.
     tokio::time::timeout(
         limit,
-        Router::wait_for_healthy_workers(std::slice::from_ref(&silent_url), 1, 30, None),
+        Router::wait_for_healthy_workers(std::slice::from_ref(&silent_url), 1, 30, "/health", None),
     )
     .await
     .expect("the startup wait outlived the startup timeout")
@@ -8811,15 +8979,21 @@ async fn test_health_waits_stop_at_startup_timeout() {
         worker_startup_check_interval_secs: 30,
         health_check: HealthCheckConfig {
             timeout_secs: 30,
+            endpoint: "/readyz?probe_token=private".to_string(),
             ..Default::default()
         },
         ..Default::default()
     };
     let (router, _ctx) = start_router(config, vec![]).await;
-    tokio::time::timeout(limit, router.add_worker(&silent_url))
+    let credentialed_url = silent_url.replacen("http://", "http://probe-user:probe-password@", 1);
+    let error = tokio::time::timeout(limit, router.add_worker(&credentialed_url))
         .await
         .expect("add_worker outlived the startup timeout")
         .unwrap_err();
+    assert!(error.contains(&format!("{silent_url}/readyz")), "{error}");
+    assert!(!error.contains("probe-user"), "{error}");
+    assert!(!error.contains("probe-password"), "{error}");
+    assert!(!error.contains("probe_token"), "{error}");
 
     silent_server.abort();
 }
