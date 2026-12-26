@@ -230,12 +230,6 @@ impl PdRuntime {
 
         // Stage 1: Prepare prefill request with max_tokens=1 and kv_transfer_params
         let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
-        if self.kv_connector == KvConnector::MooncakeV2 && path == "/v1/responses" {
-            // vLLM Responses exposes stop controls but no min_tokens.
-            prefill_request["ignore_eos"] = json!(true);
-            prefill_request["stop"] = json!([]);
-            prefill_request["stop_token_ids"] = json!([]);
-        }
 
         // Generate a connector-specific transfer_id
         let transfer_id = self.generate_transfer_id();
