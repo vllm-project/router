@@ -3,7 +3,7 @@
 //! This module never selects a fallback worker or creates a Program binding.
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
-use crate::core::{Worker, WorkerType};
+use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::policies::{
@@ -19,6 +19,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 pub(super) struct WorkerAttempt {
@@ -63,13 +64,107 @@ impl WorkerAttempt {
 }
 
 impl Router {
-    /// A client error leaves a healthy worker available. Only transitions
-    /// invalidate the cached membership used for Program admission.
-    pub(super) fn record_worker_outcome(&self, worker: &dyn Worker, status: StatusCode) {
-        let was_available = worker.is_available();
-        worker.record_outcome(status.is_success() || status.is_client_error());
-        if was_available != worker.is_available() {
-            self.worker_registry.notify_worker_state_change();
+    pub(super) fn worker_outcome(&self, worker: Arc<dyn Worker>) -> WorkerOutcome {
+        WorkerOutcome {
+            times_opened: worker.circuit_breaker().times_opened(),
+            worker,
+            registry: self.worker_registry.clone(),
+        }
+    }
+}
+
+/// Reports one attempt to the worker's circuit breaker. Consumed on use, so an
+/// attempt is counted once.
+pub(super) struct WorkerOutcome {
+    worker: Arc<dyn Worker>,
+    registry: Arc<WorkerRegistry>,
+    /// How often the circuit had opened when the attempt was sent.
+    times_opened: u64,
+}
+
+impl WorkerOutcome {
+    /// A client error leaves a healthy worker available.
+    pub(super) fn record_status(self, status: StatusCode) {
+        self.record(status.is_success() || status.is_client_error());
+    }
+
+    /// Only transitions invalidate the cached membership used for Program
+    /// admission.
+    pub(super) fn record(self, success: bool) {
+        let was_available = self.worker.is_available();
+        self.worker.record_outcome_from(self.times_opened, success);
+        if was_available != self.worker.is_available() {
+            self.registry.notify_worker_state_change();
+        }
+    }
+}
+
+/// Reports the outcome of a 2xx response when its body ends. A success resets
+/// the breaker's failure count, so recording one at the headers would hide a
+/// worker that breaks every body. This wraps the bytes read from the worker, so
+/// the only error a client can cause is the request timeout, which keeps running
+/// while a slow client holds up the reads.
+pub(super) struct OutcomeStream<S> {
+    body: S,
+    outcome: Option<WorkerOutcome>,
+    /// Time spent waiting for the worker to send more.
+    worker_wait: Duration,
+    /// Time spent waiting to be asked for the first or next chunk.
+    client_wait: Duration,
+    last_poll: Instant,
+    waiting_for_client: bool,
+}
+
+impl<S> OutcomeStream<S> {
+    pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
+        Self {
+            body,
+            outcome,
+            worker_wait: Duration::ZERO,
+            client_wait: Duration::ZERO,
+            last_poll: Instant::now(),
+            waiting_for_client: true,
+        }
+    }
+}
+
+impl<S, T> futures_util::Stream for OutcomeStream<S>
+where
+    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+{
+    type Item = reqwest::Result<T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let waited = self.last_poll.elapsed();
+        if self.waiting_for_client {
+            self.client_wait += waited;
+        } else {
+            self.worker_wait += waited;
+        }
+        let item = Pin::new(&mut self.body).poll_next(cx);
+        self.last_poll = Instant::now();
+        self.waiting_for_client = item.is_ready();
+        let success = match &item {
+            Poll::Ready(None) => true,
+            // A timeout is the worker's fault only if it used up more of the time.
+            Poll::Ready(Some(Err(error))) => {
+                error.is_timeout() && self.client_wait >= self.worker_wait
+            }
+            _ => return item,
+        };
+        if let Some(outcome) = self.outcome.take() {
+            outcome.record(success);
+        }
+        item
+    }
+}
+
+impl<S> Drop for OutcomeStream<S> {
+    /// The body was dropped before it ended: the client left or stalled. That is
+    /// not a worker failure, and clients may close right after `[DONE]`.
+    fn drop(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            outcome.record(true);
         }
     }
 }
@@ -296,6 +391,88 @@ mod tests {
     use crate::policies::{
         regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
     };
+
+    type TestBody =
+        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<()>>>>;
+
+    /// A worker whose open circuit becomes half-open at once.
+    fn worker_with_breaker(failure_threshold: u32) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
+                .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                    failure_threshold,
+                    success_threshold: 1,
+                    timeout_duration: Duration::ZERO,
+                    ..Default::default()
+                }),
+        )
+    }
+
+    fn start_body(worker: &Arc<dyn Worker>, broken: bool) -> TestBody {
+        let outcome = WorkerOutcome {
+            times_opened: worker.circuit_breaker().times_opened(),
+            worker: worker.clone(),
+            registry: Arc::new(WorkerRegistry::new()),
+        };
+        let error = || reqwest::Client::new().get("http://").build().unwrap_err();
+        let items = if broken { vec![Err(error())] } else { vec![] };
+        OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
+    }
+
+    fn finish_body(body: TestBody) {
+        futures::executor::block_on(futures_util::StreamExt::count(body));
+    }
+
+    /// Streams that started before the circuit opened must not decide whether the
+    /// worker has recovered.
+    #[test]
+    fn late_stream_outcomes_do_not_drive_recovery() {
+        use crate::core::CircuitState;
+        let worker = worker_with_breaker(1);
+        let breaker = worker.circuit_breaker();
+
+        let complete = start_body(&worker, false);
+        let abandoned = start_body(&worker, false);
+        let broken = start_body(&worker, true);
+        worker.record_outcome(false);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        finish_body(complete);
+        drop(abandoned);
+        finish_body(broken);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert_eq!(
+            breaker.times_opened(),
+            1,
+            "a late failure reopened the circuit"
+        );
+        assert_eq!(
+            (breaker.total_successes(), breaker.total_failures()),
+            (2, 2)
+        );
+
+        finish_body(start_body(&worker, false));
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
+
+    /// Several recovery probes can be in flight. One that fails after another
+    /// closed the circuit must still count towards opening it again.
+    #[test]
+    fn failed_recovery_probes_count_after_another_probe_closes_the_circuit() {
+        use crate::core::CircuitState;
+        let worker = worker_with_breaker(2);
+        let breaker = worker.circuit_breaker();
+        worker.record_outcome(false);
+        worker.record_outcome(false);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        let good = start_body(&worker, false);
+        let bad = [start_body(&worker, true), start_body(&worker, true)];
+        finish_body(good);
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        bad.into_iter().for_each(finish_body);
+        assert_eq!(breaker.times_opened(), 2);
+    }
 
     #[test]
     fn program_adopts_kv_receipt_and_cancellation_frees_only_its_slot() {
