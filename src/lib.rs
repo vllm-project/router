@@ -87,6 +87,7 @@ struct Router {
     mooncake_store_events: Option<String>,
     kv_event_topic: Vec<String>,
     pd_pair: Vec<String>,
+    pd_prefill_max_inflight_per_rank: usize,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
     cache_threshold: f32,
@@ -272,6 +273,7 @@ impl Router {
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
+            pd_prefill_max_inflight_per_rank: self.pd_prefill_max_inflight_per_rank,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
@@ -460,7 +462,8 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        pd_prefill_max_inflight_per_rank = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,6 +559,7 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        pd_prefill_max_inflight_per_rank: usize,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -618,6 +622,7 @@ impl Router {
             mooncake_store_events,
             kv_event_topic,
             pd_pair,
+            pd_prefill_max_inflight_per_rank,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
             cache_threshold,

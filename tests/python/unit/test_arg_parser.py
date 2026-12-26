@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("pd_prefill_max_inflight_per_rank")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -125,11 +126,16 @@ class TestKvLauncherArgs:
         assert args.kv_aware_session_affinity_ttl_secs is None
         assert args.kv_aware_completion_history is False
         assert args.pd_kv_events == []
+        assert args.pd_prefill_max_inflight_per_rank == 0
         assert args.pd_bypass_policy is None
         assert args.pd_bypass_d_max_tokens == 2048
         assert args.pd_bypass_d_max_ratio == 0.7
         args.pd_kv_events.append("http://p:8000=tcp://p:5557")
         assert RouterArgs().pd_kv_events == []
+
+    def test_negative_prefill_rank_threshold(self):
+        with pytest.raises(ValueError, match="pd-prefill-max-inflight-per-rank"):
+            RouterArgs(pd_prefill_max_inflight_per_rank=-1)._validate_router_args()
 
     @pytest.mark.parametrize("use_prefix", [False, True])
     def test_cli_options(self, use_prefix):
@@ -151,6 +157,7 @@ class TestKvLauncherArgs:
                 sources[0],
                 f"--{prefix}pd-kv-events",
                 sources[1],
+                f"--{prefix}pd-prefill-max-inflight-per-rank=8",
                 f"--{prefix}pd-bypass-policy=busy_prefill",
                 f"--{prefix}pd-bypass-p-busy-ratio=0.8",
             ]
@@ -159,6 +166,7 @@ class TestKvLauncherArgs:
         assert args.kv_aware_session_affinity_ttl_secs == 1800
         assert args.kv_aware_completion_history is True
         assert args.pd_kv_events == sources
+        assert args.pd_prefill_max_inflight_per_rank == 8
         assert args.pd_bypass_policy == "busy_prefill"
         assert args.pd_bypass_p_busy_ratio == 0.8
 
@@ -171,6 +179,7 @@ class TestKvLauncherArgs:
             decode_urls=["http://d:8000"],
             kv_aware_session_affinity_ttl_secs=1800,
             pd_kv_events=sources,
+            pd_prefill_max_inflight_per_rank=8,
             pd_bypass_policy="short_suffix_or_busy_prefill",
             pd_bypass_p_busy_ratio=0.8,
             pd_bypass_d_max_tokens=512,
@@ -182,6 +191,7 @@ class TestKvLauncherArgs:
         kwargs = native_router.call_args.kwargs
         assert kwargs["kv_aware_session_affinity_ttl_secs"] == 1800
         assert kwargs["pd_kv_events"] == sources
+        assert kwargs["pd_prefill_max_inflight_per_rank"] == 8
         assert kwargs["pd_bypass_policy"] == "short_suffix_or_busy_prefill"
         assert kwargs["pd_bypass_p_busy_ratio"] == 0.8
         assert kwargs["pd_bypass_d_max_tokens"] == 512
@@ -273,7 +283,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("pd_prefill_max_inflight_per_rank")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -287,6 +298,7 @@ class TestSessionAffinityArgs:
         )
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
+        assert signature.parameters["pd_prefill_max_inflight_per_rank"].default == 0
 
         from vllm_router_rs import PolicyType
 

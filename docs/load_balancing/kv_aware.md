@@ -193,6 +193,27 @@ When one Router serves multiple transfer-compatible groups, add one `--pd-pair P
 --pd-pair 'http://p2:8000=http://d3:8000'
 ```
 
+#### Prefill rank admission
+
+By default, native HTTP P/D with `kv_aware` Prefill responds to a hot rank
+without a configured limit. If a Prefill rank returns HTTP 429 while another
+Prefill is still in flight on that rank, the router temporarily skips it for
+new requests when the same worker has a compatible sibling without a recent
+429. The preference ends at the next release on the affected rank or after
+100 ms, whichever comes first. If every sibling has reported a 429, normal
+KV scoring continues.
+
+The router forwards the original error without adding a retry. This feedback
+cannot prevent the first rejection or free up a shared frontend quota.
+Decode errors, HTTP 503 and unranked workers do not trigger the preference.
+
+For deployments with known independent rank limits, a positive
+`--pd-prefill-max-inflight-per-rank` overrides automatic feedback. With a
+value of `8`, a rank with eight live Prefill reservations yields to eligible
+targets below eight before dispatch. This counts only this router's requests.
+Unranked workers stay eligible. If all compatible ranks reach the threshold,
+the configured policy scores the original pool.
+
 #### Prefill bypass
 
 For NIXL pull, use `--decode-policy kv_aware` and choose **one** option below.

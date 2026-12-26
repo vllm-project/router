@@ -142,6 +142,7 @@ impl PdRuntime {
         let decode_cache = decode_cache.map(Arc::new);
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,
             legacy_policy_input: text.as_deref(),

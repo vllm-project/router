@@ -73,6 +73,7 @@ pub struct PdRouterBase {
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
+    prefill_max_inflight_per_rank: usize,
     pub policy_registry: Arc<PolicyRegistry>,
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
@@ -281,6 +282,7 @@ impl PdRouterBase {
             .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
         let mut context = context.clone();
         context.worker_pairs = pairs.as_ref();
+        context.prefill_max_inflight_per_rank = self.prefill_max_inflight_per_rank;
         // Deferred selection has no prefill pair. When any hybrid pairs are
         // configured, commit decode at admission for the entire pool.
         let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
@@ -982,6 +984,7 @@ impl PdRouterBase {
             worker_auth,
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
+            prefill_max_inflight_per_rank: ctx.router_config.pd_prefill_max_inflight_per_rank,
             worker_registry: Arc::clone(&ctx.worker_registry),
             policy_registry: Arc::clone(&ctx.policy_registry),
             worker_startup_timeout_secs: ctx.router_config.worker_startup_timeout_secs,
@@ -1156,6 +1159,7 @@ impl PdRouterBase {
     ) -> Response {
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -1526,30 +1530,10 @@ mod tests {
     };
 
     fn create_test_pd_router() -> PdRouterBase {
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry =
-            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
-
-        PdRouterBase {
-            worker_auth: Default::default(),
-            kv_state: None,
-            pd_load: Arc::new(PdLoadManager::default()),
-            worker_registry,
-            policy_registry,
-            worker_startup_timeout_secs: 5,
-            worker_startup_check_interval_secs: 1,
-            worker_loads: Arc::new(tokio::sync::watch::channel(HashMap::new()).1),
-            load_monitor_handle: None,
-            client: Client::new(),
-            api_key: None,
-            admin_auth: PdAdminAuth::default(),
-            prefix_preparation_timeout: Duration::from_secs(1),
-            circuit_breaker_config: CircuitBreakerConfig::default(),
-            dp_size: 1,
-        }
+        create_test_pd_router_with_dp(1)
     }
 
-    fn create_test_pd_router_with_dp(dp_size: usize) -> PdRouterBase {
+    pub(super) fn create_test_pd_router_with_dp(dp_size: usize) -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
             Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
@@ -1558,6 +1542,7 @@ mod tests {
             worker_auth: Default::default(),
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
+            prefill_max_inflight_per_rank: 0,
             worker_registry,
             policy_registry,
             worker_startup_timeout_secs: 5,
@@ -2100,6 +2085,7 @@ mod tests {
         let decode_workers = router.worker_registry.get_decode_workers();
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -2185,6 +2171,7 @@ mod tests {
             )));
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -2219,6 +2206,7 @@ mod tests {
         let empty: Vec<Arc<dyn Worker>> = Vec::new();
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -3759,11 +3747,158 @@ mod admission_tests {
                 prefill_requests: 1,
                 active_prefill_tokens: 40,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let selection = select_pair(&loads, &p, &d, &policy, &policy, &context, true).unwrap();
         assert_eq!(selection.prefill.worker_index, 0); // Token backlog outweighs warm residency.
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    fn prefill_ranks() -> Vec<Arc<dyn Worker>> {
+        build_dp_workers(
+            "http://p:8000",
+            2,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            None,
+            &Default::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[tokio::test(start_paused = true)]
+    async fn hot_rank_feedback_only_yields_to_a_compatible_sibling_and_expires() {
+        let p = prefill_ranks();
+        let d = pool("d", 1);
+        let tokens: Vec<_> = (0..33).collect();
+        let policy = resident_prefix_policy(&p, &tokens);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
+        let ctx = PdRequestContext {
+            prefill_inputs: Some(&inputs),
+            prefill_pricing: Some(StagePricing::Validated(&validated)),
+            ..context()
+        };
+        let manager = PdLoadManager::default();
+        let admit = |ctx: &PdRequestContext<'_>| {
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, ctx, true))
+                .unwrap()
+        };
+        let (warm, first) = admit(&ctx);
+        assert_eq!(warm.prefill.worker_index, 1);
+        admit(&ctx).1.reject_prefill();
+        let (cold, sibling) = admit(&ctx);
+        assert_eq!(cold.prefill.worker_index, 0);
+
+        let pairs = HashSet::from([(warm.prefill.endpoint.clone(), warm.decode.endpoint.clone())]);
+        let bound = PdRequestContext {
+            worker_pairs: Some(&pairs),
+            ..ctx.clone()
+        };
+        let (only, bound_attempt) = admit(&bound);
+        assert_eq!(only.prefill.worker_index, 1);
+        bound_attempt.reject_prefill();
+        // When both ranks report a rejection, retain the original KV choice.
+        tokio::time::advance(std::time::Duration::from_millis(50)).await;
+        let (other, refused) = admit(&ctx);
+        assert_eq!(other.prefill.worker_index, 0);
+        refused.reject_prefill();
+        let (fallback, last) = admit(&ctx);
+        assert_eq!(fallback.prefill.worker_index, 1);
+        last.reject_prefill();
+        sibling.finish_prefill();
+        assert_eq!(admit(&ctx).0.prefill.worker_index, 0);
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        assert_eq!(admit(&ctx).0.prefill.worker_index, 1);
+        drop((first, sibling, bound_attempt, refused, last));
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn prefill_rank_threshold_uses_live_reservations_before_kv_scoring() {
+        let mut router = super::tests::create_test_pd_router_with_dp(2);
+        router.prefill_max_inflight_per_rank = 1;
+        let p = prefill_ranks();
+        let d = pool("d", 1);
+        let tokens: Vec<_> = (0..33).collect();
+        let policy = resident_prefix_policy(&p, &tokens);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        router.policy_registry.set_prefill_policy(Arc::new(policy));
+        let admit = || {
+            let request = PdRequestContext {
+                prefill_inputs: Some(&inputs),
+                prefill_pricing: Some(StagePricing::Prepared(&prices)),
+                ..context()
+            };
+            router.select_and_admit(&p, &d, &request).unwrap()
+        };
+
+        // Rank 1 needs just one new token. Keep both reservations live so
+        // the second admission must see the first, regardless of thread order.
+        let mut admissions = std::thread::scope(|scope| {
+            let other = scope.spawn(admit);
+            [admit(), other.join().unwrap()]
+        });
+        admissions.sort_by_key(|(selection, _)| selection.prefill.worker_index);
+        assert_eq!(
+            admissions
+                .each_ref()
+                .map(|(s, _)| s.prefill.endpoint.dp_rank),
+            [Some(0), Some(1)]
+        );
+        let [(cold, cold_attempt), (warm, warm_attempt)] = admissions;
+        assert_eq!(cold.prefill.new_prefill_tokens, Some(33));
+        assert_eq!(warm.prefill.new_prefill_tokens, Some(1));
+
+        // When both ranks are full, the original KV ranking still wins.
+        let (fallback, attempt) = admit();
+        assert_eq!(fallback.prefill.endpoint, warm.prefill.endpoint);
+        drop(attempt);
+        cold_attempt.finish_prefill();
+        assert_eq!(admit().0.prefill.endpoint, cold.prefill.endpoint);
+        warm_attempt.finish_prefill();
+        let (recovered, next) = admit();
+        assert_eq!(recovered.prefill.endpoint, warm.prefill.endpoint);
+        drop((cold_attempt, warm_attempt, next));
+        assert!(router.pd_load.snapshot().is_empty());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn prefill_rank_threshold_preserves_pair_eligibility_and_original_indices() {
+        let p = prefill_ranks();
+        let d = pool("d", 2);
+        let p0 = PdEndpoint::for_worker(p[0].as_ref());
+        let loads = Loads::from([(
+            (Stage::Prefill, p0.clone()),
+            PdLoadSample {
+                prefill_requests: 2,
+                ..Default::default()
+            }
+            .into(),
+        )]);
+        let pick = |ctx: &PdRequestContext<'_>| {
+            let policy = RoundRobinPolicy::default();
+            select_pair(&loads, &p, &d, &policy, &policy, ctx, true).unwrap()
+        };
+        let mut ctx = context();
+        assert_eq!(pick(&ctx).prefill.worker_index, 0);
+        ctx.prefill_max_inflight_per_rank = 1;
+        assert_eq!(pick(&ctx).prefill.worker_index, 1);
+
+        // The idle rank has no compatible Decode. Fall back to the only pair.
+        let pairs = HashSet::from([(p0, PdEndpoint::for_worker(d[1].as_ref()))]);
+        ctx.worker_pairs = Some(&pairs);
+        let selected = pick(&ctx);
+        assert_eq!(selected.prefill.worker_index, 0);
+        assert_eq!(selected.decode.worker_index, 1);
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -3821,7 +3956,8 @@ mod admission_tests {
             PdLoadSample {
                 active_decode_tokens: 10,
                 ..Default::default()
-            },
+            }
+            .into(),
         )]);
         let select_decode = |prices: &crate::policies::ValidatedWorkPrices<'_>| {
             let decode_context = PdRequestContext {
@@ -3991,6 +4127,7 @@ mod admission_tests {
     fn context() -> PdRequestContext<'static> {
         PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
@@ -4125,14 +4262,16 @@ mod admission_tests {
             PdLoadSample {
                 prefill_requests: 3,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         loads.insert(
             (Stage::Decode, PdEndpoint::for_worker(d[1].as_ref())),
             PdLoadSample {
                 pending_decode_requests: 1,
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         let before = loads.clone();
         let policy = crate::policies::LeastLoadPolicy::new();
@@ -4221,6 +4360,7 @@ mod admission_tests {
     fn context_with_session(session: &str) -> PdRequestContext<'static> {
         PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
@@ -4261,7 +4401,7 @@ mod admission_tests {
     }
 
     fn sample(manager: &PdLoadManager, stage: Stage, endpoint: &PdEndpoint) -> PdLoadSample {
-        manager
+        *manager
             .snapshot()
             .get(&(stage, endpoint.clone()))
             .copied()
@@ -5182,6 +5322,7 @@ mod admission_tests {
         fn ctx(model: &str) -> PdRequestContext<'_> {
             PdRequestContext {
                 worker_pairs: None,
+                prefill_max_inflight_per_rank: 0,
                 prefill_inputs: None,
                 model_id: Some(model),
                 legacy_policy_input: Some("original request"),

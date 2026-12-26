@@ -118,6 +118,7 @@ impl PdRuntime {
         let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
             worker_pairs: None,
+            prefill_max_inflight_per_rank: 0,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),
             legacy_policy_input: None,

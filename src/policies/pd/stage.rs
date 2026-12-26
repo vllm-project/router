@@ -1,5 +1,6 @@
 use super::types::{
     ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
+    StageLoad,
 };
 use super::worker::with_sampled_load;
 use crate::core::Worker;
@@ -23,18 +24,43 @@ pub(super) fn select_stage(
     // Keep the caller slice order. Static pools pass registry registration
     // order, which is the --prefill / --decode order. Sorting by endpoint URL
     // made round-robin follow port text instead of that order.
-    let samples: Vec<_> = indices
+    let mut candidates: Vec<_> = indices
         .iter()
-        .map(|&index| loads.sample(stage, &endpoints[index]))
+        .map(|&index| (index, loads.sample(stage, &endpoints[index])))
         .collect();
+    let limit = context.prefill_max_inflight_per_rank;
+    if stage == Stage::Prefill && limit > 0 {
+        // Keep unranked workers eligible. If every compatible rank is busy,
+        // score the original pool so the threshold cannot cause a 503.
+        let preferred = |&(index, load): &(usize, StageLoad)| {
+            endpoints[index].dp_rank.is_none() || load.requests < limit
+        };
+        if candidates.iter().any(preferred) {
+            candidates.retain(preferred);
+        }
+    } else if stage == Stage::Prefill
+        && kv_aware
+        && !context.probe
+        && candidates.iter().any(|(_, load)| load.prefill_rejected)
+    {
+        // A 429 may cover a whole frontend. Only let an addressed rank
+        // yield when the same frontend has an eligible unmarked sibling.
+        let alternatives: std::collections::HashSet<_> = candidates
+            .iter()
+            .filter(|(i, load)| endpoints[*i].dp_rank.is_some() && !load.prefill_rejected)
+            .map(|(i, _)| endpoints[*i].http_url.as_str())
+            .collect();
+        candidates.retain(|(i, load)| {
+            !load.prefill_rejected || !alternatives.contains(endpoints[*i].http_url.as_str())
+        });
+    }
     // The pool must compare like units, even if only one candidate has
     // unknown work. Sample once for both the fallback and token paths.
-    let unknown_work = samples.iter().any(|sample| sample.tokens.is_none());
+    let unknown_work = candidates.iter().any(|(_, sample)| sample.tokens.is_none());
     let decode_tokens_known = stage == Stage::Decode && kv_aware && !unknown_work;
-    let projected: Vec<_> = indices
+    let projected: Vec<_> = candidates
         .iter()
-        .zip(&samples)
-        .map(|(&index, sample)| {
+        .map(|&(index, sample)| {
             let load = if decode_tokens_known {
                 sample.tokens.unwrap_or_default() as usize
             } else {
@@ -61,10 +87,10 @@ pub(super) fn select_stage(
         // eligible P has unknown work, compare the whole pool by occupancy.
         if let Some(inputs) = inputs {
             let work: Vec<_> = inputs.iter().map(|(_, _, work)| work).collect();
-            let costs: Vec<_> = samples
+            let costs: Vec<_> = candidates
                 .iter()
                 .zip(&work)
-                .map(|(sample, work)| {
+                .map(|((_, sample), work)| {
                     sample
                         .tokens
                         .unwrap_or_default()
@@ -72,12 +98,13 @@ pub(super) fn select_stage(
                 })
                 .collect();
             let occupancy: Vec<_> = projected.iter().map(|worker| worker.load()).collect();
-            debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
-                .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
+            debug!(version = 1, stage = "prefill", endpoints = ?candidates.iter()
+                .map(|&(index, _)| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
             // P follows actual token work across the full eligible pool;
             // decode session affinity must never filter or pin prefill.
             if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
+                let worker_index = candidates[picked].0;
                 let (input, tokens, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
@@ -99,8 +126,8 @@ pub(super) fn select_stage(
                 projected[picked].record_policy_decision(policy.name());
                 return Some((
                     StageDecision {
-                        worker_index: indices[picked],
-                        endpoint: endpoints[indices[picked]].clone(),
+                        worker_index,
+                        endpoint: endpoints[worker_index].clone(),
                         score: Some(costs[picked]),
                         new_prefill_tokens: Some(new_tokens),
                         credited_prefix_tokens: Some(credited_tokens),
@@ -121,7 +148,7 @@ pub(super) fn select_stage(
                                 },
                             ))
                             .with_prefix_match(estimate.has_prefix),
-                            indices[picked],
+                            worker_index,
                             (estimate.placement_verified && estimate.lookup_available)
                                 .then_some(credited_tokens),
                             Some(new_tokens),
@@ -242,7 +269,8 @@ pub(super) fn select_stage(
     }
     // A held binding reference must never leak on a late selection failure:
     // release it before any bail-out below.
-    let Some((&worker_index, worker)) = indices.get(picked).zip(projected.get(picked)) else {
+    let Some((&(worker_index, _), worker)) = candidates.get(picked).zip(projected.get(picked))
+    else {
         if let Some(record) = &affinity_binding {
             record.release_ref();
         }

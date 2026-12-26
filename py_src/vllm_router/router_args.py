@@ -130,6 +130,7 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    pd_prefill_max_inflight_per_rank: int = 0
 
     @staticmethod
     def add_cli_args(
@@ -235,6 +236,14 @@ class RouterArgs:
                 "least_load",
             ],
             help="Decode policy for the PD router, including IGW mode. Defaults to --policy",
+        )
+        parser.add_argument(
+            f"--{prefix}pd-prefill-max-inflight-per-rank",
+            type=int,
+            default=RouterArgs.pd_prefill_max_inflight_per_rank,
+            help="Prefer native P/D Prefill ranks below this router-local in-flight "
+            "request count. Zero uses automatic HTTP 429 feedback for KV-aware "
+            "Prefill. If all ranks reach a positive threshold, use the original pool.",
         )
 
         parser.add_argument(
@@ -792,6 +801,8 @@ class RouterArgs:
         return cls(**args_dict)
 
     def _validate_router_args(self):
+        if self.pd_prefill_max_inflight_per_rank < 0:
+            raise ValueError("--pd-prefill-max-inflight-per-rank must be non-negative")
         if self.pd_bypass_policy is not None:
             limit = self.pd_bypass_d_max_tokens
             if limit is not None and limit < 2:

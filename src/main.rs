@@ -158,6 +158,12 @@ struct CliArgs {
     #[arg(long = "pd-pair", action = ArgAction::Append, value_name = "PREFILL=DECODE[,DECODE...]")]
     pd_pair: Vec<String>,
 
+    /// Prefer native P/D Prefill ranks below this router-local in-flight request count.
+    /// Zero uses automatic HTTP 429 feedback for KV-aware Prefill. If all ranks reach
+    /// a positive threshold, use the original pool.
+    #[arg(long, default_value_t = 0)]
+    pd_prefill_max_inflight_per_rank: usize,
+
     /// Static KV event publishers for KV-aware prefill or decode workers.
     /// Specify "URL=ZMQ_PUB_ENDPOINT[,ENDPOINT...]" once per worker in DP-rank
     /// order. Block size defaults to 16.
@@ -719,6 +725,7 @@ impl CliArgs {
             mode,
             pd_kv_event_sources: kv_sources.pd,
             pd_worker_pairs: vllm_router_rs::config::parse_pd_worker_pairs(&self.pd_pair)?,
+            pd_prefill_max_inflight_per_rank: self.pd_prefill_max_inflight_per_rank,
             kv_event_strict_recovery: self.kv_event_strict_recovery,
             mooncake_store_events: self.mooncake_store_events.clone(),
             policy,
@@ -1092,6 +1099,7 @@ mod tests {
                 panic!("invalid worker layout example: {error}\n{example}")
             });
             assert!(config.pd_worker_pairs.is_empty());
+            assert_eq!(config.pd_prefill_max_inflight_per_rank, 0);
         }
         let args = CliArgs::try_parse_from([
             "vllm-router",
@@ -1102,6 +1110,8 @@ mod tests {
             "http://127.0.0.1:8001",
             "--pd-pair",
             "http://127.0.0.1:8000=http://127.0.0.1:8001",
+            "--pd-prefill-max-inflight-per-rank",
+            "8",
         ])
         .unwrap();
         let config = args
@@ -1109,6 +1119,7 @@ mod tests {
             .unwrap();
         config.validate().unwrap();
         assert_eq!(config.pd_worker_pairs[worker], ["http://127.0.0.1:8001"]);
+        assert_eq!(config.pd_prefill_max_inflight_per_rank, 8);
         assert!(config.pd_kv_event_sources.is_empty());
     }
 

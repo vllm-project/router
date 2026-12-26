@@ -70,6 +70,10 @@ impl KvPublisher {
     }
 
     pub async fn restore(&self, tokens: &[u32], block_size: u32) {
+        self.restore_rank(tokens, block_size, 0).await;
+    }
+
+    pub async fn restore_rank(&self, tokens: &[u32], block_size: u32, rank: u32) {
         let event = if tokens.is_empty() {
             KVEvent::AllBlocksCleared(AllBlocksCleared {})
         } else {
@@ -95,7 +99,7 @@ impl KvPublisher {
                 lookahead_token_ids: None,
             })
         };
-        let payload = batch(&[event]);
+        let payload = batch(&[event], rank);
         let subscription = frames(&self.live).await;
         let [subscription] = subscription.as_slice() else {
             panic!("expected an XPUB subscription");
@@ -112,7 +116,10 @@ impl KvPublisher {
         let peer = self.replay_peer(1).await;
         self.reply(&peer, b"", REPLAY_END, b"");
         self.live
-            .send_multipart([TOPIC.as_bytes(), &1_u64.to_be_bytes(), &batch(&[])], 0)
+            .send_multipart(
+                [TOPIC.as_bytes(), &1_u64.to_be_bytes(), &batch(&[], rank)],
+                0,
+            )
             .unwrap();
     }
 
@@ -141,8 +148,8 @@ fn bind_socket(context: &zmq::Context, kind: zmq::SocketType) -> (zmq::Socket, S
     (socket, endpoint)
 }
 
-fn batch(events: &[KVEvent]) -> Vec<u8> {
-    rmp_serde::to_vec_named(&(1.0_f64, events, 0_u32)).unwrap()
+fn batch(events: &[KVEvent], rank: u32) -> Vec<u8> {
+    rmp_serde::to_vec_named(&(1.0_f64, events, rank)).unwrap()
 }
 
 async fn frames(socket: &zmq::Socket) -> Vec<Vec<u8>> {

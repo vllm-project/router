@@ -40,6 +40,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         mode: RoutingMode::Regular { worker_urls },
         pd_kv_event_sources: Default::default(),
         pd_worker_pairs: Default::default(),
+        pd_prefill_max_inflight_per_rank: 0,
         kv_event_strict_recovery: false,
         mooncake_store_events: None,
         policy: PolicyConfig::RoundRobin,

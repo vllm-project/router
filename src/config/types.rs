@@ -44,6 +44,9 @@ pub struct RouterConfig {
     /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_worker_pairs: HashMap<String, Vec<String>>,
+    /// Prefer ranks below this local Prefill count. Zero uses KV-aware HTTP 429 feedback.
+    #[serde(default)]
+    pub pd_prefill_max_inflight_per_rank: usize,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
@@ -1473,6 +1476,7 @@ impl Default for RouterConfig {
             },
             pd_kv_event_sources: HashMap::new(),
             pd_worker_pairs: Default::default(),
+            pd_prefill_max_inflight_per_rank: 0,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
@@ -2450,6 +2454,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_prefill_max_inflight_per_rank: 0,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
@@ -2528,6 +2533,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_prefill_max_inflight_per_rank: 0,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
@@ -2606,6 +2612,7 @@ mod tests {
             },
             pd_kv_event_sources: Default::default(),
             pd_worker_pairs: Default::default(),
+            pd_prefill_max_inflight_per_rank: 0,
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,

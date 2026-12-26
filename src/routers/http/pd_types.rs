@@ -183,7 +183,40 @@ impl PdLoadSample {
     }
 }
 
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+/// Feedback lives and dies with its reservation entry. Keep the public
+/// occupancy snapshot and its struct literals independent of routing state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LiveLoad {
+    sample: PdLoadSample,
+    prefill_rejected_at: Option<tokio::time::Instant>,
+}
+
+impl std::ops::Deref for LiveLoad {
+    type Target = PdLoadSample;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sample
+    }
+}
+
+impl std::ops::DerefMut for LiveLoad {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.sample
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+impl From<PdLoadSample> for LiveLoad {
+    fn from(sample: PdLoadSample) -> Self {
+        Self {
+            sample,
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) type Loads = HashMap<(Stage, PdEndpoint), LiveLoad>;
 
 impl PdReadLoad for Loads {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
@@ -197,6 +230,9 @@ impl PdReadLoad for Loads {
             .unwrap_or_default();
         StageLoad {
             requests: sample.occupancy(stage),
+            prefill_rejected: sample
+                .prefill_rejected_at
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(100)),
             tokens: match stage {
                 Stage::Prefill => {
                     (sample.unknown_prefill_requests == 0).then_some(sample.active_prefill_tokens)
@@ -513,7 +549,7 @@ impl AttemptInner {
 }
 
 impl AttemptInner {
-    fn finish_prefill(&self) {
+    fn finish_prefill(&self, rejected: bool) {
         let mut state = self.state.lock();
         if !state.prefill {
             return;
@@ -522,6 +558,14 @@ impl AttemptInner {
         let key = (Stage::Prefill, self.prefill.clone());
         if let Some(load) = loads.get_mut(&key) {
             load.release_prefill(state.prefill_tokens);
+            // Update and release atomically. A 429 cannot identify a hard
+            // limit. Yield only while another reservation is still live,
+            // until the next release on this rank or the short timeout.
+            load.prefill_rejected_at = (rejected
+                && !state.draining_prefill
+                && self.prefill.dp_rank.is_some()
+                && load.prefill_requests > 0)
+                .then(tokio::time::Instant::now);
             load.publish(Stage::Prefill, &self.prefill);
             if load.idle() {
                 loads.remove(&key);
@@ -610,7 +654,7 @@ impl AttemptInner {
 
 impl Drop for AttemptInner {
     fn drop(&mut self) {
-        self.finish_prefill();
+        self.finish_prefill(false);
         self.finish_decode();
         // Restart the binding's idle clock after this attempt finishes.
         if let Some(record) = self.state.lock().affinity.take() {
@@ -775,7 +819,11 @@ impl PdAttempt {
     }
 
     pub fn finish_prefill(&self) {
-        self.0.finish_prefill();
+        self.0.finish_prefill(false);
+    }
+
+    pub(super) fn reject_prefill(&self) {
+        self.0.finish_prefill(true);
     }
     pub(super) fn hold_prefill_body(
         &self,
