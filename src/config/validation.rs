@@ -777,6 +777,22 @@ impl ConfigValidator {
                         .to_string(),
                 });
             }
+            if program.binding_strategy == ProgramBindingStrategy::KvAware {
+                // IGW builds both routers and stores its Decode override outside the mode.
+                let kv = |policy: &PolicyConfig| matches!(policy, PolicyConfig::KvAware { .. });
+                let compatible = if config.enable_igw {
+                    kv(&config.policy) && config.decode_policy.as_ref().is_none_or(kv)
+                } else {
+                    kv(config.mode.get_decode_policy(&config.policy))
+                };
+                if !compatible {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason:
+                            "kv_aware Program binding requires a kv_aware regular or Decode policy"
+                                .into(),
+                    });
+                }
+            }
             if pd_mode && program.prediction_profile.mode == PredictionMode::Active {
                 return Err(ConfigError::IncompatibleConfig {
                     reason:
@@ -1782,6 +1798,38 @@ mod tests {
 
         let static_only = RouterConfig::new(pd_mode(None), PolicyConfig::Random);
         assert!(ConfigValidator::validate(&static_only).is_ok());
+    }
+
+    #[test]
+    fn kv_program_binding_requires_a_compatible_placement_index() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["grpc://worker:50051".into()],
+            },
+            PolicyConfig::RoundRobin,
+        );
+        config.program_scheduling = Some(
+            serde_json::from_value(serde_json::json!({
+                "capacity_first_binding": true, "binding_strategy": "kv_aware"
+            }))
+            .unwrap(),
+        );
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("kv_aware Program binding"));
+        config.policy = pd_config_with_static_kv_sources().policy;
+        ConfigValidator::validate(&config).unwrap();
+
+        config.enable_igw = true;
+        ConfigValidator::validate(&config).unwrap();
+        config.decode_policy = Some(PolicyConfig::RoundRobin);
+        assert!(ConfigValidator::validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("kv_aware Program binding"));
+        config.decode_policy = Some(config.policy.clone());
+        ConfigValidator::validate(&config).unwrap();
     }
 
     #[test]

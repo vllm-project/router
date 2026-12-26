@@ -89,6 +89,8 @@ pub trait ProgramBindingPolicy: Send + Sync + Debug {
 /// Asynchronous ranking of an immutable candidate set, with no execution charge.
 #[async_trait::async_trait]
 pub(crate) trait SessionRankScorer: Sync {
+    /// `Ok(None)` means the comparison is no longer valid. The scheduler may
+    /// refresh once under the original deadline before waiting for a wakeup.
     async fn recommend(
         &self,
         candidates: &[ProgramBindingCandidate],

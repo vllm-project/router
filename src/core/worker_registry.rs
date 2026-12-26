@@ -437,6 +437,13 @@ impl WorkerRegistry {
             .unwrap_or_default()
     }
 
+    /// Inspect registration metadata without cloning the whole pool.
+    pub(crate) fn any_worker(&self, matches: impl Fn(&dyn Worker) -> bool) -> bool {
+        self.workers
+            .iter()
+            .any(|entry| matches(entry.value().as_ref()))
+    }
+
     /// Get all workers
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers

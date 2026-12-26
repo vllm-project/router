@@ -216,12 +216,15 @@ impl ProgramScheduler {
             if capacity_first {
                 if let Some(task) = turn.binding_task()? {
                     let proposal = self.recommend(&task, turn.text(), scorer).await?;
-                    let had_proposal = proposal.is_some();
+                    // A stale comparison can be detected by the external scorer
+                    // before it returns a proposal, or later at commit.
+                    let retryable =
+                        proposal.is_some() || (scorer.is_some() && self.uses_kv_aware_binding());
                     if proposal.is_some_and(|proposal| self.commit_binding(&task, proposal)) {
                         if let Some(dispatch) = self.claim_dispatch(turn.handle()) {
                             return Ok(turn.finish(dispatch));
                         }
-                    } else if had_proposal && !refreshed {
+                    } else if retryable && !refreshed {
                         // At most one immediate retry per wakeup.
                         refreshed = true;
                         continue;
