@@ -10,8 +10,54 @@ impl LayoutWorkerProvider {
 }
 
 #[test]
+fn layout_provider_reports_hash_rejections_only_for_the_affected_rank() {
+    use crate::kv_index::source::test_support::{event_batch, warm_full};
+    use crate::kv_index::{
+        wire::ExternalBlockHash, RoutableTarget, SourceError, TieredMatchProvider,
+    };
+
+    let indexes = [0, 1]
+        .into_iter()
+        .map(|dp_rank| {
+            let source = Arc::new(full_binding(
+                RoutableTarget {
+                    instance_id: "worker".into(),
+                    dp_rank,
+                },
+                16,
+            ));
+            source.begin_empty(0);
+            (dp_rank, source)
+        })
+        .collect();
+    let provider = LayoutWorkerProvider {
+        indexes,
+        lifecycle: Arc::new(WorkerLifecycle::new(
+            Arc::new(AtomicBool::new(true)),
+            true,
+            None,
+        )),
+    };
+    let mut store = full_store(&[42; 16], 16, None);
+    store.block_hashes[0] = ExternalBlockHash::Int(7);
+    let mut batch = event_batch(vec![KVEvent::BlockStored(store)]);
+    batch.data_parallel_rank = Some(1);
+    let source = &provider.indexes[&1];
+    assert_eq!(
+        source.apply_batch(0, &batch),
+        Err(SourceError::IntBlockHashes)
+    );
+    assert!(provider.hash_contract_failed(1));
+    assert!(!provider.hash_contract_failed(0));
+    assert!(!provider.hash_contract_failed(2));
+
+    source.begin_empty(0);
+    warm_full(source, 0, &[42; 16]);
+    assert!(!provider.hash_contract_failed(1));
+}
+
+#[test]
 fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
-    use crate::kv_index::source::test_support::full_binding;
     use crate::kv_index::{RequestHashCache, RoutableTarget, TieredMatchProvider};
     let active = Arc::new(AtomicBool::new(true));
     let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
@@ -59,6 +105,7 @@ fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
         &source,
         Some(clock.get()),
         || clock.get(),
+        RankRead::Local,
         || {
             calls += 1;
             clock.set(clock.get() + Duration::from_secs(6));
@@ -94,10 +141,29 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
     let active = Arc::new(AtomicBool::new(true));
     let lifecycle = Arc::new(WorkerLifecycle::new(active.clone(), true, None));
     lifecycle.state.lock().verified_at = Instant::now() - Duration::from_secs(6);
-    let provider = LayoutWorkerProvider {
-        indexes: HashMap::default(),
-        lifecycle,
-    };
+    let mut indexes = HashMap::default();
+    indexes.insert(
+        0,
+        Arc::new(full_binding(
+            crate::kv_index::RoutableTarget {
+                instance_id: Arc::from("worker"),
+                dp_rank: 0,
+            },
+            16,
+        )),
+    );
+    let provider = LayoutWorkerProvider { indexes, lifecycle };
+    assert!(!provider.current(0)); // Missing info despite an active rank.
+    provider.lifecycle.state.lock().info = Some(WorkerKvInfo {
+        ranks: vec![0],
+        cache_key: Some(CacheKey {
+            model: Arc::from("model"),
+            block_size: 16,
+        }),
+        ..WorkerKvInfo::default()
+    });
+    assert!(provider.current(0));
+    assert!(!provider.current(1));
     assert!(!provider.is_trusted());
     assert!(provider.lifecycle.expire_if_needed());
     assert!(active.load(Ordering::Acquire));
@@ -108,6 +174,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
         SourceAction::Keep
     );
     assert!(!provider.is_trusted());
+    assert!(provider.current(0)); // Trust loss is not retirement.
     assert_eq!(
         provider
             .lifecycle
@@ -125,11 +192,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
             .observe_layout(&StaticHybridMatch::Unavailable(SourcesProbe::Unsupported)),
         SourceAction::Recover
     );
-    let revision = {
-        let mut state = provider.lifecycle.state.lock();
-        state.info = Some(WorkerKvInfo::default());
-        state.revision
-    };
+    let revision = provider.lifecycle.state.lock().revision;
     assert!(!provider.lifecycle.finish_layout_recovery(false));
     {
         let state = provider.lifecycle.state.lock();
@@ -144,6 +207,7 @@ fn hybrid_freshness_expires_recovers_and_never_reactivates_retired_worker() {
     );
     assert!(!active.load(Ordering::Acquire));
     assert!(!provider.is_trusted());
+    assert!(!provider.current(0));
 }
 
 #[test]
@@ -163,12 +227,13 @@ fn changed_layout_rebinds_without_waiting_for_the_descriptor_interval() {
     assert!(!lifecycle.refresh_due());
 }
 
-use super::lifecycle::{HashFence, SourceAction};
+use super::lifecycle::{HashFence, RankRead, SourceAction};
 use super::probe::worker_descriptor;
 use super::reconcile::{bound_source_moved, probe_keeps_trust, probe_renews_trust, BoundSource};
 use super::*;
-use crate::kv_index::source::test_support::{event_payload, full_store};
+use crate::kv_index::source::test_support::{event_payload, full_binding, full_store};
 use crate::kv_index::wire::KVEvent;
+use crate::kv_index::RankOwner;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -1011,7 +1076,9 @@ async fn static_hybrid_sources_require_matching_rank_and_generation_topic() {
     )]);
     assert_eq!(
         static_hybrid_sources_match(&client, &worker, None, &discovery, Some(&installed)).await,
-        StaticHybridMatch::Matches
+        StaticHybridMatch::ExtraPublishers {
+            layout_verified: true
+        }
     );
     sources.lock()["0"]["topic"] = serde_json::json!("boot-2-rank-0");
     assert_eq!(
@@ -1056,6 +1123,7 @@ async fn hybrid_discovery_binds_only_ranks_for_the_worker_model() {
             ..Default::default()
         }),
         sources: Ok(sources.clone()),
+        extra_publishers: false,
         model_id: Ok(Some("qwen".into())),
         base_models: None,
         hybrid: Some(capability),
@@ -1339,6 +1407,7 @@ fn declared_full_worker(
             },
         )])),
         model_id: Ok(Some(model.into())),
+        extra_publishers: false,
         base_models: None,
         hybrid: Some(layout),
         assumed_plain_full: false,
@@ -1438,6 +1507,82 @@ async fn source_group_rejects_duplicate_normalized_ranks_without_mutation() {
 }
 
 #[tokio::test]
+async fn replacement_preserves_tail_drop_until_the_engine_changes() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let (supervisor, url) = (&worker.supervisor, worker.url.as_str());
+    // The mock returns 404 for capabilities and identifies itself as "boot".
+    for (previous, allow_plain) in [(Some("boot"), false), (None, false), (Some("older"), true)] {
+        let mut initial = supervisor.discover(url).await;
+        initial.server_info.as_mut().unwrap().instance_id = previous.map(str::to_owned);
+        let mut layout = plain_full_layout("mock-model", "kv/admission/0", 16);
+        layout.ranks[0].speculative_tokens = 1;
+        layout.ranks[0].tail_drop_groups = Some(vec![0]);
+        initial.hybrid = Some(layout);
+        initial.assumed_plain_full = false;
+        supervisor.install_worker(url, initial).unwrap();
+        let old = supervisor
+            .worker_registration_for_worker(url)
+            .unwrap()
+            .current
+            .unwrap();
+        let admission = supervisor.worker_admission(url);
+        supervisor.retire_for_replacement(url);
+        assert!(!old.current(0));
+        assert_ne!(supervisor.worker_admission(url), admission);
+        for _ in 0..2 {
+            let info = supervisor.on_worker_added(url).await.unwrap();
+            assert_eq!(info.cache_key.is_some(), allow_plain);
+            assert_eq!(
+                supervisor.match_provider_for_worker(url).is_some(),
+                allow_plain
+            );
+            supervisor.lifecycle_for_worker(url).state.lock().checked = None;
+            supervisor.refresh_discovered_workers().await;
+            assert_eq!(
+                supervisor.match_provider_for_worker(url).is_some(),
+                allow_plain
+            );
+            supervisor.retire_for_replacement(url);
+        }
+        supervisor.on_worker_removed(url);
+    }
+}
+
+#[tokio::test]
+async fn pending_replacement_layout_is_not_refreshed_before_an_owner_installs() {
+    let worker = HashAdmissionWorker::start(1, METRICS_ONLY).await;
+    let supervisor = &worker.supervisor;
+    let url = worker.url.as_str();
+    let mut initial = supervisor.discover(url).await;
+    let mut layout = plain_full_layout("mock-model", "kv/admission/0", 16);
+    layout.ranks[0].speculative_tokens = 1;
+    layout.ranks[0].tail_drop_groups = Some(vec![0]);
+    initial.hybrid = Some(layout);
+    initial.assumed_plain_full = false;
+    supervisor.install_worker(url, initial).unwrap();
+
+    supervisor.retire_for_replacement(url);
+    let lifecycle = supervisor.lifecycle_for_worker(url);
+    // The pending descriptor must not be adopted by either background path
+    // without an explicit add. A missing owner cannot make it installable.
+    lifecycle.state.lock().checked = None;
+    let changed = supervisor.refresh_discovered_workers().await;
+    assert!(
+        changed.is_empty(),
+        "background refresh adopted a pending replacement"
+    );
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(supervisor.installed.workers.lock().get(url).is_none());
+    let bases = HashSet::from([url.to_string()]);
+    let _ = supervisor
+        .refresh_workers(&bases, &HashSet::new(), &HashSet::new())
+        .await;
+    assert!(supervisor.match_provider_for_worker(url).is_none());
+    assert!(supervisor.installed.workers.lock().get(url).is_none());
+    supervisor.on_worker_removed(url);
+}
+
+#[tokio::test]
 async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
     let (endpoint, replay_endpoint, publisher, replay) = layout_endpoints();
     let (second_endpoint, second_replay_endpoint, _second_publisher, _second_replay) =
@@ -1461,7 +1606,14 @@ async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
         )
         .unwrap();
 
-    let provider = supervisor.match_provider_for_worker(worker).unwrap();
+    let registration = supervisor.worker_registration_for_worker(worker).unwrap();
+    let provider = registration.provider.unwrap();
+    let current = registration.current.unwrap();
+    assert!(std::ptr::addr_eq(
+        Arc::as_ptr(&provider),
+        Arc::as_ptr(&current)
+    ));
+    assert!(current.current(0));
     let active = supervisor.installed.workers.lock()[worker].active.clone();
     boundary_subscription(&publisher, "kv", true).await;
     finish_empty_startup_replay(&replay).await;
@@ -1481,10 +1633,15 @@ async fn failed_readd_preserves_the_active_binding_and_success_fences_it() {
     assert!(error.contains("live KV streams") || error.contains("KV replay endpoints"));
     assert!(active.load(Ordering::Acquire));
     assert!(hit());
+    assert!(current.current(0));
 
     supervisor.install_worker(worker, initial()).unwrap();
     assert!(!active.load(Ordering::Acquire));
     assert!(!hit());
+    assert!(!current.current(0));
+    let replacement = &supervisor.worker_registrations()[worker];
+    assert_ne!(registration.revision, replacement.revision);
+    assert!(replacement.current.as_ref().unwrap().current(0));
     assert!(supervisor.match_provider_for_worker(neighbor).is_some());
     supervisor.shutdown();
 }
@@ -2047,7 +2204,18 @@ async fn hybrid_discovery_uses_reported_fields_in_colocated_and_pd_modes() {
     assert!(layout.ranks[0].partial_hash_hits);
     let report = reported.lock().take();
     assert!(regular.discover(&worker).await.hybrid.is_none());
+    regular.retire_for_replacement(&worker);
+    assert!(regular
+        .on_worker_added(&worker)
+        .await
+        .unwrap()
+        .cache_key
+        .is_none());
     *reported.lock() = report;
+    regular.lifecycle_for_worker(&worker).state.lock().checked = None;
+    assert!(regular.refresh_discovered_workers().await[&worker]
+        .provider
+        .is_some());
     regular.shutdown();
 
     let (pd, _) = KvIndexSupervisor::new_pd(reqwest::Client::new(), HashMap::new());
@@ -2304,6 +2472,107 @@ async fn registration_checks_hashes_per_rank() {
 }
 
 #[tokio::test]
+async fn filtering_subscribers_does_not_prove_single_rank_dispatch() {
+    let worker = HashAdmissionWorker::start(
+        2,
+        concat!(
+            "vllm:cache_config_info{engine=\"0\",prefix_caching_hash_algo=\"sha256_cbor\"} 1.0\n",
+            "vllm:cache_config_info{engine=\"1\",prefix_caching_hash_algo=\"sha256\"} 1.0\n",
+        ),
+    )
+    .await;
+    let supervisor = &worker.supervisor;
+    let info = supervisor.on_worker_added(&worker.url).await.unwrap();
+    assert_eq!(info.ranks, [0]);
+    let registration = supervisor
+        .worker_registration_for_worker(&worker.url)
+        .unwrap();
+    assert!(registration.provider.is_some());
+    assert!(registration.current.is_none());
+}
+
+#[tokio::test]
+async fn additional_native_rank_revokes_history_even_if_layout_probe_fails() {
+    let routes = axum::Router::new().route(
+        "/kv_routing_capabilities",
+        axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+    );
+    let worker = HashAdmissionWorker::with_native_routes(
+        2,
+        Arc::new(Mutex::new(METRICS_ONLY.to_owned())),
+        Some(routes),
+    )
+    .await;
+    let (endpoint, replay, _, _) = &worker.sockets[0];
+    let bound = HashMap::from([(
+        0,
+        BoundSource {
+            endpoint: endpoint.clone(),
+            replay_endpoint: Some(replay.clone()),
+            topic: "kv/admission/0".into(),
+        },
+    )]);
+    let (outcome, _) = super::reconcile::native_sources_match(
+        &reqwest::Client::new(),
+        &worker.url,
+        None,
+        None,
+        &bound,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        StaticHybridMatch::ExtraPublishers {
+            layout_verified: false
+        }
+    );
+    assert!(probe_keeps_trust(&outcome));
+    assert!(!probe_renews_trust(&outcome));
+}
+
+#[tokio::test]
+async fn static_subset_cannot_authorize_single_publisher_dispatch() {
+    let worker = HashAdmissionWorker::start(2, METRICS_ONLY).await;
+    let (endpoint, replay, _, _) = &worker.sockets[0];
+    let config = StaticKvEventSources {
+        model: "mock-model".into(),
+        block_size: 16,
+        endpoints: vec![endpoint.clone()],
+        replay_endpoints: Some(vec![replay.clone()]),
+        topic: String::new(),
+        hybrid: Some(plain_full_layout("mock-model", "kv/admission/0", 16)),
+    };
+    let (supervisor, _) = KvIndexSupervisor::new_http_full_attention(reqwest::Client::new());
+    let url = &worker.url;
+    let supervisor = supervisor.with_static_sources(HashMap::from([(url.clone(), config)]));
+    let registration = || supervisor.worker_registration_for_worker(url).unwrap();
+
+    // The configured rank is usable, but both ranks can receive requests.
+    assert_eq!(supervisor.on_worker_added(url).await.unwrap().ranks, [0]);
+    let subset = registration();
+    assert!(subset.provider.is_some());
+    assert!(subset.current.is_none());
+    supervisor.on_worker_removed(url);
+
+    // A monitor that discovers an extra rank revokes existing owner handles
+    // as well as new snapshots, without restarting the ordinary subscriber.
+    let reported = worker.sources.lock().clone();
+    *worker.sources.lock() = serde_json::json!({"0": reported["0"]});
+    supervisor.on_worker_added(url).await.unwrap();
+    let single = registration();
+    let owner = single.current.unwrap();
+    assert!(owner.current(0));
+    *worker.sources.lock() = reported;
+    wait_for(|| !owner.current(0)).await;
+    let expanded = registration();
+    assert!(expanded.current.is_none());
+    assert!(Arc::ptr_eq(
+        &single.provider.unwrap(),
+        &expanded.provider.unwrap()
+    ));
+}
+
+#[tokio::test]
 async fn pinned_static_admission_and_fencing_use_the_single_local_engine_report() {
     use crate::policies::TieredMatchProvider;
 
@@ -2481,7 +2750,13 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
         2
     );
     let previous = supervisor.lifecycle_for_worker(url);
-    let provider = supervisor.match_provider_for_worker(url).unwrap();
+    let registration = supervisor.worker_registration_for_worker(url).unwrap();
+    let provider = registration.provider.unwrap();
+    assert!(registration.current.is_none());
+    // Check each rank directly even though dispatch can choose either rank.
+    let current = supervisor.installed.workers.lock()[url].provider.clone();
+    assert!(current.current(0));
+    assert!(current.current(1));
     let prompt = [1; 17];
     let hit = |rank| !provider.matches(&prompt, 16, None, rank).is_empty();
     let mut store = full_store(&prompt[..16], 16, None);
@@ -2509,6 +2784,8 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     assert!(error.contains("invalid KV replay endpoint"), "{error}");
     assert!(!hit(0));
     assert!(hit(1));
+    assert!(!current.current(0));
+    assert!(current.current(1));
     assert!(!supervisor.workers_have_cache_bindings([(url, 0)].into_iter()));
     assert!(supervisor.workers_have_cache_bindings([(url, 1)].into_iter()));
 
@@ -2518,6 +2795,7 @@ async fn failed_reregistration_revokes_only_the_incompatible_rank() {
     );
     assert!(supervisor.on_worker_added(url).await.is_err());
     assert!(!hit(1));
+    assert!(!current.current(1));
     {
         let state = previous.state.lock();
         assert!(state.info.as_ref().unwrap().ranks.is_empty());
@@ -2889,6 +3167,7 @@ fn descriptor_refresh_covers_identity_changes_and_failure_threshold() {
                 ..Default::default()
             }),
             sources: Ok(HashMap::new()),
+            extra_publishers: false,
             model_id: Ok(Some("model".into())),
             base_models: None,
             hybrid: None,
@@ -3108,6 +3387,134 @@ fn placement_evidence_comes_from_the_accepted_retry() {
 }
 
 #[test]
+fn strict_pinning_checks_the_captured_layout_for_local_hits_and_misses() {
+    use crate::kv_index::source::test_support::event_batch;
+    use crate::kv_index::{PlacementEvidence, PlacementPinError, RequestHashCache, RoutableTarget};
+
+    let lifecycle = WorkerLifecycle::new(Arc::new(AtomicBool::new(true)), true, None);
+    let source = full_binding(
+        RoutableTarget {
+            instance_id: "worker".into(),
+            dp_rank: 0,
+        },
+        16,
+    );
+    source.begin_empty(0);
+    let mut host = full_store(&[77; 32], 16, None);
+    host.medium = Some("CPU".into());
+    source
+        .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(host)]))
+        .unwrap();
+    let collect = || {
+        let mut cache = RequestHashCache::for_single_target();
+        cache.placement = Some(Vec::new());
+        cache.track_misses = true;
+        cache.require_layout_for_pinning = true;
+        cache
+    };
+    let miss = &[99; 33];
+    let mut fresh = collect();
+    let observed = lifecycle.match_rank(&source, &mut fresh, |cache| {
+        source.lookup_observed_placement(miss, 16, None, 0, cache)
+    });
+    assert!(observed.available && observed.matches.hits.is_empty());
+    let proofs = fresh.placement.unwrap();
+    assert_eq!(proofs.len(), 1);
+    assert!(!proofs[0].is_pool());
+    assert!(PlacementEvidence::try_pin_require_layout(proofs.iter()).is_ok());
+
+    // A later probe cannot extend the deadline of a captured layout.
+    let past = Instant::now() - Duration::from_secs(6);
+    for (ids, hit) in [(miss, false), (&[77; 33], true)] {
+        lifecycle.state.lock().verified_at = past;
+        let mut cache = collect();
+        let (local, grant) = lifecycle
+            .read_rank(
+                &source,
+                None,
+                || past,
+                RankRead::RequireLayout,
+                || source.lookup_placement(ids, 16, None, 0, &mut cache),
+            )
+            .unwrap();
+        let matches = local.publish(&source, &mut cache, grant);
+        if hit {
+            assert_eq!(matches[0].tier, crate::kv_index::StorageTier::HostPinned);
+            assert_eq!(matches[0].segments, [(0, 2)]);
+        } else {
+            assert!(matches.is_empty());
+        }
+        lifecycle.state.lock().verified_at = Instant::now();
+        let evidence = cache.placement.unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].has_hit, hit);
+        assert!(PlacementEvidence::try_pin_all(evidence.iter()).is_ok());
+        assert!(matches!(
+            PlacementEvidence::try_pin_require_layout(evidence.iter()),
+            Err(PlacementPinError::Revoked)
+        ));
+    }
+    lifecycle.state.lock().verified_at = past;
+    assert!(lifecycle.expire_if_needed());
+    assert!(matches!(
+        PlacementEvidence::try_pin_require_layout(proofs.iter()),
+        Err(PlacementPinError::Revoked)
+    ));
+}
+
+#[test]
+fn suspended_shared_source_cannot_publish_a_miss_during_replay() {
+    use crate::kv_index::source::test_support::warm_full;
+    use crate::kv_index::storage::source_transaction::StreamPhase;
+    use crate::kv_index::{RequestHashCache, RoutableTarget, TieredMatchProvider};
+
+    let lifecycle = WorkerLifecycle::new(Arc::new(AtomicBool::new(true)), true, None);
+    let binding = |name: &'static str| {
+        full_binding(
+            RoutableTarget {
+                instance_id: name.into(),
+                dp_rank: 0,
+            },
+            16,
+        )
+    };
+    let source = binding("worker");
+    source.begin_empty(0);
+    let prompt = [42; 33];
+    warm_full(&source, 0, &prompt[..32]);
+    // A peer enables shared page evidence instead of the single-source snapshot.
+    let peer = binding("peer").with_shared_index(source.index.clone());
+    peer.begin_empty(0);
+    let lookup =
+        || source.matches_with_cache(&prompt, 16, None, 0, &mut RequestHashCache::default());
+    assert_eq!(lookup()[0].segments, [(0, 2)]);
+    let generation = source.control.generation();
+    let mut cache = RequestHashCache::default();
+    cache.placement = Some(Vec::new());
+    cache.track_misses = true;
+    let observed = lifecycle.match_rank(&source, &mut cache, |cache| {
+        // Interleave a lookup between index suspension and stream hiding.
+        source
+            .index
+            .suspend_source(&source.target.instance_id, source.target.dp_rank);
+        assert_eq!(source.control.generation(), generation);
+        let local = source.lookup_observed_placement(&prompt, 16, None, 0, cache);
+        let next_seq = source.with_stream_batch(|state, _tx| {
+            state.hide();
+            state.phase = StreamPhase::Replaying;
+            state.next_seq.unwrap()
+        });
+        source.finish_replay(next_seq).unwrap();
+        local
+    });
+    assert!(!observed.available);
+    assert!(observed.matches.hits.is_empty());
+    assert!(cache.placement.unwrap().is_empty());
+    assert_eq!(source.control.generation(), generation);
+    assert_eq!(lookup()[0].segments, [(0, 2)]);
+}
+
+#[test]
 fn rank_credit_does_not_cross_revocation_and_empty_replay() {
     use crate::kv_index::source::test_support::{full_binding, warm_full};
     use crate::policies::TieredMatchProvider;
@@ -3123,7 +3530,7 @@ fn rank_credit_does_not_cross_revocation_and_empty_replay() {
     let tokens = vec![42; 17];
     let mut cache = crate::kv_index::RequestHashCache::for_single_target();
     let mut calls = 0;
-    let scored = lifecycle.read_rank(&source, None, Instant::now, || {
+    let scored = lifecycle.read_rank(&source, None, Instant::now, RankRead::Local, || {
         calls += 1;
         if calls == 1 {
             lifecycle.state.lock().trusted = false;
@@ -3171,6 +3578,7 @@ fn renewed_grants_do_not_price_pages_seen_only_after_expiry() {
             &source,
             Some(clock.get()),
             || clock.get(),
+            RankRead::Local,
             || {
                 calls += 1;
                 if calls == 2 && !repeat {
@@ -3303,13 +3711,20 @@ async fn external_dp_uses_the_only_reported_engine_for_local_zero() {
             .await
             .unwrap();
         assert_eq!(info.ranks, [3]);
-        let provider = worker
+        let registration = worker
             .supervisor
-            .match_provider_for_worker(&worker.url)
+            .worker_registration_for_worker(&worker.url)
             .unwrap();
+        let provider = registration.provider.unwrap();
         assert_eq!(provider.index_rank(0), Some(expected));
         assert_eq!(provider.index_rank(2), (expected != 3).then_some(2));
         assert_eq!(provider.index_rank(3), (expected != 3).then_some(3));
+        assert_eq!(
+            registration
+                .current
+                .is_some_and(|owner| owner.current(expected)),
+            expected == 3
+        );
     }
 }
 

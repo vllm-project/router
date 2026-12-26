@@ -31,6 +31,18 @@ pub struct ObservedMatches {
     pub available: bool,
 }
 
+/// Confirms that a rank still belongs to the owner captured at registration.
+/// Temporary loss of placement trust does not end that registration.
+pub(crate) trait RankOwner: Send + Sync {
+    /// Perform a short, synchronous check. The policy may hold selection or
+    /// reservation locks or a targets read guard when calling this method.
+    /// A short provider lifecycle mutex is allowed, but implementations must
+    /// not reenter the policy, perform blocking I/O, or wait for external async
+    /// work. Keep lock acquisition ordered from consumer to provider: never
+    /// call the consumer while holding the provider lock.
+    fn current(&self, rank: u32) -> bool;
+}
+
 /// Read-only placement provider for the routing policy.
 ///
 /// Hashes prompts using the verified source contract and reports the prefix
@@ -265,14 +277,20 @@ impl PlacementMatch {
         self,
         binding: &SourceBinding,
         cache: &mut RequestHashCache<'_>,
+        layout_grant: Option<WorkerLayoutGrant>,
     ) -> Vec<TierMatch> {
         if let Some(placement) = &mut cache.placement {
-            placement.push(PlacementEvidence::new(
-                self.snapshot,
-                binding.control.clone(),
-                binding.binding.clone(),
-                !self.hits.is_empty(),
-            ));
+            placement.push(PlacementEvidence {
+                // A nonempty tier match can still carry zero transfer credit.
+                // The policy, not the provider, decides whether this is a tie.
+                layout_grant,
+                ..PlacementEvidence::new(
+                    self.snapshot,
+                    binding.control.clone(),
+                    binding.binding.clone(),
+                    !self.hits.is_empty(),
+                )
+            });
         }
         self.hits
     }
@@ -286,10 +304,11 @@ pub(crate) struct PlacementEvidence {
     control: Arc<StreamControl>,
     lease: Option<SourceLease>,
     /// Only a shared source prices a rank other than its index owner.
-    pool_grant: Option<(RoutableTarget, WorkerLayoutGrant)>,
+    pool_target: Option<RoutableTarget>,
+    layout_grant: Option<WorkerLayoutGrant>,
 }
 
-/// The worker's authorization to restore Store pages using its observed layout.
+/// The worker's authorization to use the layout observed at lookup.
 /// A confirming probe supplies a new deadline only to future observations.
 #[derive(Clone)]
 pub(in crate::kv_index) struct WorkerLayoutGrant {
@@ -324,7 +343,8 @@ impl PlacementEvidence {
             snapshot,
             control,
             lease,
-            pool_grant: None,
+            pool_target: None,
+            layout_grant: None,
         }
     }
 
@@ -333,43 +353,58 @@ impl PlacementEvidence {
         target: RoutableTarget,
         grant: WorkerLayoutGrant,
     ) -> Self {
-        self.pool_grant = Some((target, grant));
+        self.pool_target = Some(target);
+        self.layout_grant = Some(grant);
         self
     }
 
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn set_pool_target_for_test(&mut self, target: RoutableTarget) {
-        self.pool_grant = Some((
-            target,
-            WorkerLayoutGrant {
-                active: Arc::new(AtomicBool::new(true)),
-                expires_at: None,
-            },
-        ));
+        self.pool_target = Some(target);
     }
 
     pub(crate) fn target(&self) -> &RoutableTarget {
-        self.pool_grant
+        self.pool_target
             .as_ref()
-            .map_or_else(|| self.snapshot.version.target(), |(target, _)| target)
+            .unwrap_or_else(|| self.snapshot.version.target())
     }
 
     pub(crate) fn is_pool(&self) -> bool {
-        self.pool_grant.is_some()
+        self.pool_target.is_some()
     }
 
     pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked_for(false)
+    }
+
+    // Local pricing and prediction do not depend on a shared Store grant.
+    // Callers can additionally require a fresh layout for local evidence.
+    fn revoked_for(&self, require_layout: bool) -> bool {
         !self.snapshot.is_current(&self.control, self.lease.as_ref())
-            || self
-                .pool_grant
-                .as_ref()
-                .is_some_and(|(_, grant)| !grant.is_current())
+            || (require_layout || self.is_pool())
+                && self
+                    .layout_grant
+                    .as_ref()
+                    .is_some_and(|grant| !grant.is_current())
     }
 
     /// Try the source guards without waiting under the policy's selection lock.
     pub(crate) fn try_pin_all<'a>(
         evidence: impl Iterator<Item = &'a Self>,
+    ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
+        Self::pin(evidence, false)
+    }
+
+    pub(crate) fn try_pin_require_layout<'a>(
+        evidence: impl Iterator<Item = &'a Self>,
+    ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
+        Self::pin(evidence, true)
+    }
+
+    fn pin<'a>(
+        evidence: impl Iterator<Item = &'a Self>,
+        require_layout: bool,
     ) -> Result<SmallVec<[SourceReadGuard<'a>; 1]>, PlacementPinError> {
         let mut pins = SmallVec::new();
         for proof in evidence {
@@ -378,7 +413,7 @@ impl PlacementEvidence {
                 .version
                 .try_read()
                 .ok_or(PlacementPinError::Busy)?;
-            if proof.is_revoked() {
+            if proof.revoked_for(require_layout) {
                 return Err(PlacementPinError::Revoked);
             }
             pins.push(guard);
@@ -454,7 +489,7 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
     ) -> Vec<TierMatch> {
         // Pool scoring requires the layout grant held by LayoutWorkerProvider.
         self.lookup_placement(tokens, block_size, lora_name, dp_rank, cache)
-            .map_or_else(Vec::new, |hit| hit.publish(self, cache))
+            .map_or_else(Vec::new, |hit| hit.publish(self, cache, None))
     }
 
     fn observed_matches_with_cache<'a>(
@@ -466,7 +501,7 @@ impl crate::policies::TieredMatchProvider for SourceBinding {
         cache: &mut RequestHashCache<'a>,
     ) -> ObservedMatches {
         self.lookup_observed_placement(tokens, block_size, lora_name, dp_rank, cache)
-            .publish_local(self, cache)
+            .publish_local(self, cache, None)
     }
 }
 
@@ -481,11 +516,12 @@ impl LocalObservation {
         self,
         index: &SourceBinding,
         cache: &mut RequestHashCache<'_>,
+        grant: Option<WorkerLayoutGrant>,
     ) -> ObservedMatches {
         ObservedMatches {
             matches: self
                 .hit
-                .map_or_else(Vec::new, |hit| hit.publish(index, cache))
+                .map_or_else(Vec::new, |hit| hit.publish(index, cache, grant))
                 .into(),
             available: self.available && index.pool_access.is_none(),
         }
@@ -513,7 +549,7 @@ impl SourceBinding {
         dp_rank: u32,
         cache: &mut RequestHashCache<'a>,
     ) -> LocalObservation {
-        // Events, ownership and history are bound to one rank. A hit computed
+        // Events and ownership are bound to one rank. A hit computed
         // from another rank's stream is never evidence for this one.
         let prompt_cap = self.reusable_prompt_cap(tokens.len());
         if block_size == 0 || dp_rank != self.target.dp_rank {
@@ -526,6 +562,12 @@ impl SourceBinding {
             }
             let (view, available) =
                 self.observed_page_snapshot(lora_name, tokens, cache.stop_at_gap, cache);
+            if view
+                .as_ref()
+                .is_some_and(|(_, snapshot)| !self.snapshot_is_current(snapshot))
+            {
+                return LocalObservation::default();
+            }
             return LocalObservation {
                 hit: view.map(|(_, snapshot)| PlacementMatch {
                     hits: Vec::new(),
@@ -628,6 +670,8 @@ pub struct RequestHashCache<'a> {
     pub(crate) placement: Option<Vec<PlacementEvidence>>,
     pub(crate) allow_pool: bool,
     pub(crate) track_misses: bool,
+    /// Retain the accepted layout deadline for callers that require it at pin time.
+    pub(crate) require_layout_for_pinning: bool,
     /// Lower bound used only for the initial trust check within this routing stage.
     pub(crate) first_trust_check: Option<Instant>,
     /// A single candidate reads its own source snapshot without collecting other ranks.

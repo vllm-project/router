@@ -24,6 +24,7 @@ use crate::kv_index::{
     CacheCapabilities, EventStream, EventSubscriberHandle, IngestionSignal, KvBlockIndexer,
     SourceBinding,
 };
+use crate::kv_index::{RankOwner, TieredMatchProvider};
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const OPTIONAL_METADATA_BUDGET: Duration = CONTROL_TIMEOUT.checked_div(4).unwrap();
@@ -36,12 +37,34 @@ const LAYOUT_FRESHNESS: Duration = Duration::from_secs(5);
 pub(crate) struct WorkerRegistration {
     pub(crate) revision: u64,
     pub(crate) info: Option<WorkerKvInfo>,
-    pub(crate) provider: Option<Arc<dyn crate::policies::TieredMatchProvider>>,
+    pub(crate) provider: Option<Arc<dyn TieredMatchProvider>>,
+    pub(crate) current: Option<Arc<dyn RankOwner>>,
+}
+
+impl WorkerRegistration {
+    pub(super) fn snapshot(lifecycle: &WorkerLifecycle, worker: Option<&WorkerSubs>) -> Self {
+        let state = lifecycle.state.lock();
+        // Both ports come from the same installed owner as this metadata.
+        let owner = worker.filter(|worker| {
+            state.info.is_some() && Arc::ptr_eq(&worker.active, &lifecycle.active)
+        });
+        Self {
+            revision: state.revision,
+            info: state.info.clone(),
+            provider: owner.map(|worker| worker.provider.clone() as Arc<dyn TieredMatchProvider>),
+            // Dispatch can reach an incompatible rank even if just one subscriber survived.
+            current: owner
+                .filter(|worker| worker.single_publisher && !state.publisher_set_expanded)
+                .map(|worker| worker.provider.clone() as Arc<dyn RankOwner>),
+        }
+    }
 }
 
 /// Control observations for the same owner used by its event subscribers.
 /// Descriptor failures and layout freshness have distinct clocks and evidence.
 pub(super) struct WorkerLifecycle {
+    // The initial revision survives refreshes, but not removal and re-add.
+    pub(super) admission: u64,
     // Retain the candidate across contradictory reports so a later refresh can re-admit it.
     pub(super) external_rank: Option<u32>,
     pub(super) external_rank_verified: bool,
@@ -97,9 +120,23 @@ pub(super) struct LifecycleState {
     pub(super) trusted: bool,
     pub(super) verified_at: Instant,
     pub(super) pool_grant: Arc<AtomicBool>,
+    // A later report can disprove unique dispatch without moving a subscribed
+    // source. Only a new registration may restore the old owner's eligibility.
+    publisher_set_expanded: bool,
 }
 
 impl LifecycleState {
+    fn note_extra_publishers(&mut self) {
+        if self.publisher_set_expanded {
+            return;
+        }
+        self.publisher_set_expanded = true;
+        // Fence a lookup that checked its owner just before the probe. Future
+        // ordinary reads can still use the same sources and layout.
+        self.pool_grant.store(false, Ordering::Release);
+        self.pool_grant = Arc::new(AtomicBool::new(self.trusted));
+    }
+
     fn revoke_layout(&mut self) -> bool {
         self.pool_grant.store(false, Ordering::Release);
         std::mem::replace(&mut self.trusted, false)
@@ -126,7 +163,27 @@ pub(super) enum SourceAction {
     Stop,
 }
 
+pub(super) enum RankRead {
+    Local,
+    RequireLayout,
+    WithPool,
+}
+
 impl WorkerLifecycle {
+    pub(super) fn requires_explicit_layout(&self, url: &str, instance: Option<&str>) -> bool {
+        let state = self.state.lock();
+        let Some(previous) = state
+            .descriptor
+            .as_ref()
+            .filter(|d| d.has_nonplain_layout())
+        else {
+            return false;
+        };
+        // Keep the existing rule for installed sources. Only a replacement
+        // with a different engine can release the inherited constraint.
+        self.layout || state.info.is_some() || !previous.different_instance(url, instance)
+    }
+
     pub(super) fn reports_external_rank(&self, configs: &EngineCacheConfigs) -> bool {
         self.external_rank
             .is_some_and(|rank| configs.len() == 1 && configs.contains_key(&rank))
@@ -155,14 +212,16 @@ impl WorkerLifecycle {
         layout: bool,
         descriptor: Option<WorkerDescriptor>,
     ) -> Self {
+        let revision = crate::kv_index::next_owner_incarnation();
         Self {
+            admission: revision,
             active,
             external_rank: None,
             external_rank_verified: false,
             external_hash: None,
             layout,
             state: Mutex::new(LifecycleState {
-                revision: crate::kv_index::next_owner_incarnation(),
+                revision,
                 info: None,
                 base_models: HashSet::new(),
                 descriptor,
@@ -174,6 +233,7 @@ impl WorkerLifecycle {
                 trusted: true,
                 verified_at: Instant::now(),
                 pool_grant: Arc::new(AtomicBool::new(true)),
+                publisher_set_expanded: false,
             }),
         }
     }
@@ -191,22 +251,14 @@ impl WorkerLifecycle {
     pub(super) fn read_rank<T>(
         &self,
         rank: &SourceBinding,
-        first_trust_check: Option<Instant>,
-        now: impl Fn() -> Instant,
-        query: impl FnMut() -> Option<T>,
-    ) -> Option<T> {
-        self.read_rank_inner(rank, first_trust_check, now, false, query)
-            .map(|(hits, _)| hits)
-    }
-
-    pub(super) fn read_rank_inner<T>(
-        &self,
-        rank: &SourceBinding,
         mut first_trust_check: Option<Instant>,
         now: impl Fn() -> Instant,
-        allow_cold_local: bool,
+        access: RankRead,
         mut query: impl FnMut() -> Option<T>,
     ) -> Option<(T, Option<WorkerLayoutGrant>)> {
+        let allow_cold_local = matches!(access, RankRead::WithPool);
+        let retain_grant =
+            allow_cold_local || (self.layout && matches!(access, RankRead::RequireLayout));
         for _ in 0..2 {
             let generation = rank.control.generation();
             let (initial, grant) = {
@@ -218,7 +270,7 @@ impl WorkerLifecycle {
                 }
                 (
                     state.verified_at,
-                    allow_cold_local.then(|| state.pool_grant.clone()),
+                    retain_grant.then(|| state.pool_grant.clone()),
                 )
             };
             let hits = query()?;
@@ -258,13 +310,18 @@ impl WorkerLifecycle {
     ) -> ObservedMatches {
         let first = self.first_trust_check(cache);
         // Publish evidence only after the lifecycle accepts the read.
-        let Some(local) = self.read_rank(index, first, Instant::now, || {
+        let access = if cache.require_layout_for_pinning {
+            RankRead::RequireLayout
+        } else {
+            RankRead::Local
+        };
+        let Some((local, grant)) = self.read_rank(index, first, Instant::now, access, || {
             let local = query(cache);
             (local.hit.is_some() || local.available).then_some(local)
         }) else {
             return Default::default();
         };
-        local.publish_local(index, cache)
+        local.publish_local(index, cache, grant)
     }
 
     pub(super) fn expire_if_needed(&self) -> bool {
@@ -341,6 +398,9 @@ impl WorkerLifecycle {
                         }) =>
             {
                 state.probe_failures = 0;
+                if probe.worker.extra_publishers {
+                    state.note_extra_publishers();
+                }
                 state.base_models = probe.worker.base_models.take().unwrap_or_default();
                 SourceAction::Keep
             }
@@ -376,6 +436,9 @@ impl WorkerLifecycle {
         if !self.active.load(Ordering::Acquire) || !probe_keeps_trust(outcome) {
             self.stop_layout(&mut state);
             return SourceAction::Stop;
+        }
+        if matches!(outcome, StaticHybridMatch::ExtraPublishers { .. }) {
+            state.note_extra_publishers();
         }
         if probe_renews_trust(outcome) {
             state.verified_at = Instant::now();
@@ -477,7 +540,22 @@ impl LayoutWorkerProvider {
     }
 }
 
-impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
+impl RankOwner for LayoutWorkerProvider {
+    fn current(&self, rank: u32) -> bool {
+        if !self.indexes.contains_key(&rank) {
+            return false;
+        }
+        let state = self.lifecycle.state.lock();
+        self.lifecycle.active.load(Ordering::Acquire)
+            && !state.publisher_set_expanded
+            && state
+                .info
+                .as_ref()
+                .is_some_and(|info| info.cache_key.is_some() && info.ranks.contains(&rank))
+    }
+}
+
+impl TieredMatchProvider for LayoutWorkerProvider {
     fn index_rank(&self, local: u32) -> Option<u32> {
         self.lifecycle.index_rank(local)
     }
@@ -493,7 +571,7 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         };
         let first = self.lifecycle.first_trust_check(cache);
         self.lifecycle
-            .read_rank(index, first, Instant::now, || {
+            .read_rank(index, first, Instant::now, RankRead::Local, || {
                 index.confirms_batch_miss(tokens, rank, cache).then_some(())
             })
             .is_some()
@@ -572,11 +650,11 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
         };
         if cache.allow_pool && index.pool_access.is_some() {
             let first_trust_check = self.lifecycle.first_trust_check(cache);
-            let result = self.lifecycle.read_rank_inner(
+            let result = self.lifecycle.read_rank(
                 index,
                 first_trust_check,
                 Instant::now,
-                true,
+                RankRead::WithPool,
                 || {
                     let local =
                         index.lookup_observed_placement(tokens, block_size, lora, dp_rank, cache);
@@ -587,9 +665,10 @@ impl crate::policies::TieredMatchProvider for LayoutWorkerProvider {
             let Some(((local, pool), Some(grant))) = result else {
                 return crate::kv_index::ObservedMatches::default();
             };
-            let hits = local
-                .hit
-                .map_or_else(Vec::new, |hit| hit.publish(index, cache));
+            let hits = local.hit.map_or_else(Vec::new, |hit| {
+                let local_grant = cache.require_layout_for_pinning.then(|| grant.clone());
+                hit.publish(index, cache, local_grant)
+            });
             // A trusted Store hit remains usable with a cold local stream.
             // A zero requires complete evidence from both domains.
             let available = pool.complete && (local.available || !pool.matches.hits.is_empty());
@@ -774,15 +853,48 @@ impl KvIndexSupervisor {
 }
 
 impl KvIndexSupervisor {
+    pub(crate) fn worker_admission(&self, worker_url: &str) -> Option<u64> {
+        self.lifecycles.lock().get(worker_url).map(|l| l.admission)
+    }
+
     /// Shut down this worker's subscribers, clear its residency, release its
     /// identity ref.
     pub fn on_worker_removed(&self, worker_url: &str) {
+        self.retire_source(worker_url, false);
+    }
+
+    /// An upsert replaces the Worker object even when the engine hasn't restarted.
+    pub(crate) fn retire_for_replacement(&self, worker_url: &str) {
+        self.retire_source(worker_url, true);
+    }
+
+    fn retire_source(&self, worker_url: &str, replacing: bool) {
         if let Some(observers) = &self.observers {
             observers.lock().remove(worker_url);
             return;
         }
         let mut workers = self.installed.workers.lock();
-        self.lifecycles.lock().remove(worker_url);
+        let mut lifecycles = self.lifecycles.lock();
+        if let Some(old) = lifecycles.remove(worker_url).filter(|_| replacing) {
+            // A new worker must earn its own credit, but a missing report
+            // cannot erase a known layout or an incompatible hash algorithm.
+            let mut state = old.state.lock();
+            let mut next = WorkerLifecycle::new(
+                Arc::new(AtomicBool::new(false)),
+                false,
+                state.descriptor.take(),
+            );
+            let inherited = next.state.get_mut();
+            // A transient failure may precede the first descriptor. Keep
+            // the existing retry deadline, including an immediate retry.
+            if state.retry_sources {
+                inherited.retry_sources = true;
+                inherited.checked = state.checked;
+            }
+            inherited.hash_fence = state.hash_fence.clone();
+            lifecycles.insert(worker_url.to_owned(), Arc::new(next));
+        }
+        drop(lifecycles);
         if let Some(subs) = workers.remove(worker_url) {
             self.installed.retire_worker(subs);
             info!("kv_index {}: removed subscribers", worker_url);

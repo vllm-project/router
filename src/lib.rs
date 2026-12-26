@@ -1,6 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use pyo3::prelude::*;
+pub mod admission;
 pub mod backend;
 pub mod config;
 pub mod logging;
@@ -15,7 +16,20 @@ pub mod middleware;
 pub mod otel_http;
 pub mod otel_trace;
 pub mod policies;
-pub mod program_scheduling;
+#[path = "program_scheduling/mod.rs"]
+mod program_core;
+
+/// Stable public API for Program scheduling. Internal modules import the
+/// components they use directly so the core never depends on the router.
+pub mod program_scheduling {
+    pub use crate::admission::{
+        BackendObservationEpoch, ProgramDiagnostic, ProgramRequestHandle, ProgramRuntime,
+        ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
+    };
+    pub use crate::program_core::*;
+    pub use crate::routers::program::ProgramScheduler;
+}
+
 pub mod protocols;
 pub mod request_identity;
 pub mod routers;
@@ -58,6 +72,7 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    kv_aware_completion_history: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefix_preparation_timeout_ms: u64,
@@ -300,6 +315,7 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history: self.kv_aware_completion_history,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
@@ -443,7 +459,8 @@ impl Router {
         pd_bypass_policy = None,
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
-        allow_plaintext_grpc_worker_auth = false
+        allow_plaintext_grpc_worker_auth = false,
+        kv_aware_completion_history = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -538,6 +555,7 @@ impl Router {
         pd_bypass_p_busy_ratio: Option<f64>,
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
+        kv_aware_completion_history: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -576,6 +594,7 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history,
             session_affinity,
             session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
