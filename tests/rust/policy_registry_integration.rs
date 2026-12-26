@@ -176,3 +176,54 @@ async fn test_igw_cache_aware_routes_repeated_prompt_to_one_worker() {
     assert!(picks[0].is_some(), "{picks:?}");
     assert!(picks.iter().all(|pick| *pick == picks[0]), "{picks:?}");
 }
+
+#[tokio::test]
+async fn test_igw_round_robin_reaches_every_worker_when_models_interleave() {
+    use vllm_router_rs::config::PolicyConfig;
+
+    // An unsupported label falls back to the default policy.
+    for labels in [
+        HashMap::new(),
+        HashMap::from([("policy".to_string(), "unsupported".to_string())]),
+    ] {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let router_manager = RouterManager::new(
+            RouterConfig {
+                enable_igw: true,
+                ..Default::default()
+            },
+            reqwest::Client::new(),
+            worker_registry.clone(),
+            policy_registry.clone(),
+        );
+        for model in ["model-a", "model-b"] {
+            for index in 0..2 {
+                router_manager
+                    .add_worker(WorkerConfigRequest {
+                        url: format!("http://{model}-{index}:8000"),
+                        model_id: Some(model.to_string()),
+                        worker_type: None,
+                        priority: None,
+                        cost: None,
+                        labels: labels.clone(),
+                        bootstrap_port: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let mut picks: HashMap<&str, Vec<usize>> = HashMap::new();
+        for _ in 0..4 {
+            for model in ["model-a", "model-b"] {
+                let workers = worker_registry.get_by_model_fast(model);
+                let policy = policy_registry.get_policy_or_default(model);
+                let pick = policy.select_worker(&workers, None).unwrap();
+                picks.entry(model).or_default().push(pick);
+            }
+        }
+        assert_eq!(picks["model-a"], [0, 1, 0, 1], "{labels:?}");
+        assert_eq!(picks["model-b"], [0, 1, 0, 1], "{labels:?}");
+    }
+}

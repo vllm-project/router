@@ -148,6 +148,7 @@ vllm-router --policy round_robin --worker-urls http://worker1:8000,http://worker
 ### Behavior
 
 - Cycles through workers: worker1 → worker2 → worker3 → worker1 → ...
+- With `--enable-igw`, cycles through each model's regular workers independently
 - Skips unhealthy workers automatically
 - Simple and predictable distribution
 - No session affinity (each request may go to a different worker)
