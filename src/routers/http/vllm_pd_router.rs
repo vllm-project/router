@@ -17,6 +17,7 @@ use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
 use super::router::prepare_error_status;
+use super::stage_metrics::{self, Stage as MetricStage};
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -1469,6 +1470,8 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
+        stage_metrics::end_preprocess();
+        let mut routing_stage = stage_metrics::stage(MetricStage::Route);
         let streaming = request
             .get("stream")
             .and_then(Value::as_bool)
@@ -1491,15 +1494,23 @@ impl VllmPDRouter {
                 .map(|worker| pd_program_adapter::worker_target(&worker))
                 .collect::<Vec<_>>()
         };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
-            .await
+        let completion = match stage_metrics::admission_wait(
+            runtime.acquire(headers, &request, path, &decode_targets),
+            routing_stage.as_mut(),
+        )
+        .await
         {
             Ok(Some(completion)) => completion,
-            Ok(None) => return None,
+            Ok(None) => {
+                if let Some(stage) = routing_stage {
+                    stage.discard();
+                }
+                return None;
+            }
             Err(error) => return Some(pd_program_adapter::error_response(error)),
         };
         let turn = AuthorizedTurn {
+            routing_stage,
             runtime: &runtime.execution,
             completion,
             decode_targets,
@@ -1687,6 +1698,7 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         body: &crate::protocols::spec::ChatCompletionRequest,
     ) -> Response {
+        stage_metrics::disable();
         let workers = match self.runtime.available_grpc_workers() {
             Ok(workers) => workers,
             Err(response) => return *response,
@@ -1728,6 +1740,7 @@ impl VllmPDRouter {
         body: &crate::protocols::spec::CompletionRequest,
         request_json: Value,
     ) -> Response {
+        stage_metrics::disable();
         let lowered = match crate::backend::prepare_grpc_completion(body) {
             Ok(lowered) => lowered,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),

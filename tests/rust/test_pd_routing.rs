@@ -337,6 +337,34 @@ mod test_pd_routing {
             cold["prompt"][0] = json!(1234);
             assert_eq!(send(cold).await.status(), StatusCode::OK);
             assert_eq!(take(), ["P", "D"]);
+
+            // Run through the HTTP middleware to observe both routing decisions.
+            use tower::ServiceExt;
+            use vllm_router_rs::server::{build_app, AppState};
+            let state = Arc::new(AppState {
+                router: Arc::from(router),
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            });
+            let app = build_app(state, 1024 * 1024, vec![], vec![], true);
+            let request = axum::http::Request::post("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(completion("warm").to_string()))
+                .unwrap();
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+            assert_eq!(take(), ["local"]);
+            let scrape = recorder.handle().render();
+            assert!(
+                scrape.contains(r#"vllm_router_stage_duration_seconds_count{stage="route"} 2"#),
+                "{scrape}"
+            );
+            assert!(scrape.contains(r#"vllm_router_stage_requests{stage="route"} 0"#));
+            assert!(scrape.contains(
+                r#"vllm_router_stage_duration_seconds_count{stage="decode_dispatch"} 1"#
+            ));
         } else if let Case::Load(after) = case {
             warm().await;
             // With 68 of 100 tokens uncached, only a busy P can trigger bypass.

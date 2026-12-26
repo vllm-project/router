@@ -16,6 +16,7 @@ pub(super) struct AuthorizedTurn<'a> {
     pub(super) completion: ProgramCompletion,
     pub(super) decode_targets: Vec<ProgramTarget>,
     pub(super) streaming: bool,
+    pub(super) routing_stage: Option<stage_metrics::StageTimer>,
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.

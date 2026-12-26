@@ -2,6 +2,7 @@
 
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, Stage};
+use super::super::stage_metrics;
 use super::{
     dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
@@ -238,6 +239,7 @@ impl PdRuntime {
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
+        let _stage = stage_metrics::stage(stage_metrics::Stage::DecodeDispatch);
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
@@ -266,6 +268,7 @@ impl PdRuntime {
     ) -> Option<Response> {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
+        let routing_stage = stage_metrics::stage(stage_metrics::Stage::Route);
         let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
         if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
@@ -365,6 +368,7 @@ impl PdRuntime {
             return skip_bypass("admission");
         }
 
+        drop(routing_stage);
         let start = Instant::now();
         if let Some(obs) = attempt.kv_observation() {
             obs.record_once(Err(UnavailableReason::PdUsageNotComparable));

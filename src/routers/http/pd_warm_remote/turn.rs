@@ -264,6 +264,7 @@ impl VerifiedPair<'_> {
         } else {
             (&self.p, &self.pe)
         };
+        let _routing = stage_metrics::stage(Stage::Route);
         let identity = within_queue_deadline(
             self.runtime.queue_deadline(dispatch),
             self.remote
@@ -380,6 +381,11 @@ impl VerifiedPair<'_> {
         let registry = &self.runtime.worker_registry;
         // Local work checked D immediately before activation. Remote work
         // must check it again after the asynchronous P phase.
+        let routing = if route == PdPath::LocalAppend {
+            None
+        } else {
+            stage_metrics::stage(Stage::Route)
+        };
         if (route != PdPath::LocalAppend
             && self
                 .remote
@@ -395,6 +401,7 @@ impl VerifiedPair<'_> {
         if !self.runtime.observations.dispatch_is_current(dispatch) {
             return Err("Program expired before decode".to_string().into());
         }
+        drop(routing);
         let mut dr = input.request.clone();
         dr["kv_transfer_params"] = params;
         let request = builder(input.client, d, input.path, input.headers).json(&dr);
@@ -408,9 +415,11 @@ impl VerifiedPair<'_> {
         let metric = d.base_url.strip_prefix("http://").unwrap_or(&d.base_url);
         RouterMetrics::record_pd_decode_request(metric);
         attempt.begin_decode();
+        let decode_stage = stage_metrics::stage(Stage::DecodeDispatch);
         let response = crate::otel_http::send_request(request)
             .await
             .map_err(|_| TurnError::Message("PD decode transport failure".into()))?;
+        drop(decode_stage);
         match gate_response(
             response,
             input.request.get("stream") == Some(&Value::Bool(true)),
@@ -435,6 +444,7 @@ impl WarmRequest<'_> {
         warm_remote: Arc<PdWarmRemoteRuntime>,
         turn: &mut RunningTurn<'_>,
         pd_load: &Arc<PdLoadManager>,
+        routing_stage: &mut Option<stage_metrics::StageTimer>,
     ) -> WarmOutcome {
         if runtime.discovery {
             warm_remote.count("unverified_discovery_fallback");
@@ -492,6 +502,8 @@ impl WarmRequest<'_> {
             Ok(plan) => plan,
             Err(error) => return WarmOutcome::Rejected(error),
         };
+        // Capacity waiting is separate from selection and subsequent epoch checks.
+        drop(routing_stage.take());
         let event_revision = warm_remote.revision_for(d);
         let started = Instant::now();
         let local = plan.route == PdPath::LocalAppend;

@@ -7,6 +7,7 @@ mod typed_placement;
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
 use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
+use super::stage_metrics::{self, Stage};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{http_cache_read_fallback, prepare_http_kv_inputs};
 use crate::backend::token_count::{
@@ -1684,6 +1685,9 @@ impl Router {
             }
         };
         let is_http = matches!(pool, Some(crate::backend::WorkerPoolKind::Http));
+        if pool == Some(crate::backend::WorkerPoolKind::Grpc) {
+            stage_metrics::disable();
+        }
         let raw_body = if is_http {
             raw_body
         } else {
@@ -1854,6 +1858,7 @@ impl Router {
                 None
             }
         };
+        stage_metrics::end_preprocess();
         let prepared = &prepared;
         let injected_body = &injected_body;
         let completion = completion.as_ref();
@@ -1879,12 +1884,15 @@ impl Router {
             &self.retry_config,
             // operation per attempt
             |attempt: u32| async move {
+                let mut routing_stage = stage_metrics::stage(Stage::Route);
                 // Each backend attempt is a fresh scheduling arrival. The
                 // previous ProgramCompletion finishes exactly once before a
                 // retry invokes this closure again.
-                let program_completion = match self
-                    .acquire_program_completion(headers, typed_req, model_id, route, arrival)
-                    .await
+                let program_completion = match stage_metrics::admission_wait(
+                    self.acquire_program_completion(headers, typed_req, model_id, route, arrival),
+                    routing_stage.as_mut(),
+                )
+                .await
                 {
                     Ok(completion) => completion,
                     Err(error) => return Self::schedule_error_response(error),
@@ -1920,6 +1928,7 @@ impl Router {
                     }
                 };
 
+                drop(routing_stage);
                 let WorkerAttempt {
                     worker,
                     load,
@@ -2843,6 +2852,8 @@ impl RouterTrait for Router {
         }
         debug!("Transparent proxy: routing {} {} to backend", method, path);
         let start = Instant::now();
+        stage_metrics::pause_preprocess();
+        let mut routing_stage = stage_metrics::stage(Stage::Route);
 
         let model_id = body.get("model").and_then(serde_json::Value::as_str);
         let routing_model = model_id.filter(|model| self.worker_registry.has_model(model));
@@ -2925,15 +2936,17 @@ impl RouterTrait for Router {
             RouterMetrics::record_kv_placement_lookup(reason);
         }
         let program_completion = if *method == Method::POST {
-            match self
-                .acquire_program_completion_from_payload(
+            match stage_metrics::admission_wait(
+                self.acquire_program_completion_from_payload(
                     headers,
                     Some(&body),
                     model_id,
                     path,
                     request_text.as_deref().unwrap_or_default(),
-                )
-                .await
+                ),
+                routing_stage.as_mut(),
+            )
+            .await
             {
                 Ok(completion) => completion,
                 Err(error) => {
@@ -2991,6 +3004,16 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
+        if selection.worker.connection_mode() == crate::core::ConnectionMode::Grpc {
+            stage_metrics::disable();
+            if let Some(stage) = routing_stage {
+                stage.discard();
+            }
+        } else {
+            stage_metrics::end_preprocess();
+            drop(routing_stage);
+        }
+
         let attempt =
             WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
         self.send_transparent_request(

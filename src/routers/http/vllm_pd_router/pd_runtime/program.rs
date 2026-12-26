@@ -11,6 +11,7 @@ impl PdRuntime {
         turn: AuthorizedTurn<'_>,
     ) -> Response {
         let AuthorizedTurn {
+            mut routing_stage,
             runtime,
             mut completion,
             decode_targets,
@@ -71,6 +72,7 @@ impl PdRuntime {
                         warm_remote.clone(),
                         &mut RunningTurn(&mut completion),
                         &self.pd_router.pd_load,
+                        &mut routing_stage,
                     )
                     .await;
                     // Only a declined turn is counted by the cold path. A rejection
@@ -111,6 +113,7 @@ impl PdRuntime {
             RouterMetrics::record_pd_error("server_selection");
             return program_unavailable(&completion, "No feasible registered P/D pair");
         };
+        drop(routing_stage);
         let permit = match runtime
             .reserve_prefill(&prefill_id, completion.dispatch())
             .await

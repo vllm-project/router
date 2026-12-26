@@ -1,5 +1,6 @@
 //! Explicitly gated, exact-token NIXL multi-turn orchestration.
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
+use super::stage_metrics::{self, Stage};
 use super::{
     dp_utils,
     pd_program_adapter::{check_queue_deadline, PdObservations, PdProgramExecution},
@@ -573,6 +574,7 @@ async fn prefill(
     let request = builder(client, p, "/v1/completions", headers).json(&r);
     // Retry admission and request preparation can consume the remaining budget.
     check_queue_deadline(deadline).map_err(|_| PrefillError::QueueTimeout)?;
+    let prefill_stage = stage_metrics::stage(Stage::PrefillDispatch);
     let response = crate::otel_http::send_request(request)
         .await
         .map_err(|_| PrefillError::Failed("PD prefill transport failure".into()))?;
@@ -582,6 +584,7 @@ async fn prefill(
     let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
         .await
         .map_err(PrefillError::Failed)?;
+    drop(prefill_stage);
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| PrefillError::Failed("Invalid PD prefill JSON".into()))?;
     if value.get("error").is_some()
