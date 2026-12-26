@@ -2762,8 +2762,12 @@ impl KvAwarePolicy {
                 None
             };
             // Retry exclusions preserve a valid binding. Bind a new target
-            // only once the selected placement is ready to commit.
-            if affinity_position.is_none() && binding.generation != 0 {
+            // only once the selected placement is ready to commit, and never to
+            // a worker whose half-open probe makes dispatch refuse this retry.
+            if affinity_position.is_none()
+                && binding.generation != 0
+                && workers[worker_index].can_accept_new_request()
+            {
                 record = digest.and_then(|digest| {
                     self.affinity
                         .bind(digest, target.clone(), binding.generation)
@@ -6777,6 +6781,39 @@ mod tests {
             .unwrap();
         assert_eq!(back.worker_index, bound);
         release_receipt(&workers, &back);
+    }
+
+    #[test]
+    fn retry_does_not_bind_a_session_to_a_probing_worker() {
+        let policy = KvAwarePolicy::default();
+        let workers: Vec<Arc<dyn Worker>> = ["http://a", "http://b"]
+            .iter()
+            .map(|url| {
+                Arc::new(BasicWorker::new((*url).into(), WorkerType::Regular)) as Arc<dyn Worker>
+            })
+            .collect();
+        policy.register_target("http://a", target("instance-a", 0));
+        policy.register_target("http://b", target("instance-b", 0));
+        let key = affinity_key("session");
+
+        // The first attempt opened a's circuit; b is half-open and probing.
+        workers[0].circuit_breaker().force_open();
+        workers[1].circuit_breaker().force_half_open_for_test();
+        let _probe = workers[1].circuit_breaker().try_admit().expect("probe");
+        let failed = vec!["http://a".to_string()];
+        if let Some(retry) =
+            policy.select_worker_with_receipt(&workers, None, None, None, Some(&key), &failed)
+        {
+            release_receipt(&workers, &retry);
+        }
+
+        // Once a is back, the session is not stuck on b.
+        workers[0].circuit_breaker().reset();
+        let next = policy
+            .select_worker_with_receipt(&workers, None, None, None, Some(&key), &[])
+            .unwrap();
+        assert_eq!(next.worker_index, 0);
+        release_receipt(&workers, &next);
     }
 
     #[test]

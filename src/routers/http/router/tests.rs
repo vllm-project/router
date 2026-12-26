@@ -2583,6 +2583,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                probe: None,
             },
             None,
         )
@@ -5428,6 +5429,7 @@ async fn http_completion_stream_requires_complete_model_output() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                probe: None,
             },
             None,
         )
@@ -5691,6 +5693,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    probe: None,
                 },
                 None,
             )
@@ -7455,6 +7458,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
                 history: None,
                 request_body: None,
                 traffic: None,
+                probe: None,
             },
             None,
         )
@@ -7610,6 +7614,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    probe: None,
                 },
                 None,
             )
@@ -9135,4 +9140,152 @@ async fn program_pinned_request_is_refused_while_its_worker_probes() {
         "Worker circuit is half-open with a probe in flight"
     );
     assert_eq!(worker.load(), 0);
+}
+
+/// How a streaming probe ends, with the breaker state it must leave behind.
+const PROBE_STREAM_ENDS: [(&str, crate::core::CircuitState); 3] = [
+    ("eof", crate::core::CircuitState::Closed),
+    ("error", crate::core::CircuitState::Open),
+    ("client_gone", crate::core::CircuitState::HalfOpen),
+];
+
+/// A half-open worker with success threshold 1 that stays open once reopened.
+fn half_open_worker(url: String) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                window_duration: Duration::from_secs(60),
+            },
+        ),
+    );
+    worker.circuit_breaker().force_half_open_for_test();
+    worker
+}
+
+/// A 200 does not settle a streaming probe: the slot stays taken until the
+/// stream ends, and the end decides the outcome, on both dispatch paths.
+#[tokio::test]
+async fn streaming_probe_is_judged_when_its_stream_ends() {
+    use crate::core::CircuitState;
+    type Upstream = tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, std::io::Error>>;
+
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}], "stream": true,
+    });
+    let typed: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    for transparent in [false, true] {
+        for (end, expected) in PROBE_STREAM_ENDS {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (streams_tx, mut streams) = tokio::sync::mpsc::unbounded_channel::<Upstream>();
+            let app = axum::Router::new().fallback(move || {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                streams_tx.send(tx).unwrap();
+                async move {
+                    Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+                }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut router = create_test_regular_router();
+            router.retry_config.max_retries = 1;
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            let worker = half_open_worker(format!("http://{address}"));
+            router.worker_registry.register(worker.clone());
+            let route = || async {
+                let path = "/v1/chat/completions";
+                if transparent {
+                    router
+                        .route_transparent(None, path, &Method::POST, body.clone())
+                        .await
+                } else {
+                    router.route_typed_request(None, &typed, path, None).await
+                }
+            };
+            let case = format!("transparent={transparent} end={end}");
+
+            let response = route().await;
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let upstream = streams.recv().await.unwrap();
+            upstream
+                .send(Ok(bytes::Bytes::from_static(b"data: {}\n\n")))
+                .unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            assert!(stream.next().await.unwrap().is_ok(), "{case}");
+
+            // The stream is still running, so the probe is still in flight.
+            assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+            assert_eq!(
+                route().await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            assert!(streams.try_recv().is_err(), "{case}: nothing was sent");
+
+            match end {
+                "eof" => {
+                    drop(upstream);
+                    assert!(stream.next().await.is_none(), "{case}");
+                }
+                "error" => {
+                    upstream
+                        .send(Err(std::io::Error::other("worker died")))
+                        .unwrap();
+                    assert!(stream.next().await.unwrap().is_err(), "{case}");
+                }
+                _ => {
+                    drop(stream);
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !worker.circuit_breaker().can_admit() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("a disconnect frees the probe slot");
+                }
+            }
+            assert_eq!(worker.circuit_breaker().state(), expected, "{case}");
+            let stats = worker.circuit_breaker().stats();
+            let recorded = stats.total_successes + stats.total_failures;
+            assert_eq!(recorded, u64::from(end != "client_gone"), "{case}");
+            server.abort();
+        }
+    }
+}
+
+/// A gRPC producer reports its failure as an ordinary SSE frame before a clean
+/// end of body; a probe must still count it as a failure.
+#[tokio::test]
+async fn grpc_streaming_probe_is_judged_when_its_stream_ends() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::core::CircuitState;
+
+    let router = create_test_regular_router();
+    for (end, expected) in PROBE_STREAM_ENDS {
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let mut admission = worker.circuit_breaker().try_admit();
+        let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
+        assert!(probe.is_some() && admission.is_none());
+
+        let (failed_tx, failed_rx) = tokio::sync::watch::channel(end == "error");
+        let mut response = Response::new(Body::from("data: {}\n\n"));
+        response.extensions_mut().insert(
+            crate::backend::grpc::GrpcStreamTask::new(tokio::spawn(async {}))
+                .with_failure(failed_rx),
+        );
+        let response = settle_probe_at_grpc_stream_end(response, probe);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(!worker.circuit_breaker().can_admit());
+
+        if end == "client_gone" {
+            drop(response);
+            assert!(worker.circuit_breaker().can_admit());
+        } else {
+            to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        }
+        assert_eq!(worker.circuit_breaker().state(), expected, "{end}");
+        drop(failed_tx);
+    }
 }

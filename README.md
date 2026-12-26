@@ -224,7 +224,7 @@ vllm-router \
 - `Closed` → `Open` after N consecutive failures (failure-threshold)
 - `Open` → `HalfOpen` after timeout (timeout-duration-secs)
 - `HalfOpen` admits one probe request at a time. While the probe is in flight, new requests are routed to other workers, including requests the hash policies (`consistent_hash`, `rendezvous_hash`) would send to it, since those keep no binding. Requests bound to the worker (session pins, KV-aware bindings, sticky sessions) keep their binding and get a retryable 503, counted as `circuit_probe_in_flight` in the request error metric. A request that finds no other worker gets the same 503. When retries are enabled, the typed request path retries on another worker without moving the binding; otherwise, and on other paths, the 503 goes to the client. Requests placed by agent-aware program scheduling stay on their scheduled worker and get the 503, as they do when that worker's circuit is open
-- `HalfOpen` → `Closed` after M consecutive successes (success-threshold); a failure returns it to `Open`. Requests sent before the circuit opened that finish while it is half-open also count
+- `HalfOpen` → `Closed` after M consecutive successes (success-threshold); a failure returns it to `Open`. Only the probe counts, not older requests that finish while the circuit is half-open. A streaming probe counts when its stream ends; if the client disconnects first, the next request becomes the probe
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

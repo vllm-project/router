@@ -3,7 +3,7 @@
 //! This module never selects a fallback worker or creates a Program binding.
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
-use crate::core::{CircuitAdmission, Worker, WorkerType};
+use crate::core::{CircuitAdmission, Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -17,6 +17,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use futures_util::FutureExt;
 use std::{
     pin::Pin,
     sync::{
@@ -71,23 +72,36 @@ impl Router {
     /// A client error leaves a healthy worker available. Records the outcome
     /// on the worker's circuit breaker against the attempt's admission, which
     /// it then frees: an attempt admitted before the breaker's last transition
-    /// is counted but cannot close or reopen it. Only circuit transitions
-    /// invalidate the cached membership used for Program admission.
+    /// is counted but cannot close or reopen it. Does nothing when a
+    /// [`ProbeStream`] took the admission and records the outcome itself.
     pub(super) fn record_worker_outcome(
         &self,
         worker: &dyn Worker,
         status: StatusCode,
         admission: Option<CircuitAdmission>,
     ) {
-        let before = worker.circuit_breaker().state();
-        let success = status.is_success() || status.is_client_error();
-        match admission {
-            Some(admission) => worker.record_admitted_outcome(admission, success),
-            None => worker.record_outcome(success),
+        if let Some(admission) = admission {
+            let success = status.is_success() || status.is_client_error();
+            record_admitted_outcome(worker, &self.worker_registry, admission, success);
         }
-        if before != worker.circuit_breaker().state() {
-            self.worker_registry.notify_worker_state_change();
-        }
+    }
+
+    /// Take over the outcome of a half-open probe whose stream started, so
+    /// that a [`ProbeStream`] judges it by how the stream ends. Leaves any
+    /// other admission in place, to be recorded by status.
+    pub(super) fn take_stream_probe(
+        &self,
+        worker: &Arc<dyn Worker>,
+        status: StatusCode,
+        admission: &mut Option<CircuitAdmission>,
+    ) -> Option<StreamProbe> {
+        let admission =
+            admission.take_if(|admission| status.is_success() && admission.is_probe())?;
+        Some(StreamProbe {
+            admission,
+            worker: worker.clone(),
+            registry: self.worker_registry.clone(),
+        })
     }
 
     /// Admit a request to the worker it was routed to, after `load` (the
@@ -140,6 +154,95 @@ impl Router {
             "Worker circuit is half-open with a probe in flight",
         )
             .into_response()
+    }
+}
+
+/// Only circuit transitions invalidate the cached membership used for Program
+/// admission.
+fn record_admitted_outcome(
+    worker: &dyn Worker,
+    registry: &WorkerRegistry,
+    admission: CircuitAdmission,
+    success: bool,
+) {
+    let before = worker.circuit_breaker().state();
+    worker.record_admitted_outcome(admission, success);
+    if before != worker.circuit_breaker().state() {
+        registry.notify_worker_state_change();
+    }
+}
+
+pub(super) struct StreamProbe {
+    admission: CircuitAdmission,
+    worker: Arc<dyn Worker>,
+    registry: Arc<WorkerRegistry>,
+}
+
+/// Worker stream that settles a half-open probe. A clean end is a success; a
+/// read error or a failed gRPC producer is a failure. Dropping it first (the
+/// client left or stopped reading) says nothing about the worker, so it frees
+/// the probe slot with no outcome.
+pub(super) struct ProbeStream<S> {
+    inner: S,
+    probe: Option<StreamProbe>,
+    /// Set for gRPC, whose errors reach the body as an ordinary SSE frame.
+    grpc_task: Option<crate::backend::grpc::GrpcStreamTask>,
+}
+
+impl<S> ProbeStream<S> {
+    pub(super) fn new(inner: S, probe: Option<StreamProbe>) -> Self {
+        Self {
+            inner,
+            probe,
+            grpc_task: None,
+        }
+    }
+}
+
+pub(super) fn settle_probe_at_grpc_stream_end(
+    response: Response,
+    probe: Option<StreamProbe>,
+) -> Response {
+    if probe.is_none() {
+        return response;
+    }
+    let grpc_task = response.extensions().get().cloned();
+    let (parts, body) = response.into_parts();
+    let stream = ProbeStream {
+        inner: body.into_data_stream(),
+        probe,
+        grpc_task,
+    };
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+impl<S, T, E> futures_util::Stream for ProbeStream<S>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+{
+    type Item = Result<T, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.inner).poll_next(cx);
+        let clean_end = match &item {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Err(_))) => false,
+            _ => return item,
+        };
+        if let Some(probe) = self.probe.take() {
+            // The gRPC producer reports a failure before it closes the body.
+            let grpc_failed = self
+                .grpc_task
+                .take()
+                .is_some_and(|task| task.outcome().now_or_never() == Some(true));
+            record_admitted_outcome(
+                probe.worker.as_ref(),
+                &probe.registry,
+                probe.admission,
+                clean_end && !grpc_failed,
+            );
+        }
+        item
     }
 }
 

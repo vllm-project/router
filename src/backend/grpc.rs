@@ -217,7 +217,7 @@ impl GrpcStreamTask {
         }
     }
 
-    fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
+    pub(crate) fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
         self.failed = Some(failed);
         self
     }

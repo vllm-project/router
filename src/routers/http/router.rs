@@ -19,8 +19,8 @@ use crate::core::worker::{
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
-    is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
-    RetryExecutor, Worker, WorkerRegistry, WorkerType,
+    is_retryable_status, BasicWorker, CircuitAdmission, CircuitBreakerConfig, DPAwareWorker,
+    HealthConfig, RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_index::{discovery::inferred_lora_name, KvIndexSupervisor};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -348,6 +348,9 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    /// The worker and its admission. A half-open probe's stream takes the
+    /// admission, so its outcome is recorded when the stream ends.
+    probe: Option<(&'a Arc<dyn Worker>, &'a mut Option<CircuitAdmission>)>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -1947,13 +1950,14 @@ impl Router {
                 // may have taken the slot since selection; this attempt then
                 // gets a retryable 503, and the retry skips the worker. The
                 // admission is held until the outcome is recorded (for a
-                // stream, when its status arrives), and freed on any early
+                // probe's stream, when it ends), and freed on any early
                 // return or cancellation.
                 let Some((admission, load)) = self.admit_dispatch(&worker, route, load) else {
                     // Let a retry pick another worker.
                     failed_workers.lock().push(worker.url().to_string());
                     return Self::circuit_probe_in_flight_response();
                 };
+                let mut admission = Some(admission);
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -1977,6 +1981,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            probe: Some((&worker, &mut admission)),
                         },
                         program_completion,
                     )
@@ -1986,7 +1991,7 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
-                self.record_worker_outcome(worker.as_ref(), status, Some(admission));
+                self.record_worker_outcome(worker.as_ref(), status, admission);
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {
@@ -3033,9 +3038,8 @@ impl RouterTrait for Router {
             history,
         } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
         // A half-open worker admits one probe at a time. The admission is
-        // freed when the response status is recorded as the outcome (for a
-        // stream, when its status arrives), or on any early return or
-        // cancellation.
+        // freed when the outcome is recorded (for a probe's stream, when it
+        // ends), or on any early return or cancellation.
         let Some((admission, load)) = self.admit_dispatch(&worker, path, load) else {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
