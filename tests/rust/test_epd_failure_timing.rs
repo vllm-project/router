@@ -400,3 +400,88 @@ mod client_drop_races_the_handoff {
         }
     }
 }
+
+/// An early encoder failure while a sibling encoder is still blocked.
+mod early_encoder_failure_with_blocked_sibling {
+    use super::*;
+
+    /// The error status that the failing encoder sends. The router does not make
+    /// this status itself, so a client that gets it has the encoder's status.
+    const ERROR_STATUS: StatusCode = StatusCode::INSUFFICIENT_STORAGE;
+
+    /// E0 fails while E1 is blocked. Both encoders hold at a gate until both
+    /// have the request, so the failure comes after E1 has its request. The
+    /// failure ends the request: the router closes E1's connection, and the
+    /// armed guard cancels both transfers.
+    async fn failure_ends_the_request(path: Path) {
+        let mut rig = Rig::new(path).await;
+        rig.e0.set_mode(Mode::HoldThenFailWithStatus(ERROR_STATUS));
+        rig.e1.set_mode(Mode::HoldThenReply);
+        let mut client = rig.send(two_images());
+        rig.e0.wait_requests(1).await;
+        rig.e1.wait_requests(1).await;
+        expect_waiting(&mut client).await;
+        rig.expect_no_cancel().await;
+        rig.e1.expect_open(1);
+        rig.e0.release();
+        let response = answer(client).await;
+        assert_eq!(response.status(), ERROR_STATUS, "[client] E0's error");
+        rig.e1.expect_aborted().await;
+        rig.expect_cancel().await;
+        rig.consumer.expect_no_request();
+        rig.decode.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn regular_e_pd() {
+        failure_ends_the_request(Path::CombinedPd).await;
+    }
+
+    #[tokio::test]
+    async fn sequential_e_p_d() {
+        failure_ends_the_request(Path::SplitPdSequential).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_nixl() {
+        failure_ends_the_request(Path::SplitPdConcurrent).await;
+    }
+
+    /// The first error in time ends the request, not the first in batch
+    /// order: E1 fails while E0 (batch 0) still holds, and the router does
+    /// not wait for E0.
+    async fn first_error_in_time_wins(path: Path) {
+        let mut rig = Rig::new(path).await;
+        rig.e0.set_mode(Mode::HoldThenReply);
+        rig.e1.set_mode(Mode::HoldThenFailWithStatus(ERROR_STATUS));
+        let client = rig.send(two_images());
+        rig.e0.wait_requests(1).await;
+        rig.e1.wait_requests(1).await;
+        rig.e1.release();
+        let response = answer(client).await;
+        assert_eq!(
+            response.status(),
+            ERROR_STATUS,
+            "[client] E1's error, while E0 still holds"
+        );
+        rig.e0.expect_aborted().await;
+        rig.expect_cancel().await;
+        rig.consumer.expect_no_request();
+        rig.decode.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_regular_e_pd() {
+        first_error_in_time_wins(Path::CombinedPd).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_sequential_e_p_d() {
+        first_error_in_time_wins(Path::SplitPdSequential).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_concurrent_nixl() {
+        first_error_in_time_wins(Path::SplitPdConcurrent).await;
+    }
+}
