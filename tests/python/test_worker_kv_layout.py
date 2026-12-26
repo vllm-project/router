@@ -596,11 +596,12 @@ def _capabilities_client(engine_client, *, builtin_sources=False):
     )
 
 
-@pytest.mark.parametrize("source", ["extra", "retained", "reach"])
+@pytest.mark.parametrize("version", ["0.35.0", "0.36.0"])
 @pytest.mark.parametrize(("extra", "can_restore"), [(0, True), (1, True), (3, False)])
 def test_mtp_store_requires_the_same_sliding_pages(
-    runtime_engine, monkeypatch, source, extra, can_restore
+    runtime_engine, monkeypatch, version, extra, can_restore
 ):
+    monkeypatch.setattr(sys.modules["vllm"], "__version__", version, raising=False)
     engine = runtime_engine
     scheduler = engine.scheduler
     scheduler.connector = type("MooncakeStoreConnector", (), {})()
@@ -612,28 +613,20 @@ def test_mtp_store_requires_the_same_sliding_pages(
     scheduler.kv_cache_manager.coordinator = SimpleNamespace(
         block_pool=SimpleNamespace(num_hash_lookahead_tokens=4)
     )
-    policy = SimpleNamespace(prefix_cacheable=True)
-    group = SimpleNamespace(kv_cache_spec=policy)
-    if source == "extra":
-        policy.extra_retained_tokens = extra
-    elif source == "retained":
-        policy.num_retained_tokens = 127 + extra
-    else:
-        monkeypatch.setitem(
-            sys.modules,
-            "vllm.v1.core.single_type_kv_cache_manager",
-            SimpleNamespace(
-                CircularBufferManager=type("Ring", (), {}),
-                MambaManager=type("State", (), {}),
-            ),
-        )
-        group = SimpleNamespace(
-            manager_cls=type("SlidingWindowManager", (), {}),
-            sliding_window_reach=127 + extra,
-            distinct_specs=(SimpleNamespace(),),
-            prefix_cacheable=True,
-        )
-    scheduler.kv_cache_config.kv_cache_groups[2] = group
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.core.single_type_kv_cache_manager",
+        SimpleNamespace(
+            CircularBufferManager=type("Ring", (), {}),
+            MambaManager=type("State", (), {}),
+        ),
+    )
+    scheduler.kv_cache_config.kv_cache_groups[2] = SimpleNamespace(
+        manager_cls=type("SlidingWindowManager", (), {}),
+        sliding_window_reach=127 + extra,
+        distinct_specs=(SimpleNamespace(),),
+        prefix_cacheable=True,
+    )
     metadata = engine.get_kv_cache_group_metadata()
     metadata[2].update(kind="sliding_window", sliding_window=128)
     store = (
@@ -649,6 +642,35 @@ def test_mtp_store_requires_the_same_sliding_pages(
     assert ("mooncake_store" in report) is can_restore
     assert "mooncake_store_probe_pending" not in report
     assert engine.collective_rpc.call_count == int(can_restore)
+
+
+@pytest.mark.parametrize("public_policy", [False, True])
+@pytest.mark.parametrize("extra", [0, 1, 3])
+def test_local_mtp_requires_representable_window(
+    runtime_engine, monkeypatch, public_policy, extra
+):
+    engine = runtime_engine
+    # Cover both an accessor backport and a newer build without the accessor.
+    version = "0.36.0" if public_policy else "0.37.0.dev0"
+    monkeypatch.setattr(sys.modules["vllm"], "__version__", version, raising=False)
+    scheduler = engine.scheduler
+    scheduler.connector = None
+    spec = scheduler.kv_cache_config.kv_cache_groups[2].kv_cache_spec
+    spec.prefix_cacheable = True
+    spec.num_retained_tokens = 127 + extra
+    engine.vllm_config.num_scheduled_spec_tokens = 3
+    if public_policy:
+        scheduler.get_prefix_cache_policy = lambda: SimpleNamespace(
+            hash_block_size=32,
+            enable_partial_hash_hits=False,
+            num_scheduled_spec_tokens=3,
+            num_hash_lookahead_tokens=0,
+        )
+    layout = engine_layout._engine_routing_report(engine)["layout"]
+    if extra > 1:
+        assert layout is None
+    else:
+        assert layout["groups"][2]["sliding_window"] == 128
 
 
 @pytest.mark.asyncio

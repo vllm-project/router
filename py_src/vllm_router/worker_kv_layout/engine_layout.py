@@ -246,6 +246,24 @@ def _cache_group_metadata(engine: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _needs_extra_sliding_pages(group: Any, entry: dict[str, Any]) -> bool:
+    window = entry["sliding_window"]
+    if not entry["prefix_cacheable"] or window is None:
+        return False
+    reach = getattr(group, "sliding_window_reach", None)
+    if reach is None:
+        spec = group.kv_cache_spec
+        reach = getattr(spec, "num_retained_tokens", None)
+        if reach is None:
+            # Before 0.33 only the additional replay tail was exposed.
+            reach = window - 1 + spec.extra_retained_tokens
+    if type(reach) is not int or reach < window - 1:
+        raise ValueError("Invalid sliding-window reach")
+    block = entry["block_size"]
+    pages = max(1, (window - 1 + block - 1) // block)
+    return reach > pages * block
+
+
 def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | None:
     from vllm import envs
     from vllm.v1.core.kv_cache_utils import NONE_HASH
@@ -266,6 +284,7 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         return None
 
     groups = []
+    extra_sliding_pages = False
     for metadata, group in zip(
         _cache_group_metadata(engine),
         scheduler.kv_cache_config.kv_cache_groups,
@@ -274,9 +293,17 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         entry = _runtime_group_capability(metadata, group)
         if entry is None:
             return None
+        extra_sliding_pages |= _needs_extra_sliding_pages(group, entry)
         groups.append(entry)
 
     read_policy = getattr(scheduler, "get_prefix_cache_policy", None)
+    if extra_sliding_pages:
+        from vllm import __version__
+
+        # Events carry the original window. Only these releases are known to
+        # require the extra replay pages in Store but not for local hits.
+        if read_policy is not None or __version__ not in ("0.35.0", "0.36.0"):
+            return None
     if read_policy is not None:
         policy = read_policy()
         if policy is None:
@@ -373,6 +400,8 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
                 "min_tokens": min_tokens,
                 "checkpoint_alignment_tokens": alignment,
             }
+    if extra_sliding_pages:
+        return report
     store, retry_store = report_store_lookup(engine, report)
     if retry_store:
         report["mooncake_store_probe_pending"] = True

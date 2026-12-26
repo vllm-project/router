@@ -114,31 +114,6 @@ def _worker_lookup_layout(
         return None
 
 
-def _store_windows_match(engine: Any, groups: list[dict[str, Any]]) -> bool:
-    # For multi-layer MTP, Store restores the re-prefill tail below the
-    # local sliding window. Router currently applies one page rule to both.
-    runtime_groups = engine.scheduler.kv_cache_config.kv_cache_groups
-    for group, entry in zip(runtime_groups, groups, strict=True):
-        window = entry["sliding_window"]
-        if not entry["prefix_cacheable"] or window is None:
-            continue
-        reach = getattr(group, "sliding_window_reach", None)
-        if reach is None:
-            spec = getattr(group, "kv_cache_spec", None)
-            reach = getattr(spec, "num_retained_tokens", None)
-            if reach is None:
-                # Before 0.33 only the additional replay tail was exposed.
-                extra = getattr(spec, "extra_retained_tokens", None)
-                if type(extra) is not int or extra < 0:
-                    return False
-                reach = window - 1 + extra
-        block = entry["block_size"]
-        pages = max(1, (window - 1 + block - 1) // block)
-        if type(reach) is not int or not window - 1 <= reach <= pages * block:
-            return False
-    return True
-
-
 def report_store_lookup(
     engine: Any, rank_layout: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -146,9 +121,6 @@ def report_store_lookup(
         connector = _store_connector(getattr(engine.scheduler, "connector", None))
         scheduler = getattr(connector, "connector_scheduler", None)
         if scheduler is None or not scheduler.enable_lookup:
-            return None, False
-        if not _store_windows_match(engine, rank_layout["groups"]):
-            _warn_unavailable("Cannot match Store and local sliding-window pages")
             return None, False
         # This executor belongs to one DP engine. It must drain every model
         # worker reply before the next RPC. Only its lookup server reports.
