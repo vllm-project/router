@@ -315,7 +315,14 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         truncates_prompt = getattr(connector_scheduler, "need_truncate", None)
         if isinstance(truncates_prompt, bool):
             report["prefill_truncates_prompt"] = truncates_prompt
-    elif connector_name in ("NixlConnector", "NixlPullConnector", "NixlPushConnector"):
+    elif connector_name in (
+        "MooncakeConnector",
+        "NixlConnector",
+        "NixlPullConnector",
+        "NixlPushConnector",
+    ):
+        # vLLM 0.36 Mooncake and NIXL both cut the prefill prompt before
+        # prefix lookup. Older Mooncake schedulers lack this method.
         read_backoff = getattr(connector_scheduler, "_prefill_backoff", None)
         if callable(read_backoff):
             min_tokens = read_backoff()
@@ -334,7 +341,8 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
                 type(alignment) is not int or not 1 <= alignment <= 2**32 - 1
             ):
                 _logger.warning(
-                    "Invalid NIXL checkpoint alignment for rank %s: expected a positive u32",
+                    "Invalid %s checkpoint alignment for rank %s: expected a positive u32",
+                    connector_name,
                     engine.engine_index,
                 )
                 return None

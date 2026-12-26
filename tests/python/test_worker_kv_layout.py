@@ -342,13 +342,41 @@ def test_invalid_runtime_layout_preserves_the_publisher(
     }
 
 
+@pytest.mark.parametrize(("backoff", "lookahead"), [(None, 0), (0, 0), (2, 3)])
+def test_mooncake_prefill_backoff(runtime_engine, backoff, lookahead):
+    engine = runtime_engine
+    engine.vllm_config.kv_transfer_config.kv_connector = "MooncakeConnector"
+    engine.vllm_config.num_hash_lookahead_tokens = lookahead
+    engine.scheduler.num_hash_lookahead_tokens = lookahead
+    engine.scheduler.use_eagle_block_drop = False
+    if backoff is not None:
+        engine.scheduler.connector.connector_scheduler = SimpleNamespace(
+            _prefill_backoff=lambda: backoff,
+            _num_prefill_backoff_tokens=Mock(return_value=backoff),
+            _mamba_checkpoint_backoff=False,
+        )
+        engine.scheduler.kv_cache_manager.state_checkpoint_alignment = 128
+
+    layout = engine_layout._engine_routing_report(engine)["layout"]
+    assert "prefill_truncates_prompt" not in layout
+    if backoff is None:
+        assert "prefill_backoff" not in layout
+    else:
+        assert layout["prefill_backoff"] == {
+            "min_tokens": backoff,
+            "checkpoint_alignment_tokens": None,
+        }
+        assert layout["hash_lookahead_tokens"] == lookahead
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "MooncakeConnector"])
 @pytest.mark.parametrize(
     ("alignment", "accepted"),
     [(None, True), (128, True), (0, False), (-1, False), (2**32, False), (True, False)],
 )
-def test_nixl_checkpoint_alignment(runtime_engine, alignment, accepted):
+def test_prefill_checkpoint_alignment(runtime_engine, connector, alignment, accepted):
     engine = runtime_engine
-    engine.vllm_config.kv_transfer_config.kv_connector = "NixlConnector"
+    engine.vllm_config.kv_transfer_config.kv_connector = connector
     engine.scheduler.connector.connector_scheduler = SimpleNamespace(
         _prefill_backoff=lambda: 1,
         _num_prefill_backoff_tokens=lambda length: length - 128,
