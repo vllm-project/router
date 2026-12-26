@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 
 use serde_json::Value;
 
-use super::sse::{sse_lines, FrameScanner};
+use super::sse::{event_fields, FrameScanner};
 
 const MAX_OBSERVABLE_BYTES: usize = 1024 * 1024;
 
@@ -99,7 +99,8 @@ impl CompletionOutputObserver {
                 } else {
                     &self.event
                 };
-                if let ControlFlow::Break(output) = inspect_event(event, &mut predicate) {
+                let (event_type, data) = event_fields(event);
+                if let ControlFlow::Break(output) = predicate(event_type, &data) {
                     self.stop();
                     return output;
                 }
@@ -111,25 +112,6 @@ impl CompletionOutputObserver {
         }
         false
     }
-}
-
-fn inspect_event(
-    event: &[u8],
-    predicate: impl FnOnce(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
-) -> ControlFlow<bool> {
-    let mut data = Vec::new();
-    let mut event_type = None;
-    for (line, _) in sse_lines(event) {
-        if let Some(value) = line.strip_prefix(b"data:") {
-            if !data.is_empty() {
-                data.push(b'\n');
-            }
-            data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
-        } else if let Some(value) = line.strip_prefix(b"event:") {
-            event_type = Some(value.strip_prefix(b" ").unwrap_or(value));
-        }
-    }
-    predicate(event_type, &data)
 }
 
 #[derive(Clone, Copy)]

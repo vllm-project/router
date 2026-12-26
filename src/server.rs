@@ -1099,7 +1099,9 @@ pub fn build_app_with_wasm_middleware(
 
     // Build base app with all routes
     let base_app = Router::new()
-        .merge(protected_routes)
+        .merge(protected_routes.route_layer(axum::middleware::from_fn(
+            crate::routers::http::first_output::observe_response,
+        )))
         .merge(public_routes)
         .merge(admin_routes)
         .merge(worker_routes);

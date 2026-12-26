@@ -4,6 +4,7 @@ mod completion_output;
 pub(super) mod completion_route;
 pub mod dp_utils;
 mod epd;
+pub(crate) mod first_output;
 mod kv_aware_history;
 pub mod logprobs_merge;
 pub mod openai_router;

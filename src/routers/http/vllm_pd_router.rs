@@ -1473,6 +1473,9 @@ impl VllmPDRouter {
             .get("stream")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if streaming {
+            super::first_output::http_stream(request["echo"].as_bool().unwrap_or(false));
+        }
         let decode_targets = if self.runtime.use_discovery {
             pd_program_adapter::discovered_decode_instances(
                 &self.runtime.service_registry,
@@ -2459,6 +2462,10 @@ impl RouterTrait for VllmPDRouter {
                 "Messages requests are not supported by gRPC P/D workers",
             )
                 .into_response();
+        }
+
+        if body["stream"].as_bool() == Some(true) {
+            super::first_output::http_stream(body["echo"].as_bool().unwrap_or(false));
         }
 
         debug!(
