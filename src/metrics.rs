@@ -73,6 +73,10 @@ pub fn init_metrics() {
         "Total number of request errors by route and error type"
     );
     describe_counter!(
+        "vllm_router_requests_cancelled_total",
+        "HTTP generation requests dropped before completion by last active stage"
+    );
+    describe_counter!(
         "vllm_router_retries_total",
         "Total number of request retries by route"
     );

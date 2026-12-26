@@ -1,5 +1,6 @@
 //! HTTP serial and concurrent dispatch, including transfer cancellation.
 use super::*;
+use crate::routers::http::cancellation::{self, Phase};
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
@@ -40,6 +41,7 @@ impl PdRuntime {
                 return Ok(response);
             }
         }
+        cancellation::phase(Phase::Routing);
         let mut metrics = RequestMetrics::new(path);
         let mut profiling = RequestProfiling::default();
         let result = self
@@ -80,6 +82,7 @@ impl PdRuntime {
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
+                cancellation::complete();
                 // Sequential routing may commit to a different Decode after P.
                 let decode_base = attempt
                     .decode_endpoint()
@@ -275,6 +278,7 @@ impl PdRuntime {
             serde_json::to_string_pretty(&prefill_request).unwrap_or_default()
         );
 
+        cancellation::phase(Phase::Prefill);
         let dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
         let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
@@ -343,6 +347,7 @@ impl PdRuntime {
             return Err(PdRequestError::protocol(PdPhase::Prefill).into());
         }
 
+        cancellation::phase(Phase::Routing);
         // The Prefill response is the first point where a deferred decode
         // target can be chosen against live state without delaying dispatch:
         // the decode request body is built from this same response.
@@ -496,6 +501,7 @@ impl PdRuntime {
                 (p.await, Some(result))
             }
         };
+        cancellation::phase(Phase::Decode);
         let validated = prefill_result.and_then(|bytes| {
             self.profiler
                 .stop_detached(prefill_base, profiling.prefill.take());
@@ -590,6 +596,8 @@ impl PdRuntime {
                 prepared.send().instrument(dispatch)
             };
 
+        // Parallel dispatch is gated by Prefill until that leg completes.
+        cancellation::phase(Phase::Prefill);
         let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
             profiling.decode = self.profiler.start(&decode_base_url).await;

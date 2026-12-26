@@ -1069,7 +1069,7 @@ pub fn build_app_with_wasm_middleware(
 
     let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
         app_state.clone(),
-        middleware::concurrency_limit_middleware,
+        crate::routers::http::cancellation::limit,
     ));
 
     let public_routes = Router::new()

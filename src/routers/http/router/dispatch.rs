@@ -14,6 +14,7 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::routers::header_utils;
 use crate::routers::http::{
+    cancellation::{self, Phase},
     dp_utils,
     program_adapter::{settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd},
     response_usage::{observe_json_response, observe_json_stream, observe_unavailable},
@@ -60,6 +61,7 @@ impl Router {
             traffic,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
+            cancellation::complete();
             // gRPC workers currently support only the chat and completions
             // endpoints. Treat all other routes as client errors so they do not
             // count against healthy workers in circuit-breaker accounting.
@@ -119,6 +121,7 @@ impl Router {
             return response;
         }
 
+        cancellation::phase(Phase::Decode);
         let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
         debug_assert!(history.is_none() || !strip_usage);
@@ -262,6 +265,9 @@ impl Router {
 
         let status = StatusCode::from_u16(res.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if !status.is_success() {
+            cancellation::complete();
+        }
         let mut history = history.and_then(|attempt| {
             attempt.for_http_response(
                 route,
@@ -642,6 +648,11 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        if worker.connection_mode() == crate::core::ConnectionMode::Http {
+            cancellation::phase(Phase::Decode);
+        } else {
+            cancellation::complete();
+        }
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -658,6 +669,9 @@ impl Router {
         {
             Ok(response) => {
                 let status = response.status();
+                if !status.is_success() {
+                    cancellation::complete();
+                }
                 let kv_attempt = load.response_observation(
                     status,
                     worker.url(),

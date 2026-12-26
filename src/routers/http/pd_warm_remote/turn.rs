@@ -2,6 +2,7 @@
 //! the existing D registration on fallback, and hand all remote results to
 //! the same decode path.
 use super::*;
+use crate::routers::http::cancellation::{self, Phase};
 use crate::routers::http::pd_program_adapter::within_queue_deadline;
 use crate::routers::http::pd_types::{PdAttempt, PdLoadManager};
 
@@ -301,7 +302,8 @@ impl VerifiedPair<'_> {
         dispatch: &ProgramDispatch,
         params: Option<&Value>,
     ) -> Result<Value, PrefillError> {
-        prefill(
+        cancellation::phase(Phase::Prefill);
+        let response = prefill(
             self.input.client,
             &self.p,
             self.input.request,
@@ -310,7 +312,9 @@ impl VerifiedPair<'_> {
             &self.remote.config,
             self.runtime.queue_deadline(dispatch),
         )
-        .await
+        .await;
+        cancellation::phase(Phase::Routing);
+        response
     }
 
     /// Initial remote work and local fallback have exactly the same P→D contract.
@@ -407,6 +411,7 @@ impl VerifiedPair<'_> {
         let started = Instant::now();
         let metric = d.base_url.strip_prefix("http://").unwrap_or(&d.base_url);
         RouterMetrics::record_pd_decode_request(metric);
+        cancellation::phase(Phase::Decode);
         attempt.begin_decode();
         let response = crate::otel_http::send_request(request)
             .await
@@ -539,6 +544,7 @@ impl WarmRequest<'_> {
                     return WarmOutcome::Rejected(ScheduleError::QueueTimeout);
                 }
                 Err(TurnError::Message(_)) => {
+                    cancellation::phase(Phase::Routing);
                     plan.cold();
                     if let Err(error) = runtime.check_queue_budget(&dispatch) {
                         return WarmOutcome::Rejected(error);

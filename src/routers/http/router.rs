@@ -4,6 +4,7 @@ mod placement;
 mod runtime;
 mod typed_placement;
 
+use super::cancellation;
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
 use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
@@ -101,10 +102,14 @@ struct SseForwardState {
     terminal: Mutex<Option<String>>,
     route: String,
     stop_recorded: AtomicBool,
+    upstream_error: Option<Arc<AtomicBool>>,
 }
 
 impl SseForwardState {
     fn set_error(&self, message: String) {
+        if let Some(failed) = &self.upstream_error {
+            failed.store(true, Ordering::Release);
+        }
         let mut slot = self.terminal.lock();
         if slot.is_none() {
             *slot = Some(message);
@@ -276,6 +281,7 @@ pub(crate) fn sse_forward_channel(
         terminal: Mutex::new(None),
         route: route.to_owned(),
         stop_recorded: AtomicBool::new(false),
+        upstream_error: cancellation::producer_error(),
     });
     (
         SseForward {
@@ -1266,9 +1272,13 @@ impl Router {
         let routing_text = scheduler
             .uses_cache_aware_binding()
             .then(|| input_text.to_string());
-        let dispatch = scheduler
-            .acquire_from_snapshot(identity, context, targets, routing_text)
-            .await?;
+        let dispatch = cancellation::queue(scheduler.acquire_from_snapshot(
+            identity,
+            context,
+            targets,
+            routing_text,
+        ))
+        .await?;
         Ok(Some(ProgramCompletion::new(
             scheduler.clone(),
             dispatch,
@@ -1971,6 +1981,9 @@ impl Router {
             |res, _attempt| is_retryable_status(res.status()),
             // on_backoff hook
             |delay, attempt| {
+                if is_http {
+                    cancellation::retrying();
+                }
                 RouterMetrics::record_retry(route);
                 RouterMetrics::record_retry_backoff_duration(delay, attempt);
             },
