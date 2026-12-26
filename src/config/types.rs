@@ -292,6 +292,9 @@ pub struct PdProgramSchedulingConfig {
     /// Cost ordering with age-based FIFO protection. Zero selects FIFO.
     pub decode_priority_max_wait_seconds: u32,
     pub decode_priority_chunk_tokens: u32,
+    /// Apply the configured prefill bypass policy to static gRPC Program turns
+    /// when the Decode worker advertises the local-prefill guard.
+    pub guarded_local_prefill: bool,
     /// Make queued Program P work visible to both Native and Program selection.
     pub reserve_prefill_work: bool,
     /// Ranking multiplier only. The ledger always charges actual token estimates.
@@ -375,6 +378,7 @@ impl Default for PdProgramSchedulingConfig {
             max_decode_requests_per_target: 0,
             decode_priority_max_wait_seconds: 0,
             decode_priority_chunk_tokens: 0,
+            guarded_local_prefill: false,
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,
             explicit_ttl: false,

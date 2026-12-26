@@ -1,6 +1,6 @@
 //! P/D KV source registration and request-input preparation.
 
-use super::pd_types::{PdEndpoint, PdPrefillInput};
+use super::pd_types::{PdEndpoint, PdPrefillInput, Stage};
 use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_worker_token_inputs,
     router_cache_identity,
@@ -524,25 +524,32 @@ impl PdKvState {
         .await
     }
 
-    /// Recheck only the chosen P after the permit waits. gRPC already owns
-    /// the exact token IDs, so this needs no render or worker RPC.
+    /// Price the chosen rank after permit waits using the exact gRPC prompt.
+    /// D-local prefill must recompute replay windows, just like native bypass.
     pub(super) fn reprice_grpc_prefill(
         &self,
+        stage: Stage,
         worker: &Arc<dyn Worker>,
         request: &Value,
         prompts: &[Vec<u32>],
     ) -> Option<PdWorkPrices> {
-        let kv = kv_aware_ops(self.prefill_policy.as_deref()?)?;
+        let policy = match stage {
+            Stage::Prefill => &self.prefill_policy,
+            Stage::Decode => &self.decode_policy,
+        };
+        let kv = kv_aware_ops(policy.as_deref()?)?;
         let bases = [worker.base_url().to_owned()];
         let eligibility = self
             .supervisor
             .worker_model_eligibility(&bases, request.get("model").and_then(Value::as_str));
         let credit = router_cache_identity(request).is_ok()
             && self.all_priceable(std::slice::from_ref(worker), request, &eligibility);
-        kv.prepare_prefill_prices(
-            &[(worker.as_ref(), prompts, credit)],
-            &mut PromptHashes::new(),
-        )
+        let input = [(worker.as_ref(), prompts, credit)];
+        let mut hashes = PromptHashes::new();
+        match stage {
+            Stage::Prefill => kv.prepare_prefill_prices(&input, &mut hashes),
+            Stage::Decode => kv.prepare_decode_prices(&input, &mut hashes, false),
+        }
     }
 
     /// Pure: rendered prompts plus credit eligibility become `PdPrefillInput`s.
@@ -644,6 +651,13 @@ impl PdKvState {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
         let base = worker.base_url();
         let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if worker.dp_rank().is_none() {
+            // An unpinned RPC may reach any rank, even one without a subscriber.
+            let registration = self.supervisor.worker_registration_for_worker(base)?;
+            if registration.revision != revision || registration.current.is_none() {
+                return None;
+            }
+        }
         if self.discovered_decodes.get().is_none() {
             return Some(revision);
         }
@@ -651,6 +665,20 @@ impl PdKvState {
         let target = targets.get(worker.url())?;
         let live = target.discovery.as_ref()?.strong_count() > 0;
         (live && target.revision == revision).then_some(revision)
+    }
+
+    pub(super) async fn verify_local_prefill_guard(
+        &self,
+        worker: &dyn Worker,
+        revision: u64,
+        api_key: Option<&str>,
+    ) -> bool {
+        let Ok(rank) = u32::try_from(worker.dp_rank().unwrap_or(0)) else {
+            return false;
+        };
+        self.supervisor
+            .verify_local_prefill_guard(worker.base_url(), rank, revision, api_key)
+            .await
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.

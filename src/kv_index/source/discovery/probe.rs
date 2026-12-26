@@ -42,6 +42,19 @@ impl WorkerDescriptor {
         self.hybrid.as_ref()
     }
 
+    pub(super) fn matches_guarded_prefill(
+        &self,
+        rank: u32,
+        layout: &CacheCapabilities,
+        live: &KvEventSourcesResponse,
+    ) -> bool {
+        // A formerly unranked target cannot safely dispatch after a DP change.
+        self.sources.as_ref() == Some(live)
+            && live.get(&rank.to_string()).is_some_and(events_enabled)
+            && self.hybrid.as_ref() == Some(&layout.local_layout())
+            && layout.ranks.iter().any(|entry| entry.rank == rank)
+    }
+
     pub(super) fn has_nonplain_layout(&self) -> bool {
         self.hybrid
             .as_ref()
@@ -432,6 +445,34 @@ async fn get_grpc_kv_event_sources_with_auth(
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("GetKvEventSources timed out"))??;
     Ok(response.into_inner())
+}
+
+pub(super) async fn fetch_guarded_prefill_layout(
+    worker_url: &str,
+    api_key: Option<&str>,
+) -> Option<(CacheCapabilities, KvEventSourcesResponse)> {
+    let response = get_grpc_kv_event_sources_with_auth(worker_url, api_key, CONTROL_TIMEOUT)
+        .await
+        .ok()?;
+    let body: serde_json::Value =
+        serde_json::from_slice(response.kv_routing_capabilities.as_deref()?).ok()?;
+    if body["nixl_pull_local_prefill"] != true {
+        return None;
+    }
+    let layout = parse_native_layout(body).ok()?;
+    let endpoints = response
+        .sources
+        .iter()
+        .filter(|s| has_kv_event_endpoint(s))
+        .count();
+    let sources = SourceReport::from_grpc(worker_url, response.sources);
+    if sources.entries.len() != endpoints
+        || sources.has_extra_publishers()
+        || super::layout_topic_mismatch(Some(&layout), &sources.entries).is_some()
+    {
+        return None;
+    }
+    Some((layout, sources.entries))
 }
 
 /// Fetch event publishers from either worker transport.

@@ -62,6 +62,7 @@ pub(super) struct PdProgramExecution {
     pub worker_check_interval: Duration,
     pub reserve_prefill_work: bool,
     pub prefill_recompute_weight: u32,
+    pub guarded_local_prefill: bool,
     queue_timeout: Duration,
 }
 
@@ -316,6 +317,7 @@ impl PdProgramRuntime {
                     config.pd.decode_priority_max_wait_seconds,
                 ),
                 decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                guarded_local_prefill: config.pd.guarded_local_prefill,
                 worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
                 needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
                 reserve_prefill_work: config.pd.reserve_prefill_work,
@@ -1248,6 +1250,7 @@ mod tests {
             worker_registry: Arc::new(WorkerRegistry::new()),
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            guarded_local_prefill: false,
             needs_decode_priority_cost: false,
             worker_check_interval: Duration::from_millis(10),
             reserve_prefill_work: false,

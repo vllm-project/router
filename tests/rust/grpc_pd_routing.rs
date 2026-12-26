@@ -172,10 +172,18 @@ fn completion(prompt: Value, stream: bool) -> CompletionRequest {
 }
 
 async fn program_metrics() -> (String, tokio::task::JoinHandle<()>) {
-    let body =
-        "vllm:kv_cache_usage_perc 0.0\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n";
-    let app =
-        axum::Router::new().route("/metrics", axum::routing::get(move || async move { body }));
+    program_metrics_with_load((0, 0)).await
+}
+
+async fn program_metrics_with_load(
+    (running, waiting): (usize, usize),
+) -> (String, tokio::task::JoinHandle<()>) {
+    let app = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(move || async move {
+            format!("vllm:kv_cache_usage_perc 0.0\nvllm:num_requests_waiting {waiting}\nvllm:num_requests_running {running}\n")
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -2198,6 +2206,298 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
     assert!(metrics()
         .render()
         .contains(r#"vllm_router_pd_prefill_bypass_total{result="stream_failed"} 1"#));
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_retries_only_a_marked_opening_refusal() {
+    check_guarded_prefill(1, false).await;
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_requires_an_unambiguous_rank() {
+    check_guarded_prefill(2, false).await;
+    check_guarded_prefill(2, true).await;
+}
+
+struct GuardedPrefill {
+    ctx: std::sync::Arc<vllm_router_rs::server::AppContext>,
+    router: Box<dyn RouterTrait>,
+    prefill: MockVllmRsServer,
+    decode: MockVllmRsServer,
+    prompt: Vec<u32>,
+    _publishers: Vec<KvPublisher>,
+    metrics: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for GuardedPrefill {
+    fn drop(&mut self) {
+        self.metrics.abort();
+    }
+}
+
+impl GuardedPrefill {
+    async fn turn(&self, id: &str) -> axum::response::Response {
+        let mut req = completion(json!(self.prompt), true);
+        req.other.insert(
+            "vllm_xargs".into(),
+            json!({"agentic_context": {"program_id": id, "expected_resume": true}}),
+        );
+        self.router.route_completion(None, &req, None).await
+    }
+}
+
+async fn guarded_prefill(
+    ranks: usize,
+    pinned: bool,
+    replay: bool,
+    reported_load: (usize, usize),
+) -> GuardedPrefill {
+    use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb};
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        served_model_name: "test-model".into(),
+        finish_kv_transfer_params: Some(prefill_kv()),
+        ..Default::default()
+    })
+    .await;
+    let publishers: Vec<_> = (0..ranks).map(|_| KvPublisher::bind()).collect();
+    let mut layout = publishers[0].layout("test-model", 16);
+    if ranks > 1 {
+        let mut extra = layout.ranks[0].clone();
+        extra.rank = 1;
+        layout.ranks.push(extra);
+    }
+    let mut layout = serde_json::to_value(layout).unwrap();
+    if replay {
+        let rank = &mut layout["ranks"][0];
+        rank["declared_groups"] = json!(2);
+        rank["groups"].as_array_mut().unwrap().push(json!({
+            "group_idx": 1, "kind": "sliding_window", "spec_type": "SlidingWindowSpec",
+            "block_size": 16, "sliding_window": 16, "prefix_cacheable": false,
+            "prefix_replay_tokens": 16
+        }));
+    }
+    layout["nixl_pull_local_prefill"] = json!(true);
+    let sources = KvEventSourcesResponse {
+        sources: publishers
+            .iter()
+            .enumerate()
+            .map(|(rank, publisher)| pb::KvEventSource {
+                transport: "zmq".into(),
+                endpoint: publisher.endpoint.clone(),
+                replay_endpoint: publisher.replay_endpoint.clone(),
+                topic: kv_fixture::TOPIC.into(),
+                data_parallel_rank: Some(rank as _),
+                ..Default::default()
+            })
+            .collect(),
+        kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
+    };
+    let decode = MockVllmRsServer::spawn_with_kv_event_sources(16, "test-model", sources).await;
+    let decode_url = format!("{}{}", decode.grpc_url, if pinned { "@0" } else { "" });
+    let (metrics_url, metrics) = program_metrics_with_load(reported_load).await;
+    let mut config = RouterConfig {
+        program_scheduling: Some(serde_json::from_value(json!({
+            "capacity_first_binding": true,
+            "token_capacity_per_dp_rank": 1024,
+            "enable_batch_gain_admission": false,
+            "queue_timeout_seconds": 5,
+            "force_resume_timeout_seconds": 5,
+            "metrics_interval_seconds": 0.1,
+            "metrics_base_urls": {(prefill.grpc_url.clone()): metrics_url, (decode.grpc_url.clone()): metrics_url},
+            "pd": {
+                "guarded_local_prefill": true,
+                "max_decode_requests_per_target": 1,
+                "reserve_prefill_work": true
+            }
+        })).unwrap()),
+        ..bypass_config(&prefill.grpc_url, &decode_url)
+    };
+    if replay {
+        // Program accepts hybrid layouts for explicitly paired gRPC pools.
+        config
+            .pd_worker_pairs
+            .insert(prefill.grpc_url.clone(), vec![decode.grpc_url.clone()]);
+        let RoutingMode::VllmPrefillDecode {
+            prefill_policy,
+            decode_policy,
+            ..
+        } = &mut config.mode
+        else {
+            unreachable!()
+        };
+        *prefill_policy = decode_policy.clone();
+    }
+    vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let feature = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::ShortSuffix),
+        max_tokens: 8,
+        max_ratio: 0.25,
+        ..Default::default()
+    }
+    .prepare(&config)
+    .unwrap()
+    .unwrap();
+    let ctx = create_test_context(config);
+    let router = RouterFactory::create_router(&ctx).await.unwrap();
+    feature.install(router.as_ref()).unwrap();
+    let prompt: Vec<u32> = (0..33).collect();
+    publishers[0].restore(&prompt[..32], 16).await;
+    router
+        .as_any()
+        .downcast_ref::<VllmPDRouter>()
+        .unwrap()
+        .pin_test_token_ids(prompt.clone());
+    GuardedPrefill {
+        ctx,
+        router,
+        prefill,
+        decode,
+        prompt,
+        _publishers: publishers,
+        metrics,
+    }
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_charges_local_replay_like_native() {
+    use vllm_router_rs::policies::{kv_aware_ops, PromptHashes};
+
+    let fixture = guarded_prefill(1, false, true, (0, 0)).await;
+    let policy = fixture.ctx.policy_registry.get_decode_policy();
+    let kv = kv_aware_ops(policy.as_ref()).unwrap();
+    let worker = &fixture.ctx.worker_registry.get_decode_workers()[0];
+    let inputs = [(worker.as_ref(), std::slice::from_ref(&fixture.prompt), true)];
+    let local = kv.estimate_decode_work(&inputs, &mut PromptHashes::new());
+    let remote = kv.estimate_decode_work_with_transfer(&inputs, &mut PromptHashes::new(), true);
+    assert_eq!(local[0].additional_tokens, Some(17));
+    assert_eq!(remote[0].additional_tokens, Some(1));
+
+    // Only the transfer fits under the seven-token local budget.
+    let native = completion(json!(fixture.prompt), true);
+    drain_success(fixture.router.route_completion(None, &native, None).await).await;
+    drain_success(fixture.turn("replay").await).await;
+    assert_eq!(fixture.prefill.captured().len(), 2);
+    let calls = fixture.decode.captured();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.kv_transfer_params.unwrap()["do_remote_prefill"], true);
+    }
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_uses_ledger_despite_lagging_worker_load() {
+    let fixture = guarded_prefill(1, false, false, (1, 1)).await;
+    drain_success(fixture.turn("idle").await).await;
+    assert!(fixture.prefill.captured().is_empty());
+    let calls = fixture.decode.captured();
+    assert_eq!(calls.len(), 1);
+    let local = calls[0].kv_transfer_params.as_ref().unwrap();
+    assert_eq!(local["do_remote_prefill"], false);
+    assert_eq!(local["max_local_prefill_tokens"], 7);
+}
+
+#[tokio::test]
+async fn grpc_program_guarded_prefill_rejects_busy_ledger_until_body_drains() {
+    let fixture = guarded_prefill(1, false, false, (0, 0)).await;
+    // A native stream occupies D without taking a Program permit.
+    let cold = completion(json!([99]), true);
+    let held = fixture.router.route_completion(None, &cold, None).await;
+    assert!(held.status().is_success());
+    drain_success(fixture.turn("busy").await).await;
+    drain_success(held).await;
+    drain_success(fixture.turn("released").await).await;
+    assert_eq!(fixture.prefill.captured().len(), 2);
+    let calls = fixture.decode.captured();
+    assert_eq!(calls.len(), 3);
+    for (call, remote) in calls.iter().zip([true, true, false]) {
+        assert_eq!(
+            call.kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+            remote
+        );
+    }
+}
+
+async fn check_guarded_prefill(ranks: usize, pinned: bool) {
+    use vllm_router_rs::backend::pb;
+
+    let fixture = guarded_prefill(ranks, pinned, false, (0, 0)).await;
+    let (prefill, decode) = (&fixture.prefill, &fixture.decode);
+
+    let mut refusal = tonic::Status::failed_precondition("local prefill budget exceeded");
+    refusal.metadata_mut().insert(
+        "x-vllm-error-code",
+        "local_prefill_limit_exceeded".parse().unwrap(),
+    );
+    let late_refusal = Ok(vec![
+        Ok(pb::GenerateResponse {
+            prompt_info: Some(Default::default()),
+            ..Default::default()
+        }),
+        Err(refusal.clone()),
+    ]);
+    let cases = [
+        (None, 200, 0),
+        (Some(Err(refusal.clone())), 502, 1),
+        (Some(Err(refusal.clone())), 200, 1),
+        (Some(Ok(vec![Err(refusal)])), 200, 1),
+        (
+            Some(Err(tonic::Status::failed_precondition("other condition"))),
+            400,
+            0,
+        ),
+        (Some(late_refusal), 200, 0),
+    ];
+    for (case, (reply, status, retries)) in cases.into_iter().enumerate() {
+        let p = prefill.captured().len();
+        let d = decode.captured().len();
+        *decode.state.next_generate.lock().unwrap() = reply;
+        if status == 502 {
+            *prefill.state.next_generate.lock().unwrap() =
+                Some(Ok(vec![Ok(pb::GenerateResponse {
+                    outputs: Some(pb::SequenceOutput {
+                        finish_info: Some(pb::FinishInfo {
+                            finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })]));
+        }
+        let response = fixture.turn(&format!("guard-{case}")).await;
+        let actual = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 16384)
+            .await
+            .unwrap();
+        assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
+        let pcalls = prefill.captured();
+        let dcalls = decode.captured();
+        if ranks > 1 {
+            assert_eq!(pcalls.len(), usize::from(!pinned));
+            assert_eq!(dcalls.len(), 1);
+            assert_eq!(dcalls[0].dp_rank.as_deref(), pinned.then_some("0"));
+            assert_eq!(
+                dcalls[0].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
+                !pinned
+            );
+            break;
+        }
+        assert_eq!(pcalls.len(), p + retries, "case {case}");
+        if status == 502 {
+            assert_eq!(dcalls.len(), d + 1);
+            continue;
+        }
+        assert_eq!(dcalls.len(), d + 1 + retries, "case {case}");
+        let handoff = dcalls[d].kv_transfer_params.as_ref().unwrap();
+        assert_eq!(handoff["do_remote_prefill"], false);
+        assert_eq!(handoff["max_local_prefill_tokens"], 7);
+        if retries == 1 {
+            assert_eq!(pcalls[p].request_id, dcalls[d + 1].request_id);
+            assert_ne!(dcalls[d].request_id, dcalls[d + 1].request_id);
+        }
+    }
 }
 
 /// Names the model the mocks report from `Control.GetModelInfo`.
