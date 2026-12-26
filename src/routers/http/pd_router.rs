@@ -572,6 +572,9 @@ impl PdRouterBase {
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
+        // Probes may overlap. From admission through policy refresh, a remove
+        // of this base (or any pinned rank) must wait for the whole add.
+        let _update = self.worker_registry.lock_pd_endpoint(&url).await;
         self.worker_registry
             .try_register_pd(&url, &workers, |url| {
                 before_publish(url);
@@ -609,19 +612,15 @@ impl PdRouterBase {
     }
 
     fn refresh_worker_policies(&self, worker: &dyn Worker) {
-        let model_id = worker.model_id();
-        let Some(policy) = self.policy_registry.get_policy(model_id) else {
-            // The last rank was removed before this refresh.
-            return;
-        };
+        // Replaying the entire model pool here could restore a stale tenant
+        // from another endpoint whose removal is running independently.
+        let policy = self
+            .policy_registry
+            .get_policy_or_default(worker.model_id());
         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
-            let model_workers = self.worker_registry.get_by_model_fast(model_id);
-            cache_aware.init_workers(&model_workers);
+            cache_aware.add_worker(worker);
         }
 
-        // An add/remove interleave can briefly re-register a just-removed
-        // worker; the stale tenant self-heals on the next miss when
-        // choose_from_affinity prunes tenants it cannot place.
         match worker.worker_type() {
             WorkerType::Prefill { .. } => self.add_prefill_role_tenant(worker),
             WorkerType::Decode => self.add_decode_role_tenant(worker),
@@ -697,6 +696,9 @@ impl PdRouterBase {
     }
 
     async fn remove_server(&self, url: &str, role: &str) -> Result<String, PDRouterError> {
+        // KV bindings and cache tenants are keyed by URL. Finish retiring
+        // all of them before a replacement can reuse any of these addresses.
+        let _update = self.worker_registry.lock_pd_endpoint(url).await;
         let workers = self.worker_registry.remove_pd_endpoint(url, |worker| {
             self.policy_registry.on_worker_removed(worker.model_id());
         });
@@ -2389,6 +2391,14 @@ mod tests {
             }
         }
 
+        async fn add(self, router: &PdRouterBase, url: &str) {
+            match self {
+                Self::Prefill => router.add_prefill_server(url.to_owned(), None).await,
+                Self::Decode => router.add_decode_server(url.to_owned()).await,
+            }
+            .unwrap();
+        }
+
         async fn remove(&self, router: &PdRouterBase, url: &str) -> Result<String, PDRouterError> {
             match self {
                 Self::Prefill => router.remove_prefill_server(url).await,
@@ -3244,9 +3254,10 @@ mod tests {
     // via unwrap_or(0), bypassing vLLM's hybrid load balancer.
 
     // Stop the first rank at its role-policy lookup, outside the registry lock.
-    // The other operation can then finish before this one processes rank 1.
+    // Forward subsequent lookups to the real cache-aware or KV-aware policy.
     #[derive(Debug)]
     struct PauseFirstLookup {
+        inner: Arc<dyn LoadBalancingPolicy>,
         entered: tokio::sync::Notify,
         resume: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
@@ -3271,27 +3282,133 @@ mod tests {
                 self.entered.notify_one();
                 resume.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            self
+            self.inner.as_any()
         }
     }
 
-    fn pause_prefill_lookup(
+    fn pause_role_lookup(
         router: &PdRouterBase,
+        role: RemoveRole,
     ) -> (Arc<PauseFirstLookup>, std::sync::mpsc::Sender<()>) {
         let (resume, rx) = std::sync::mpsc::channel();
         let gate = Arc::new(PauseFirstLookup {
+            inner: role.policy(router),
             entered: tokio::sync::Notify::new(),
             resume: parking_lot::Mutex::new(Some(rx)),
         });
-        router.policy_registry.set_prefill_policy(gate.clone());
+        match role {
+            RemoveRole::Prefill => router.policy_registry.set_prefill_policy(gate.clone()),
+            RemoveRole::Decode => router.policy_registry.set_decode_policy(gate.clone()),
+        }
         (gate, resume)
+    }
+
+    // Pause cleanup after both ranks leave the registry. Wait for the real
+    // replacement to finish probing and queue before releasing the old worker.
+    async fn readd_during_cleanup(
+        router: &Arc<PdRouterBase>,
+        url: &str,
+        role: RemoveRole,
+        add: impl std::future::Future<Output = ()>,
+    ) {
+        let (gate, resume) = pause_role_lookup(router, role);
+        let remove = tokio::spawn({
+            let router = router.clone();
+            let url = url.to_owned();
+            async move { role.remove(&router, &url).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+
+        tokio::pin!(add);
+        tokio::select! {
+            () = &mut add => panic!("replacement bypassed cleanup"),
+            () = async {
+                while router.worker_registry.pd_update_users(url) < 2 {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        assert!(router.worker_registry.get_all().is_empty());
+        assert!(router.policy_registry.get_worker_counts().is_empty());
+        resume.send(()).unwrap();
+        add.await;
+        remove.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_reuse_preserves_replacement_cache_affinity() {
+        let mut router = create_test_pd_router_with_cache_aware_roles();
+        router.dp_size = 2;
+        let router = Arc::new(router);
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        let policy = router.policy_registry.get_prefill_policy();
+        let cache = cache_aware_policy(policy.as_ref()).unwrap();
+        router.add_prefill_server(url.clone(), None).await.unwrap();
+        let old = router.worker_registry.get_prefill_workers();
+        assert_eq!(old.len(), 2);
+        for rank in &old {
+            cache.commit_placement(rank.model_id(), "old", rank.url());
+            assert_eq!(cache.tenant_prefix_credit("old", rank.url()), 3);
+        }
+
+        readd_during_cleanup(&router, &url, RemoveRole::Prefill, async {
+            router.add_prefill_server(url.clone(), None).await.unwrap();
+            for rank in router.worker_registry.get_prefill_workers() {
+                assert!(cache.has_tenant(rank.url()));
+                assert_eq!(cache.tenant_prefix_credit("old", rank.url()), 0);
+                cache.commit_placement(rank.model_id(), "new", rank.url());
+            }
+        })
+        .await;
+        server.abort();
+        let ranks = router.worker_registry.get_prefill_workers();
+        assert_eq!(ranks.len(), 2);
+        for rank in &ranks {
+            assert_eq!(cache.tenant_prefix_credit("new", rank.url()), 3);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dp_reuse_preserves_replacement_kv_targets() {
+        for role in [RemoveRole::Prefill, RemoveRole::Decode] {
+            let mut router = create_test_pd_router_with_kv_aware_roles();
+            router.dp_size = 2;
+            let router = Arc::new(router);
+            let (url, server, _) = start_admin_auth_mock_server(None).await;
+            let policy = role.policy(&router);
+            let kv = kv_role_policy(&policy);
+            role.add(&router, &url).await;
+            for rank in router.worker_registry.get_all() {
+                kv.register_worker(rank.as_ref(), None, None);
+                assert!(kv.target_registered(rank.url()));
+            }
+
+            readd_during_cleanup(&router, &url, role, async {
+                role.add(&router, &url).await;
+                for rank in router.worker_registry.get_all() {
+                    assert!(!kv.target_registered(rank.url()));
+                    kv.register_worker(rank.as_ref(), None, None);
+                }
+            })
+            .await;
+            server.abort();
+            let ranks = router.worker_registry.get_all();
+            assert_eq!(ranks.len(), 2);
+            assert!(ranks.iter().all(|rank| kv.target_registered(rank.url())));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dp_removal_during_add_clears_policy_counts_and_mapping() {
-        let router = Arc::new(create_test_pd_router_with_dp(2));
+        let mut router = create_test_pd_router_with_cache_aware_roles();
+        router.dp_size = 2;
+        let router = Arc::new(router);
+        let policy = router.policy_registry.get_prefill_policy();
+        let cache = cache_aware_policy(policy.as_ref()).unwrap();
         let (url, server, _) = start_admin_auth_mock_server(None).await;
-        let (gate, resume) = pause_prefill_lookup(&router);
+        let (gate, resume) = pause_role_lookup(&router, RemoveRole::Prefill);
 
         let add = tokio::spawn({
             let router = router.clone();
@@ -3305,8 +3422,12 @@ mod tests {
         assert_eq!(ranks.len(), 2);
         let model = ranks[0].model_id();
         let at_pause = router.policy_registry.get_worker_counts();
-        router.remove_prefill_server(&url).await.unwrap();
+        let remove = router.remove_prefill_server(&url);
+        tokio::pin!(remove);
+        assert!(futures::poll!(&mut remove).is_pending());
+        assert_eq!(router.worker_registry.get_prefill_workers().len(), 2);
         resume.send(()).unwrap();
+        remove.await.unwrap();
         add.await.unwrap().unwrap();
         server.abort();
 
@@ -3315,6 +3436,8 @@ mod tests {
         assert!(counts.is_empty(), "policy counts after removal: {counts:?}");
         assert!(router.policy_registry.get_policy(model).is_none());
         assert_eq!(at_pause.get(model), Some(&2));
+        let tenants: Vec<_> = ranks.iter().map(|r| cache.has_tenant(r.url())).collect();
+        assert_eq!(tenants, [false, false]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3322,29 +3445,22 @@ mod tests {
         let router = Arc::new(create_test_pd_router_with_dp(2));
         let (url, server, _) = start_admin_auth_mock_server(None).await;
         router.add_prefill_server(url.clone(), None).await.unwrap();
-        let (gate, resume) = pause_prefill_lookup(&router);
-        let remove = tokio::spawn({
-            let router = router.clone();
-            let url = url.clone();
-            async move { router.remove_prefill_server(&url).await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
-            .await
-            .unwrap();
-        assert!(router.worker_registry.get_prefill_workers().is_empty());
-        let at_pause = router.policy_registry.get_worker_counts();
-        router.add_decode_server(url).await.unwrap();
-        let before_cleanup = router.policy_registry.get_worker_counts();
-        resume.send(()).unwrap();
-        remove.await.unwrap().unwrap();
+        readd_during_cleanup(
+            &router,
+            &url,
+            RemoveRole::Prefill,
+            RemoveRole::Decode.add(&router, &url),
+        )
+        .await;
         server.abort();
 
         let ranks = router.worker_registry.get_decode_workers();
         assert_eq!(ranks.len(), 2);
         let model = ranks[0].model_id();
-        assert!(at_pause.is_empty(), "counts during cleanup: {at_pause:?}");
-        assert_eq!(before_cleanup.get(model), Some(&2));
-        assert_eq!(router.policy_registry.get_worker_counts(), before_cleanup);
+        assert_eq!(
+            router.policy_registry.get_worker_counts().get(model),
+            Some(&2)
+        );
         assert!(router.policy_registry.get_policy(model).is_some());
     }
 

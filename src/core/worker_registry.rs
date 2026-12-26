@@ -87,6 +87,32 @@ struct RegistryMutations {
     slots: WorkerLoadSlots,
     // Bare workers already have an exact entry in url_to_id.
     ranks: HashMap<String, RegisteredRanks>,
+    // Policy refresh and cleanup can outlive the rank entries themselves.
+    pd_updates: HashMap<String, PdUpdate>,
+}
+
+#[derive(Debug, Default)]
+struct PdUpdate {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    users: usize,
+}
+
+/// Counts both the owner and queued writers, including a cancelled waiter.
+pub(crate) struct PdUpdateGuard<'a> {
+    registry: &'a WorkerRegistry,
+    base: &'a str,
+    permit: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PdUpdateGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.mutation_lock.lock();
+        let update = state.pd_updates.get_mut(self.base).unwrap();
+        update.users -= 1;
+        if update.users == 0 {
+            state.pd_updates.remove(self.base);
+        }
+    }
 }
 
 /// Worker registry with model-based indexing
@@ -161,6 +187,36 @@ impl WorkerRegistry {
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
         self.register_locked(worker, &mut self.mutation_lock.lock())
+    }
+
+    /// Order dynamic P/D updates through the last URL-keyed policy operation.
+    /// Never hold the registry writer lock while waiting for an endpoint.
+    pub(crate) async fn lock_pd_endpoint<'a>(&'a self, url: &'a str) -> PdUpdateGuard<'a> {
+        let base = strip_dp_suffix(url);
+        let lock = {
+            let mut state = self.mutation_lock.lock();
+            let update = state.pd_updates.entry(base.to_owned()).or_default();
+            update.users += 1;
+            update.lock.clone()
+        };
+        // Install the drop guard before awaiting so cancellation releases our slot.
+        let mut guard = PdUpdateGuard {
+            registry: self,
+            base,
+            permit: None,
+        };
+        guard.permit = Some(lock.lock_owned().await);
+        guard
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn pd_update_users(&self, base: &str) -> usize {
+        self.mutation_lock
+            .lock()
+            .pd_updates
+            .get(base)
+            .map_or(0, |update| update.users)
     }
 
     /// Admit one dynamic P/D add, after health and DP probes. Serialize the
@@ -785,6 +841,26 @@ mod tests {
         BasicWorker, CircuitBreaker, CircuitBreakerConfig, WorkerFactory, WorkerResult,
     };
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn pd_endpoint_updates_share_a_lock_only_with_the_same_base() {
+        let registry = WorkerRegistry::new();
+        let base = "http://worker:8000";
+        let owner = registry.lock_pd_endpoint("http://worker:8000@0").await;
+        let mut bare = Box::pin(registry.lock_pd_endpoint(base));
+        let mut pin = Box::pin(registry.lock_pd_endpoint("http://worker:8000@1"));
+        assert!(futures::poll!(&mut bare).is_pending());
+        assert!(futures::poll!(&mut pin).is_pending());
+        assert_eq!(registry.pd_update_users(base), 3);
+        drop(bare);
+        assert_eq!(registry.pd_update_users(base), 2);
+
+        let mut other = Box::pin(registry.lock_pd_endpoint("http://worker:8001"));
+        assert!(futures::poll!(&mut other).is_ready());
+        drop(owner);
+        assert!(futures::poll!(&mut pin).is_ready());
+        assert!(registry.mutation_lock.lock().pd_updates.is_empty());
+    }
 
     #[test]
     fn competing_pd_adds_publish_one_complete_registration() {

@@ -236,6 +236,15 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Empty-prefix tenants have no credit, but must still be evicted.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn has_tenant(&self, url: &str) -> bool {
+        self.trees
+            .iter()
+            .any(|tree| tree.value().get_tenant_char_count().contains_key(url))
+    }
+
     /// Test-only read of the affinity credit `tenant` holds for the chars of
     /// `request_text`, scanned across every model tree. Zero means the tenant
     /// holds no credit anywhere (evicted, or never inserted). Does not touch
