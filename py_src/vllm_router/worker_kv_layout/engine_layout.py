@@ -179,7 +179,7 @@ def _runtime_group_capability(
 
 
 def _tail_drop_groups(
-    scheduler: Any, coordinator: Any, groups: list[dict[str, Any]]
+    scheduler: Any, coordinator: Any, groups: list[dict[str, Any]], config: Any
 ) -> list[int] | None:
     lookahead = getattr(scheduler, "num_hash_lookahead_tokens", None)
     if not scheduler.num_spec_tokens:
@@ -190,7 +190,6 @@ def _tail_drop_groups(
     if use_eagle_block_drop is None and not hasattr(scheduler, "use_eagle_block_drop"):
         # vLLM 0.35+ bounds reuse by hash lookahead without dropping an
         # extra block. Require the new scheduler and cache pool to agree.
-        config = getattr(scheduler, "vllm_config", None)
         pool = getattr(coordinator, "block_pool", None)
         if (
             getattr(config, "num_scheduled_spec_tokens", None)
@@ -277,18 +276,42 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
             return None
         groups.append(entry)
 
-    coordinator = scheduler.kv_cache_manager.coordinator
-    tail_drop_groups = _tail_drop_groups(scheduler, coordinator, groups)
-    hash_lookahead_tokens = getattr(scheduler, "num_hash_lookahead_tokens", 0)
-    configured_lookahead = getattr(config, "num_hash_lookahead_tokens", 0)
+    read_policy = getattr(scheduler, "get_prefix_cache_policy", None)
+    if read_policy is not None:
+        policy = read_policy()
+        if policy is None:
+            return None
+        hash_block_size = policy.hash_block_size
+        partial_hash_hits = policy.enable_partial_hash_hits
+        hash_lookahead_tokens = policy.num_hash_lookahead_tokens
+        speculative_tokens = policy.num_scheduled_spec_tokens
+        if speculative_tokens != config.num_scheduled_spec_tokens:
+            return None
+        # The public policy bounds reuse by lookahead with no extra block drop.
+        tail_drop_groups: list[int] | None = []
+    else:
+        # Older vLLM releases expose only the individual runtime components.
+        coordinator = scheduler.kv_cache_manager.coordinator
+        tail_drop_groups = _tail_drop_groups(scheduler, coordinator, groups, config)
+        hash_block_size = scheduler.hash_block_size
+        partial_hash_hits = getattr(coordinator, "enable_partial_hash_hits", False)
+        hash_lookahead_tokens = getattr(scheduler, "num_hash_lookahead_tokens", 0)
+        speculative_tokens = scheduler.num_spec_tokens
+        legacy_lookahead = getattr(scheduler, "hash_lookahead_tokens", 0)
+        if legacy_lookahead not in (0, hash_lookahead_tokens):
+            return None
     if (
         not groups
         or tail_drop_groups is None
+        or type(hash_block_size) is not int
+        or hash_block_size <= 0
+        or type(partial_hash_hits) is not bool
+        or type(speculative_tokens) is not int
+        or speculative_tokens < 0
         or type(hash_lookahead_tokens) is not int
         or hash_lookahead_tokens < 0
-        or hash_lookahead_tokens != configured_lookahead
-        or getattr(scheduler, "hash_lookahead_tokens", 0)
-        not in (0, hash_lookahead_tokens)
+        or hash_lookahead_tokens != getattr(config, "num_hash_lookahead_tokens", 0)
+        or (hash_lookahead_tokens and not speculative_tokens)
         or not isinstance(NONE_HASH, bytes)
         or len(NONE_HASH) != 32
     ):
@@ -302,12 +325,12 @@ def _engine_rank_capabilities(engine: Any, publisher: Any) -> dict[str, Any] | N
         "instance_topic": True,
         "hash_algorithm": cache.prefix_caching_hash_algo,
         "root_hash": NONE_HASH.hex(),
-        "hash_block_size": scheduler.hash_block_size,
+        "hash_block_size": hash_block_size,
         "full_hashes": True,
         "prefix_caching": True,
-        "partial_hash_hits": getattr(coordinator, "enable_partial_hash_hits", False),
+        "partial_hash_hits": partial_hash_hits,
         "hash_lookahead_tokens": hash_lookahead_tokens,
-        "speculative_tokens": scheduler.num_spec_tokens,
+        "speculative_tokens": speculative_tokens,
         "tail_drop_groups": tail_drop_groups,
         "declared_groups": len(groups),
         "groups": groups,

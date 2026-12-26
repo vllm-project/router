@@ -59,7 +59,9 @@ def runtime_engine(monkeypatch):
         CircularBufferSpec(
             prefix_cacheable=False, prefix_replay_tokens=0, tokens_per_state=1
         ),
-        SimpleNamespace(prefix_cacheable=False, prefix_replay_tokens=128),
+        SimpleNamespace(
+            prefix_cacheable=False, prefix_replay_tokens=128, extra_retained_tokens=0
+        ),
     ]
     # 0.32 reports an unknown kind for the concrete circular-buffer spec.
     metadata = [
@@ -448,14 +450,50 @@ def test_decode_tail_drop_uses_the_effective_lookup_groups():
         {"kind": "sliding_window_mla"},
         *[{"kind": "mla_attention"} for _ in range(3)],
     ]
-    assert engine_layout._tail_drop_groups(scheduler, coordinator, groups) == [2, 3]
+    dropped = engine_layout._tail_drop_groups(scheduler, coordinator, groups, None)
+    assert dropped == [2, 3]
 
 
 def test_unknown_speculative_tail_policy_requires_runtime_evidence():
     scheduler = SimpleNamespace(num_spec_tokens=5)
-    assert engine_layout._tail_drop_groups(scheduler, SimpleNamespace(), []) is None
+    coordinator = SimpleNamespace()
+    assert engine_layout._tail_drop_groups(scheduler, coordinator, [], None) is None
     coordinator = SimpleNamespace(skips_eagle_block_drop=True)
-    assert engine_layout._tail_drop_groups(scheduler, coordinator, []) == []
+    assert engine_layout._tail_drop_groups(scheduler, coordinator, [], None) == []
+
+
+def test_public_prefix_cache_policy_needs_no_scheduler_internals(runtime_engine):
+    engine = runtime_engine
+    scheduler = engine.scheduler
+    engine.vllm_config.num_scheduled_spec_tokens = 3
+    engine.vllm_config.num_hash_lookahead_tokens = 1
+    policy = SimpleNamespace(
+        hash_block_size=16,
+        enable_partial_hash_hits=True,
+        num_scheduled_spec_tokens=3,
+        num_hash_lookahead_tokens=1,
+    )
+    scheduler.get_prefix_cache_policy = lambda: policy
+    del scheduler.kv_cache_manager, scheduler.num_spec_tokens, scheduler.hash_block_size
+
+    rank = engine_layout._engine_routing_report(engine)["layout"]
+    assert rank["hash_block_size"] == 16
+    assert rank["partial_hash_hits"] is True
+    assert rank["speculative_tokens"] == 3
+    assert rank["hash_lookahead_tokens"] == 1
+    assert rank["tail_drop_groups"] == []
+
+    policy.num_scheduled_spec_tokens = 2
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+    policy.num_scheduled_spec_tokens = 3
+    policy.num_hash_lookahead_tokens = 0
+    assert engine_layout._engine_routing_report(engine)["layout"] is None
+
+
+def test_unsupported_public_policy_does_not_guess_from_legacy_fields(runtime_engine):
+    assert engine_layout._engine_routing_report(runtime_engine)["layout"] is not None
+    runtime_engine.scheduler.get_prefix_cache_policy = lambda: None
+    assert engine_layout._engine_routing_report(runtime_engine)["layout"] is None
 
 
 @pytest.mark.parametrize("lookahead", [0, 2])
@@ -465,7 +503,6 @@ async def test_speculative_layout_without_legacy_eagle_flag(
 ):
     engine = runtime_engine
     scheduler = engine.scheduler
-    scheduler.vllm_config = engine.vllm_config
     engine.vllm_config.num_scheduled_spec_tokens = scheduler.num_spec_tokens
     engine.vllm_config.num_hash_lookahead_tokens = lookahead
     scheduler.num_hash_lookahead_tokens = lookahead
@@ -487,23 +524,23 @@ async def test_speculative_layout_without_legacy_eagle_flag(
 
 def test_speculative_layout_rejects_ambiguous_tail_policies(runtime_engine):
     scheduler = runtime_engine.scheduler
-    scheduler.vllm_config = SimpleNamespace(num_scheduled_spec_tokens=3)
+    config = SimpleNamespace(num_scheduled_spec_tokens=3)
     scheduler.num_hash_lookahead_tokens = 1
     pool = SimpleNamespace(num_hash_lookahead_tokens=1)
     coordinator = SimpleNamespace(block_pool=pool)
     tail_drop = engine_layout._tail_drop_groups
     coordinator.drop_eagle_group_ids = {0}
-    assert tail_drop(scheduler, coordinator, []) is None
+    assert tail_drop(scheduler, coordinator, [], config) is None
     del coordinator.drop_eagle_group_ids
-    scheduler.vllm_config.num_scheduled_spec_tokens = 2
-    assert tail_drop(scheduler, coordinator, []) is None
-    scheduler.vllm_config.num_scheduled_spec_tokens = 3
+    config.num_scheduled_spec_tokens = 2
+    assert tail_drop(scheduler, coordinator, [], config) is None
+    config.num_scheduled_spec_tokens = 3
     scheduler.use_eagle_block_drop = True
     coordinator.skips_eagle_block_drop = True
-    assert tail_drop(scheduler, coordinator, []) is None
+    assert tail_drop(scheduler, coordinator, [], config) is None
     scheduler.use_eagle_block_drop = False
     scheduler.num_spec_tokens = 0
-    assert tail_drop(scheduler, coordinator, []) is None
+    assert tail_drop(scheduler, coordinator, [], config) is None
 
 
 def rank_report(rank, block_size):
@@ -559,26 +596,29 @@ def _capabilities_client(engine_client, *, builtin_sources=False):
     )
 
 
-@pytest.mark.parametrize("manager_owned", [False, True])
+@pytest.mark.parametrize("source", ["extra", "retained", "reach"])
 @pytest.mark.parametrize(("extra", "can_restore"), [(0, True), (1, True), (3, False)])
 def test_mtp_store_requires_the_same_sliding_pages(
-    runtime_engine, monkeypatch, manager_owned, extra, can_restore
+    runtime_engine, monkeypatch, source, extra, can_restore
 ):
     engine = runtime_engine
     scheduler = engine.scheduler
     scheduler.connector = type("MooncakeStoreConnector", (), {})()
     scheduler.connector.connector_scheduler = SimpleNamespace(enable_lookup=True)
-    scheduler.vllm_config = engine.vllm_config
     scheduler.num_spec_tokens = 4
-    scheduler.vllm_config.num_scheduled_spec_tokens = 4
+    engine.vllm_config.num_scheduled_spec_tokens = 4
     scheduler.num_hash_lookahead_tokens = 4
-    scheduler.vllm_config.num_hash_lookahead_tokens = 4
+    engine.vllm_config.num_hash_lookahead_tokens = 4
     scheduler.kv_cache_manager.coordinator = SimpleNamespace(
         block_pool=SimpleNamespace(num_hash_lookahead_tokens=4)
     )
-    policy = SimpleNamespace(extra_retained_tokens=extra, prefix_cacheable=True)
+    policy = SimpleNamespace(prefix_cacheable=True)
     group = SimpleNamespace(kv_cache_spec=policy)
-    if manager_owned:
+    if source == "extra":
+        policy.extra_retained_tokens = extra
+    elif source == "retained":
+        policy.num_retained_tokens = 127 + extra
+    else:
         monkeypatch.setitem(
             sys.modules,
             "vllm.v1.core.single_type_kv_cache_manager",
@@ -589,7 +629,7 @@ def test_mtp_store_requires_the_same_sliding_pages(
         )
         group = SimpleNamespace(
             manager_cls=type("SlidingWindowManager", (), {}),
-            manager_config=SimpleNamespace(params=policy),
+            sliding_window_reach=127 + extra,
             distinct_specs=(SimpleNamespace(),),
             prefix_cacheable=True,
         )
