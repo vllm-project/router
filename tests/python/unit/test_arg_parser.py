@@ -18,6 +18,24 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("use_prefix", [False, True])
+def test_scheduler_gauges_option_reaches_native_constructor(use_prefix):
+    parser = argparse.ArgumentParser()
+    RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+    prefix = "router-" if use_prefix else ""
+    namespace = parser.parse_args(
+        [
+            f"--{prefix}policy",
+            "power_of_two",
+            f"--{prefix}power-of-two-use-scheduler-gauges",
+        ]
+    )
+    args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+    with patch("vllm_router.router._Router") as native:
+        Router.from_args(args)
+    assert native.call_args.kwargs["power_of_two_use_scheduler_gauges"] is True
+
+
 class TestListenBacklogArg:
     def test_default_keeps_existing_backlog(self):
         assert RouterArgs().listen_backlog == 128

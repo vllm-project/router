@@ -1178,6 +1178,7 @@ mod test_pd_routing {
                 intra_node_data_parallel_size: 1,
                 api_key: None,
                 allow_plaintext_grpc_worker_auth: false,
+                power_of_two_use_scheduler_gauges: false,
                 api_key_validation_urls: vec![],
                 discovery: None,
                 metrics: None,

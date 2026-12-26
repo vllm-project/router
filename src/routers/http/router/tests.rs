@@ -8823,3 +8823,104 @@ async fn test_health_waits_stop_at_startup_timeout() {
 
     silent_server.abort();
 }
+
+#[tokio::test]
+async fn scheduler_gauges_route_external_load_and_recover_from_missing_metrics() {
+    async fn spawn_worker(
+        name: &'static str,
+        metrics: &'static str,
+    ) -> (
+        String,
+        tokio::sync::watch::Sender<String>,
+        Arc<AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::routing::{get, post};
+        let (tx, rx) = tokio::sync::watch::channel(metrics.to_string());
+        let hits = Arc::new(AtomicU64::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/metrics", get(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let body = rx.borrow().clone();
+                async move { body }
+            }))
+            .route("/v1/chat/completions", post(move || async move {
+                Json(serde_json::json!({
+                    "id": "test", "object": "chat.completion", "created": 0,
+                    "model": "test", "worker": name,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, tx, hits, task)
+    }
+
+    const BUSY: &str = "vllm:num_requests_running 6\nvllm:num_requests_waiting 0\n";
+    const IDLE: &str = "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n";
+    for enabled in [false, true] {
+        let (a, a_metrics, a_hits, a_server) = spawn_worker("a", BUSY).await;
+        let (b, _b_metrics, b_hits, b_server) = spawn_worker("b", IDLE).await;
+        let config = crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            power_of_two_use_scheduler_gauges: enabled,
+            worker_startup_check_interval_secs: 1,
+            ..Default::default()
+        };
+        let (router, ctx) = start_router(config, vec![a.clone(), b.clone()]).await;
+        // Router-local accounting prefers A; six external requests make it busier.
+        ctx.worker_registry.get_by_url(&b).unwrap().increment_load();
+        let mut observed = router._worker_loads.as_ref().clone();
+        if !enabled {
+            tokio::time::timeout(Duration::from_secs(3), observed.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                a_hits.load(Ordering::SeqCst) + b_hits.load(Ordering::SeqCst),
+                0
+            );
+        }
+        let phases = if enabled {
+            vec![(BUSY, "b"), ("# missing gauges\n", "a"), (BUSY, "b")]
+        } else {
+            vec![(BUSY, "a")]
+        };
+        for (metrics, expected_worker) in phases {
+            if enabled {
+                a_metrics.send(metrics.to_string()).unwrap();
+                let expected_load = if metrics == BUSY { Some(&6) } else { None };
+                drop(
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        observed.wait_for(|loads| {
+                            loads.get(&a) == expected_load && loads.get(&b) == Some(&0)
+                        }),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                );
+            }
+            let response = router.route_transparent(
+                None, "/v1/chat/completions", &Method::POST,
+                serde_json::json!({"model": "test", "messages": [{"role": "user", "content": "hello"}]}),
+            ).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["worker"], expected_worker,
+                "enabled={enabled}, metrics={metrics}"
+            );
+        }
+        a_server.abort();
+        b_server.abort();
+    }
+}

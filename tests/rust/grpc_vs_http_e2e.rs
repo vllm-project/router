@@ -43,6 +43,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         kv_event_strict_recovery: false,
         mooncake_store_events: None,
         policy: PolicyConfig::RoundRobin,
+        power_of_two_use_scheduler_gauges: false,
         prefill_policy: None,
         decode_policy: None,
         host: "127.0.0.1".to_string(),

@@ -55,6 +55,9 @@ pub struct RouterConfig {
     pub connection_mode: ConnectionMode,
     /// Policy configuration
     pub policy: PolicyConfig,
+    /// Sample scheduler gauges for regular HTTP power-of-two routing.
+    #[serde(default)]
+    pub power_of_two_use_scheduler_gauges: bool,
     /// Optional separate policy for prefill workers (PD mode or IGW).
     /// Stored independently of `RoutingMode` so IGW mode can use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1476,6 +1479,7 @@ impl Default for RouterConfig {
             kv_event_strict_recovery: false,
             mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            power_of_two_use_scheduler_gauges: false,
             prefill_policy: None,
             decode_policy: None,
             host: "127.0.0.1".to_string(),
@@ -2464,6 +2468,7 @@ mod tests {
             sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
+            power_of_two_use_scheduler_gauges: false,
             intra_node_data_parallel_size: 1,
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
@@ -2546,6 +2551,7 @@ mod tests {
             sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
+            power_of_two_use_scheduler_gauges: false,
             intra_node_data_parallel_size: 1,
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
@@ -2618,6 +2624,7 @@ mod tests {
             sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
+            power_of_two_use_scheduler_gauges: false,
             intra_node_data_parallel_size: 1,
             api_key: None,
             allow_plaintext_grpc_worker_auth: false,
