@@ -171,6 +171,24 @@ impl RequestPool {
             .map(|request| request.context.tokens())
     }
 
+    /// Iterate `(context_tokens, expected_output_tokens)` for all retained
+    /// requests of one exact Program generation.
+    pub(crate) fn program_requests(
+        &self,
+        program: &ProgramRef,
+    ) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+        self.requests
+            .get(program)
+            .into_iter()
+            .flatten()
+            .map(|request| {
+                (
+                    request.context.tokens(),
+                    request.hints.expected_output_tokens,
+                )
+            })
+    }
+
     /// Replace retained facts atomically; report the largest changed demand per Program.
     pub(crate) fn update_contexts(
         &mut self,

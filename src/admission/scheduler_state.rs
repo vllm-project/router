@@ -58,6 +58,15 @@ pub(crate) struct ProgramDecisionState {
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
+    /// Per-attempt private-token reservations for currently in-flight
+    /// dispatched requests of this Program (native-visible on the backend).
+    pub(crate) in_flight_private_tokens: HashMap<u64, f64>,
+    /// Monotonic counter incremented on every `claim_dispatch` for this Program.
+    pub(crate) dispatch_seq: u64,
+    /// Bounded history of `(dispatch_seq, dispatched_at)` recorded on every
+    /// `claim_dispatch`, used to determine whether the first post-checkpoint
+    /// dispatch happened before or after a backend sample's `observed_at`.
+    pub(crate) dispatch_history: VecDeque<(u64, Instant)>,
     pub(crate) context_shrink_observations: u8,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
@@ -119,6 +128,9 @@ impl ProgramDecisionState {
             home_target,
             context,
             output_token_reservation: None,
+            in_flight_private_tokens: HashMap::new(),
+            dispatch_seq: 0,
+            dispatch_history: VecDeque::new(),
             context_shrink_observations: 0,
             completed_requests: 0,
             segment_served_rounds: 0,
@@ -153,6 +165,27 @@ impl ProgramDecisionState {
             last_return_actual_seconds: None,
             last_output_actual_tokens: None,
         }
+    }
+
+    pub(crate) fn dispatched_private_tokens(&self) -> f64 {
+        self.in_flight_private_tokens
+            .values()
+            .copied()
+            .fold(0.0_f64, f64::max)
+    }
+
+    pub(crate) fn record_dispatch(&mut self, seq: u64, at: Instant) {
+        if self.dispatch_history.len() >= MAX_DISPATCH_HISTORY {
+            self.dispatch_history.pop_front();
+        }
+        self.dispatch_history.push_back((seq, at));
+    }
+
+    pub(crate) fn first_dispatch_after(&self, checkpoint_dispatch_seq: u64) -> Option<Instant> {
+        self.dispatch_history
+            .iter()
+            .find(|(seq, _)| *seq > checkpoint_dispatch_seq)
+            .map(|(_, at)| *at)
     }
 
     pub(crate) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {
@@ -225,6 +258,23 @@ impl ProgramDecisionState {
     }
 }
 
+/// Bounded capacity for per-Program dispatch timestamps retained for
+/// observation-epoch reconciliation.
+pub(crate) const MAX_DISPATCH_HISTORY: usize = 64;
+
+/// Bounded capacity for per-target ledger delta events kept for observation
+/// epoch reconciliation.
+pub(crate) const MAX_PENDING_USAGE_DELTAS: usize = 4096;
+
+/// One committed ledger reservation delta recorded for a target.
+#[derive(Debug, Clone)]
+pub(crate) struct UsageDeltaEvent {
+    pub(crate) seq: u64,
+    pub(crate) program: Option<ProgramRef>,
+    pub(crate) delta_tokens: f64,
+    pub(crate) at: Instant,
+}
+
 /// Most recent raw backend observation plus Router epoch accounting.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankObservationState {
@@ -237,7 +287,64 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
+    pub(crate) usage_delta_seq: u64,
+    pub(crate) dropped_usage_delta_seq: u64,
+    pub(crate) pending_usage_deltas: VecDeque<UsageDeltaEvent>,
+    /// Per-Program token contributions accounted in the current rebased
+    /// non-PD backend observation (plus subsequent positive deltas). Negative
+    /// adjustments are clamped to this map so releasing a Program whose
+    /// high-water reservation exceeds its rebased demand cannot debit
+    /// unrelated ordinary traffic.
+    pub(crate) accounted_program_tokens: HashMap<ProgramRef, f64>,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
+}
+
+impl RankObservationState {
+    pub(crate) fn record_usage_delta(
+        &mut self,
+        program: Option<&ProgramRef>,
+        delta_tokens: f64,
+        at: Instant,
+    ) {
+        let applied_delta = match program {
+            Some(program) if self.observed_at.is_some() && delta_tokens > 0.0 => {
+                *self
+                    .accounted_program_tokens
+                    .entry(program.clone())
+                    .or_default() += delta_tokens;
+                delta_tokens
+            }
+            Some(program) if self.observed_at.is_some() && delta_tokens < 0.0 => {
+                if let Some(accounted) = self.accounted_program_tokens.get_mut(program) {
+                    let applied = delta_tokens.max(-*accounted);
+                    *accounted = (*accounted + applied).max(0.0);
+                    if *accounted == 0.0 {
+                        self.accounted_program_tokens.remove(program);
+                    }
+                    applied
+                } else {
+                    delta_tokens
+                }
+            }
+            _ => delta_tokens,
+        };
+        self.active_program_token_delta += applied_delta;
+        if applied_delta == 0.0 {
+            return;
+        }
+        self.usage_delta_seq = self.usage_delta_seq.saturating_add(1);
+        if self.pending_usage_deltas.len() >= MAX_PENDING_USAGE_DELTAS {
+            if let Some(dropped) = self.pending_usage_deltas.pop_front() {
+                self.dropped_usage_delta_seq = self.dropped_usage_delta_seq.max(dropped.seq);
+            }
+        }
+        self.pending_usage_deltas.push_back(UsageDeltaEvent {
+            seq: self.usage_delta_seq,
+            program: program.cloned(),
+            delta_tokens: applied_delta,
+            at,
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
