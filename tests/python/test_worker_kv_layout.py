@@ -233,21 +233,24 @@ async def test_engine_reports_the_active_mooncake_lookup_keys(
     )
     connector.connector_scheduler._store_group_ids = group_ids
 
-    # DP fans out to EngineCores; each reply still has one active lookup server.
-    reports = [
-        dict(
-            engine_layout._engine_rank_capabilities(engine, publisher),
-            rank=rank,
-            source={"topic": f"kv@{rank}"},
+    # The HTTP plugin must keep each DP engine's own Store keys, including
+    # on 0.30 where the client queries the engines individually.
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "engine_index", 3)
+        patch.setattr(publisher, "topic", "boot-a-rank-3")
+        patch.setattr(
+            store,
+            "_lookup_key_prefixes",
+            [("other@shard",), *store._lookup_key_prefixes[1:]],
         )
-        for rank in (0, 1)
-    ]
-    call_all = AsyncMock(return_value=reports)
-    client = SimpleNamespace(
-        engine_core=SimpleNamespace(call_utility_all_async=call_all)
+        other = engine_layout._engine_rank_capabilities(engine, publisher)
+    response = await fetch_capabilities(
+        monkeypatch, [2, 3], [other, report], per_rank=config_module.endswith(".worker")
     )
-    assert await engine_layout.collect_rank_reports(client) == dict(enumerate(reports))
-    assert all(r["mooncake_store"] == report["mooncake_store"] for r in reports)
+    assert response.status_code == 200
+    first, second = response.json()["ranks"]
+    assert first["mooncake_store"] == report["mooncake_store"]
+    assert second["mooncake_store"]["groups"][0]["object_prefixes"] == ["other@shard@"]
 
     # Group 2 uses the Store chunk size even when the DB also exposes block_size.
     store.token_dbs[worker_group_ids.index(2)] = SimpleNamespace(
@@ -473,15 +476,22 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
     sparse.participates_in_prefix_caching = False
     assert engine_layout._runtime_group_capability(metadata, mla) is None
 
-    # Per-layer specs may repeat each role across multiple layers.
-    spec = make_dataclass("Spec", ["cache_role", "tokens_per_state"], frozen=True)
+    # IndexCache skip layers share the leader's sparse routing policy.
+    spec = make_dataclass(
+        "Spec", ["cache_role", "tokens_per_state", "is_index_group_leader"], frozen=True
+    )
     del mla.distinct_specs
     mla.kv_cache_specs = {
-        "kv.0": spec("sparse", 1),
-        "kv.1": spec("sparse", 1),
-        "indexer": spec("indexer", 4),
+        "kv.0": spec("sparse", 1, True),
+        "kv.1": spec("sparse", 1, False),
+        "kv.2": spec("sparse", 1, True),
+        "indexer": spec("indexer", 4, False),
     }
     assert engine_layout._runtime_group_capability(metadata, mla) == entry
+    mla.distinct_specs = tuple(dict.fromkeys(mla.kv_cache_specs.values()))
+    assert engine_layout._runtime_group_capability(metadata, mla) == entry
+    mla.distinct_specs += (spec("indexer", 2, False),)
+    assert engine_layout._runtime_group_capability(metadata, mla) is None
 
 
 def test_decode_tail_drop_uses_the_effective_lookup_groups():

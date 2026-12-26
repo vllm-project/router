@@ -241,8 +241,12 @@ Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
 Router command.
 
 - On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
-- On workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). Automatic setup covers base-model requests on HTTP workers running vLLM 0.30.0 or later with the plugin and native gRPC builds that report the Store layout.
+- On HTTP workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). We verified automatic discovery on Qwen3-0.6B and Qwen3.5-0.8B with vLLM 0.30.0 through 0.36.0 and speculative decoding disabled.
 - For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
+
+Automatic discovery covers base-model requests. On HTTP, check that each rank
+in `GET /kv_routing_capabilities` includes `mooncake_store`. Native gRPC builds
+must report the Store layout as well.
 
 Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
 `mooncake_pools`. Add this field alongside `ranks` in the worker's layout. This
