@@ -356,8 +356,18 @@ The result reports two rates with the same numerator, generated trace tokens.
 last generation response. This includes time spent waiting between waves.
 `replay_throughput_tok_s` uses `replay_seconds`, extending the window through
 the last Dynamo session-final response. `control_requests` counts those extra
-calls. SMG sends none, so its two rates match. Missing Dynamo timing evidence
-leaves the full replay rate null.
+calls. SMG sends none, so its two rates match. Dynamo requires one successful
+session-final per distinct session and actor pair. Missing, duplicate, failed
+or unexpected controls leave the control count and full replay rate null.
+Incomplete timing also leaves the full rate null. The generation rate remains
+independent of the control log.
+
+For SMG, `cache_hit_rate` and `prefill.prefix_cache_hit_rate` report the
+fraction of prompt tokens served from the prefix cache. Divide the summed
+`smg_servicer_prompt_tokens_cached_total` deltas by the summed
+`smg_servicer_prompt_tokens_total` deltas across Prefill workers (all workers
+when merged). This differs from vLLM's cache-query counters. SMG does not
+report local compute tokens, so its `new_prompt_tokens` and skew stay null.
 
 `worker_requests` measures successful completions at each worker, including
 control traffic and retries that reached the engine. SMG counts only `stop`

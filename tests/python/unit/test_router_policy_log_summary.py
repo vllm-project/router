@@ -1359,13 +1359,19 @@ def test_competitor_publishes_its_own_valid_cell(
     before = run.out / "before/engine0.prom"
     after = run.out / "after/engine0.prom"
     if competitor == "smg":
-        before.write_text('smg_servicer_requests_total{finish_reason="stop"} 2\n')
+        before.write_text(
+            'smg_servicer_requests_total{finish_reason="stop"} 2\n'
+            "smg_servicer_prompt_tokens_cached_total 10\n"
+            "smg_servicer_prompt_tokens_total 20\n"
+        )
         after.write_text(
             'smg_servicer_requests_total{rank="0",finish_reason="stop"} 2\n'
             'smg_servicer_requests_total{finish_reason="length",rank="0"} 1\n'
             'smg_servicer_requests_total{finish_reason="abort"} 3\n'
             'smg_servicer_requests_total{finish_reason="error"} 4\n'
             'smg_servicer_requests_total{finish_reason="cut"} 5\n'
+            "smg_servicer_prompt_tokens_cached_total 35\n"
+            "smg_servicer_prompt_tokens_total 120\n"
         )
     else:
         before.write_text("# TYPE vllm:request_success counter\n")
@@ -1376,11 +1382,13 @@ def test_competitor_publishes_its_own_valid_cell(
             'vllm:request_success_total{finished_reason="error"} 4\n'
         )
         (run.out / "dynamo-session-final.jsonl").write_text(
-            '{"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
+            '{"program_id":"s:lead","status":200,'
+            '"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
         )
     row = dict(
         request_id="req",
         session_id="s",
+        actor_id="lead",
         status="success",
         started_at="2026-01-01T00:00:00+00:00",
         finished_at="2026-01-01T00:00:01+00:00",
@@ -1413,6 +1421,11 @@ def test_competitor_publishes_its_own_valid_cell(
     assert stats["trace_sha256"] == "digest"
     assert stats["topology"] == "pd_merged"
     assert stats["worker_requests"] == ([1] if competitor == "smg" else [2])
+    if competitor == "smg":
+        assert (
+            stats["cache_hit_rate"] == stats["prefill"]["prefix_cache_hit_rate"] == 0.25
+        )
+        assert stats["prefill"]["new_prompt_tokens"] is None
     assert stats["throughput_tok_s"] == 3
     assert stats["control_requests"] == (0 if competitor == "smg" else 1)
     assert stats["replay_seconds"] == (1 if competitor == "smg" else 2)
@@ -1424,10 +1437,48 @@ def test_competitor_publishes_its_own_valid_cell(
     publish()
     stats = json.loads(dest.read_text())
     assert stats["worker_requests"] == [None]
+    assert stats["cache_hit_rate"] is None
     if competitor == "dynamo":
         assert stats["throughput_tok_s"] == 3
         assert stats["control_requests"] is None
         assert stats["replay_throughput_tok_s"] is None
+
+
+def test_smg_cache_rate_weights_prefill_tokens_and_excludes_decode(prefill_run):
+    run = prefill_run
+    run.case.router = {"competitor": "smg"}
+    for i, (hits, tokens) in enumerate([(10, 100), (90, 300), (500, 500), (500, 500)]):
+        for phase, factor in [("before", 0), ("after", 1)]:
+            (run.out / phase / f"engine{i}.prom").write_text(
+                f'smg_servicer_prompt_tokens_cached_total{{rank="0"}} {hits * factor}\n'
+                f'smg_servicer_prompt_tokens_total{{rank="0"}} {tokens * factor}\n'
+            )
+    assert log_summary._prefill_metrics(run)["prefix_cache_hit_rate"] == 0.25
+
+
+def test_dynamo_program_coverage(tmp_path):
+    path = tmp_path / "controls.jsonl"
+    row = dict(
+        session_id="s",
+        actor_id="lead",
+        started_at="2026-01-01T00:00:00",
+        finished_at="2026-01-01T00:00:01",
+    )
+    rows = [row, row, dict(row, actor_id="other")]
+    lead = dict(program_id="s:lead", status=200, finished_at="2026-01-01T00:00:02")
+    other = dict(lead, program_id="s:other", finished_at="2026-01-01T00:00:03")
+
+    def measure(*controls):
+        path.write_text("".join(json.dumps(c) + "\n" for c in controls))
+        return log_summary._dynamo_replay_metrics(path, rows)
+
+    assert measure(other, lead) == (2, 3)
+    assert measure(lead) == (None, None)
+    assert measure(lead, lead) == (None, None)
+    assert measure(lead, other, other) == (None, None)
+    assert measure(lead, dict(other, program_id="x:other")) == (None, None)
+    assert measure(lead, dict(other, status=500)) == (None, None)
+    assert measure(lead, dict(other, finished_at=None)) == (2, None)
 
 
 def test_dynamo_failed_attempts_are_not_worker_completions(tmp_path):
