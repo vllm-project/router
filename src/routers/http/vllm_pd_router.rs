@@ -1322,6 +1322,8 @@ impl PdRuntime {
     /// protocol identity; user, tenant, correlation, request, and trace
     /// identifiers never qualify. Extracted only while the affinity switch
     /// is on, and regardless of `forward_policy_headers`.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn extract_affinity_key(
         decode_policy: &dyn LoadBalancingPolicy,
         headers: Option<&HeaderMap>,
@@ -1338,6 +1340,19 @@ impl PdRuntime {
         )
         .ok()
         .flatten()?;
+        Self::affinity_key_from_identity(decode_policy, identity, request)
+    }
+
+    fn affinity_key_from_identity(
+        decode_policy: &dyn LoadBalancingPolicy,
+        identity: crate::request_identity::StableIdentity,
+        request: &Value,
+    ) -> Option<AffinityKey> {
+        let affinity_on =
+            kv_aware_ops(decode_policy).is_some_and(|kv| kv.session_affinity_enabled());
+        if !affinity_on {
+            return None;
+        }
         // Decode's digest models a nonempty name, not paths or prompt adapters.
         // Invalid names must not collapse into the plain binding's empty slot.
         if let Some(field) = ADAPTER_FIELDS.iter().copied().find(|field| {
@@ -1382,6 +1397,8 @@ impl PdRuntime {
 
     /// Pin key for the stage pins. Resolved only while a pin sits in front of
     /// either stage policy.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn stage_session_key(
         &self,
         headers: Option<&HeaderMap>,
@@ -1394,17 +1411,11 @@ impl PdRuntime {
         pins.prefill
             .for_policy(prefill.name())
             .or_else(|| pins.decode.for_policy(decode.name()))?;
-        let identity = crate::request_identity::resolve_affinity_identity(
+        crate::session_affinity::pin_key_of(
             headers,
             crate::request_identity::IdentityFields::from_body(request),
+            model_id,
         )
-        .ok()
-        .flatten()?;
-        Some(crate::session_affinity::pin_key(
-            identity.source.as_str(),
-            &identity.program_id,
-            model_id.unwrap_or(""),
-        ))
     }
 
     /// Whether this deployment can defer the decode commitment.
@@ -8564,6 +8575,85 @@ mod tests {
             Some("body_session|s1|n")
         );
         assert_eq!(key(None, &json!({}), Some("m")), None);
+
+        // Admission is the production caller. Dropping the model or the
+        // identity source there has to fail this test, not only the helper.
+        let workers = |prefix: &str, role: WorkerType| {
+            (0..2)
+                .map(|index| {
+                    Arc::new(BasicWorker::new(
+                        format!("http://{prefix}-{index}"),
+                        role.clone(),
+                    )) as Arc<dyn Worker>
+                })
+                .collect::<Vec<_>>()
+        };
+        let prefill = workers(
+            "prefill",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        );
+        let decode = workers("decode", WorkerType::Decode);
+        let header_body = json!({"model": "m", "prompt": "hello"});
+        assert_eq!(
+            router
+                .runtime
+                .admit_pair(
+                    &prefill,
+                    &decode,
+                    &header_body,
+                    "/v1/completions",
+                    Some(&header),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("framework_header|s1:lead|m")
+        );
+        let body_m =
+            json!({"model": "m", "prompt": "hello", "session_params": {"session_id": "s1"}});
+        let body_n =
+            json!({"model": "n", "prompt": "hello", "session_params": {"session_id": "s1"}});
+        assert_eq!(
+            router
+                .runtime
+                .admit_pair(
+                    &prefill,
+                    &decode,
+                    &body_m,
+                    "/v1/completions",
+                    None,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("body_session|s1|m")
+        );
+        assert_eq!(
+            router
+                .runtime
+                .admit_pair(
+                    &prefill,
+                    &decode,
+                    &body_n,
+                    "/v1/completions",
+                    None,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap()
+                .session_key
+                .as_deref(),
+            Some("body_session|s1|n")
+        );
 
         // No stage policy takes the pin, so the identity is never resolved.
         let router = router_for(pinned_pd_router_config(PolicyConfig::StickyLeastLoaded)).await;

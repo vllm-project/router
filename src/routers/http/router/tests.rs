@@ -7072,6 +7072,9 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         == format!(
             r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
         )));
+    assert!(scrape.lines().any(|line| {
+        line == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#
+    }));
     assert!(!scrape.lines().any(|line| {
         line.starts_with("vllm_router_policy_decisions_total{")
             && line.contains(r#"worker="unregistered""#)

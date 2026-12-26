@@ -46,7 +46,6 @@ pub(super) fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
-    let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
@@ -191,11 +190,7 @@ pub(super) fn select_stage(
                 registered: &registered,
                 candidates: &projected,
                 excluded: &[],
-                stage: if stage == Stage::Prefill {
-                    "prefill"
-                } else {
-                    "decode"
-                },
+                stage: stage_label(stage),
                 hold,
             },
             |_| stateless_stage_pick(stage, &projected, policy, context),
@@ -253,30 +248,12 @@ pub(super) fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
-    } else if let Some(cache) = policy
-        .as_any()
-        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-    {
-        let prepared = if stage == Stage::Prefill {
-            context.prefill_cache
-        } else {
-            context.decode_cache
-        };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-            context.probe,
-        )?;
-        (picked, None, None)
     } else {
-        let picked =
-            policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
-        (picked, None, None)
+        (
+            stateless_stage_pick(stage, &projected, policy, context)?,
+            None,
+            None,
+        )
     };
     let decision_outcome = if affinity_outcome == Some("sticky_hit") {
         "sticky_hit"

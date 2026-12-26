@@ -208,6 +208,33 @@ pub fn pin_key(source: &str, program_id: &str, model: &str) -> String {
     )
 }
 
+/// Pin key for an identity the caller already resolved.
+pub(crate) fn pin_key_from_identity(
+    identity: &crate::request_identity::StableIdentity,
+    model: Option<&str>,
+) -> String {
+    pin_key(
+        identity.source.as_str(),
+        &identity.program_id,
+        model.unwrap_or(""),
+    )
+}
+
+/// Resolve identity and build the pin key. Production callers that already
+/// hold the identity use [`pin_key_from_identity`].
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn pin_key_of(
+    headers: Option<&http::HeaderMap>,
+    fields: crate::request_identity::IdentityFields<'_>,
+    model: Option<&str>,
+) -> Option<String> {
+    let identity = crate::request_identity::resolve_affinity_identity(headers, fields)
+        .ok()
+        .flatten()?;
+    Some(pin_key_from_identity(&identity, model))
+}
+
 /// `%` and `|` are escaped so a session id can contain the separator.
 fn escape_segment(segment: &str) -> String {
     segment.replace('%', "%25").replace('|', "%7C")

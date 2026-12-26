@@ -135,9 +135,31 @@ impl PdRuntime {
         .map(|(policy, workers, inputs)| {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
-        let affinity_key =
-            PdRuntime::extract_affinity_key(decode_policy.as_ref(), headers, request);
-        let session_key = self.stage_session_key(headers, request, model_id);
+        let kv_affinity =
+            kv_aware_ops(decode_policy.as_ref()).is_some_and(|kv| kv.session_affinity_enabled());
+        let pins = self.policy_registry.stage_pins();
+        let stage_pin = pins
+            .prefill
+            .for_policy(prefill_policy.name())
+            .or_else(|| pins.decode.for_policy(decode_policy.name()))
+            .is_some();
+        // One identity for the kv_aware decode binding and the stage pin.
+        let identity = (kv_affinity || stage_pin)
+            .then(|| {
+                crate::request_identity::resolve_affinity_identity(
+                    headers,
+                    crate::request_identity::IdentityFields::from_body(request),
+                )
+                .ok()
+                .flatten()
+            })
+            .flatten();
+        let affinity_key = identity.clone().and_then(|identity| {
+            PdRuntime::affinity_key_from_identity(decode_policy.as_ref(), identity, request)
+        });
+        let session_key = identity
+            .filter(|_| stage_pin)
+            .map(|identity| crate::session_affinity::pin_key_from_identity(&identity, model_id));
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
