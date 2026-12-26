@@ -367,20 +367,74 @@ def test_nixl_checkpoint_alignment(runtime_engine, alignment, accepted):
         assert report["layout"] is None
 
 
-def test_manager_owned_groups_use_runtime_policy(monkeypatch):
+@pytest.fixture
+def cache_managers(monkeypatch):
     class CircularBufferManager:
         pass
 
     class MambaManager:
         pass
 
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm.v1.core.single_type_kv_cache_manager",
-        SimpleNamespace(
-            CircularBufferManager=CircularBufferManager, MambaManager=MambaManager
-        ),
+    managers = SimpleNamespace(
+        CircularBufferManager=CircularBufferManager, MambaManager=MambaManager
     )
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.core.single_type_kv_cache_manager", managers
+    )
+    return managers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hybrid", [False, True], ids=["full", "hybrid"])
+async def test_capabilities_from_per_layer_specs(
+    runtime_engine, cache_managers, hybrid
+):
+    # vLLM 0.36 exposes per-layer specs and a group-level cache policy.
+    engine = runtime_engine
+    engine.scheduler.num_spec_tokens = 0
+    engine.scheduler.connector = None
+    kinds = ["full_attention"]
+    if hybrid:
+        kinds.append("mamba")
+    metadata = []
+    groups = []
+    for index, kind in enumerate(kinds):
+        metadata.append(
+            dict(group_idx=index, kind=kind, block_size=128, sliding_window=None)
+        )
+        groups.append(
+            SimpleNamespace(
+                manager_cls=cache_managers.MambaManager if kind == "mamba" else object,
+                manager_config=SimpleNamespace(
+                    params=SimpleNamespace(enable_prefix_caching=True)
+                ),
+                kv_cache_specs={"a": SimpleNamespace(), "b": SimpleNamespace()},
+                prefix_cacheable=True,
+                prefix_replay_tokens=0,
+            )
+        )
+    engine.get_kv_cache_group_metadata = lambda: metadata
+    engine.scheduler.kv_cache_config.kv_cache_groups = groups
+    core = SimpleNamespace(
+        call_utility_all_async=AsyncMock(
+            side_effect=lambda _: [engine_layout._engine_routing_report(engine)]
+        )
+    )
+    async with _capabilities_client(SimpleNamespace(engine_core=core)) as http:
+        response = await http.get("/kv_routing_capabilities")
+        assert response.status_code == 200, response.text
+        rank = response.json()["ranks"][0]
+        assert [group["kind"] for group in rank["groups"]] == kinds
+        assert all(group["prefix_cacheable"] for group in rank["groups"])
+        if hybrid:
+            assert rank["groups"][1]["mamba_cache_mode"] == "align"
+
+        # A conflicting layer must not silently inherit the first layer's policy.
+        groups[0].kv_cache_specs["b"].participates_in_prefix_caching = False
+        assert (await http.get("/kv_routing_capabilities")).status_code == 422
+
+
+def test_manager_owned_groups_use_runtime_policy(cache_managers):
     metadata = {
         "group_idx": 0,
         "kind": "unknown",
@@ -388,7 +442,7 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
         "sliding_window": None,
     }
     ring = SimpleNamespace(
-        manager_cls=CircularBufferManager,
+        manager_cls=cache_managers.CircularBufferManager,
         distinct_specs=(SimpleNamespace(tokens_per_state=1),),
         prefix_cacheable=False,
         prefix_replay_tokens=0,
@@ -398,7 +452,7 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
 
     metadata = dict(metadata, kind="mamba", block_size=640)
     state = SimpleNamespace(
-        manager_cls=MambaManager,
+        manager_cls=cache_managers.MambaManager,
         manager_config=SimpleNamespace(
             params=SimpleNamespace(enable_prefix_caching=True)
         ),
@@ -429,6 +483,23 @@ def test_manager_owned_groups_use_runtime_policy(monkeypatch):
     entry = engine_layout._runtime_group_capability(metadata, mla)
     assert (entry["cache_role"], entry["tokens_per_state"]) == ("indexer", "4")
     sparse.participates_in_prefix_caching = False
+    assert engine_layout._runtime_group_capability(metadata, mla) is None
+
+    # IndexCache skip layers share the leader's sparse routing policy.
+    spec = make_dataclass(
+        "Spec", ["cache_role", "tokens_per_state", "is_index_group_leader"], frozen=True
+    )
+    del mla.distinct_specs
+    mla.kv_cache_specs = {
+        "kv.0": spec("sparse", 1, True),
+        "kv.1": spec("sparse", 1, False),
+        "kv.2": spec("sparse", 1, True),
+        "indexer": spec("indexer", 4, False),
+    }
+    assert engine_layout._runtime_group_capability(metadata, mla) == entry
+    mla.distinct_specs = tuple(dict.fromkeys(mla.kv_cache_specs.values()))
+    assert engine_layout._runtime_group_capability(metadata, mla) == entry
+    mla.distinct_specs += (spec("indexer", 2, False),)
     assert engine_layout._runtime_group_capability(metadata, mla) is None
 
 
