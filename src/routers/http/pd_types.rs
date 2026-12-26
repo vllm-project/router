@@ -330,6 +330,7 @@ impl PdLoadManager {
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             decode_prompt_tokens: prompt,
             state: Mutex::new(AttemptState {
+                program_decode_permit: None,
                 draining_prefill: false,
                 draining_decode: false,
                 prefill_worker: None,
@@ -474,6 +475,7 @@ impl PdLoadManager {
             observation: None,
             decode_prompt_tokens,
             state: Mutex::new(AttemptState {
+                program_decode_permit: None,
                 draining_prefill: false,
                 draining_decode: false,
                 prefill_worker: local_append.then(|| prefill_worker.clone()),
@@ -503,6 +505,7 @@ enum DecodeState {
 
 #[derive(Debug)]
 struct AttemptState {
+    program_decode_permit: Option<Arc<super::pd_request_gate::Permit>>,
     decode_trace: Option<KvDecisionTrace>,
     draining_prefill: bool,
     draining_decode: bool,
@@ -649,6 +652,10 @@ impl AttemptInner {
         }
         state.pending_since = None;
         state.decode = DecodeState::Finished;
+        let permit = state.program_decode_permit.take();
+        drop(loads);
+        drop(state);
+        drop(permit);
     }
 }
 
@@ -706,6 +713,15 @@ impl Drop for DecodeBodyGuard {
 }
 
 impl PdAttempt {
+    pub(super) fn hold_program_decode_permit(
+        &self,
+        permit: Option<Arc<super::pd_request_gate::Permit>>,
+    ) {
+        let mut state = self.0.state.lock();
+        debug_assert!(state.program_decode_permit.is_none());
+        state.program_decode_permit = permit;
+    }
+
     pub(super) fn dispatch_span(&self, stage: KvDecisionStage) -> tracing::Span {
         if !crate::otel_trace::is_otel_enabled() {
             return tracing::Span::none();

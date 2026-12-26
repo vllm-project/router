@@ -1,5 +1,7 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
+use super::pd_request_gate::{gate_key, Cost, Permit, RequestGates};
+use super::pd_types::ProgramWork;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
@@ -54,6 +56,9 @@ pub(super) struct PdProgramExecution {
     pub discovery: bool,
     prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     prefill_limit: usize,
+    decode_gates: RequestGates,
+    decode_priority_chunk_tokens: u32,
+    pub needs_decode_priority_cost: bool,
     pub reserve_prefill_work: bool,
     pub prefill_recompute_weight: u32,
     queue_timeout: Duration,
@@ -264,13 +269,13 @@ impl PdProgramRuntime {
                     services
                         .get_prefill_instances()
                         .iter()
-                        .map(|(url, _)| discovered_target(url).id)
+                        .map(|(url, _)| gate_key(&discovered_target(url).id))
                         .collect()
                 } else {
                     workers
                         .get_prefill_workers()
                         .iter()
-                        .map(|w| w.url().to_string())
+                        .map(|w| gate_key(w.url()))
                         .collect()
                 };
                 observer_gates.lock().retain(|id, gate| {
@@ -289,6 +294,12 @@ impl PdProgramRuntime {
                 discovery,
                 prefill_gates,
                 prefill_limit: config.pd.max_prefill_requests_per_target,
+                decode_gates: RequestGates::new(
+                    config.pd.max_decode_requests_per_target,
+                    config.pd.decode_priority_max_wait_seconds,
+                ),
+                decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                needs_decode_priority_cost: config.pd.decode_priority_max_wait_seconds > 0,
                 reserve_prefill_work: config.pd.reserve_prefill_work,
                 prefill_recompute_weight: config.pd.prefill_recompute_weight,
                 queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
@@ -389,6 +400,33 @@ impl PdProgramExecution {
         check_queue_deadline(self.queue_deadline(dispatch))
     }
 
+    pub async fn reserve_decode(
+        &self,
+        dispatch: &ProgramDispatch,
+        work: ProgramWork,
+    ) -> Result<Option<Arc<Permit>>, ScheduleError> {
+        if !self.decode_gates.enabled() {
+            return Ok(None);
+        }
+        let remaining = self
+            .queue_deadline(dispatch)
+            .saturating_duration_since(tokio::time::Instant::now());
+        // Reuse admission's estimate for ordering when HTTP text has no measured cost.
+        let context = work.context_tokens.or_else(|| {
+            self.needs_decode_priority_cost
+                .then(|| dispatch.context_tokens() as u64)
+        });
+        let cost = Cost::new(
+            work.missing_tokens.or(context),
+            context,
+            self.decode_priority_chunk_tokens,
+        );
+        self.decode_gates
+            .acquire(&dispatch.target_id, cost, None, remaining)
+            .await
+            .map(|permit| Some(Arc::new(permit)))
+    }
+
     pub async fn reserve_prefill(
         &self,
         worker_id: &str,
@@ -396,10 +434,11 @@ impl PdProgramExecution {
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
         self.check_queue_budget(dispatch)?;
         let deadline = self.queue_deadline(dispatch);
+        let key = gate_key(worker_id);
         let gate = self
             .prefill_gates
             .lock()
-            .entry(worker_id.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
         within_queue_deadline(deadline, gate.acquire_owned())
@@ -730,7 +769,9 @@ pub(super) fn decode_targets(
         targets.iter().map(|t| (t.base_url.as_str(), t.dp_rank)),
     );
     if !conflicts.is_empty() {
-        targets.retain(|t| !conflicts.contains(t.base_url.trim_end_matches('/')));
+        targets.retain(|t| {
+            !conflicts.contains(&crate::core::worker_registry::pd_base_url(&t.base_url))
+        });
     }
     targets
 }
@@ -1217,8 +1258,8 @@ mod tests {
         assert_eq!(decode_instance_size(None, 0), 1);
     }
 
-    #[tokio::test]
-    async fn prefill_inherits_arrival_and_rejects_a_late_ready_permit() {
+    #[tokio::test(start_paused = true)]
+    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
         let (scheduler, turn) = completion().await;
         let gate = Arc::new(Semaphore::new(1));
         let runtime = PdProgramExecution {
@@ -1227,17 +1268,33 @@ mod tests {
             worker_registry: Arc::new(WorkerRegistry::new()),
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            needs_decode_priority_cost: false,
             reserve_prefill_work: false,
             prefill_recompute_weight: 1,
+            decode_gates: RequestGates::new(1, 1),
+            decode_priority_chunk_tokens: 0,
             prefill_limit: 1,
-            queue_timeout: Duration::from_millis(40),
+            queue_timeout: Duration::from_secs(100),
         };
-        let held = gate.clone().acquire_owned().await.unwrap();
+        let work = ProgramWork {
+            missing_tokens: Some(5),
+            context_tokens: Some(10),
+        };
+        let acquire_decode = || runtime.reserve_decode(turn.dispatch(), work);
+        let first_decode = acquire_decode().await.unwrap().unwrap();
+        let held_prefill = gate.clone().acquire_owned().await.unwrap();
+        let mut waiting_decode = Box::pin(acquire_decode());
+        assert!(futures::poll!(&mut waiting_decode).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        drop(first_decode);
+        let waiting_decode = waiting_decode.await.unwrap().unwrap();
+
         let mut pending = Box::pin(runtime.reserve_prefill("P", turn.dispatch()));
         assert!(futures::poll!(&mut pending).is_pending());
-        // Do not poll until *both* the deadline and the permit are ready.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(held);
+        // Prefill has 40 seconds left from the original arrival, including
+        // the wait before Decode granted its permit.
+        tokio::time::advance(Duration::from_secs(41)).await;
+        drop(held_prefill);
         assert!(matches!(pending.await, Err(ScheduleError::QueueTimeout)));
         // A retry with the original registration gets no new time, even at an idle P.
         assert!(matches!(
@@ -1245,6 +1302,7 @@ mod tests {
             Err(ScheduleError::QueueTimeout)
         ));
         assert_eq!(gate.available_permits(), 1);
+        drop(waiting_decode);
         turn.finish(false);
     }
 

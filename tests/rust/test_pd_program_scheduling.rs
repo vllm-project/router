@@ -651,6 +651,44 @@ async fn http_program_rejects_overlapping_decode_registrations() {
 }
 
 #[tokio::test]
+async fn http_program_rechecks_unlabeled_workers_after_decode_wait() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p = mock_with_options(true, None, false, None).await;
+    let d = mock_with_options(false, Some(gate.clone()), false, None).await;
+    let named = mock(true).await;
+    let mut config = router_config(&p, &d, true, 1, 4096);
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.max_active_programs_per_target = 2;
+    program.pd.max_decode_requests_per_target = 1;
+    let router = router_from_config(&p, &d, config).await;
+    let first = single_turn("holder", json!([1]));
+    let active = router.route_completion(None, &first, None);
+    tokio::pin!(active);
+    tokio::select! {
+        _ = wait_calls(&d, 1) => {},
+        _ = &mut active => panic!("Decode was not held"),
+    }
+    let second = single_turn("waiter", json!([2]));
+    let queued = router.route_completion(None, &second, None);
+    tokio::pin!(queued);
+    assert!(futures::poll!(&mut queued).is_pending());
+    router
+        .add_prefill_server(named.url.clone(), None)
+        .await
+        .unwrap();
+    gate.add_permits(3);
+    drain_success(active.await).await;
+    assert_eq!(
+        queued.await.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(p.calls.lock().unwrap().len(), 1);
+    assert_eq!(d.calls.lock().unwrap().len(), 1);
+    router.remove_prefill_server(&named.url).await.unwrap();
+    drain_success(router.route_completion(None, &second, None).await).await;
+}
+
+#[tokio::test]
 async fn http_program_never_renders_or_dispatches_to_another_models_prefill() {
     check_prefill_model_filter(true, 1).await;
     check_prefill_model_filter(false, 8).await;
@@ -1026,6 +1064,85 @@ async fn check_program_prefill_error(push: bool, cancel: bool) {
         .get_all()
         .iter()
         .all(|w| w.load() == 0));
+}
+
+#[tokio::test]
+async fn http_program_keeps_prefill_fifo_and_prioritizes_decode_without_work_reservations() {
+    use std::time::Duration;
+
+    for (block_prefill, token_ids) in [(true, true), (false, true), (true, false), (false, false)] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let p = controlled_mock(true, block_prefill.then(|| gate.clone())).await;
+        let d = controlled_mock(false, (!block_prefill).then(|| gate.clone())).await;
+        let mut config = router_config(&p, &d, true, 1, 1024);
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.max_active_programs_per_target = 3;
+        program.pd.reserve_prefill_work = false;
+        program.pd.max_prefill_requests_per_target = 1;
+        // Keep Decode priority enabled in both cases. Give it enough
+        // permits in the Prefill case to observe the Prefill queue alone.
+        program.pd.max_decode_requests_per_target = if block_prefill { 3 } else { 1 };
+        program.pd.decode_priority_max_wait_seconds = 1;
+        let router = Arc::new(router_from_config(&p, &d, config).await);
+        let start = |name: &'static str, tokens: usize| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let prompt = if token_ids {
+                    json!(vec![42; tokens])
+                } else {
+                    json!("word ".repeat(tokens))
+                };
+                let req = single_turn(name, prompt);
+                let response = router.route_completion(None, &req, Some("test")).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert!(
+                    status.is_success(),
+                    "{status}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+            })
+        };
+        let blocked_worker = if block_prefill { &p } else { &d };
+        let first = start("holder", 8);
+        wait_calls(blocked_worker, 1).await;
+        let mut turns = vec![first];
+        for (name, tokens) in [("long", 96), ("short", 12)] {
+            let mut queued = start(name, tokens);
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut queued)
+                .await
+                .is_err());
+            turns.push(queued);
+        }
+        assert_eq!(blocked_worker.calls.lock().unwrap().len(), 1);
+        gate.add_permits(3);
+        for turn in turns {
+            tokio::time::timeout(Duration::from_secs(2), turn)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let calls = blocked_worker.calls.lock().unwrap();
+        let lengths = calls
+            .iter()
+            .map(|(_, req)| match &req["prompt"] {
+                Value::Array(ids) => ids.len(),
+                Value::String(text) => text.split_whitespace().count(),
+                other => panic!("unexpected prompt: {other}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lengths,
+            if block_prefill {
+                [8, 96, 12]
+            } else {
+                [8, 12, 96]
+            },
+            "block_prefill={block_prefill}, token_ids={token_ids}"
+        );
+    }
 }
 
 #[tokio::test]

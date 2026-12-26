@@ -86,6 +86,14 @@ With HTTP service discovery, KV-aware Program binding watches Decode KV events
 even when Prefill bypass is disabled. If a new registration reuses a URL,
 the Router falls back to request counts until it has current prices.
 
+Each Prefill rank grants execution permits in FIFO order. Set
+`pd.max_decode_requests_per_target` to cap execution requests on each D
+rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
+Decode cost ordering. Once an eligible request reaches that age, the gate
+gives precedence to the oldest eligible request. Decode and Prefill waits
+share the deadline measured from the request's original arrival. `pd.progress_ttl` separately enables the existing
+Progress-TTL fit for cold Program turns.
+
 ## Program identity
 
 The default `program_scheduling_enable_key` requires `vllm_xargs.agentic_context` in the request body:
@@ -191,6 +199,9 @@ remain Router 503s.
 | Field | Default | Notes |
 | --- | --- | --- |
 | `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `max_decode_requests_per_target` | `0` | Maximum dispatched Program requests per D rank. Zero disables this gate. |
+| `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
+| `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |
 | `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
 | `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Native and Program requests in the pool both see the queued work. |
 | `prefill_recompute_weight` | `1` | Positive integer multiplying new tokens when ranking KV-aware P candidates. Accounting uses unweighted work. |
