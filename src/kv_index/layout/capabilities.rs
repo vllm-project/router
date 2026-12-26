@@ -221,6 +221,8 @@ pub(crate) fn valid_groups(groups: &[CacheGroup], hash_block_size: usize) -> boo
 /// The decoded cache contract. Validation does not allocate an index or owner.
 pub(crate) struct VerifiedLayout {
     pub(crate) groups: Vec<CacheGroup>,
+    /// Request-anchored draft windows follow the target groups.
+    pub(crate) target_group_count: usize,
     pub(crate) hash_block_size: u32,
     pub(crate) hash_lookahead_tokens: u32,
     pub(crate) tail_drop_group: Option<u32>,
@@ -347,8 +349,19 @@ impl CacheCapabilities {
             (None, None) => return Err("missing root hash or resolved seed"),
         };
         let mut groups = Vec::with_capacity(rank.groups.len());
+        let mut draft_windows = Vec::new();
         let mut replay_tokens = 0;
         for group in &rank.groups {
+            let draft = group.cache_role.as_deref() == Some("dflash");
+            if draft
+                && (group.kind != "sliding_window"
+                    || !group.prefix_cacheable
+                    || group.prefix_replay_tokens != 0
+                    || rank.hash_lookahead_tokens != 0
+                    || !tail_drop_groups.is_empty())
+            {
+                return Err("unsupported draft window");
+            }
             // vLLM rewinds a hit by one replay window shared by every replay
             // group. Disagreeing windows have no single restore point, and a
             // replay window only exists for sliding-window layouts.
@@ -435,11 +448,16 @@ impl CacheCapabilities {
                 }
                 _ => return Err("unsupported group kind"),
             };
-            groups.push(CacheGroup {
+            let cache_group = CacheGroup {
                 group_idx: group.group_idx,
                 block_size: group.block_size,
                 kind,
-            });
+            };
+            if draft {
+                draft_windows.push(cache_group);
+            } else {
+                groups.push(cache_group);
+            }
         }
         // The declared layout, not just the indexed subset, must describe a
         // hybrid cache: several groups, at least one attention group, and some
@@ -456,6 +474,10 @@ impl CacheCapabilities {
                     | GroupRule::SlidingWindow { .. }
             )
         });
+        // The first group anchors the fast miss check. A DFlash window may
+        // need no pages at all. Preserve wire IDs and query target groups first.
+        let target_group_count = groups.len();
+        groups.extend(draft_windows);
         let has_state = groups.iter().any(|group| {
             matches!(
                 group.kind,
@@ -546,6 +568,7 @@ impl CacheCapabilities {
         };
         Ok(VerifiedLayout {
             groups,
+            target_group_count,
             hash_block_size,
             hash_lookahead_tokens: rank.hash_lookahead_tokens,
             tail_drop_group,

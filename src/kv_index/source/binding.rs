@@ -44,8 +44,8 @@ use crate::config::KvConnector;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use crate::kv_index::layout::valid_groups;
 use crate::kv_index::layout::{
-    align_down, common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, GroupRule,
-    PrefillBackoff, TailDrop,
+    align_down, common_block_alignment, AlignedTailDrop, CacheGroup, DenseLookup, DraftWindows,
+    GroupRule, PrefillBackoff, TailDrop,
 };
 use crate::kv_index::request_hash::BlockKeyGenerator;
 use crate::kv_index::storage::source_transaction::{StreamControl, StreamPhase, StreamState};
@@ -62,6 +62,7 @@ use crate::kv_index::{
 pub struct SourceBinding {
     pub(in crate::kv_index) target: RoutableTarget,
     pub(in crate::kv_index) groups: Vec<CacheGroup>,
+    target_group_count: usize,
     pub(in crate::kv_index) keys: BlockKeyGenerator,
     /// Layout-declared restore-time recomputation window (vLLM
     /// `prefix_replay_tokens`). It applies to the whole layout: a group that
@@ -155,6 +156,7 @@ impl SourceBinding {
         };
         Self {
             target,
+            target_group_count: groups.len(),
             groups,
             keys,
             replay_tokens: 0,
@@ -512,6 +514,7 @@ impl CacheCapabilities {
             .with_tail_drop_group(layout.tail_drop_group)
             .with_adapters(layout.adapters)
             .with_partial_hash_hits(layout.partial_hash_hits);
+        binding.target_group_count = layout.target_group_count;
         binding.aligned_tail_drop = layout.aligned_tail_drop;
         binding.dense_lookups = layout.dense_lookups;
         if let Some(rank) = self.rank_capability(source.dp_rank) {
@@ -729,10 +732,13 @@ impl SourceBinding {
             let available = self.snapshot_is_current(&snapshot);
             return (available.then_some((0, None, snapshot)), available);
         }
-        let cap = self
-            .reusable_prompt_cap(tokens.len())
-            .min(max_reusable_tokens);
-        let (credited, tier) = self.credit_for_pages(&claims, cap, replay_tokens);
+        // Draft windows require zero hash lookahead, so the local lookup
+        // reserves exactly one token after any connector truncation. A tighter
+        // hit cap does not move the request's end.
+        let prompt_cap = self.reusable_prompt_cap(tokens.len());
+        let cap = prompt_cap.min(max_reusable_tokens);
+        let (credited, tier) =
+            self.credit_for_pages(&claims, cap, replay_tokens, Some(prompt_cap + 1));
         if u32::try_from(credited / self.keys.block_size() as u64).is_err()
             || !self.snapshot_is_current(&snapshot)
         {
@@ -748,6 +754,7 @@ impl SourceBinding {
     /// Compare only the remaining inputs to reusable_prompt_cap and credit_for_pages.
     pub(in crate::kv_index) fn same_restore_layout(&self, other: &Self) -> bool {
         self.groups == other.groups
+            && self.target_group_count == other.target_group_count
             && self.prefill_backoff == other.prefill_backoff
             && self.replay_tokens == other.replay_tokens
             && self.tail_drop_group == other.tail_drop_group
@@ -762,6 +769,7 @@ impl SourceBinding {
         pages: &[PageTiers<'_>],
         cap: usize,
         replay_tokens: u32,
+        request_tokens: Option<usize>,
     ) -> (u64, Option<StorageTier>) {
         crate::kv_index::layout::credit_from_pages(
             &self.groups,
@@ -776,6 +784,12 @@ impl SourceBinding {
                 proof_within_cap: self.tail_proof_within_cap,
                 dense_lookups: &self.dense_lookups,
             },
+            request_tokens
+                .filter(|_| self.target_group_count < self.groups.len())
+                .map(|request_tokens| DraftWindows {
+                    target_group_count: self.target_group_count,
+                    request_tokens,
+                }),
         )
     }
 

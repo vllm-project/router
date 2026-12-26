@@ -103,6 +103,20 @@ def _group_capability(
         ):
             return None
         entry["mamba_cache_mode"] = "align"
+    if kind == "sliding_window" and cache_policy is not None:
+        # DFlash and DSpark publish ordinary sliding-window events, but
+        # their local hit lookup only reads the request's final window.
+        try:
+            from vllm.v1.core.single_type_kv_cache_manager import (
+                DFlashSlidingWindowManager,
+            )
+        except ImportError:
+            pass
+        else:
+            if cache_policy.manager_cls is DFlashSlidingWindowManager:
+                if cache_policy.manager_config.params.extra_retained_tokens:
+                    return None
+                entry["cache_role"] = "dflash"
     if kind == "mla_attention":
         role = _cache_role(spec)
         ratio = getattr(spec, "tokens_per_state", 1)

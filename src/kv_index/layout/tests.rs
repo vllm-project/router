@@ -93,6 +93,7 @@ fn fine_grained_tail_drop_follows_dense_lookup_batches() {
                 proof_within_cap: true,
                 ..Default::default()
             },
+            None,
         )
     };
     // The installed vLLM 0.30 coordinator matches 48, 80 and 48 tokens
@@ -167,6 +168,7 @@ fn restore_coverage_unites_local_tiers_and_excludes_external_pages() {
                 16,
                 0,
                 TailDrop::default(),
+                None,
             ),
             (if expected.is_some() { 16 } else { 0 }, expected),
             "residency mask {mask}"
@@ -226,7 +228,15 @@ fn credit_from_groups(
         })
         .collect();
     let views: Vec<_> = pages.iter().map(|pages| page_view(pages)).collect();
-    credit_from_pages(groups, &views, hash_unit, cap, replay, TailDrop::default())
+    credit_from_pages(
+        groups,
+        &views,
+        hash_unit,
+        cap,
+        replay,
+        TailDrop::default(),
+        None,
+    )
 }
 
 #[test]
@@ -363,6 +373,7 @@ fn mtp_tail_proof_restores_the_mamba_checkpoint_and_prices_the_dense_page() {
                 proof_within_cap,
                 ..Default::default()
             },
+            None,
         )
     };
     assert_eq!(credit(&claims, 1792, false), (1776, Some(HostPinned)));
@@ -431,6 +442,7 @@ fn invalid_page_units_and_overflow_do_not_produce_credit() {
                 16,
                 0,
                 TailDrop::default(),
+                None,
             ),
             (0, None)
         );
@@ -444,6 +456,7 @@ fn invalid_page_units_and_overflow_do_not_produce_credit() {
             16,
             0,
             TailDrop::default(),
+            None,
         ),
         (0, None)
     );
@@ -751,6 +764,85 @@ mod declarations {
                 group(2, "mamba", "MambaSpec", Some("align")),
                 group(3, "full_attention", "FullAttentionSpec", None)]
         }]})
+    }
+
+    #[test]
+    fn dflash_window_starts_at_the_request_tail_even_for_a_shorter_hit() {
+        use crate::kv_index::source::test_support::{event_batch, full_store, warm_full};
+        use crate::kv_index::KVEvent;
+        use serde_json::json;
+
+        let mut value = qwen_layout();
+        let rank = &mut value["ranks"][0];
+        rank["hash_block_size"] = json!(4);
+        rank["speculative_tokens"] = json!(2);
+        rank["tail_drop_groups"] = json!([]);
+        // A missing drafter page cannot short-circuit the target lookup,
+        // even when the drafter is declared first.
+        rank["groups"] = json!([
+            {"group_idx": 1, "kind": "sliding_window", "spec_type": "SlidingWindowSpec",
+             "block_size": 4, "sliding_window": 8, "prefix_cacheable": true,
+             "prefix_replay_tokens": 0, "cache_role": "dflash"},
+            {"group_idx": 0, "kind": "full_attention", "spec_type": "FullAttentionSpec",
+             "block_size": 4, "prefix_cacheable": true, "prefix_replay_tokens": 0}
+        ]);
+        let binding = bind_layout(&value, "epoch-1").unwrap();
+        let tokens: Vec<u32> = (0..44).collect();
+        binding.begin_empty(0);
+        warm_full(&binding, 0, &tokens[..40]);
+        // The final seven tokens start in block 9. Without that page,
+        // only the first 36 tokens are usable.
+        assert_eq!(binding.reusable_tokens(&tokens, usize::MAX), 36);
+        assert_eq!(binding.reusable_tokens(&tokens, 32), 32);
+        assert_eq!(binding.reusable_tokens(&tokens[..8], usize::MAX), 0);
+
+        let mut draft = full_store(&tokens[..40], 4, None);
+        draft.group_idx = Some(1);
+        draft.kv_cache_spec_kind = Some("sliding_window".into());
+        draft.kv_cache_spec_sliding_window = Some(8);
+        draft.block_hashes = draft.block_hashes.split_off(7);
+        binding
+            .apply_batch(1, &event_batch(vec![KVEvent::BlockStored(draft)]))
+            .unwrap();
+        let mut changed = tokens.clone();
+        changed[32] += 1;
+        assert_eq!(binding.reusable_tokens(&changed, usize::MAX), 32);
+        assert_eq!(binding.reusable_tokens(&tokens, usize::MAX), 40);
+
+        // Only page 9 contributes to local draft cost. Store lookup still
+        // needs the window below the hit, including host-resident page 8.
+        let gpu = TierBits(TierBits::bit(StorageTier::Device));
+        let cpu = TierBits(TierBits::bit(StorageTier::HostPinned));
+        let full = [gpu; 10];
+        let mut sparse = [TierBits::default(); 10];
+        sparse[8] = cpu;
+        sparse[9] = gpu;
+        let pages = [page_view(&full), page_view(&sparse)];
+        assert_eq!(
+            binding.credit_for_pages(&pages, 43, 0, Some(44)),
+            (40, Some(StorageTier::Device))
+        );
+        assert_eq!(
+            binding.credit_for_pages(&pages, 43, 0, None),
+            (40, Some(StorageTier::HostPinned))
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            binding.credit_for_pages(&pages, 43, 0, Some(usize::MAX)),
+            (0, None)
+        );
+        value["ranks"][0]["groups"][1]["cache_role"] = json!("dflash");
+        assert!(bind_layout(&value, "epoch-1").is_err());
+        value["ranks"][0]["groups"][1]["cache_role"] = json!(null);
+        value["ranks"][0]["hash_lookahead_tokens"] = json!(1);
+        assert!(bind_layout(&value, "epoch-1").is_err());
+        value["ranks"][0]["hash_lookahead_tokens"] = json!(0);
+        // A context-KV-only prefiller uses the same manager without
+        // scheduling draft tokens.
+        value["ranks"][0]["speculative_tokens"] = json!(0);
+        assert!(bind_layout(&value, "epoch-1").is_ok());
+        value["ranks"][0]["groups"].as_array_mut().unwrap().pop();
+        assert!(bind_layout(&value, "epoch-1").is_err());
     }
 
     #[test]

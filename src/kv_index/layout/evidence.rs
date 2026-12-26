@@ -108,8 +108,34 @@ pub(in crate::kv_index) fn full_attention_matches(
         .collect()
 }
 
+/// vLLM supplies the local request length to DFlash/DSpark lookups.
+pub(in crate::kv_index) struct DraftWindows {
+    pub target_group_count: usize,
+    pub request_tokens: usize,
+}
+
+impl DraftWindows {
+    fn first_block(&self, position: usize, group: &CacheGroup) -> Option<usize> {
+        if position < self.target_group_count {
+            return None;
+        }
+        let GroupRule::SlidingWindow { window_tokens } = group.kind else {
+            return None;
+        };
+        let reach = (window_tokens as usize).saturating_sub(1);
+        self.request_tokens
+            .saturating_sub(reach)
+            .checked_div(group.block_size as usize)
+    }
+}
+
 impl GroupEvidence {
-    fn from_pages(group: CacheGroup, pages: &PageTiers<'_>, hash_unit: usize) -> Option<Self> {
+    fn from_pages(
+        group: CacheGroup,
+        pages: &PageTiers<'_>,
+        hash_unit: usize,
+        draft_start: Option<usize>,
+    ) -> Option<Self> {
         let block_size = group.block_size as usize;
         if block_size < hash_unit || !block_size.is_multiple_of(hash_unit) {
             return None;
@@ -119,6 +145,26 @@ impl GroupEvidence {
             bits.best()
                 .is_some_and(|tier| tier != StorageTier::External)
         };
+        if let Some(first) = draft_start {
+            // DFlashSlidingWindowManager fills earlier positions with null
+            // blocks, then stops at the first missing block inside the window.
+            let mut end = first;
+            while pages
+                .get(end.checked_add(1)?.checked_mul(stride)? - 1)
+                .is_some_and(local)
+            {
+                end += 1;
+            }
+            let mut segments = Vec::new();
+            if end > 0 {
+                segments.push((0, u32::try_from(end).ok()?));
+            }
+            return Some(Self {
+                group,
+                segments,
+                partial_ends: Vec::new(),
+            });
+        }
         let shared = local(pages.prefix);
         let mut segments = Vec::new();
         let prefix_blocks = u32::try_from(pages.prefix_len / stride).ok()?;
@@ -183,14 +229,28 @@ pub(in crate::kv_index) fn credit_from_pages(
     max_reusable_tokens: u64,
     replay_tokens: u32,
     tail_drop: TailDrop<'_>,
+    draft_windows: Option<DraftWindows>,
 ) -> (u64, Option<StorageTier>) {
     let Ok(hash_unit @ 1..) = u32::try_from(hash_block_size) else {
         return (0, None);
     };
+    let draft_start = |position, group| {
+        draft_windows
+            .as_ref()
+            .and_then(|windows| windows.first_block(position, group))
+    };
     let Some(evidence) = groups
         .iter()
         .zip(claims)
-        .map(|(&group, claims)| GroupEvidence::from_pages(group, claims, hash_block_size))
+        .enumerate()
+        .map(|(position, (group, claims))| {
+            GroupEvidence::from_pages(
+                *group,
+                claims,
+                hash_block_size,
+                draft_start(position, group),
+            )
+        })
         .collect::<Option<Vec<_>>>()
     else {
         return (0, None);
@@ -242,9 +302,13 @@ pub(in crate::kv_index) fn credit_from_pages(
             GroupRule::FullAttention | GroupRule::CompressedFullAttention { .. } => blocks.max(1),
             GroupRule::Checkpoint => 1,
             GroupRule::SlidingWindow { window_tokens } => {
-                let window_blocks =
-                    super::window_blocks(window_tokens, u64::from(group.block_size)) as usize;
-                blocks.min(window_blocks).max(1)
+                if let Some(first) = draft_start(group_pos, group) {
+                    blocks.saturating_sub(first)
+                } else {
+                    let window_blocks =
+                        super::window_blocks(window_tokens, u64::from(group.block_size)) as usize;
+                    blocks.min(window_blocks).max(1)
+                }
             }
         };
         let floor = blocks.saturating_sub(required);

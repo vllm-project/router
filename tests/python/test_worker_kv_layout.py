@@ -367,6 +367,43 @@ def test_nixl_checkpoint_alignment(runtime_engine, alignment, accepted):
         assert report["layout"] is None
 
 
+def test_dflash_manager_uses_request_window_with_normal_sliding_events(monkeypatch):
+    class SlidingWindowManager:
+        pass
+
+    class DFlashSlidingWindowManager(SlidingWindowManager):
+        pass
+
+    managers = SimpleNamespace(
+        CircularBufferManager=type("CircularBufferManager", (), {}),
+        MambaManager=type("MambaManager", (), {}),
+        DFlashSlidingWindowManager=DFlashSlidingWindowManager,
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.core.single_type_kv_cache_manager", managers
+    )
+    metadata = {
+        "group_idx": 1,
+        "kind": "sliding_window",
+        "block_size": 4,
+        "sliding_window": 8,
+    }
+    group = SimpleNamespace(
+        manager_cls=SlidingWindowManager,
+        manager_config=SimpleNamespace(params=SimpleNamespace(extra_retained_tokens=0)),
+        distinct_specs=(SimpleNamespace(),),
+        prefix_cacheable=True,
+    )
+    normal = engine_layout._runtime_group_capability(metadata, group)
+    assert normal["kind"] == "sliding_window" and "cache_role" not in normal
+    group.manager_cls = DFlashSlidingWindowManager
+    assert engine_layout._runtime_group_capability(metadata, group) == dict(
+        normal, cache_role="dflash"
+    )
+    group.manager_config.params.extra_retained_tokens = 2
+    assert engine_layout._runtime_group_capability(metadata, group) is None
+
+
 def test_manager_owned_groups_use_runtime_policy(monkeypatch):
     class CircularBufferManager:
         pass
