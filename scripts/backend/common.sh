@@ -43,7 +43,15 @@ vllm_rs_bin() {
     command -v vllm-rs
     return
   fi
-  python -c "import os, vllm; print(os.path.join(os.path.dirname(vllm.__file__), 'vllm-rs'))"
+  python - <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+
+spec = find_spec("vllm")
+if not spec or not spec.origin:
+    raise SystemExit("vllm-rs not on PATH and vLLM wheel missing; set VLLM_RS")
+print(Path(spec.origin).with_name("vllm-rs"))
+PY
 }
 
 start_router() {

@@ -49,7 +49,7 @@ regular refresh resumes while the descriptor remains available.
 | HTTP text and chat | KV scoring uses the worker's render endpoint. Add `--enable-scale-out` if required. Simple text completions can use `/tokenize`. Router can score explicit prompt token IDs directly. |
 | Colocated gRPC (optional) | Prefill progress requires the Rust frontend. Expected minimum versions are vLLM Router 0.2.0 and vLLM 0.37.0. Add `--enable-prefill-progress` to `vllm serve` or after `--` in `vllm-rs serve`. Without reports, Router keeps its initial estimate. |
 
-Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, use [automatic layout discovery with HTTP workers](#automatic-layout-discovery-for-hybrid-attention) or [a layout file with native gRPC workers](#manual-configuration).
+Router can derive the layout for single-group full attention with discoverable KV events, the default hash seed, and no sliding window or speculation. For hybrid attention, [check whether the worker reports its layout](#automatic-layout-discovery-for-hybrid-attention).
 
 HTTP workers prepare token IDs under one shared `--prefix-preparation-timeout-ms` deadline per request (default 1000). A worker that has not answered by then is counted as `preparation_timeout` and skipped for cache scoring; if busy workers prepare slowly, raise the deadline, for example to `2000`.
 
@@ -65,21 +65,23 @@ KV_EVENTS='{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:
 
 ### Automatic layout discovery for hybrid attention
 
-Validated on NVIDIA with vLLM 0.34 and on Ascend A5 with the vLLM-Ascend `v0.32.0rc1-a5` image. Use [manual configuration](#manual-configuration) on builds without a compatible layout report.
+Use native gRPC workers that report their layout. Existing HTTP workers that
+serve `/kv_routing_capabilities` also work. If your worker reports only event
+sources, pass [`--kv-hybrid-layout layout.json`](#manual-configuration) to Router.
+Stock HTTP vLLM 0.30.0 also needs [static event endpoints](#static-event-endpoints).
+
+Upgrading from the Router plugin? Configure the layout before upgrading the
+worker environment. Remove `vllm-router-kv-aware` from `VLLM_PLUGINS`.
+If it was the only entry, run `unset VLLM_PLUGINS`.
 
 Restrict worker HTTP ports to Router's private network. The discovery endpoints are unauthenticated and outside the paths protected by vLLM's `--api-key`.
-
-Install `vllm-router` in the vLLM environment of each HTTP worker that Router scores with `kv_aware`. Run the command below before starting the worker.
-
-```bash
-export VLLM_PLUGINS="${VLLM_PLUGINS:+$VLLM_PLUGINS,}vllm-router-kv-aware"
-```
-
-When creating the list, include any other plugins your worker needs. With the vLLM-Ascend platform and KV connector plugins, use `export VLLM_PLUGINS=ascend,ascend_kv_connector,vllm-router-kv-aware`.
 
 ## Deploy
 
 Set `MODEL` to the checkpoint in each worker terminal. Run worker and Router commands in separate terminals. The examples use loopback addresses. For separate hosts, bind workers to addresses reachable from Router and use those addresses in the worker URLs. Use one worker protocol per pool.
+
+For hybrid attention, add `--kv-hybrid-layout layout.json` to the Router commands
+below if the worker does not report a compatible layout.
 
 ### Colocated prefill and decode
 
@@ -111,9 +113,8 @@ VLLM_USE_RUST_FRONTEND=1 vllm serve "$MODEL" --host 127.0.0.1 --grpc-port 50051 
 ```
 
 ```bash
-# Router terminal, hybrid attention
-vllm-router --policy kv_aware --worker-urls grpc://127.0.0.1:50051 \
-  --kv-hybrid-layout layout.json
+# Router terminal
+vllm-router --policy kv_aware --worker-urls grpc://127.0.0.1:50051
 ```
 
 For gRPC text and chat, Router loads the tokenizer from the model path in the request. Set `VLLM_ROUTER_TOKENIZER` in the Router terminal if that path is unavailable there or the request uses a served alias. See [gRPC API compatibility](../backend/grpc.md#api-compatibility).
@@ -124,7 +125,7 @@ These examples use GPU workers with `NixlConnector`. Use the same checkpoint and
 
 #### Set worker ports and transfer parameters
 
-Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For hybrid attention, keep Program scheduling disabled. Apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill.
+Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For hybrid attention, keep Program scheduling disabled and [configure the Prefill layout](#automatic-layout-discovery-for-hybrid-attention).
 
 ```bash
 # Prefill terminal
@@ -175,14 +176,14 @@ VLLM_USE_RUST_FRONTEND=1 vllm serve "$MODEL" --host 127.0.0.1 \
 ```
 
 ```bash
-# Router terminal, hybrid attention
+# Router terminal, hybrid attention with NIXL
 vllm-router --vllm-pd-disaggregation \
   --prefill grpc://127.0.0.1:50051 --decode grpc://127.0.0.1:50052 \
   --prefill-policy kv_aware --decode-policy round_robin \
   --kv-hybrid-layout layout.json
 ```
 
-To use `--decode-policy kv_aware`, run the [event setup](#set-the-event-ports) on Decode with separate event ports. For hybrid attention, enable the plugin on HTTP Decode or include gRPC Decode in `layout.json`. HTTP Decode scoring requires explicit prompt token IDs.
+To use `--decode-policy kv_aware`, run the [event setup](#set-the-event-ports) on Decode with separate event ports. For hybrid attention, include Decode in `layout.json` if using a manual layout. HTTP Decode scoring requires explicit prompt token IDs.
 
 #### P/D worker pairs
 
@@ -241,15 +242,11 @@ Add `--mooncake-store-events tcp://mooncake-master:5557` to your `kv_aware`
 Router command.
 
 - On Mooncake Master v0.3.14, [enable KV events with raw keys](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/deployment/mooncake-store-deployment-guide.md#kv-cache-event-publisher) on port `5557`. Set `--kv_events_backend_id` to the connector's `master_server_address`, such as `mooncake-master:50051`.
-- On HTTP workers using `MooncakeStoreConnector`, set `MOONCAKE_CONFIG_PATH`, leave `MC_MS_AUTO_DISC=0`, and enable the [KV layout plugin](#automatic-layout-discovery-for-hybrid-attention). The plugin supports the Store configuration formats used by vLLM 0.30.0 and 0.34.0.
-- For automatic discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
+- Set `MOONCAKE_CONFIG_PATH` and leave `MC_MS_AUTO_DISC=0`. On gRPC builds with [Store discovery](https://github.com/vllm-project/vllm/pull/78050), set `"advertise_store_lookup_layout": true` in `MooncakeStoreConnector`'s `kv_connector_extra_config`. Use a trusted network. This shares the Master address, tenant ID and key prefixes with gRPC clients.
+- For legacy HTTP discovery with `MultiConnector`, configure a single `MooncakeStoreConnector` as the first child.
 
-Automatic discovery covers base-model requests. On HTTP, check that each rank
-in `GET /kv_routing_capabilities` includes `mooncake_store`. Native gRPC builds
-must report the Store layout as well.
-
-Workers without a Store layout report use `--kv-hybrid-layout layout.json` with
-`mooncake_pools`. Add this field alongside `ranks` in the worker's layout. This
+If a worker does not report the Store layout, use `--kv-hybrid-layout layout.json`
+with both `ranks` and `mooncake_pools`. This
 single-group example uses a 16-token chunk and one Store object per chunk.
 
 ```json
@@ -284,7 +281,7 @@ index capacity. When full, Router retains existing entries and skips new ones.
 
 ## Manual configuration
 
-Native gRPC workers with hybrid attention require a layout file. HTTP workers can also use an explicit layout. Create `layout.json` using the [layout template](#layout-template) and pass `--kv-hybrid-layout layout.json` to Router. For P/D, include each worker using `kv_aware`.
+HTTP and native gRPC workers can use an explicit layout. Create `layout.json` using the [layout template](#layout-template) and pass `--kv-hybrid-layout layout.json` to Router. For P/D, include each worker using `kv_aware`.
 If Router cannot discover the KV event addresses, use the
 [static event options](#static-event-endpoints).
 
@@ -317,9 +314,11 @@ This Qwen3.5-4B HTTP example uses those four groups and one DP rank. Router disc
 
 For a manual layout, add only the fields the deployment needs.
 
-- `hash_block_size` (tokens) when Router cannot discover it. HTTP event discovery can read it from worker metrics.
+- Set `hash_block_size` (tokens) on every rank for gRPC or static event sources. HTTP event discovery can read it from worker metrics.
 - `partial_hash_hits: true` when the worker can reuse prefixes at boundaries inside a cache block.
 - `hash_seed` (string) when the worker uses a custom `PYTHONHASHSEED`. Use the same value.
+- For NIXL P/D, match the worker's `prefill_backoff` on each Prefill rank. For example, use `{"min_tokens": 1, "checkpoint_alignment_tokens": 576}` only if it backs off one token and aligns to 576-token checkpoints. Omit the alignment when checkpoint backoff is disabled.
+- For Mooncake P/D, set `prefill_truncates_prompt` on the Prefill rank to match the connector's prompt truncation policy.
 
 ## Static event endpoints
 
