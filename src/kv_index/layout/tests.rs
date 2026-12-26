@@ -831,6 +831,12 @@ mod declarations {
             binding.credit_for_pages(&pages, 43, 0, Some(usize::MAX)),
             (0, None)
         );
+        value["ranks"][0]["groups"][0]["spec_type"] = json!("DFlashSlidingWindowSpec");
+        value["ranks"][0]["groups"][0]["cache_role"] = json!(null);
+        assert!(bind_layout(&value, "epoch-1").is_err());
+        value["ranks"][0]["groups"][0]["cache_role"] = json!("other");
+        assert!(bind_layout(&value, "epoch-1").is_err());
+        value["ranks"][0]["groups"][0]["cache_role"] = json!("dflash");
         value["ranks"][0]["groups"][1]["cache_role"] = json!("dflash");
         assert!(bind_layout(&value, "epoch-1").is_err());
         value["ranks"][0]["groups"][1]["cache_role"] = json!(null);

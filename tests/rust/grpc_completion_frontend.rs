@@ -280,6 +280,15 @@ async fn grpc_completion_text_prompt_bos_default_end_to_end() {
 
 #[tokio::test]
 async fn grpc_discovers_native_full_attention_without_layout_json() {
+    assert_native_discovery(false).await;
+}
+
+#[tokio::test]
+async fn grpc_discovers_dflash_without_requiring_earlier_draft_pages() {
+    assert_native_discovery(true).await;
+}
+
+async fn assert_native_discovery(dflash: bool) {
     use axum::body::to_bytes;
     use common::mock_vllm_rs::MockVllmRsServer;
     use kv_fixture::KvPublisher;
@@ -291,7 +300,7 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
     let warm = MockVllmRsServer::spawn_with_kv_event_sources(
         2,
         "served-alias",
-        mock_kv_event_sources(&publisher, 2, Some(("served-alias", "sha256_cbor"))),
+        mock_kv_event_sources(&publisher, 2, Some(("served-alias", "sha256_cbor", dflash))),
     )
     .await;
     let cold = MockVllmRsServer::spawn_with_kv_event_sources(
@@ -343,16 +352,28 @@ async fn grpc_discovers_native_full_attention_without_layout_json() {
 fn mock_kv_event_sources(
     publisher: &kv_fixture::KvPublisher,
     block_size: u32,
-    layout: Option<(&str, &str)>,
+    layout: Option<(&str, &str, bool)>,
 ) -> vllm_router_rs::backend::control::KvEventSourcesResponse {
     use vllm_router_rs::backend::{control::KvEventSourcesResponse, pb::KvEventSource};
 
-    let kv_routing_capabilities = layout.map(|(model, hash)| {
+    let kv_routing_capabilities = layout.map(|(model, hash, dflash)| {
         let mut capability = serde_json::to_value(publisher.layout(model, block_size)).unwrap();
         capability["adapters"] = json!([]);
         let rank = &mut capability["ranks"][0];
         rank["transfer"] = serde_json::Value::Null;
         rank["hash_algorithm"] = json!(hash);
+        if dflash {
+            // The final window starts at token 6. Only target pages are
+            // needed for a six-token hit on this seven-token request.
+            rank["declared_groups"] = json!(2);
+            rank["speculative_tokens"] = json!(2);
+            rank["tail_drop_groups"] = json!([]);
+            rank["groups"].as_array_mut().unwrap().push(json!({
+                "group_idx": 1, "kind": "sliding_window", "spec_type": "DFlashSlidingWindowSpec",
+                "block_size": block_size, "sliding_window": 2, "prefix_cacheable": true,
+                "prefix_replay_tokens": 0, "cache_role": "dflash"
+            }));
+        }
         serde_json::to_vec(&capability).unwrap()
     });
     KvEventSourcesResponse {
@@ -393,7 +414,7 @@ async fn grpc_hash_confirmation_uses_configured_api_key() {
         Some(mock_kv_event_sources(
             &publisher,
             2,
-            Some(("mock-model", "sha256")),
+            Some(("mock-model", "sha256", false)),
         )),
     )
     .await;

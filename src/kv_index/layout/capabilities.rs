@@ -404,7 +404,13 @@ impl CacheCapabilities {
                 }
                 continue;
             }
-            let kind = match (group.kind.as_str(), group.spec_type.as_str()) {
+            // gRPC distinguishes draft windows from ordinary SWA. Manual
+            // layouts can also mark SlidingWindowSpec with the draft role.
+            let spec_type = match group.spec_type.as_str() {
+                "DFlashSlidingWindowSpec" if draft => "SlidingWindowSpec",
+                spec => spec,
+            };
+            let kind = match (group.kind.as_str(), spec_type) {
                 ("full_attention", "FullAttentionSpec") if group.sliding_window.is_none() => {
                     GroupRule::FullAttention
                 }
