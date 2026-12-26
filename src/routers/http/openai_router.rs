@@ -1,7 +1,7 @@
 //! OpenAI router implementation (reqwest-based)
 
 use crate::config::{CircuitBreakerConfig, DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS};
-use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig};
+use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig, CircuitState};
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerateRequest, InferenceGenerateRequest,
@@ -242,9 +242,17 @@ impl super::super::RouterTrait for OpenAIRouter {
         body: &ChatCompletionRequest,
         _model_id: Option<&str>,
     ) -> Response {
-        if !self.circuit_breaker.can_execute() {
-            return (StatusCode::SERVICE_UNAVAILABLE, "Circuit breaker open").into_response();
-        }
+        // Held until the outcome is recorded: for a streaming 2xx, when the
+        // stream ends, so a half-open circuit admits one probe at a time and
+        // closes only on a stream that finished. Any early return frees it.
+        let Some(admission) = self.circuit_breaker.try_admit() else {
+            let reason = if self.circuit_breaker.state() == CircuitState::HalfOpen {
+                "Circuit breaker half-open with a probe in flight"
+            } else {
+                "Circuit breaker open"
+            };
+            return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+        };
 
         // Serialize request body, removing VLLM-only fields
         let mut payload = match serde_json::to_value(body) {
@@ -310,7 +318,8 @@ impl super::super::RouterTrait for OpenAIRouter {
         {
             Ok(r) => r,
             Err(e) => {
-                self.circuit_breaker.record_failure();
+                self.circuit_breaker
+                    .record_admitted_outcome(admission, false);
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Failed to contact upstream: {}", e),
@@ -321,13 +330,17 @@ impl super::super::RouterTrait for OpenAIRouter {
 
         let status = StatusCode::from_u16(resp.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        // As in the regular router: 2xx and 4xx count as success, 5xx as an
+        // upstream failure.
+        let upstream_ok = status.is_success() || status.is_client_error();
 
         if !body.stream {
             // Capture Content-Type before consuming response body
             let content_type = resp.headers().get(CONTENT_TYPE).cloned();
             match resp.bytes().await {
                 Ok(body) => {
-                    self.circuit_breaker.record_success();
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, upstream_ok);
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     if let Some(ct) = content_type {
@@ -336,7 +349,8 @@ impl super::super::RouterTrait for OpenAIRouter {
                     response
                 }
                 Err(e) => {
-                    self.circuit_breaker.record_failure();
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, false);
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         format!("Failed to read response: {}", e),
@@ -345,6 +359,17 @@ impl super::super::RouterTrait for OpenAIRouter {
                 }
             }
         } else {
+            // A 2xx stream is judged when it ends, not by its status: a
+            // stream that hangs or breaks must not close a half-open circuit.
+            // Any other status is the outcome.
+            let mut pending = Some(admission);
+            if !status.is_success() {
+                if let Some(admission) = pending.take() {
+                    self.circuit_breaker
+                        .record_admitted_outcome(admission, upstream_ok);
+                }
+            }
+            let breaker = self.circuit_breaker.clone();
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.
@@ -357,18 +382,31 @@ impl super::super::RouterTrait for OpenAIRouter {
             );
             tokio::spawn(async move {
                 let mut s = stream;
-                while let Some(chunk) = s.next().await {
+                // Some(ok) is the stream's outcome. None means the client left
+                // or stopped reading first: that says nothing about upstream,
+                // so the admission is dropped without an outcome, which frees
+                // a half-open probe slot for the next probe.
+                let outcome = loop {
+                    let chunk = tokio::select! {
+                        biased;
+                        chunk = s.next() => chunk,
+                        _ = forward.client_gone() => break None,
+                    };
                     match chunk {
-                        Ok(bytes) => {
+                        None => break Some(true),
+                        Some(Ok(bytes)) => {
                             if forward.send(bytes).await != super::router::HandOff::Sent {
-                                break;
+                                break None;
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             forward.fail(format!("Stream error: {}", e));
-                            break;
+                            break Some(false);
                         }
                     }
+                };
+                if let (Some(admission), Some(ok)) = (pending, outcome) {
+                    breaker.record_admitted_outcome(admission, ok);
                 }
             });
             let mut response = Response::new(Body::from_stream(body_stream));

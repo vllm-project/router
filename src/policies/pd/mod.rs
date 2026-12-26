@@ -71,7 +71,7 @@ impl<'a, 'b> Eligibility<'a, 'b> {
             endpoint.http_url.as_str(),
             endpoint.dp_rank.is_none(),
         ));
-        worker.is_available()
+        worker.can_accept_new_request()
             && granularity_matches
             && model_eligible(worker, self.context.model_id)
     }
@@ -129,7 +129,7 @@ pub(crate) fn select_pair(
     )?;
     // Prefill scoring runs after the pair filter and can race a Decode
     // breaker opening. Keep the same pool order, including for provisional D.
-    decode_indices.retain(|&index| decode_workers[index].is_available());
+    decode_indices.retain(|&index| decode_workers[index].can_accept_new_request());
     if let Some(pairs) = context.worker_pairs {
         decode_indices
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
@@ -231,7 +231,9 @@ pub(crate) fn retain_commit_candidates(
     model_id: Option<&str>,
     pin: Option<&PdEndpoint>,
 ) {
-    candidates.retain(|worker| worker.is_available() && model_eligible(worker.as_ref(), model_id));
+    candidates.retain(|worker| {
+        worker.can_accept_new_request() && model_eligible(worker.as_ref(), model_id)
+    });
     if let Some(pin) = pin {
         candidates.retain(|worker| &PdEndpoint::for_worker(worker.as_ref()) == pin);
     }
@@ -263,7 +265,7 @@ pub(crate) fn select_prefill(
         .filter(|&index| {
             projected
                 .get(index)
-                .is_some_and(|worker| worker.is_available())
+                .is_some_and(|worker| worker.can_accept_new_request())
         })?;
     let trace = kv.zip(started).and_then(|(kv, started)| {
         kv.observe_pure_selection(index, KvDecisionStage::Prefill, started)

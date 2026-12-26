@@ -10,7 +10,7 @@
 //! Equal loads pick one of the tied workers at random, the same way
 //! `cache_aware` breaks its load ties. The request text is not read.
 
-use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
+use super::{get_admitting_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         _request_text: Option<&str>,
         _headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let loads: Vec<(usize, usize)> = get_healthy_worker_indices(workers)
+        let loads: Vec<(usize, usize)> = get_admitting_worker_indices(workers)
             .into_iter()
             .map(|idx| (idx, workers[idx].load()))
             .collect();

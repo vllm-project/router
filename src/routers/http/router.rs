@@ -19,8 +19,8 @@ use crate::core::worker::{
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
-    is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
-    RetryExecutor, Worker, WorkerRegistry, WorkerType,
+    is_retryable_status, BasicWorker, CircuitAdmission, CircuitBreakerConfig, DPAwareWorker,
+    HealthConfig, RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_index::{discovery::inferred_lora_name, KvIndexSupervisor};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -209,6 +209,12 @@ impl SseForward {
         }
     }
 
+    /// Resolves once the response body is dropped, for example when the
+    /// client disconnects.
+    pub(crate) async fn client_gone(&self) {
+        self.tx.closed().await;
+    }
+
     /// Records the error without waiting for capacity. The caller must then
     /// return and drop this forwarder so the body wakes to read the error.
     pub(crate) fn fail(&self, message: String) {
@@ -342,6 +348,9 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    /// The worker and its admission. A half-open probe's stream takes the
+    /// admission, so its outcome is recorded when the stream ends.
+    probe: Option<(&'a Arc<dyn Worker>, &'a mut Option<CircuitAdmission>)>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -1907,6 +1916,17 @@ impl Router {
                     .await;
                 let selection = match selected_worker {
                     Some(selection) => selection,
+                    // A program stays on its scheduled worker, as when that
+                    // worker's circuit is open: while its half-open probe is
+                    // in flight, placement refuses before reserving anything.
+                    None if self.refused_only_by_probe(
+                        &self.available_workers(model_id),
+                        forced_worker_url,
+                    ) =>
+                    {
+                        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                        return Self::circuit_probe_in_flight_response();
+                    }
                     None if forced_worker_url.is_some() => {
                         return Self::program_target_unavailable_response(route)
                     }
@@ -1926,6 +1946,18 @@ impl Router {
                     decision_trace,
                     history: observation,
                 } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                // A half-open worker admits one probe at a time. Another request
+                // may have taken the slot since selection; this attempt then
+                // gets a retryable 503, and the retry skips the worker. The
+                // admission is held until the outcome is recorded (for a
+                // probe's stream, when it ends), and freed on any early
+                // return or cancellation.
+                let Some((admission, load)) = self.admit_dispatch(&worker, route, load) else {
+                    // Let a retry pick another worker.
+                    failed_workers.lock().push(worker.url().to_string());
+                    return Self::circuit_probe_in_flight_response();
+                };
+                let mut admission = Some(admission);
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -1949,6 +1981,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            probe: Some((&worker, &mut admission)),
                         },
                         program_completion,
                     )
@@ -1958,7 +1991,7 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
-                self.record_worker_outcome(worker.as_ref(), status);
+                self.record_worker_outcome(worker.as_ref(), status, admission);
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {
@@ -2984,6 +3017,13 @@ impl RouterTrait for Router {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
+            let program_target = program_completion
+                .as_ref()
+                .map(|completion| completion.dispatch().target_id.as_str());
+            if self.refused_only_by_probe(&workers, program_target) {
+                RouterMetrics::record_request_error(path, "circuit_probe_in_flight");
+                return Self::circuit_probe_in_flight_response();
+            }
             RouterMetrics::record_request_error(path, "no_available_workers");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2991,8 +3031,21 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
-        let attempt =
-            WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        let WorkerAttempt {
+            worker,
+            load,
+            decision_trace,
+            history,
+        } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        // A half-open worker admits one probe at a time. The admission is
+        // freed when the outcome is recorded (for a probe's stream, when it
+        // ends), or on any early return or cancellation.
+        let Some((admission, load)) = self.admit_dispatch(&worker, path, load) else {
+            if let Some(completion) = &program_completion {
+                completion.finish(false);
+            }
+            return Self::circuit_probe_in_flight_response();
+        };
         self.send_transparent_request(
             dispatch::TransparentDispatch {
                 headers,
@@ -3002,7 +3055,13 @@ impl RouterTrait for Router {
                 is_stream,
                 start,
             },
-            attempt,
+            WorkerAttempt {
+                worker,
+                load,
+                decision_trace,
+                history,
+            },
+            admission,
             program_completion,
         )
         .await

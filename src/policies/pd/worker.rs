@@ -50,6 +50,11 @@ impl Worker for PolicyWorker {
     fn is_available(&self) -> bool {
         self.inner.is_available()
     }
+    // The local breaker is isolated, so the single-probe slot must be read
+    // from the registration or a probing worker would look admitting.
+    fn can_accept_new_request(&self) -> bool {
+        self.inner.can_accept_new_request()
+    }
     // The selection adapter has no authority to change health, charge work
     // or run probes. PdAttempt attaches and accounts for the chosen workers.
     fn set_healthy(&self, _: bool) {}
@@ -140,5 +145,28 @@ mod tests {
         worker.circuit_breaker().force_open();
         assert!(sample.is_healthy());
         assert!(!sample.is_available());
+    }
+
+    #[test]
+    fn projection_sees_the_registration_half_open_probe_slot() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://p".into(), WorkerType::Regular).with_circuit_breaker_config(
+                CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    window_duration: std::time::Duration::from_secs(60),
+                },
+            ),
+        );
+        worker.record_outcome(false);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        let sample = with_sampled_load(worker.clone(), 0, false);
+        let probe = worker.circuit_breaker().try_admit().expect("probe");
+        assert!(sample.is_available());
+        assert!(!sample.can_accept_new_request());
+        drop(probe);
+        assert!(sample.can_accept_new_request());
     }
 }

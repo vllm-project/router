@@ -1,5 +1,5 @@
 use super::worker_canary::CanaryState;
-use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
+use super::{CircuitAdmission, CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
@@ -190,34 +190,33 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the circuit breaker for this worker
     fn circuit_breaker(&self) -> &CircuitBreaker;
 
-    /// Check if the worker is available (healthy + circuit closed/half-open)
+    /// Check if the worker is available (healthy + circuit closed/half-open).
+    /// This is status: it stays true while a half-open probe is in flight, so
+    /// session pins and KV bindings to the worker are kept.
     fn is_available(&self) -> bool {
         self.is_healthy() && self.circuit_breaker().can_execute()
     }
 
+    /// Check if the worker can take a new request now: available, and not a
+    /// half-open worker whose single probe is already in flight. Use this to
+    /// choose among workers; a request pinned to a worker that refuses gets a
+    /// retryable 503, and the retry bypasses the worker without moving the pin.
+    fn can_accept_new_request(&self) -> bool {
+        self.is_healthy() && self.circuit_breaker().can_admit()
+    }
+
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
-        with_metric_label(self, |label| {
-            let worker = label.counter_label();
-            let (before, after) = {
-                let _status = self.load_state().map(|load| load.status.lock());
-                let breaker = self.circuit_breaker();
-                let before = breaker.state();
-                breaker.record_outcome(success);
-                let after = breaker.state();
-                if matches!(label, MetricTarget::Active(_)) {
-                    RouterMetrics::set_cb_state(worker, after.metric_code());
-                }
-                (before, after)
-            };
-            RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
-            if before != after {
-                RouterMetrics::record_cb_state_transition(
-                    worker,
-                    before.metric_label(),
-                    after.metric_label(),
-                );
-            }
+        record_breaker_outcome(self, success, |breaker| breaker.record_outcome(success));
+    }
+
+    /// Record the outcome of a request admitted with
+    /// [`CircuitBreaker::try_admit`], then free its admission. Only a current
+    /// outcome can move the breaker; see
+    /// [`CircuitBreaker::record_admitted_outcome`].
+    fn record_admitted_outcome(&self, admission: CircuitAdmission, success: bool) {
+        record_breaker_outcome(self, success, |breaker| {
+            breaker.record_admitted_outcome(admission, success);
         });
     }
 
@@ -408,6 +407,37 @@ impl<'a> MetricTarget<'a> {
             }
         }
     }
+}
+
+/// Records a circuit breaker outcome for `worker` with its metrics; `record`
+/// applies the outcome to the breaker.
+fn record_breaker_outcome<W: Worker + ?Sized>(
+    worker_ref: &W,
+    success: bool,
+    record: impl FnOnce(&CircuitBreaker),
+) {
+    with_metric_label(worker_ref, |label| {
+        let worker = label.counter_label();
+        let (before, after) = {
+            let _status = worker_ref.load_state().map(|load| load.status.lock());
+            let breaker = worker_ref.circuit_breaker();
+            let before = breaker.state();
+            record(breaker);
+            let after = breaker.state();
+            if matches!(label, MetricTarget::Active(_)) {
+                RouterMetrics::set_cb_state(worker, after.metric_code());
+            }
+            (before, after)
+        };
+        RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
+        if before != after {
+            RouterMetrics::record_cb_state_transition(
+                worker,
+                before.metric_label(),
+                after.metric_label(),
+            );
+        }
+    });
 }
 
 fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(MetricTarget<'_>)) {

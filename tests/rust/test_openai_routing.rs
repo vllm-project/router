@@ -473,3 +473,266 @@ async fn test_openai_router_chat_with_reasoning_fields() {
     // Verify it's a valid chat completion response
     assert_eq!(chat_response["object"], "chat.completion");
 }
+
+/// How a scripted upstream ends a streaming body.
+const STREAM_COMPLETES: u8 = 0;
+/// Headers arrive, then the first body frame never does.
+const STREAM_STALLS: u8 = 1;
+/// Headers and one frame arrive, then the body read fails.
+const STREAM_ERRORS: u8 = 2;
+
+/// Upstream whose status, response delay and stream ending tests change at
+/// run time.
+struct ScriptedUpstream {
+    status: Arc<std::sync::atomic::AtomicU16>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    stream_mode: Arc<std::sync::atomic::AtomicU8>,
+    base_url: String,
+}
+
+async fn scripted_upstream() -> ScriptedUpstream {
+    use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
+    let status = Arc::new(AtomicU16::new(200));
+    let delay_ms = Arc::new(AtomicU64::new(0));
+    let stream_mode = Arc::new(AtomicU8::new(STREAM_COMPLETES));
+    let (s, d, m) = (status.clone(), delay_ms.clone(), stream_mode.clone());
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: axum::body::Bytes| {
+            let (s, d, m) = (s.clone(), d.clone(), m.clone());
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(d.load(Ordering::SeqCst)))
+                    .await;
+                let code = StatusCode::from_u16(s.load(Ordering::SeqCst)).unwrap();
+                let stream = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["stream"].as_bool())
+                    .unwrap_or(false);
+                let mut response = if stream {
+                    let body = match m.load(Ordering::SeqCst) {
+                        STREAM_STALLS => Body::from_stream(futures::stream::pending::<
+                            Result<axum::body::Bytes, std::io::Error>,
+                        >()),
+                        // An error as the very first frame aborts the
+                        // connection before the headers; send one frame first.
+                        STREAM_ERRORS => {
+                            use futures::StreamExt;
+                            let first = futures::stream::once(async {
+                                Ok(axum::body::Bytes::from_static(b"data: {}\n\n"))
+                            });
+                            let broken = futures::stream::once(async {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                Err(std::io::Error::other("upstream broke mid-stream"))
+                            });
+                            Body::from_stream(first.chain(broken))
+                        }
+                        _ => Body::from("data: [DONE]\n\n"),
+                    };
+                    axum::response::Response::new(body)
+                } else {
+                    axum::response::Response::new(Body::from(
+                        json!({"object": "chat.completion", "choices": []}).to_string(),
+                    ))
+                };
+                *response.status_mut() = code;
+                response
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    ScriptedUpstream {
+        status,
+        delay_ms,
+        stream_mode,
+        base_url: format!("http://{}", addr),
+    }
+}
+
+fn breaker_config(failure_threshold: u32) -> vllm_router_rs::config::CircuitBreakerConfig {
+    vllm_router_rs::config::CircuitBreakerConfig {
+        failure_threshold,
+        success_threshold: 1,
+        timeout_duration_secs: 1,
+        window_duration_secs: 10,
+    }
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// A non-streaming 5xx from upstream counts as a failure and opens the circuit.
+#[tokio::test]
+async fn test_openai_router_upstream_5xx_opens_circuit() {
+    let upstream = scripted_upstream().await;
+    upstream
+        .status
+        .store(500, std::sync::atomic::Ordering::SeqCst);
+    let router = OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(2)))
+        .await
+        .unwrap();
+    let request = create_minimal_chat_request();
+
+    for _ in 0..2 {
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let response = router.route_chat(None, &request, None).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(response).await, "Circuit breaker open");
+}
+
+/// While the half-open probe is in flight, a second request is refused; once
+/// the probe succeeds the circuit closes.
+#[tokio::test]
+async fn test_openai_router_half_open_admits_one_probe() {
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = Arc::new(
+        OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(1)))
+            .await
+            .unwrap(),
+    );
+    let request = create_minimal_chat_request();
+    upstream.status.store(500, Ordering::SeqCst);
+    let _ = router.route_chat(None, &request, None).await;
+    upstream.status.store(200, Ordering::SeqCst);
+    upstream.delay_ms.store(500, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let probe = {
+        let (router, request) = (router.clone(), request.clone());
+        tokio::spawn(async move { router.route_chat(None, &request, None).await.status() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let refused = router.route_chat(None, &request, None).await;
+
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body_text(refused).await,
+        "Circuit breaker half-open with a probe in flight"
+    );
+    assert_eq!(probe.await.unwrap(), StatusCode::OK);
+    upstream.delay_ms.store(0, Ordering::SeqCst);
+    let after = router.route_chat(None, &request, None).await;
+    assert_eq!(after.status(), StatusCode::OK);
+}
+
+/// Open the router's circuit with one 5xx, then wait for it to go half-open.
+async fn half_open_router(upstream: &ScriptedUpstream) -> OpenAIRouter {
+    use std::sync::atomic::Ordering;
+    let router = OpenAIRouter::new(upstream.base_url.clone(), Some(breaker_config(1)))
+        .await
+        .unwrap();
+    upstream.status.store(500, Ordering::SeqCst);
+    let _ = router
+        .route_chat(None, &create_minimal_chat_request(), None)
+        .await;
+    upstream.status.store(200, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    router
+}
+
+fn streaming_chat_request() -> ChatCompletionRequest {
+    let mut request = create_minimal_chat_request();
+    request.stream = true;
+    request
+}
+
+const PROBE_IN_FLIGHT: &str = "Circuit breaker half-open with a probe in flight";
+
+/// A streaming probe holds the probe slot until its body ends; the circuit
+/// closes only once the stream finished cleanly.
+#[tokio::test]
+async fn test_openai_router_streaming_probe_closes_circuit_at_stream_end() {
+    let upstream = scripted_upstream().await;
+    let router = half_open_router(&upstream).await;
+    let streaming = streaming_chat_request();
+
+    let probe = router.route_chat(None, &streaming, None).await;
+    assert_eq!(probe.status(), StatusCode::OK);
+    // The 200 status alone does not close the circuit.
+    let refused = router.route_chat(None, &streaming, None).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(refused).await, PROBE_IN_FLIGHT);
+
+    assert_eq!(body_text(probe).await, "data: [DONE]\n\n");
+    let (first, second) = tokio::join!(
+        router.route_chat(None, &streaming, None),
+        router.route_chat(None, &streaming, None)
+    );
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+}
+
+/// A 200 whose first body frame never arrives keeps the circuit half-open and
+/// other requests refused. Dropping the response frees the probe slot without
+/// an outcome.
+#[tokio::test]
+async fn test_openai_router_stalled_streaming_probe_keeps_half_open() {
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = half_open_router(&upstream).await;
+    let streaming = streaming_chat_request();
+    upstream.stream_mode.store(STREAM_STALLS, Ordering::SeqCst);
+
+    let probe = router.route_chat(None, &streaming, None).await;
+    assert_eq!(probe.status(), StatusCode::OK);
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let refused = router
+            .route_chat(None, &create_minimal_chat_request(), None)
+            .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_text(refused).await, PROBE_IN_FLIGHT);
+    }
+
+    // The client goes away: the slot is freed, and the circuit is still
+    // half-open, so the next request is the new probe and closes it.
+    drop(probe);
+    upstream
+        .stream_mode
+        .store(STREAM_COMPLETES, Ordering::SeqCst);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let next = router
+        .route_chat(None, &create_minimal_chat_request(), None)
+        .await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let request = create_minimal_chat_request();
+    let (first, second) = tokio::join!(
+        router.route_chat(None, &request, None),
+        router.route_chat(None, &request, None)
+    );
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+}
+
+/// A 200 whose stream fails mid-body is a failed probe: the circuit reopens.
+#[tokio::test]
+async fn test_openai_router_streaming_probe_error_reopens_circuit() {
+    use std::sync::atomic::Ordering;
+    let upstream = scripted_upstream().await;
+    let router = half_open_router(&upstream).await;
+    upstream.stream_mode.store(STREAM_ERRORS, Ordering::SeqCst);
+
+    let probe = router
+        .route_chat(None, &streaming_chat_request(), None)
+        .await;
+    assert_eq!(probe.status(), StatusCode::OK);
+    let read = axum::body::to_bytes(probe.into_body(), usize::MAX).await;
+    assert!(read.is_err(), "the client sees the stream error");
+
+    let after = router
+        .route_chat(None, &create_minimal_chat_request(), None)
+        .await;
+    assert_eq!(after.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_text(after).await, "Circuit breaker open");
+}

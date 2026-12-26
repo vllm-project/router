@@ -533,6 +533,56 @@ mod tests {
     }
 
     #[test]
+    fn half_open_probe_in_flight_keeps_the_pin() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        let affinity = SessionAffinity::hard(7200);
+        let probing: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w0:8000".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let workers = vec![probing.clone(), pool(&["http://w1:8000"]).remove(0)];
+        affinity
+            .route(Some("task-1"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+
+        // The pinned worker fails, goes half-open, and its one probe is in flight.
+        probing.circuit_breaker().record_failure();
+        let probe = probing.circuit_breaker().try_admit().expect("probe");
+        assert_eq!(probing.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(probing.is_available());
+        assert!(!probing.can_accept_new_request());
+
+        // The pin is kept: the request still targets the probing worker (the
+        // router then refuses it with a retryable 503) ...
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
+        // ... the retry excludes it and bypasses without rewriting the pin ...
+        let (idx, outcome) = affinity
+            .route(
+                Some("task-1"),
+                &workers,
+                &["http://w0:8000".to_string()],
+                false,
+                |_| Some(1),
+            )
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::RetryBypass));
+        // ... and once the probe ends, the session is back on its worker.
+        drop(probe);
+        assert!(probing.can_accept_new_request());
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
+    }
+
+    #[test]
     fn finish_session_releases_the_key_and_its_agents() {
         let affinity = SessionAffinity::hard(7200);
         let workers = pool(&["http://w0:8000"]);

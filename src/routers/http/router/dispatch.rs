@@ -3,12 +3,14 @@
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
-        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame,
+        settle_probe_at_grpc_stream_end, ProbeStream, WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
 use crate::backend::stream_output::output_frame_tracking;
 use crate::core::worker_canary::UserTraffic;
+use crate::core::CircuitAdmission;
 use crate::kv_index::observation::UnavailableReason;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -58,6 +60,7 @@ impl Router {
             history,
             request_body,
             traffic,
+            probe,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -108,6 +111,10 @@ impl Router {
                     engine_observer,
                 )
                 .await;
+            if let Some((worker, admission)) = probe.filter(|_| is_stream) {
+                let probe = self.take_stream_probe(worker, response.status(), admission);
+                response = settle_probe_at_grpc_stream_end(response, probe);
+            }
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
                 // and cancellation, instead of the response header.
@@ -383,6 +390,12 @@ impl Router {
             }
 
             let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
+            let stream = ProbeStream::new(
+                stream,
+                probe.and_then(|(worker, admission)| {
+                    self.take_stream_probe(worker, status, admission)
+                }),
+            );
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if tracked_completion.is_some() {
@@ -538,8 +551,10 @@ impl Router {
         &self,
         dispatch: TransparentDispatch<'_>,
         attempt: WorkerAttempt,
+        admission: CircuitAdmission,
         program_completion: Option<ProgramCompletion>,
     ) -> Response {
+        let mut admission = Some(admission);
         let TransparentDispatch {
             headers,
             path,
@@ -666,8 +681,12 @@ impl Router {
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
                 // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure.
-                self.record_worker_outcome(worker.as_ref(), status);
+                // 2xx/4xx count as success, 5xx as worker failure. A streaming
+                // probe is judged when its stream ends.
+                let stream_probe = is_stream
+                    .then(|| self.take_stream_probe(&worker, status, &mut admission))
+                    .flatten();
+                self.record_worker_outcome(worker.as_ref(), status, admission.take());
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -691,7 +710,7 @@ impl Router {
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
                 if program_completion.is_none() {
-                    let stream = response.bytes_stream();
+                    let stream = ProbeStream::new(response.bytes_stream(), stream_probe);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -757,7 +776,7 @@ impl Router {
                     }
                 } else {
                     let stream = usage_stream::observe_sse_stream(
-                        response.bytes_stream(),
+                        ProbeStream::new(response.bytes_stream(), stream_probe),
                         kv_attempt,
                         status,
                     );
@@ -819,7 +838,11 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(worker.as_ref(), StatusCode::BAD_GATEWAY);
+                self.record_worker_outcome(
+                    worker.as_ref(),
+                    StatusCode::BAD_GATEWAY,
+                    admission.take(),
+                );
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),

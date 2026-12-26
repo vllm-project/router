@@ -217,7 +217,7 @@ impl GrpcStreamTask {
         }
     }
 
-    fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
+    pub(crate) fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
         self.failed = Some(failed);
         self
     }
@@ -243,6 +243,12 @@ impl GrpcStreamTask {
                 None => false,
             }
         }
+    }
+
+    /// Whether the producer has queued an error frame. Settled by the time the
+    /// body ends, because the producer sets it before closing the body.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.as_ref().is_some_and(|failed| *failed.borrow())
     }
 
     pub fn take(&self) -> Option<tokio::task::JoinHandle<()>> {

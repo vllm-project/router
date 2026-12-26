@@ -1,10 +1,10 @@
 //! Placement for colocated workers. Input preparation and reservation
 //! lifetimes stay with the caller, including across retries.
 use super::{
-    cache_aware_policy, get_healthy_worker_indices, kv_aware_ops, select_with_kv_observation,
+    cache_aware_policy, get_admitting_worker_indices, kv_aware_ops, select_with_kv_observation,
     select_with_kv_observation_and_history, AffinityKey, CompletionHistoryRequest,
     HistoryObservation, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection,
-    QualifiedKvInput, RequestHeaders, SelectionIdentity,
+    QualifiedKvInput, RequestHeaders, SelectionIdentity, StickyLeastLoadedPolicy,
 };
 use crate::core::Worker;
 use crate::session_affinity::{AffinityOutcome, SessionAffinity, SessionCounts};
@@ -125,6 +125,21 @@ impl RegularRequest<'_> {
                 kv_receipt: Some((receipt, prediction, trace)),
                 history,
             });
+        } else if let Some(sticky) = self
+            .policy
+            .as_any()
+            .downcast_ref::<StickyLeastLoadedPolicy>()
+        {
+            // A retry bypasses workers that refused or failed this request
+            // (such as a half-open worker with its probe in flight) without
+            // moving the session.
+            let (text, headers) = legacy_input(LegacyText::Request);
+            sticky.select_worker_excluding(
+                available,
+                text.as_deref(),
+                headers.as_ref(),
+                excluded,
+            )?
         } else {
             self.pick(available, || {
                 legacy_input(if self.policy.needs_cache_routing_key() {
@@ -169,8 +184,9 @@ impl RegularRequest<'_> {
         counts: Option<&SessionCounts>,
         legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<usize> {
-        // Once every healthy worker has failed this request, retry them all.
-        let healthy = get_healthy_worker_indices(available);
+        // Once every admitting worker has failed this request, retry them all.
+        // A half-open worker whose probe is in flight takes no new pick.
+        let healthy = get_admitting_worker_indices(available);
         let every_healthy_failed = healthy
             .iter()
             .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));

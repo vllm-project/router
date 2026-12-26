@@ -284,12 +284,26 @@ impl Default for CacheAwareConfig {
 }
 
 /// Ask the worker for live availability. P/D projections delegate this
-/// check while isolating the mutable breaker handle.
+/// check while isolating the mutable breaker handle. This is status: a
+/// half-open worker whose probe is in flight is included, so policies that
+/// keep bindings (KV-aware, sticky sessions) keep them.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
         .enumerate()
         .filter(|(_, w)| w.is_available())
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Indices of workers that can take a new request now: healthy workers
+/// minus half-open workers whose single probe is already in flight. Use it
+/// for picks that create no binding.
+pub(crate) fn get_admitting_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
+    workers
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.can_accept_new_request())
         .map(|(idx, _)| idx)
         .collect()
 }
