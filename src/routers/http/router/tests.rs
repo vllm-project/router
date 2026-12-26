@@ -9062,6 +9062,7 @@ async fn sole_probing_worker_refusal_reports_probe_in_flight() {
     use crate::core::CircuitState;
 
     let mut router = create_test_regular_router();
+    router.retry_config.max_retries = 1;
     router.worker_registry = Arc::new(WorkerRegistry::new());
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
@@ -9082,16 +9083,34 @@ async fn sole_probing_worker_refusal_reports_probe_in_flight() {
         "messages": [{"role": "user", "content": "hello"}]
     }))
     .unwrap();
-    let response = router
-        .route_typed_request(None, &request, "/v1/chat/completions", None)
-        .await;
-
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&body),
-        "Worker circuit is half-open with a probe in flight"
-    );
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let path = "/v1/chat/completions";
+    let payload = serde_json::to_value(&request).unwrap();
+    for transparent in [false, true] {
+        let response = if transparent {
+            router
+                .route_transparent(None, path, &Method::POST, payload.clone())
+                .await
+        } else {
+            router.route_typed_request(None, &request, path, None).await
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Worker circuit is half-open with a probe in flight"
+        );
+        let metrics = handle.render();
+        let refusals: u64 = metrics
+            .lines()
+            .filter(|line| line.contains("circuit_probe_in_flight"))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum();
+        assert_eq!(refusals, 1 + u64::from(transparent), "{metrics}");
+        assert!(!metrics.contains("no_available_workers"), "{metrics}");
+    }
     assert_eq!(worker.load(), 0);
 }
 
@@ -9166,7 +9185,8 @@ fn half_open_worker(url: String) -> Arc<dyn Worker> {
 }
 
 /// A 200 does not settle a streaming probe: the slot stays taken until the
-/// stream ends, and the end decides the outcome, on both dispatch paths.
+/// stream ends, and the end decides the outcome, on the
+/// typed and transparent paths and for a transparent Program request.
 #[tokio::test]
 async fn streaming_probe_is_judged_when_its_stream_ends() {
     use crate::core::CircuitState;
@@ -9174,9 +9194,10 @@ async fn streaming_probe_is_judged_when_its_stream_ends() {
 
     let body = serde_json::json!({
         "messages": [{"role": "user", "content": "hello"}], "stream": true,
+        "vllm_xargs": {"agentic_context": {"program_id": "program-a"}},
     });
     let typed: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-    for transparent in [false, true] {
+    for path_kind in ["typed", "transparent", "program"] {
         for (end, expected) in PROBE_STREAM_ENDS {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -9194,9 +9215,14 @@ async fn streaming_probe_is_judged_when_its_stream_ends() {
             router.worker_registry = Arc::new(WorkerRegistry::new());
             let worker = half_open_worker(format!("http://{address}"));
             router.worker_registry.register(worker.clone());
+            if path_kind == "program" {
+                router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+                    ProgramSchedulerConfig::default(),
+                )));
+            }
             let route = || async {
                 let path = "/v1/chat/completions";
-                if transparent {
+                if path_kind != "typed" {
                     router
                         .route_transparent(None, path, &Method::POST, body.clone())
                         .await
@@ -9204,7 +9230,7 @@ async fn streaming_probe_is_judged_when_its_stream_ends() {
                     router.route_typed_request(None, &typed, path, None).await
                 }
             };
-            let case = format!("transparent={transparent} end={end}");
+            let case = format!("{path_kind} end={end}");
 
             let response = route().await;
             assert_eq!(response.status(), StatusCode::OK, "{case}");

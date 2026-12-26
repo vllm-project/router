@@ -245,6 +245,12 @@ impl GrpcStreamTask {
         }
     }
 
+    /// Whether the producer has queued an error frame. Settled by the time the
+    /// body ends, because the producer sets it before closing the body.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.as_ref().is_some_and(|failed| *failed.borrow())
+    }
+
     pub fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.handle.lock().ok()?.take()
     }

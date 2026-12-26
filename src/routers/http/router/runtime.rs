@@ -17,7 +17,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use futures_util::FutureExt;
 use std::{
     pin::Pin,
     sync::{
@@ -230,11 +229,10 @@ where
             _ => return item,
         };
         if let Some(probe) = self.probe.take() {
-            // The gRPC producer reports a failure before it closes the body.
             let grpc_failed = self
                 .grpc_task
-                .take()
-                .is_some_and(|task| task.outcome().now_or_never() == Some(true));
+                .as_ref()
+                .is_some_and(|task| task.has_failed());
             record_admitted_outcome(
                 probe.worker.as_ref(),
                 &probe.registry,
