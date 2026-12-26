@@ -61,7 +61,7 @@ pub fn init_metrics() {
     );
     describe_counter!(
         "vllm_router_pd_held_kv_total",
-        "Abandoned completed Prefill hold outcomes: released, unsupported, failed, or not_held"
+        "KV hold outcomes after completed Prefill when Decode fails or is unobservable"
     );
     describe_histogram!(
         "vllm_router_pd_held_kv_wait_seconds",
