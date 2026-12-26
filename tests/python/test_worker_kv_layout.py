@@ -559,6 +559,58 @@ def _capabilities_client(engine_client, *, builtin_sources=False):
     )
 
 
+@pytest.mark.parametrize("manager_owned", [False, True])
+@pytest.mark.parametrize(("extra", "can_restore"), [(0, True), (1, True), (3, False)])
+def test_mtp_store_requires_the_same_sliding_pages(
+    runtime_engine, monkeypatch, manager_owned, extra, can_restore
+):
+    engine = runtime_engine
+    scheduler = engine.scheduler
+    scheduler.connector = type("MooncakeStoreConnector", (), {})()
+    scheduler.connector.connector_scheduler = SimpleNamespace(enable_lookup=True)
+    scheduler.vllm_config = engine.vllm_config
+    scheduler.num_spec_tokens = 4
+    scheduler.vllm_config.num_scheduled_spec_tokens = 4
+    scheduler.num_hash_lookahead_tokens = 4
+    scheduler.vllm_config.num_hash_lookahead_tokens = 4
+    scheduler.kv_cache_manager.coordinator = SimpleNamespace(
+        block_pool=SimpleNamespace(num_hash_lookahead_tokens=4)
+    )
+    policy = SimpleNamespace(extra_retained_tokens=extra, prefix_cacheable=True)
+    group = SimpleNamespace(kv_cache_spec=policy)
+    if manager_owned:
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm.v1.core.single_type_kv_cache_manager",
+            SimpleNamespace(
+                CircularBufferManager=type("Ring", (), {}),
+                MambaManager=type("State", (), {}),
+            ),
+        )
+        group = SimpleNamespace(
+            manager_cls=type("SlidingWindowManager", (), {}),
+            manager_config=SimpleNamespace(params=policy),
+            distinct_specs=(SimpleNamespace(),),
+            prefix_cacheable=True,
+        )
+    scheduler.kv_cache_config.kv_cache_groups[2] = group
+    metadata = engine.get_kv_cache_group_metadata()
+    metadata[2].update(kind="sliding_window", sliding_window=128)
+    store = (
+        ("store:50051", "tenant"),
+        [(128, ["fa@"], True), (128, ["sw@"], True)],
+        False,
+        True,
+    )
+    engine.collective_rpc = Mock(return_value=[store])
+
+    report = engine_layout._engine_routing_report(engine)["layout"]
+    assert report["groups"][2]["sliding_window"] == 128
+    assert ("mooncake_store" in report) is can_restore
+    assert "mooncake_store_probe_pending" not in report
+    assert engine.collective_rpc.call_count == int(can_restore)
+
+
 @pytest.mark.asyncio
 async def test_capabilities_retries_a_failed_store_probe(runtime_engine):
     engine = runtime_engine

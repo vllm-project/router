@@ -186,7 +186,8 @@ def _tail_drop_groups(
         return None if lookahead else []
     if not lookahead and getattr(coordinator, "skips_eagle_block_drop", False):
         return []
-    if not hasattr(scheduler, "use_eagle_block_drop"):
+    use_eagle_block_drop = getattr(scheduler, "use_eagle_block_drop", None)
+    if use_eagle_block_drop is None and not hasattr(scheduler, "use_eagle_block_drop"):
         # vLLM 0.35+ bounds reuse by hash lookahead without dropping an
         # extra block. Require the new scheduler and cache pool to agree.
         config = getattr(scheduler, "vllm_config", None)
@@ -200,9 +201,9 @@ def _tail_drop_groups(
         ):
             return []
         return None
-    if scheduler.use_eagle_block_drop is False:
+    if use_eagle_block_drop is False:
         return []
-    if scheduler.use_eagle_block_drop is not True or lookahead:
+    if use_eagle_block_drop is not True or lookahead:
         return None
     # Ascend can merge and filter groups before cache lookup. The model's
     # raw EAGLE group IDs do not describe the effective tail drop.

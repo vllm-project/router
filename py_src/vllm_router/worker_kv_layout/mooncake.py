@@ -114,6 +114,27 @@ def _worker_lookup_layout(
         return None
 
 
+def _store_windows_match(engine: Any, groups: list[dict[str, Any]]) -> bool:
+    # For multi-layer MTP, Store restores the re-prefill tail below the
+    # local sliding window. Router currently applies one page rule to both.
+    runtime_groups = engine.scheduler.kv_cache_config.kv_cache_groups
+    for group, entry in zip(runtime_groups, groups, strict=True):
+        window = entry["sliding_window"]
+        if not entry["prefix_cacheable"] or window is None:
+            continue
+        policy = getattr(group, "kv_cache_spec", None)
+        if policy is None:
+            policy = group.manager_config.params
+        extra = getattr(policy, "extra_retained_tokens", 0)
+        if extra:
+            block = entry["block_size"]
+            # Both lookups need at least one page, then ceil((W - 1) / B).
+            pages = max(1, (window - 1 + block - 1) // block)
+            if window - 1 + extra > pages * block:
+                return False
+    return True
+
+
 def report_store_lookup(
     engine: Any, rank_layout: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, bool]:
@@ -121,6 +142,9 @@ def report_store_lookup(
         connector = _store_connector(getattr(engine.scheduler, "connector", None))
         scheduler = getattr(connector, "connector_scheduler", None)
         if scheduler is None or not scheduler.enable_lookup:
+            return None, False
+        if not _store_windows_match(engine, rank_layout["groups"]):
+            _warn_unavailable("MTP replay needs additional Store sliding-window pages")
             return None, False
         # This executor belongs to one DP engine. It must drain every model
         # worker reply before the next RPC. Only its lookup server reports.
