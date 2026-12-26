@@ -538,11 +538,11 @@ async fn epd_startup_refuses_an_empty_engine_version() {
     assert!(error.contains(&encoder.grpc_url), "{error}");
 }
 
-/// v0.36.0rc0 reports that version and is the build that returns the handoff.
+/// v0.36.0 reports that version and is the build that returns the handoff.
 #[tokio::test]
 async fn epd_startup_accepts_v0_36_workers() {
-    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
-    let pd = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
+    let pd = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
     let router = combined_router(&encoder, &pd, None).await;
     encode_next(&encoder, FinishReason::Length);
     assert_eq!(send(&router, false).await.0, StatusCode::OK);
@@ -572,9 +572,9 @@ async fn epd_encoder_receives_the_configured_api_key() {
 /// `PromptInfo.media`. Deleting the `add_worker` version check lets 0.30 in.
 #[tokio::test]
 async fn epd_add_worker_refuses_a_consumer_older_than_0_36() {
-    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
     let old = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
-    let current = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let current = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
     let router = Router::new(vec![], &create_test_context(epd_config(&encoder, None)))
         .await
         .unwrap();
@@ -591,9 +591,9 @@ async fn epd_add_worker_refuses_a_consumer_older_than_0_36() {
 /// Separate P/D add paths use the same 0.36 gate as startup.
 #[tokio::test]
 async fn epd_add_pd_server_refuses_a_consumer_older_than_0_36() {
-    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
-    let prefill = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
-    let decode = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0rc0")).await;
+    let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
+    let prefill = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
+    let decode = MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await;
     let old = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
     let router = split_router(&encoder, &prefill, &decode).await;
     let error = router

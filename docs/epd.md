@@ -8,9 +8,8 @@ No PyTorch dependency or tensor deserialization is needed in the router.
 
 The `Prompt.Media` handoff below is the gRPC path. HTTP workers still use the
 metadata rewrite described in [HTTP workers](#http-workers). Rust gRPC EPD
-support with `Prompt.Media` starts at vLLM v0.36.0. That release is not
-published yet; v0.36.0rc0 is the build that returns the handoff from
-`ResponseOptions.prompt_media`. A v0.30 frontend does not compile this path:
+support with `Prompt.Media` starts at vLLM v0.36.0, which returns the handoff
+from `ResponseOptions.prompt_media`. A v0.30 frontend does not compile this path:
 `PromptInfo` has no `media` field and `ResponseOptions` has no `prompt_media`.
 Dropping those fields would send the raw pixels to PD, PD would preprocess
 again, and that is the extra latency this handoff exists to remove.

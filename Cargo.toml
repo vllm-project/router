@@ -108,17 +108,17 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-# PrefillProgress landed after v0.36.0rc0. This revision still carries
+# PrefillProgress is not on the v0.36.0 tag. This revision still carries
 # PromptInfo.media, which the gRPC EPD handoff reads from the encoder.
 # TODO: Replace this pin with the first vllm-proto release that includes PrefillProgress.
 vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf1272932d6f2f8f00c2404b68b3a709" }
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0rc0" }
-# Same revision the v0.36.0rc0 worker workspace pins. `media_marker` maps the
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+# Same revision the v0.36.0 worker workspace pins. `media_marker` maps the
 # router `MediaModality` onto this crate's `Modality`.
 llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 
@@ -393,7 +393,7 @@ inherits = "dev"
 opt-level = 1
 
 # Partial matching for vllm-parser's hf parser. The crates.io 0.2.11 release
-# does not have it yet (BurntSushi/rust-pcre2#12). Same revision the v0.36.0rc0
+# does not have it yet (BurntSushi/rust-pcre2#12). Same revision the v0.36.0
 # worker workspace patches.
 [patch.crates-io]
 pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }
