@@ -2,7 +2,7 @@ use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::policies::{LoadBalancingPolicy, PowerOfTwoPolicy, SchedulerGaugeLoad};
 use crate::protocols::prometheus_text::{parse_series, split_series_value};
 use futures_util::{stream, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -108,7 +108,7 @@ pub(super) async fn monitor(
         .expect("validated power_of_two policy");
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut samples: HashMap<String, SchedulerGaugeLoad> = HashMap::new();
+    let mut loads: HashMap<String, isize> = HashMap::new();
     'rounds: loop {
         tokio::select! {
             _ = tx.closed() => break,
@@ -122,8 +122,9 @@ pub(super) async fn monitor(
                 worker.dp_rank().is_none() && !crate::backend::is_grpc_url(worker.url())
             })
             .collect::<Vec<_>>();
-        samples.retain(|url, _| workers.iter().any(|worker| worker.url() == url));
-        policy.update_scheduler_gauges(samples.clone());
+        let urls = workers.iter().map(|w| w.url()).collect::<HashSet<_>>();
+        loads.retain(|url, _| urls.contains(url.as_str()));
+        policy.retain_scheduler_gauges(|url| loads.contains_key(url));
         let scrapes = workers
             .into_iter()
             .map(|worker| sample_worker(client.clone(), worker))
@@ -139,33 +140,28 @@ pub(super) async fn monitor(
                     None => break,
                 },
             };
-            match result {
+            let sample = match result {
                 Ok(load) => {
-                    samples.insert(
-                        worker.url().to_string(),
-                        SchedulerGaugeLoad {
-                            worker: Arc::downgrade(&worker),
-                            load,
-                            observed_at,
-                        },
-                    );
+                    loads.insert(worker.url().to_string(), load);
+                    Some(SchedulerGaugeLoad {
+                        worker: Arc::downgrade(&worker),
+                        load,
+                        observed_at,
+                    })
                 }
                 Err(error) => {
-                    samples.remove(worker.url());
+                    loads.remove(worker.url());
                     tracing::warn!(
                         worker_url = worker.url(),
                         %error,
                         "Scheduler-gauge scrape failed; using local in-flight load"
                     );
+                    None
                 }
-            }
-            policy.update_scheduler_gauges(samples.clone());
+            };
+            policy.set_scheduler_gauge(worker.url(), sample);
         }
-        let loads = samples
-            .iter()
-            .map(|(url, sample)| (url.clone(), sample.load))
-            .collect();
-        if tx.send(loads).is_err() {
+        if tx.send(loads.clone()).is_err() {
             break;
         }
     }
@@ -286,7 +282,7 @@ mod tests {
         let (tx, mut rx) = watch::channel(HashMap::new());
         let task = tokio::spawn(monitor(
             registry.clone(),
-            policy,
+            policy.clone(),
             reqwest::Client::new(),
             Duration::from_millis(20),
             tx,
@@ -307,7 +303,13 @@ mod tests {
         rx.changed().await.unwrap();
         assert!(rx.borrow_and_update().is_empty());
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
-        registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)));
+        let sampled: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        registry.register(sampled.clone());
+        // Unregistered, so it only has router-local load.
+        let local: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
+        local.increment_load();
+        let workers = [sampled, local];
         drop(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -317,12 +319,18 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
         registry.remove_by_url(&url);
         drop(
             tokio::time::timeout(Duration::from_secs(2), rx.wait_for(HashMap::is_empty))
                 .await
                 .unwrap()
                 .unwrap(),
+        );
+        assert_eq!(
+            policy.select_worker(&workers, None),
+            Some(0),
+            "the policy must drop a removed worker's sample"
         );
         drop(rx);
         tokio::time::timeout(Duration::from_secs(1), task)

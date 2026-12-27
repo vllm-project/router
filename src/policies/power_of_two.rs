@@ -48,6 +48,31 @@ impl PowerOfTwoPolicy {
         *self.scheduler_gauges.write().expect("scheduler gauge lock") = Some(loads);
     }
 
+    /// Replace one worker's sample, or drop it after a failed scrape.
+    pub(crate) fn set_scheduler_gauge(&self, url: &str, sample: Option<SchedulerGaugeLoad>) {
+        let mut gauges = self.scheduler_gauges.write().expect("scheduler gauge lock");
+        let gauges = gauges.get_or_insert_default();
+        match sample {
+            Some(sample) => {
+                gauges.insert(url.to_string(), sample);
+            }
+            None => {
+                gauges.remove(url);
+            }
+        }
+    }
+
+    pub(crate) fn retain_scheduler_gauges(&self, keep: impl Fn(&str) -> bool) {
+        if let Some(gauges) = self
+            .scheduler_gauges
+            .write()
+            .expect("scheduler gauge lock")
+            .as_mut()
+        {
+            gauges.retain(|url, _| keep(url));
+        }
+    }
+
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
         let local = worker.load() as isize;
 
@@ -251,6 +276,33 @@ mod tests {
             3,
             "failed scrape uses local load"
         );
+    }
+
+    #[test]
+    fn scheduler_gauges_update_one_worker_without_changing_others() {
+        let policy = PowerOfTwoPolicy::new();
+        let [a, b]: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        let set = |worker: &Arc<dyn Worker>, load| {
+            let sample = SchedulerGaugeLoad {
+                worker: Arc::downgrade(worker),
+                load,
+                observed_at: Instant::now(),
+            };
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        };
+        let loads = || [&a, &b].map(|worker| policy.get_worker_load(worker.as_ref()));
+
+        set(&a, 6);
+        set(&b, 8);
+        assert_eq!(loads(), [6, 8]);
+        set(&a, 2);
+        assert_eq!(loads(), [2, 8]);
+        policy.set_scheduler_gauge(a.url(), None);
+        assert_eq!(loads(), [0, 8], "a failed scrape drops only its worker");
+        set(&a, 6);
+        policy.retain_scheduler_gauges(|url| url == a.url());
+        assert_eq!(loads(), [6, 0], "a removed worker loses its sample");
     }
 
     #[tokio::test(start_paused = true)]
