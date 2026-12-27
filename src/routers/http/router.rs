@@ -2376,7 +2376,8 @@ impl Router {
             // holding registry locks across HTTP requests.
             let mut samples = Vec::new();
             for worker in registry.get_by_type(&WorkerType::Regular) {
-                if crate::backend::is_grpc_url(worker.url()) {
+                // An earlier probe may have awaited I/O while this registration retired.
+                if crate::backend::is_grpc_url(worker.url()) || !registry.is_current(&worker) {
                     continue;
                 }
                 // API registrations can share this registry without inheriting
@@ -2391,11 +2392,7 @@ impl Router {
             }
 
             // A URL may have been reused while another probe was pending.
-            samples.retain(|(worker, _)| {
-                registry
-                    .get_by_url(worker.url())
-                    .is_some_and(|current| Arc::ptr_eq(&current, worker))
-            });
+            samples.retain(|(worker, _)| registry.is_current(worker));
 
             // Publish even on total failure: rejected credentials and stale
             // samples must fall back to current local in-flight counts.

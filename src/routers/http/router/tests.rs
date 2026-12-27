@@ -4972,7 +4972,7 @@ async fn power_of_two_does_not_charge_a_replacement_for_a_published_load() {
 }
 
 #[tokio::test]
-async fn power_of_two_drops_a_sample_from_a_replaced_worker() {
+async fn power_of_two_skips_replaced_workers_before_probing_and_publishing() {
     use axum::routing::get;
 
     let registry = Arc::new(WorkerRegistry::new());
@@ -4981,11 +4981,20 @@ async fn power_of_two_drops_a_sample_from_a_replaced_worker() {
     registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)));
     let replacement: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
     let expected = replacement.clone();
+    // Retire both registrations in the first handler. The first probe is
+    // already in flight, but the second has only been queued in the snapshot.
+    let (later_url, later_server, later_calls) = start_admin_auth_mock_server(None).await;
+    registry.register(Arc::new(BasicWorker::new(
+        later_url.clone(),
+        WorkerType::Regular,
+    )));
+    let later_replacement = Arc::new(BasicWorker::new(later_url, WorkerType::Regular));
     let workers = registry.clone();
     let app = axum::Router::new().route(
         "/get_load",
         get(move || {
             workers.register(replacement.clone());
+            workers.register(later_replacement.clone());
             async { Json(serde_json::json!({"load": 7})) }
         }),
     );
@@ -5005,6 +5014,11 @@ async fn power_of_two_drops_a_sample_from_a_replaced_worker() {
     let current = registry.get_by_url(expected.url()).unwrap();
     assert!(Arc::ptr_eq(&current, &expected));
     assert!(rx.borrow().is_empty());
+    assert!(
+        later_calls.borrow().is_empty(),
+        "probed a retired registration"
+    );
+    later_server.abort();
     monitor.abort();
     server.abort();
 }
