@@ -195,8 +195,9 @@ KV blocks still held by Prefill expire according to the connector's policy.
 For abandoned attempts after Prefill, `vllm_router_pd_held_kv_total` records
 `result="unsupported"` for possible Prefill holds or `result="not_held"` in
 `transferred` mode.
-When an encoded HTTP SSE stream ends cleanly, the router records
-`result="unobservable"` because it cannot check the stream for Decode errors.
+If an HTTP SSE stream is encoded or contains a frame larger than 1 MiB, the
+router records `result="unobservable"` at clean EOF unless it detected a Decode
+failure. The router still checks subsequent frames after an oversized frame.
 `vllm_router_pd_held_kv_wait_seconds` measures actual wait time, including
 cancelled waits, and `vllm_router_pd_decode_commit_total` counts final selection
 outcomes.
