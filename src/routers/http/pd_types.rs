@@ -486,10 +486,20 @@ struct AttemptState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodeOutcome {
+pub(super) enum DecodeOutcome {
     Success,
     Failure,
     Unobservable,
+}
+
+impl DecodeOutcome {
+    pub(super) fn from_success(success: bool) -> Self {
+        if success {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
 }
 
 /// Independent of load accounting: releasing a charge says nothing about engine blocks.
@@ -501,6 +511,7 @@ struct HeldKvState {
     external_decode_outcome: bool,
     producer_succeeded: bool,
     body_eof: bool,
+    unobservable_at_eof: bool,
 }
 
 impl HeldKvState {
@@ -545,19 +556,15 @@ struct AttemptInner {
 }
 
 impl AttemptInner {
-    fn record_decode_outcome(&self, success: bool) {
+    fn record_decode_outcome(&self, outcome: DecodeOutcome) {
         let mut state = self.state.lock();
-        if success && state.held_kv.external_decode_outcome {
+        if outcome == DecodeOutcome::Success && state.held_kv.external_decode_outcome {
             state.held_kv.producer_succeeded = true;
             if !state.held_kv.body_eof {
                 return;
             }
         }
-        state.held_kv.record_outcome(if success {
-            DecodeOutcome::Success
-        } else {
-            DecodeOutcome::Failure
-        });
+        state.held_kv.record_outcome(outcome);
     }
 
     fn decode_body_eof(&self, sse: &SseTracking) {
@@ -569,6 +576,7 @@ impl AttemptInner {
         }
         // Only a clean EOF is ambiguous. A body error or early drop is a failure.
         held.record_outcome(match sse {
+            _ if held.unobservable_at_eof => DecodeOutcome::Unobservable,
             SseTracking::Encoded => DecodeOutcome::Unobservable,
             SseTracking::Observe(observer) if observer.saw_oversized_frame() => {
                 DecodeOutcome::Unobservable
@@ -689,7 +697,7 @@ impl AttemptInner {
 
 impl Drop for AttemptInner {
     fn drop(&mut self) {
-        self.record_decode_outcome(false);
+        self.record_decode_outcome(DecodeOutcome::Failure);
         self.finish_prefill();
         self.finish_decode();
         // Restart the binding's idle clock after this attempt finishes.
@@ -748,7 +756,7 @@ struct DecodeBodyGuard {
 impl Drop for DecodeBodyGuard {
     fn drop(&mut self) {
         if !self.eof {
-            self.attempt.record_decode_outcome(false);
+            self.attempt.record_decode_outcome(DecodeOutcome::Failure);
         }
         self.attempt.finish_decode();
     }
@@ -811,8 +819,12 @@ impl PdAttempt {
             && state.held_kv.decode_outcome != Some(DecodeOutcome::Success)
     }
 
-    pub(super) fn record_decode_outcome(&self, success: bool) {
-        self.0.record_decode_outcome(success);
+    pub(super) fn record_decode_outcome(&self, outcome: DecodeOutcome) {
+        self.0.record_decode_outcome(outcome);
+    }
+
+    pub(super) fn mark_decode_unobservable_at_eof(&self) {
+        self.0.state.lock().held_kv.unobservable_at_eof = true;
     }
 
     /// gRPC producer status, rather than transport EOF, decides success.
@@ -939,7 +951,7 @@ impl PdAttempt {
     }
 
     pub fn release(&self) {
-        self.record_decode_outcome(false);
+        self.record_decode_outcome(DecodeOutcome::Failure);
         let (prefill, decode) = {
             let state = self.0.state.lock();
             (state.draining_prefill, state.draining_decode)
@@ -954,7 +966,7 @@ impl PdAttempt {
 
     pub fn track_response(self, response: axum::response::Response) -> axum::response::Response {
         if !response.status().is_success() {
-            self.record_decode_outcome(false);
+            self.record_decode_outcome(DecodeOutcome::Failure);
         }
         let (track_decode, track_http_outcome) = {
             let state = self.0.state.lock();
@@ -999,14 +1011,14 @@ impl PdAttempt {
                     Some(Ok(bytes)) => {
                         if let SseTracking::Observe(observer) = &mut guard.sse {
                             if observer.observe(&bytes) {
-                                guard.attempt.record_decode_outcome(false);
+                                guard.attempt.record_decode_outcome(DecodeOutcome::Failure);
                                 guard.sse = SseTracking::Disabled;
                             }
                         }
                         Some((Ok(bytes), (stream, guard)))
                     }
                     Some(Err(error)) => {
-                        guard.attempt.record_decode_outcome(false);
+                        guard.attempt.record_decode_outcome(DecodeOutcome::Failure);
                         guard.attempt.finish_decode();
                         Some((Err(error), (stream, guard)))
                     }
@@ -1235,7 +1247,7 @@ mod held_kv_tests {
             if terminal.starts_with("grpc_") {
                 attempt.expect_decode_outcome();
                 if terminal != "grpc_failure" {
-                    attempt.record_decode_outcome(true);
+                    attempt.record_decode_outcome(DecodeOutcome::Success);
                 }
             }
             let mut response = match terminal {
@@ -1285,7 +1297,7 @@ mod held_kv_tests {
             if terminal == "grpc_failure" {
                 // Transport EOF cannot mask a producer-reported error.
                 assert_eq!(count(&handle, "unsupported"), 0);
-                attempt.record_decode_outcome(false);
+                attempt.record_decode_outcome(DecodeOutcome::Failure);
             }
             drop(attempt);
             assert_eq!(count(&handle, "unobservable"), 0, "{terminal}");

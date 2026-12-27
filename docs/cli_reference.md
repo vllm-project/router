@@ -192,12 +192,10 @@ the router returns HTTP 503. The JSON `error.reason` is `held_kv_unreclaimable`
 for `prefill` or `unknown`, and `no_eligible_decode_worker` for `transferred`.
 KV blocks still held by Prefill expire according to the connector's policy.
 
-For abandoned attempts after Prefill, `vllm_router_pd_held_kv_total` records
-`result="unsupported"` for possible Prefill holds or `result="not_held"` in
-`transferred` mode.
-If an HTTP SSE stream is encoded or contains a frame larger than 1 MiB, the
-router records `result="unobservable"` at clean EOF unless it detected a Decode
-failure. The router still checks subsequent frames after an oversized frame.
+After Prefill, `vllm_router_pd_held_kv_total` records `result="unsupported"`
+for abandoned attempts with possible Prefill holds or `result="not_held"` in
+`transferred` mode. If the router cannot verify the HTTP Decode outcome and
+detects no failure, it records `result="unobservable"`.
 `vllm_router_pd_held_kv_wait_seconds` measures actual wait time, including
 cancelled waits, and `vllm_router_pd_decode_commit_total` counts final selection
 outcomes.
