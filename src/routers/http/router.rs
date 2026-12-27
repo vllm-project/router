@@ -1958,7 +1958,10 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
-                self.record_worker_outcome(worker.as_ref(), status);
+                self.record_worker_outcome(
+                    worker.as_ref(),
+                    status.is_success() || status.is_client_error(),
+                );
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {

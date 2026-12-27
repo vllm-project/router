@@ -2610,6 +2610,280 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
     server.abort();
 }
 
+async fn header_echo_router(
+    router_key: Option<&str>,
+    epd: bool,
+    dp_rank: Option<usize>,
+) -> (Router, tokio::task::JoinHandle<()>) {
+    let (address, server) = spawn_header_echo_backend().await;
+    let mut router = match dp_rank {
+        Some(rank) => dp_router_pointing_at(address, rank),
+        None => router_pointing_at(address),
+    };
+    router.api_key = router_key.map(str::to_string);
+    if epd {
+        router.epd = Some(super::super::epd::EncoderStage::new(
+            crate::config::EpdConfig {
+                encoder_urls: vec!["http://unused".into()],
+                consumer_zmq_addrs: Default::default(),
+            },
+        ));
+    }
+    (router, server)
+}
+
+fn client_request_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer client-key".parse().unwrap());
+    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+    headers.insert("x-custom-tenant", "tenant-a".parse().unwrap());
+    headers.insert("x-data-parallel-rank", "0".parse().unwrap());
+    headers.insert("host", "client.example".parse().unwrap());
+    headers.insert("content-length", "999".parse().unwrap());
+    headers.insert("content-type", "text/plain".parse().unwrap());
+    headers.insert(
+        "traceparent",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            .parse()
+            .unwrap(),
+    );
+    headers
+}
+
+async fn transparent_echoed_headers(router: &Router, path: &str) -> HashMap<String, Vec<String>> {
+    transparent_echoed_headers_for(router, path, &client_request_headers()).await
+}
+
+async fn transparent_echoed_headers_for(
+    router: &Router,
+    path: &str,
+    headers: &HeaderMap,
+) -> HashMap<String, Vec<String>> {
+    let response = router
+        .route_transparent(
+            Some(headers),
+            path,
+            &Method::POST,
+            serde_json::json!({"model": "m", "messages": [], "input": "hi"}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn header_values<'a>(echoed: &'a HashMap<String, Vec<String>>, name: &str) -> Vec<&'a str> {
+    echoed
+        .get(name)
+        .map(|values| values.iter().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn test_route_transparent_forwards_client_headers_in_all_modes() {
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(None, epd, None).await;
+        let paths: &[&str] = if epd {
+            &["/v1/chat/completions"]
+        } else {
+            &["/v1/responses", "/v1/messages", "/custom"]
+        };
+        for path in paths {
+            let echoed = transparent_echoed_headers(&router, path).await;
+            let context = format!("epd={epd} {path}: {echoed:?}");
+            assert_eq!(
+                header_values(&echoed, "authorization"),
+                ["Bearer client-key"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "anthropic-version"),
+                ["2023-06-01"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "x-custom-tenant"),
+                ["tenant-a"],
+                "{context}"
+            );
+            assert_ne!(
+                header_values(&echoed, "host"),
+                ["client.example"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "content-type"),
+                ["application/json"],
+                "{context}"
+            );
+            assert_ne!(
+                header_values(&echoed, "content-length"),
+                ["999"],
+                "{context}"
+            );
+            assert_eq!(header_values(&echoed, "traceparent").len(), 1, "{context}");
+        }
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_router_api_key_overrides_client_authorization() {
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(Some("router-key"), epd, None).await;
+        let path = if epd {
+            "/v1/chat/completions"
+        } else {
+            "/v1/messages"
+        };
+        let echoed = transparent_echoed_headers(&router, path).await;
+        let context = format!("epd={epd} {path}: {echoed:?}");
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer router-key"],
+            "{context}"
+        );
+        assert_eq!(
+            header_values(&echoed, "anthropic-version"),
+            ["2023-06-01"],
+            "{context}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_drops_hop_by_hop_request_headers() {
+    let mut headers = client_request_headers();
+    headers.insert(
+        "proxy-authorization",
+        "Basic cHJveHk6c2VjcmV0".parse().unwrap(),
+    );
+    headers.insert("keep-alive", "timeout=5".parse().unwrap());
+    headers.insert("te", "trailers".parse().unwrap());
+    headers.insert("trailer", "x-checksum".parse().unwrap());
+    headers.insert("upgrade", "h2c".parse().unwrap());
+    headers.append("connection", "keep-alive, X-Private-Hop".parse().unwrap());
+    headers.append("connection", " Upgrade ,x-other-hop".parse().unwrap());
+    headers.insert("x-private-hop", "private".parse().unwrap());
+    headers.insert("x-other-hop", "other".parse().unwrap());
+    for router_configured in [false, true] {
+        for epd in [false, true] {
+            let (router, server) =
+                header_echo_router(router_configured.then_some("router-key"), epd, None).await;
+            let paths: &[&str] = if epd {
+                &["/v1/chat/completions"]
+            } else {
+                &["/v1/messages", "/custom"]
+            };
+            for path in paths {
+                let echoed = transparent_echoed_headers_for(&router, path, &headers).await;
+                let context =
+                    format!("router_configured={router_configured} epd={epd} {path}: {echoed:?}");
+                for dropped in [
+                    "proxy-authorization",
+                    "connection",
+                    "keep-alive",
+                    "te",
+                    "trailer",
+                    "upgrade",
+                    "x-private-hop",
+                    "x-other-hop",
+                ] {
+                    assert!(
+                        header_values(&echoed, dropped).is_empty(),
+                        "{dropped} forwarded; {context}"
+                    );
+                }
+                let expected_bearer = if router_configured {
+                    "Bearer router-key"
+                } else {
+                    "Bearer client-key"
+                };
+                assert_eq!(
+                    header_values(&echoed, "authorization"),
+                    [expected_bearer],
+                    "{context}"
+                );
+                assert_eq!(
+                    header_values(&echoed, "anthropic-version"),
+                    ["2023-06-01"],
+                    "{context}"
+                );
+                assert_eq!(
+                    header_values(&echoed, "x-custom-tenant"),
+                    ["tenant-a"],
+                    "{context}"
+                );
+            }
+            server.abort();
+            let _ = server.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_router_dp_rank_overrides_client_dp_rank() {
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(None, epd, Some(1)).await;
+        let path = if epd {
+            "/v1/chat/completions"
+        } else {
+            "/v1/responses"
+        };
+        let echoed = transparent_echoed_headers(&router, path).await;
+        let context = format!("epd={epd} {path}: {echoed:?}");
+        assert_eq!(
+            header_values(&echoed, "x-data-parallel-rank"),
+            ["1"],
+            "{context}"
+        );
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer client-key"],
+            "{context}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_not_modified_keeps_worker_available() {
+    let app = axum::Router::new().fallback(|headers: HeaderMap| async move {
+        if headers.contains_key("if-none-match") {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            StatusCode::OK.into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    router.worker_registry.register(worker.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert("if-none-match", "\"v1\"".parse().unwrap());
+    for _ in 0..10 {
+        let response = router
+            .route_transparent(
+                Some(&headers),
+                "/static/app.js",
+                &Method::GET,
+                serde_json::Value::Null,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    }
+    assert!(worker.is_available());
+    server.abort();
+    let _ = server.await;
+}
+
 struct HttpKvFixture {
     router: Router,
     workers: Vec<Arc<dyn Worker>>,
@@ -2642,6 +2916,16 @@ async fn http_kv_fixture_with_media(
     render_available: bool,
     with_image: bool,
 ) -> HttpKvFixture {
+    http_kv_fixture_with_options(inputs, warm, render_available, with_image, false).await
+}
+
+async fn http_kv_fixture_with_options(
+    inputs: [Vec<Vec<u32>>; 2],
+    warm: usize,
+    render_available: bool,
+    with_image: bool,
+    compress: bool,
+) -> HttpKvFixture {
     use crate::kv_index::source::test_support::{warm_full, warm_test_image, TEST_IMAGE_HASH};
     use crate::kv_index::RoutableTarget;
     use axum::{extract::OriginalUri, routing::post};
@@ -2667,6 +2951,8 @@ async fn http_kv_fixture_with_media(
             async move {
                 let path = uri.path().to_string();
                 let stream = body["stream"] == true;
+                let kv_responses =
+                    path == "/v1/responses" && body["model"] == "kv-observation-test";
                 let usage_response = body["model"] == "kv-observation-test"
                     || hold_json_open.load(Ordering::SeqCst);
                 captured.lock().push((worker_index, path.clone(), body));
@@ -2696,9 +2982,30 @@ async fn http_kv_fixture_with_media(
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if usage_response {
-                    let response = serde_json::json!({"worker": worker_index, "choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 4}}});
+                    let response = if kv_responses {
+                        serde_json::json!({
+                            "worker": worker_index,
+                            "object": "response",
+                            "status": "completed",
+                            "usage": {
+                                "input_tokens": 6,
+                                "input_tokens_details": {"cached_tokens": 4},
+                                "output_tokens": 1
+                            }
+                        })
+                    } else {
+                        serde_json::json!({"worker": worker_index, "choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 4}}})
+                    };
                     if stream {
-                        return ([(CONTENT_TYPE, "text/event-stream")], format!("data: {response}\n\ndata: [DONE]\n\n")).into_response();
+                        let body = if kv_responses {
+                            format!(
+                                "event: response.completed\ndata: {}\n\n",
+                                serde_json::json!({"type": "response.completed", "response": response})
+                            )
+                        } else {
+                            format!("data: {response}\n\ndata: [DONE]\n\n")
+                        };
+                        return ([(CONTENT_TYPE, "text/event-stream")], body).into_response();
                     }
                     if hold_json_open.load(Ordering::SeqCst) {
                         let source = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(serde_json::to_vec(&response).unwrap()))])
@@ -2720,6 +3027,16 @@ async fn http_kv_fixture_with_media(
                 Json(serde_json::json!({"worker": worker_index, "choices": [choice]})).into_response()
             }
         }));
+        let app = if compress {
+            use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+            app.layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .compress_when(SizeAbove::new(0)),
+            )
+        } else {
+            app
+        };
         let (url, server) = spawn_mock_http_worker(app).await;
         servers.push(server);
         let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
@@ -8750,6 +9067,176 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         }
         server.abort();
         assert!(progressed, "exact={exact}: enabling exact counting buffered a complete gzip SSE event until the end of generation");
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_observes_program_usage_with_gzip() {
+    use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+    let app = axum::Router::new()
+        .fallback(
+            |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                let usage = r#"{"usage":{"prompt_tokens":177,"completion_tokens":3}}"#;
+                let (kind, payload) = if body["stream"] == true {
+                    (
+                        "text/event-stream",
+                        format!("data: {usage}\n\ndata: [DONE]\n\n"),
+                    )
+                } else {
+                    ("application/json", usage.to_owned())
+                };
+                let encodings = headers
+                    .get_all(http::header::ACCEPT_ENCODING)
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    [
+                        (CONTENT_TYPE, kind),
+                        (http::HeaderName::from_static("x-received"), &encodings),
+                    ],
+                    payload,
+                )
+                    .into_response()
+            },
+        )
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .compress_when(SizeAbove::new(0)),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for stream in [false, true] {
+        for (scheduled, duplicate) in [(false, false), (true, false), (true, true)] {
+            let mut router = router_pointing_at(address);
+            let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+            router.program_scheduler = Some(scheduler.clone());
+            let mut body = serde_json::json!({"model": "m", "input": "hello", "stream": stream});
+            if scheduled {
+                body["vllm_xargs"] = serde_json::json!({
+                    "agentic_context": {"program_id": "p", "expected_resume": true}
+                });
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip"),
+            );
+            if duplicate {
+                headers.append(
+                    http::header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("br"),
+                );
+            }
+            let response = router
+                .route_transparent(Some(&headers), "/v1/responses", &Method::POST, body)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let received = response.headers()["x-received"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let gzip = response
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(bytes.starts_with(&[0x1f, 0x8b]), gzip);
+            let tokens = scheduler
+                .diagnostics()
+                .ranks
+                .iter()
+                .flat_map(|r| &r.programs)
+                .map(|p| p.context_tokens)
+                .next();
+            if scheduled {
+                assert_eq!(tokens, Some(177), "stream={stream}");
+                assert_eq!(received, "identity");
+                assert!(!gzip);
+            } else {
+                assert_eq!(received, "gzip");
+                assert!(gzip);
+                assert_eq!(tokens, None);
+            }
+        }
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_observes_kv_usage_with_gzip() {
+    use crate::kv_index::observation::test_helpers::has_outcome;
+
+    for stream in [false, true] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let fixture =
+            http_kv_fixture_with_options([vec![ids.clone()], vec![ids]], 0, true, false, true)
+                .await;
+        assert!(fixture.router.program_scheduler.is_none());
+        let baseline: Vec<_> = fixture.workers.iter().map(|worker| worker.load()).collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let mut input =
+            serde_json::json!({"model": "kv-observation-test", "input": "hello", "stream": stream});
+        if stream {
+            input["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+
+        let response = fixture
+            .router
+            .route_transparent(Some(&headers), "/v1/responses", &Method::POST, input)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response
+            .headers()
+            .contains_key(http::header::CONTENT_ENCODING));
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(!body.starts_with(&[0x1f, 0x8b]));
+        if stream {
+            assert!(String::from_utf8_lossy(&body).contains("response.completed"));
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["usage"]
+                    ["input_tokens_details"]["cached_tokens"],
+                4
+            );
+        }
+        {
+            let calls = fixture.calls.lock();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, path, _)| path == "/v1/responses")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            baseline,
+            fixture
+                .workers
+                .iter()
+                .map(|worker| worker.load())
+                .collect::<Vec<_>>()
+        );
+        let metrics = handle.render();
+        assert!(
+            has_outcome(&metrics, "observed", "none"),
+            "stream={stream}: {metrics}"
+        );
+        assert!(
+            metrics.contains("vllm_router_kv_actual_cached_tokens_sum 4"),
+            "stream={stream}: {metrics}"
+        );
     }
 }
 

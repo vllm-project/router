@@ -610,31 +610,25 @@ impl Router {
             request_builder = request_builder.json(&body);
         }
 
-        // Add authorization if configured
-        if self.epd.is_some() {
-            if let Some(headers) = headers {
-                // The same connection-aware filter the other forwarding paths
-                // use, so a field named by `Connection` or any other hop-by-hop
-                // field cannot reach the worker here either.
-                let sanitized = header_utils::sanitize_request_headers(headers);
-                for (name, value) in &sanitized {
-                    // When a backend api_key is configured it must win:
-                    // RequestBuilder::header appends, and vLLM reads the
-                    // first Authorization value.
-                    if self.api_key.is_some() && name == http::header::AUTHORIZATION {
-                        continue;
-                    }
-                    // reqwest derives these from the body and URL it sends.
-                    if name == http::header::CONTENT_LENGTH
-                        || name == http::header::CONTENT_TYPE
-                        || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
-                        || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
-                    {
-                        continue;
-                    }
-                    request_builder = request_builder.header(name, value);
+        let observe_usage = program_completion.is_some() || kv_attempt.is_some();
+        if let Some(headers) = headers {
+            let sanitized = header_utils::sanitize_request_headers(headers);
+            for (name, value) in &sanitized {
+                if name == CONTENT_LENGTH
+                    || name == CONTENT_TYPE
+                    || (self.api_key.is_some() && name == http::header::AUTHORIZATION)
+                    || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
+                    || (observe_usage && name == http::header::ACCEPT_ENCODING)
+                    || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
+                {
+                    continue;
                 }
+                request_builder = request_builder.header(name, value);
             }
+        }
+        if observe_usage {
+            // Program and KV observers read JSON or SSE bytes without decompression.
+            request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
         }
         if let Some(ref key) = self.api_key {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
@@ -665,9 +659,7 @@ impl Router {
                         .as_ref()
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
-                // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure.
-                self.record_worker_outcome(worker.as_ref(), status);
+                self.record_worker_outcome(worker.as_ref(), !status.is_server_error());
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -819,7 +811,7 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(worker.as_ref(), StatusCode::BAD_GATEWAY);
+                self.record_worker_outcome(worker.as_ref(), false);
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),

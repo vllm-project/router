@@ -65,9 +65,9 @@ impl WorkerAttempt {
 impl Router {
     /// A client error leaves a healthy worker available. Only transitions
     /// invalidate the cached membership used for Program admission.
-    pub(super) fn record_worker_outcome(&self, worker: &dyn Worker, status: StatusCode) {
+    pub(super) fn record_worker_outcome(&self, worker: &dyn Worker, success: bool) {
         let was_available = worker.is_available();
-        worker.record_outcome(status.is_success() || status.is_client_error());
+        worker.record_outcome(success);
         if was_available != worker.is_available() {
             self.worker_registry.notify_worker_state_change();
         }
