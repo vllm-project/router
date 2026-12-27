@@ -67,29 +67,35 @@ pub(super) fn sse_lines(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])
 pub(super) struct ErrorObserver {
     scanner: FrameScanner,
     frame: Vec<u8>,
-    oversized: bool,
+    skipping_frame: bool,
+    saw_oversized_frame: bool,
 }
 
 impl ErrorObserver {
     const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+    pub(super) fn saw_oversized_frame(&self) -> bool {
+        self.saw_oversized_frame
+    }
+
     pub(super) fn observe(&mut self, mut chunk: &[u8]) -> bool {
         while !chunk.is_empty() {
             let end = self.scanner.frame_end(chunk);
             let consumed = end.unwrap_or(chunk.len());
-            if !self.oversized {
+            if !self.skipping_frame {
                 if consumed > Self::MAX_FRAME_BYTES - self.frame.len() {
                     self.frame.clear();
-                    self.oversized = true;
+                    self.skipping_frame = true;
+                    self.saw_oversized_frame = true;
                 } else {
                     self.frame.extend_from_slice(&chunk[..consumed]);
                 }
             }
             chunk = &chunk[consumed..];
             if end.is_some() {
-                let failed = !self.oversized && self.frame_failed();
+                let failed = !self.skipping_frame && self.frame_failed();
                 self.frame.clear();
-                self.oversized = false;
+                self.skipping_frame = false;
                 if failed {
                     return true;
                 }
@@ -163,7 +169,15 @@ mod tests {
     #[test]
     fn oversized_frames_do_not_hide_later_errors() {
         let mut observer = ErrorObserver::default();
-        assert!(!observer.observe(&vec![b'x'; ErrorObserver::MAX_FRAME_BYTES + 1]));
-        assert!(observer.observe(b"\n\nevent: error\n\n"));
+        let payload = vec![b'x'; ErrorObserver::MAX_FRAME_BYTES - 2];
+        assert!(!observer.observe(&payload));
+        assert!(!observer.observe(b"\n\n"));
+        assert!(!observer.saw_oversized_frame());
+
+        assert!(!observer.observe(&payload));
+        assert!(!observer.observe(b"xxx"));
+        assert!(!observer.observe(b"\n\n"));
+        assert!(observer.saw_oversized_frame());
+        assert!(observer.observe(b"event: error\n\n"));
     }
 }

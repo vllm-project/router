@@ -570,6 +570,9 @@ impl AttemptInner {
         // Only a clean EOF is ambiguous. A body error or early drop is a failure.
         held.record_outcome(match sse {
             SseTracking::Encoded => DecodeOutcome::Unobservable,
+            SseTracking::Observe(observer) if observer.saw_oversized_frame() => {
+                DecodeOutcome::Unobservable
+            }
             _ => DecodeOutcome::Success,
         });
     }
@@ -1162,6 +1165,48 @@ mod held_kv_tests {
         drop(attempt);
         assert_eq!(count(&handle, "unobservable"), 1);
         assert_eq!(count(&handle, "unsupported"), 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_sse_is_unobservable_at_eof_unless_a_later_frame_fails() {
+        for (suffix, expected) in [
+            ("", DecodeOutcome::Unobservable),
+            ("event: error\ndata: {}\n\n", DecodeOutcome::Failure),
+        ] {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
+            let manager = PdLoadManager::default();
+            let attempt = admit(&manager);
+            attempt.prefill_completed(PdHeldKvMode::Prefill);
+            attempt.finish_prefill();
+            attempt.begin_decode();
+
+            let body = format!(
+                "event: error\ndata: {}\n\n{suffix}",
+                "x".repeat(1024 * 1024)
+            );
+            let response = ([("content-type", "text/event-stream")], body.clone()).into_response();
+            let response = attempt.clone().track_response(response);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes, body);
+            assert!(manager.snapshot().is_empty());
+            assert_eq!(
+                attempt.0.state.lock().held_kv.decode_outcome,
+                Some(expected)
+            );
+            drop(attempt);
+            assert_eq!(
+                count(&handle, "unobservable"),
+                usize::from(expected == DecodeOutcome::Unobservable)
+            );
+            assert_eq!(
+                count(&handle, "unsupported"),
+                usize::from(expected == DecodeOutcome::Failure)
+            );
+        }
     }
 
     #[tokio::test]
