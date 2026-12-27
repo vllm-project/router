@@ -2023,6 +2023,24 @@ pub struct LogProbs {
     pub text_offset: Vec<u32>,
 }
 
+/// One candidate in a vLLM `prompt_logprobs` entry: the logprob of one
+/// token id at one prompt position, with its rank and decoded text.
+/// Mirrors vLLM's `Logprob` (`logprob`, `rank`, `decoded_token`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct PromptLogprob {
+    pub logprob: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded_token: Option<String>,
+}
+
+/// vLLM `prompt_logprobs`: one entry per prompt position — `None` for
+/// the first position (nothing predicts the first prompt token), then a
+/// map from token id to candidate logprob. Integer keys serialize as
+/// strings in JSON, matching vLLM.
+pub type PromptLogprobs = Vec<Option<HashMap<u32, PromptLogprob>>>;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatLogProbs {
     pub content: Option<Vec<ChatLogProbsContent>>,

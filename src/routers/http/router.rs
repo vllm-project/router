@@ -337,7 +337,7 @@ struct TypedDispatch<'a> {
     worker_key_overrides_auth: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
-    prepared: Option<crate::backend::PreparedRequest>,
+    prepared: Option<crate::backend::frontend::DispatchRequest>,
     history: Option<HistoryAttempt>,
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
@@ -1748,7 +1748,7 @@ impl Router {
                 if route == "/v1/chat/completions" =>
             {
                 match self.frontend.prepare(chat.clone()).await {
-                    Ok(prepared) => Some(prepared),
+                    Ok(prepared) => Some(prepared.into()),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
                     }
@@ -1760,7 +1760,7 @@ impl Router {
             ) if route == "/v1/completions" => {
                 // Count sequences from the raw prompt, without lowering:
                 // lowering allocates the text or token ids just to count
-                // them, then `prepare_completions` below would lower the
+                // them, then dispatch preparation would lower the
                 // same request again. A batch is rejected before any
                 // tokenization — dispatching more than one sequence is
                 // Stage 3's fan-out — and a tokenizer error can no longer
@@ -1772,7 +1772,11 @@ impl Router {
                     )
                         .into_response();
                 }
-                match self.frontend.prepare_completions(completion).await {
+                match self
+                    .frontend
+                    .prepare_completions_for_dispatch(completion)
+                    .await
+                {
                     Ok(mut prepared) => {
                         // The count check above guarantees exactly one.
                         Some(prepared.pop().unwrap())
@@ -1798,7 +1802,7 @@ impl Router {
                         RouterMetrics::record_agent_aware_token_prepare(
                             started.elapsed().as_secs_f64(),
                         );
-                        Some(prepared)
+                        Some(prepared.into())
                     }
                     Err(error) => {
                         RouterMetrics::record_agent_aware_token_prepare_failure();
@@ -1820,7 +1824,7 @@ impl Router {
         // failed optional preparation must leave the HTTP stream untouched.
         let prepared_facts = self.prepared_token_facts(
             typed_req.exact_input_token_count(),
-            prepared.as_ref(),
+            prepared.as_ref().map(|item| &item.prepared),
             model_id,
             &model_pool.scheduler_key,
             route,
@@ -1866,7 +1870,7 @@ impl Router {
             prepared
                 .as_ref()
                 .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+                .map(|dispatch| dispatch.prepared.tokenized.token_ids.as_ref()),
             completion,
         );
         let placement = &placement;

@@ -5,12 +5,14 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
+
 use super::frontend::ResponseShape;
 use crate::backend::pb;
 use crate::protocols::spec::{
     ChatChoice, ChatCompletionResponse, ChatCompletionStreamResponse, ChatMessage,
     ChatMessageDelta, ChatStreamChoice, CompletionChoice, CompletionResponse,
-    CompletionStreamChoice, CompletionStreamResponse, Usage, UserMessageContent,
+    CompletionStreamChoice, CompletionStreamResponse, LogProbs, Usage, UserMessageContent,
 };
 
 pub fn now_secs() -> u64 {
@@ -101,6 +103,35 @@ pub fn sse_chunk(
     finish_reason: Option<String>,
     token_ids: Option<Vec<u32>>,
 ) -> String {
+    sse_chunk_with_options(
+        shape,
+        0,
+        id,
+        model,
+        created,
+        text,
+        include_role,
+        finish_reason,
+        None,
+        token_ids,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sse_chunk_with_options(
+    shape: ResponseShape,
+    index: u32,
+    id: &str,
+    model: &str,
+    created: u64,
+    text: &str,
+    include_role: bool,
+    finish_reason: Option<String>,
+    logprobs: Option<LogProbs>,
+    token_ids: Option<Vec<u32>>,
+    prompt_token_ids: Option<Vec<u32>>,
+) -> String {
     match shape {
         ResponseShape::Chat => format_sse(&stream_chunk(
             id,
@@ -111,13 +142,16 @@ pub fn sse_chunk(
             finish_reason,
             None,
         )),
-        ResponseShape::Completion => format_sse(&completion_stream_chunk(
+        ResponseShape::Completion => format_sse(&completion_stream_chunk_with_options(
+            index,
             id,
             model,
             created,
             text,
             finish_reason,
+            logprobs,
             token_ids,
+            prompt_token_ids,
         )),
     }
 }
@@ -146,20 +180,75 @@ pub fn completion_stream_chunk(
     finish_reason: Option<String>,
     token_ids: Option<Vec<u32>>,
 ) -> CompletionStreamResponse {
+    let chunk = completion_stream_chunk_with_options(
+        0,
+        id,
+        model,
+        created,
+        text,
+        finish_reason,
+        None,
+        token_ids,
+        None,
+    );
+    let [choice] = chunk.choices;
     CompletionStreamResponse {
+        id: chunk.id,
+        object: chunk.object,
+        created: chunk.created,
+        choices: vec![choice.choice],
+        model: chunk.model,
+        usage: None,
+        system_fingerprint: None,
+    }
+}
+
+// Generation frames omit usage and system_fingerprint. Keep choices before model.
+#[derive(Serialize)]
+pub(crate) struct GrpcCompletionChunk {
+    id: String,
+    object: String,
+    created: u64,
+    choices: [GrpcStreamChoice; 1],
+    model: String,
+}
+
+#[derive(Serialize)]
+struct GrpcStreamChoice {
+    #[serde(flatten)]
+    choice: CompletionStreamChoice,
+    // Only the first emitted frame carries prompt ids.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_token_ids: Option<Vec<u32>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn completion_stream_chunk_with_options(
+    index: u32,
+    id: &str,
+    model: &str,
+    created: u64,
+    text: &str,
+    finish_reason: Option<String>,
+    logprobs: Option<LogProbs>,
+    token_ids: Option<Vec<u32>>,
+    prompt_token_ids: Option<Vec<u32>>,
+) -> GrpcCompletionChunk {
+    GrpcCompletionChunk {
         id: id.to_string(),
         object: "text_completion".to_string(),
         created,
         model: model.to_string(),
-        choices: vec![CompletionStreamChoice {
-            text: text.to_string(),
-            index: 0,
-            logprobs: None,
-            finish_reason,
-            token_ids,
+        choices: [GrpcStreamChoice {
+            choice: CompletionStreamChoice {
+                text: text.to_string(),
+                index,
+                logprobs,
+                finish_reason,
+                token_ids,
+            },
+            prompt_token_ids,
         }],
-        usage: None,
-        system_fingerprint: None,
     }
 }
 
@@ -219,6 +308,26 @@ pub fn completion_final_response(
 
 pub const SSE_DONE: &str = "data: [DONE]\n\n";
 
+/// Final `/v1/completions` body: one choice per generated sequence, in index
+/// order, with the caller's usage totals.
+pub fn completion_response(
+    id: &str,
+    model: &str,
+    created: u64,
+    choices: Vec<CompletionChoice>,
+    usage: Usage,
+) -> CompletionResponse {
+    CompletionResponse {
+        id: id.to_string(),
+        object: "text_completion".to_string(),
+        created,
+        model: model.to_string(),
+        choices,
+        usage: Some(usage),
+        system_fingerprint: None,
+    }
+}
+
 pub fn final_response(
     id: &str,
     model: &str,
@@ -276,6 +385,31 @@ mod tests {
 
     #[test]
     fn completion_sse_chunk_carries_text_not_delta() {
+        let line = sse_chunk_with_options(
+            ResponseShape::Completion,
+            0,
+            "cmpl-1",
+            "m",
+            1,
+            "hi",
+            true,
+            None,
+            None,
+            Some(vec![7]),
+            Some(vec![1, 2]),
+        );
+        assert_eq!(
+            line,
+            concat!(
+                r#"data: {"id":"cmpl-1","object":"text_completion","created":1,"choices":[{"text":"hi","index":0,"finish_reason":null,"token_ids":[7],"prompt_token_ids":[1,2]}],"model":"m"}"#,
+                "\n\n"
+            )
+        );
+    }
+
+    #[test]
+    fn legacy_completion_chunks_keep_token_ids_and_omit_prompt_ids() {
+        let chunk = completion_stream_chunk("cmpl-1", "m", 1, "hi", None, Some(vec![7]));
         let line = sse_chunk(
             ResponseShape::Completion,
             "cmpl-1",
@@ -286,10 +420,42 @@ mod tests {
             None,
             Some(vec![7]),
         );
-        assert!(line.contains("\"object\":\"text_completion\""));
-        assert!(line.contains("\"choices\":[{\"text\":\"hi\""));
-        assert!(line.contains("\"token_ids\":[7]"));
-        assert!(!line.contains("\"delta\""));
+        assert_eq!(line, format_sse(&chunk));
+        assert_eq!(
+            line,
+            concat!(
+                r#"data: {"id":"cmpl-1","object":"text_completion","created":1,"choices":[{"text":"hi","index":0,"finish_reason":null,"token_ids":[7]}],"model":"m"}"#,
+                "\n\n"
+            )
+        );
+    }
+
+    #[test]
+    fn completion_sse_chunk_carries_logprobs_and_index() {
+        use crate::protocols::spec::LogProbs;
+        use std::collections::HashMap;
+        let logprobs = LogProbs {
+            tokens: vec!["hi".to_string()],
+            token_logprobs: vec![Some(-0.5)],
+            top_logprobs: vec![Some(HashMap::from([("hi".to_string(), -0.5)]))],
+            text_offset: vec![0],
+        };
+        let line = sse_chunk_with_options(
+            ResponseShape::Completion,
+            0,
+            "cmpl-1",
+            "m",
+            1,
+            "hi",
+            true,
+            None,
+            Some(logprobs),
+            None,
+            None,
+        );
+        assert!(line.contains("\"logprobs\":{\"tokens\":[\"hi\"]"));
+        assert!(line.contains("\"token_logprobs\":[-0.5]"));
+        assert!(line.contains("\"text_offset\":[0]"));
     }
 
     #[test]
