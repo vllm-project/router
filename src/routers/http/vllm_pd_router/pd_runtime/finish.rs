@@ -98,7 +98,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_decode_request(decode_http);
         debug!("📥 Decode response status: {}", decode_response.status());
         if !decode_response.status().is_success() {
-            attempt.record_decode_outcome(false);
+            attempt.record_decode_outcome(DecodeOutcome::Failure);
             debug!(
                 header_count = decode_response.headers().len(),
                 "📥 Decode response headers omitted for non-success response"
@@ -141,9 +141,8 @@ impl PdRuntime {
                     PdRequestError::from_reqwest(PdPhase::Decode, error)
                 })? {
                 ResponseBody::Buffered(bytes) => {
-                    attempt.record_decode_outcome(status.is_success());
                     attempt.finish_decode();
-                    finalize_decode_body(
+                    let result = finalize_decode_body(
                         status,
                         headers,
                         bytes,
@@ -151,10 +150,12 @@ impl PdRuntime {
                         path,
                         needs_logprobs,
                         attempt.kv_observation(),
-                    )
-                    .map_err(Into::into)
+                    )?;
+                    attempt.record_decode_outcome(result.outcome);
+                    Ok(result.response)
                 }
                 ResponseBody::Passthrough(body) => {
+                    attempt.mark_decode_unobservable_at_eof();
                     if let Some(observation) = attempt.kv_observation() {
                         observe_unavailable(observation, status, UnavailableReason::OversizedJson);
                     }

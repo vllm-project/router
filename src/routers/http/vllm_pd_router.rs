@@ -11,7 +11,8 @@ use super::pd_request_error::{
 };
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
+    DecodeOutcome, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage,
+    StagePricing,
 };
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
@@ -534,7 +535,7 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         attempt.expect_decode_outcome();
         super::producer_stream::own_grpc_producer(response)
     } else {
-        attempt.record_decode_outcome(response.status().is_success());
+        attempt.record_decode_outcome(DecodeOutcome::from_success(response.status().is_success()));
         attempt.finish_decode();
         response
     }
@@ -564,7 +565,7 @@ fn record_grpc_decode_stream_failure(
     let attempt = attempt.clone();
     tokio::spawn(async move {
         let failed = outcome.await;
-        attempt.record_decode_outcome(!failed);
+        attempt.record_decode_outcome(DecodeOutcome::from_success(!failed));
         if failed {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
         }
@@ -641,6 +642,11 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
     .collect()
 }
 
+struct FinalizedDecode {
+    response: Response,
+    outcome: DecodeOutcome,
+}
+
 fn finalize_decode_body(
     status: StatusCode,
     headers: HeaderMap,
@@ -649,10 +655,20 @@ fn finalize_decode_body(
     path: &str,
     needs_logprobs: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
-) -> Result<Response, PdRequestError> {
+) -> Result<FinalizedDecode, PdRequestError> {
     let is_encoded = header_utils::response_is_encoded(&headers);
     let mut headers = header_utils::preserve_response_headers(&headers);
     headers.remove(http::header::CONTENT_LENGTH);
+    let passthrough = |bytes: Bytes| {
+        Ok(FinalizedDecode {
+            response: response_with_body(status, &headers, Body::from(bytes))?,
+            outcome: if status.is_success() {
+                DecodeOutcome::Unobservable
+            } else {
+                DecodeOutcome::Failure
+            },
+        })
+    };
     let reconcile_cache = usage_stream::is_supported_path(path);
     if !status.is_success()
         || is_encoded
@@ -662,7 +678,7 @@ fn finalize_decode_body(
         if let Some(attempt) = observation {
             observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
         }
-        return response_with_body(status, &headers, Body::from(original));
+        return passthrough(original);
     }
     let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
     let mut json: Value = match serde_json::from_slice(&original) {
@@ -672,11 +688,12 @@ fn finalize_decode_body(
                 observe_unavailable(attempt, status, UnavailableReason::MalformedJson);
             }
             warn!("Cannot parse successful PD Decode response for cached-token reconciliation: {error}");
-            return response_with_body(status, &headers, Body::from(original));
+            return passthrough(original);
         }
         Err(_) => return Err(PdRequestError::protocol(PdPhase::Decode)),
     };
 
+    let failed = is_failed_response(&json);
     let mut changed = false;
     if needs_logprobs {
         let empty_json = Value::Null;
@@ -691,7 +708,7 @@ fn finalize_decode_body(
     }
     if reconcile_cache {
         if let Some(attempt) = observation {
-            let actual = if is_failed_response(&json) {
+            let actual = if failed {
                 Err(UnavailableReason::ResponseError)
             } else if usage_merge::usage_object(&json).is_none_or(|usage| usage.is_empty()) {
                 Err(UnavailableReason::MissingUsage)
@@ -715,15 +732,19 @@ fn finalize_decode_body(
         observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
     }
 
-    if changed {
+    let body = if changed {
         drop(original);
         let encoded = serde_json::to_vec(&json)
             .map_err(|_| PdRequestError::Internal(InternalErrorReason::SerializeResponse))?;
         headers.remove(axum::http::header::CONTENT_ENCODING);
-        response_with_body(status, &headers, Body::from(encoded))
+        Body::from(encoded)
     } else {
-        response_with_body(status, &headers, Body::from(original))
-    }
+        Body::from(original)
+    };
+    Ok(FinalizedDecode {
+        response: response_with_body(status, &headers, body)?,
+        outcome: DecodeOutcome::from_success(!failed),
+    })
 }
 
 impl VllmPDRouter {
@@ -2580,6 +2601,7 @@ mod tests {
             {
                 ResponseBody::Buffered(bytes) => {
                     finalize_decode_body(status, headers, bytes, prefill, path, logprobs, None)
+                        .map(|result| result.response)
                 }
                 ResponseBody::Passthrough(body) => {
                     let mut headers = header_utils::preserve_response_headers(&headers);
@@ -3934,7 +3956,8 @@ mod tests {
                         false,
                         Some(&attempt),
                     )
-                    .unwrap();
+                    .unwrap()
+                    .response;
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
@@ -4028,6 +4051,7 @@ mod tests {
                         Some(&attempt),
                     )
                     .unwrap()
+                    .response
                 };
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -4092,6 +4116,7 @@ mod tests {
                         false,
                         attempt.as_ref(),
                     )
+                    .map(|result| result.response)
                 }
                 .unwrap();
                 bodies.push(
@@ -4528,6 +4553,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_decode_tracks_2xx_outcomes_without_kv_observation() {
+        let router = test_vllm_pd_router().await;
+        let decode = Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode));
+        let request = json!({"stream": false});
+        for (path, body, encoding, expected) in [
+            (
+                "/v1/responses",
+                br#"{"status":"failed"}"#.as_slice(),
+                None,
+                Some("unsupported"),
+            ),
+            (
+                "/v1/completions",
+                br#"{"choices":[{"finish_reason":"abort"}]}"#,
+                None,
+                Some("unsupported"),
+            ),
+            (
+                "/v1/chat/completions",
+                br#"{"error":{"message":"failed"}}"#,
+                None,
+                Some("unsupported"),
+            ),
+            ("/v1/responses", br#"{"status":"completed"}"#, None, None),
+            (
+                "/v1/completions",
+                GZIP_JSON,
+                Some("gzip"),
+                Some("unobservable"),
+            ),
+            ("/v1/completions", b"not-json", None, Some("unobservable")),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(nixl_prefill_worker(), decode.clone());
+            assert!(attempt.kv_observation().is_none());
+            attempt.prefill_completed(PdHeldKvMode::Prefill);
+            attempt.finish_prefill();
+            attempt.begin_decode();
+            let mut upstream = http::Response::builder();
+            if let Some(encoding) = encoding {
+                upstream = upstream.header("content-encoding", encoding);
+            }
+            let response = router
+                .runtime
+                .handle_decode_response(
+                    upstream.body(body).unwrap().into(),
+                    None,
+                    DecodeResponseContext {
+                        path,
+                        prefill_http: "prefill",
+                        decode_http: "decode",
+                        decode_base_url: "decode",
+                        profiling: &mut None,
+                        request: &request,
+                    },
+                    &attempt,
+                    &mut RequestMetrics::new(path),
+                )
+                .await
+                .unwrap();
+            let response = attempt.track_response(response);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-encoding")
+                    .map(|v| v.to_str().unwrap()),
+                encoding
+            );
+            assert_eq!(decode.load(), 0);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+                body
+            );
+            for result in ["unsupported", "unobservable"] {
+                assert_eq!(
+                    p2_counter(&handle, "vllm_router_pd_held_kv_total", result),
+                    usize::from(expected == Some(result)),
+                    "{path} {encoding:?} {result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn large_decode_responses_preserve_success_and_hold_load_until_eof_or_drop() {
         let router = test_vllm_pd_router().await;
         let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
@@ -4543,6 +4661,9 @@ mod tests {
         let payload = Bytes::from(vec![b'x'; PD_BUFFERED_BODY_LIMIT_BYTES + 1]);
         let request = json!({"stream":false, "logprobs":true});
         for drop_body in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
             let Admission { attempt, .. } = router
                 .runtime
                 .admit_pair(
@@ -4557,6 +4678,7 @@ mod tests {
                 .await
                 .unwrap();
             attempt.begin_decode();
+            attempt.prefill_completed(PdHeldKvMode::Prefill);
             attempt.finish_prefill();
             let upstream = http::Response::builder()
                 .status(StatusCode::OK)
@@ -4587,6 +4709,10 @@ mod tests {
             assert_eq!(response.headers()["x-worker"], "decode");
             assert_eq!(decode.load(), 1);
             let response = attempt.clone().track_response(response);
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unobservable"),
+                0
+            );
             if drop_body {
                 drop(response);
             } else {
@@ -4599,6 +4725,15 @@ mod tests {
                 }
                 assert_eq!(received, payload.len());
             }
+            drop(attempt);
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unobservable"),
+                usize::from(!drop_body)
+            );
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+                usize::from(drop_body)
+            );
             assert_eq!(decode.load(), 0);
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
         }
@@ -5541,7 +5676,7 @@ mod tests {
         let mut raw = vec![b' '; MAX_JSON_REWRITE_BYTES + 1];
         raw.extend_from_slice(b"{}");
         let raw = Bytes::from(raw);
-        let response = finalize_decode_body(
+        let result = finalize_decode_body(
             StatusCode::OK,
             HeaderMap::new(),
             raw.clone(),
@@ -5551,7 +5686,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), raw.len())
+        assert_eq!(result.outcome, DecodeOutcome::Unobservable);
+        let bytes = axum::body::to_bytes(result.response.into_body(), raw.len())
             .await
             .unwrap();
         assert_eq!(bytes, raw);
