@@ -405,7 +405,7 @@ impl ProgressTtlPolicyMath {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::RequestSample;
+    use crate::program_core::RequestSample;
     use std::time::Instant;
 
     fn mature_factors(interval: f64) -> ProgressTtlFactors {

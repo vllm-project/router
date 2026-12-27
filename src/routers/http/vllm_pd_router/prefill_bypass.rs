@@ -6,7 +6,7 @@ use super::{
     dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, PdAttempt, PdEndpoint,
-    PdRequestContext, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
+    PdRequestContext, PdRuntime, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
     UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
@@ -164,7 +164,10 @@ async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>)
 impl PrefillBypass {
     /// Install once before serving requests. Capacity probes require a Tokio runtime.
     pub fn install(self, router: &dyn RouterTrait) -> Result<(), String> {
-        let pd = router.as_any().downcast_ref::<VllmPDRouter>();
+        let pd = router
+            .as_any()
+            .downcast_ref::<VllmPDRouter>()
+            .map(|router| &router.runtime);
         let pd = pd.filter(|p| p.kv_connector == KvConnector::Nixl && p.epd.is_none());
         let pd = pd.ok_or("prefill bypass requires vLLM NIXL P/D without EPD")?;
         let load_aware = self.config.policy != Some(PdPrefillBypassPolicy::ShortSuffix);
@@ -178,7 +181,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                VllmPDRouter::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -202,7 +205,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = VllmPDRouter::discovered_base_url(&url);
+                            let base = PdRuntime::discovered_base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -227,7 +230,7 @@ impl PrefillBypass {
     }
 }
 
-impl VllmPDRouter {
+impl PdRuntime {
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
         &self,

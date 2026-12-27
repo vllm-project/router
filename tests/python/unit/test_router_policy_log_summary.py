@@ -920,6 +920,35 @@ def _calibrate_prefill(run):
     return json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("accepted", [0, 1])
+def test_pd_bypass_records_router_activity(prefill_run, accepted, capsys):
+    run = prefill_run
+    run.case.policy = "kv_aware_bypass"
+    run.case.scenario = "pd_disagg_kv_aware_bypass"
+    with (run.out / "after/router.prom").open("a", encoding="utf-8") as stream:
+        stream.write(
+            f'vllm_router_pd_prefill_bypass_total{{result="accepted"}} {accepted}\n'
+            'vllm_router_pd_prefill_bypass_total{result="failed"} 0\n'
+            f'vllm_router_pd_prefill_bypass_skipped_total{{reason="decode_busy"}} {1 - accepted}\n'
+        )
+    stats = _calibrate_prefill(run)
+    assert stats["router_policy"] == "kv_aware_bypass"
+    assert stats["router_policy_checks"]["bypass"] == {
+        "accepted": accepted,
+        "skipped": 1 - accepted,
+    }
+    assert ("no accepted bypass" in capsys.readouterr().out) == (accepted == 0)
+
+
+def test_pd_bypass_without_activity_fails_before_publication(prefill_run):
+    run = prefill_run
+    run.case.policy = "kv_aware_bypass"
+    run.case.scenario = "pd_disagg_kv_aware_bypass"
+    with pytest.raises(SystemExit):
+        _calibrate_prefill(run)
+    assert not list((run.out / "published").rglob("*.json"))
+
+
 def test_supplied_replay_validator_can_prevent_publication(prefill_run):
     run = prefill_run
     calls = []

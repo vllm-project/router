@@ -27,8 +27,8 @@ mod probe;
 mod reconcile;
 mod registration;
 
-pub(crate) use lifecycle::CONTROL_TIMEOUT;
 use lifecycle::{LayoutWorkerProvider, WorkerLifecycle};
+pub(crate) use lifecycle::{WorkerRegistration, CONTROL_TIMEOUT};
 use metrics_meta::EngineCacheConfigs;
 use mooncake::MooncakeRegistry;
 use observer::WorkerObservation;
@@ -37,9 +37,9 @@ use reconcile::{static_hybrid_sources_match, StaticHybridMatch};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use probe::worker_serves_base_model;
 use probe::{
-    base_model_names, fetch_kv_event_sources, fetch_native_sources, grpc_model_id, layout_model,
-    query_model_list, query_worker_metadata_and_models, served_model, server_instance_id,
-    server_model_id,
+    base_model_names, fetch_kv_event_sources, fetch_native_sources, fetch_source_report,
+    grpc_model_id, layout_model, query_model_list, query_worker_metadata_and_models, served_model,
+    server_instance_id, server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
 pub(crate) use probe::{inferred_lora_name, served_model_labels};
@@ -168,6 +168,8 @@ pub struct WorkerKvInfo {
 pub(crate) struct WorkerDiscovery {
     pub(crate) server_info: Result<ServerInfo, String>,
     pub(crate) sources: Result<KvEventSourcesResponse, SourcesUnavailable>,
+    // Static declarations and live-only streams can leave reported ranks unsubscribed.
+    extra_publishers: bool,
     /// gRPC has a separate GetModelInfo RPC; preserve its failure instead of
     /// silently turning the worker URL into a cache identity.
     model_id: Result<Option<String>, String>,
@@ -216,6 +218,8 @@ struct WorkerSubs {
     worker_origin: Option<String>,
     replay_endpoints: Vec<String>,
     live_sources: Vec<LiveSource>,
+    // Unlike ranks, this describes the endpoint before subscriber admission.
+    single_publisher: bool,
     ranks: Vec<u32>,
     indexer: Arc<KvBlockIndexer>,
     provider: Arc<LayoutWorkerProvider>,
@@ -492,34 +496,74 @@ impl KvIndexSupervisor {
     /// Query both endpoints for `worker_url`, spawn one subscriber per rank into
     /// this worker's identity's indexer. A missing source route is a soft skip.
     pub async fn on_worker_added(&self, worker_url: &str) -> Result<WorkerKvInfo, String> {
+        if let Some(observers) = &self.observers {
+            return self.observe_worker(worker_url, observers).await;
+        }
         self.on_worker_added_with_models(worker_url)
             .await
             .map(|(info, _)| info)
     }
 
-    pub(crate) async fn on_worker_added_with_models(
-        &self,
-        worker_url: &str,
-    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
-        if let Some(observers) = &self.observers {
-            return self
-                .observe_worker(worker_url, observers)
-                .await
-                .map(|info| (info, None));
+    /// Only a cancelled managed probe needs a retry without an actual
+    /// failure report. An unsupported endpoint has no reason to retry.
+    pub(crate) fn retry_cancelled_probe(&self, url: &str) {
+        let lifecycle = self.lifecycle_for_worker(url);
+        let mut state = lifecycle.state.lock();
+        if state.info.is_none() {
+            state.retry_sources = true;
         }
-        // Check the observed owner again after discovery before changing its bindings.
+    }
+
+    /// Capture the indexed worker's owner at admission, not when the HTTP
+    /// future is first polled. Replacement can happen between the two.
+    pub(crate) fn on_worker_added_with_models<'a>(
+        &'a self,
+        worker_url: &'a str,
+    ) -> impl std::future::Future<Output = Result<(WorkerKvInfo, Option<HashSet<String>>), String>> + 'a
+    {
         let (observed, lifecycle) = {
             let workers = self.installed.workers.lock();
             let owner = workers.get(worker_url).map(|worker| worker.active.clone());
             let lifecycle = self.lifecycle_for_worker(worker_url);
             (owner, lifecycle)
         };
+        self.discover_and_install(worker_url, observed, lifecycle)
+    }
+
+    async fn discover_and_install(
+        &self,
+        worker_url: &str,
+        observed: Option<Arc<AtomicBool>>,
+        lifecycle: Arc<WorkerLifecycle>,
+    ) -> Result<(WorkerKvInfo, Option<HashSet<String>>), String> {
         let mut discovery = self.discover(worker_url).await;
         let models = discovery.base_models.clone();
-        let fenced = lifecycle.state.lock().hash_fence.is_active();
+        let fenced = {
+            let mut state = lifecycle.state.lock();
+            // A previously usable layout may be temporarily unavailable.
+            // Keep its constraints and allow revalidation, but do not poll
+            // workers that advertise no source or lack the extension.
+            if state.info.is_none()
+                && state.descriptor.is_some()
+                && discovery.hybrid.is_none()
+                && discovery
+                    .sources
+                    .as_ref()
+                    .is_ok_and(|s| s.values().any(events_enabled))
+            {
+                state.retry_sources = true;
+            }
+            state.hash_fence.is_active()
+        };
         let report = self
             .probe_startup_hash(worker_url, &mut discovery, fenced)
             .await;
+        if fenced {
+            let state = lifecycle.state.lock();
+            if state.info.is_none() && state.readmission_hash(report.as_ref()).is_none() {
+                return Err("replacement has no verified new instance and prefix hash".into());
+            }
+        }
         discovery.native_startup = report.clone();
         let hashes = observed
             .as_ref()
@@ -576,7 +620,7 @@ impl KvIndexSupervisor {
                     return discovery;
                 }
                 if let Err((probe, reason)) = self
-                    .verify_static_source(worker_url, api_key.as_deref(), &discovery)
+                    .verify_static_source(worker_url, api_key.as_deref(), &mut discovery)
                     .await
                 {
                     discovery.sources = Err(SourcesUnavailable {
@@ -610,12 +654,14 @@ impl KvIndexSupervisor {
                         .lock()
                         .get(worker_url)
                         .is_some_and(|lifecycle| {
-                            lifecycle
-                                .state
-                                .lock()
-                                .descriptor
-                                .as_ref()
-                                .is_some_and(probe::WorkerDescriptor::has_nonplain_layout)
+                            lifecycle.requires_explicit_layout(
+                                worker_url,
+                                discovery
+                                    .server_info
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|info| info.instance_id.as_deref()),
+                            )
                         })
                 {
                     // Do not assume a plain layout for a previously observed hybrid worker.
@@ -701,7 +747,7 @@ impl KvIndexSupervisor {
         let (base, _) = split_worker_rank(worker_url);
         let grpc = crate::backend::is_grpc_url(base);
         let (sources, (model, base_models)) =
-            tokio::join!(fetch_kv_event_sources(&self.client, base, api_key), async {
+            tokio::join!(fetch_source_report(&self.client, base, api_key), async {
                 if let Some(model) = discovery
                     .model_id
                     .as_ref()
@@ -734,10 +780,15 @@ impl KvIndexSupervisor {
                 }
             },);
         discovery.base_models = base_models;
-        let Ok(sources) = sources else {
-            discovery.sources = sources;
-            return discovery;
+        let report = match sources {
+            Ok(report) => report,
+            Err(error) => {
+                discovery.sources = Err(error);
+                return discovery;
+            }
         };
+        discovery.extra_publishers = report.has_extra_publishers();
+        let sources = report.entries;
         if sources.is_empty() {
             return failed_hybrid_discovery(
                 SourcesProbe::Failed,
@@ -829,7 +880,7 @@ impl KvIndexSupervisor {
         &self,
         worker_url: &str,
         api_key: Option<&str>,
-        discovery: &WorkerDiscovery,
+        discovery: &mut WorkerDiscovery,
     ) -> Result<(), (SourcesProbe, &'static str)> {
         if discovery.hybrid.is_none() {
             return Ok(());
@@ -850,6 +901,10 @@ impl KvIndexSupervisor {
                 Ok(())
             }
             StaticHybridMatch::Matches => Ok(()),
+            StaticHybridMatch::ExtraPublishers { .. } => {
+                discovery.extra_publishers = true;
+                Ok(())
+            }
         }
     }
 
@@ -918,6 +973,7 @@ fn failed_hybrid_discovery(probe: SourcesProbe, error: String) -> WorkerDiscover
             detail: error.clone(),
         }),
         model_id: Err(error),
+        extra_publishers: false,
         base_models: None,
         hybrid: None,
         assumed_plain_full: false,
@@ -961,6 +1017,10 @@ async fn discover_worker(
             metadata,
             get_grpc_model_info_with_auth(worker_url, api_key, timeout),
         );
+        let extra_publishers = sources
+            .as_ref()
+            .is_ok_and(probe::SourceReport::has_extra_publishers);
+        let sources = sources.map(|report| report.entries);
         let report = server
             .as_ref()
             .ok()
@@ -1018,6 +1078,7 @@ async fn discover_worker(
         let mut discovery =
             native_worker_discovery(worker_url, server_info, sources, model_id, layout);
         discovery.base_models = Some(base_models);
+        discovery.extra_publishers = extra_publishers;
         discovery.native_startup = report;
         if verify_grpc_instance && discovery.hybrid.is_some() {
             // Bracket the layout RPC with instance IDs across a same-address restart.
@@ -1038,6 +1099,7 @@ async fn discover_worker(
                     .to_string(),
             ),
             sources: fetch_kv_event_sources(client, worker_url, api_key).await,
+            extra_publishers: false,
             model_id: Ok(Some(worker_url.to_string())),
             base_models: None,
             hybrid: None,
@@ -1086,6 +1148,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
                 ),
             }),
             model_id: Ok(Some(model)),
+            extra_publishers: false,
             base_models: None,
             hybrid: config.hybrid.clone(),
             assumed_plain_full: false,
@@ -1129,6 +1192,7 @@ fn static_worker_discovery(worker_url: &str, config: &StaticKvEventSources) -> W
     WorkerDiscovery {
         server_info: Ok(server_info),
         sources: Ok(sources),
+        extra_publishers: false,
         model_id: Ok(Some(model)),
         base_models: None,
         hybrid: config.hybrid.clone(),
@@ -1191,7 +1255,13 @@ async fn discover_full_attention_http_worker(
         .as_ref()
         .map(|info| Some(server_model_id(info).unwrap_or_else(|| worker_url.to_string())))
         .map_err(Clone::clone);
-    let mut discovery = native_worker_discovery(worker_url, server_info, sources, model_id, layout);
+    let mut discovery = native_worker_discovery(
+        worker_url,
+        server_info,
+        sources.map(|report| report.entries),
+        model_id,
+        layout,
+    );
     discovery.base_models = server.base_models;
     discovery.engine_cache_configs = server.engine_cache_configs;
     discovery.native_startup = server.native_startup;
@@ -1259,6 +1329,7 @@ fn native_worker_discovery(
     WorkerDiscovery {
         server_info,
         sources,
+        extra_publishers: false,
         model_id,
         base_models: None,
         hybrid,

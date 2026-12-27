@@ -837,6 +837,19 @@ fn http_rendered_image(body: &serde_json::Value) -> Result<(Vec<u32>, ImagePrefi
     Ok((tokens, image))
 }
 
+/// Even explicit IDs need the Worker's render when it applies a suffix or truncation.
+pub(crate) fn completion_ids_need_render(request: &CompletionRequest) -> bool {
+    let suffix_is_null = request
+        .other
+        .get("suffix")
+        .map_or(request.suffix.is_none(), serde_json::Value::is_null);
+    !suffix_is_null
+        || request
+            .other
+            .get("truncate_prompt_tokens")
+            .is_some_and(|value| !value.is_null())
+}
+
 /// Prepare request-local token evidence without serializing the completion.
 /// A non-Direct plan returns no evidence and must not complete a preparation
 /// OnceCell: a later retry may need the ordinary Worker preparation path.
@@ -845,17 +858,7 @@ pub(crate) fn prepare_completion_direct_inputs(
     workers: &[Arc<dyn Worker>],
 ) -> Option<WorkerTokenInputs> {
     http_cache_identity(&request.other, "/v1/completions").ok()?;
-    let suffix_is_null = request
-        .other
-        .get("suffix")
-        .map_or(request.suffix.is_none(), serde_json::Value::is_null);
-    if !completion_lora_is_null(request)
-        || !suffix_is_null
-        || request
-            .other
-            .get("truncate_prompt_tokens")
-            .is_some_and(|value| !value.is_null())
-    {
+    if !completion_lora_is_null(request) || completion_ids_need_render(request) {
         return None;
     }
     let prompts = if let Some(prompt) = request.other.get("prompt") {

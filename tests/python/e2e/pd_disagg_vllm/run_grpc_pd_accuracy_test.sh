@@ -42,6 +42,11 @@ LM_EVAL_CONCURRENCY=${LM_EVAL_CONCURRENCY:-10}
 STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-900}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BYPASS_HASH_ARGS=()
+BYPASS_DECODE_ARGS=()
+if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  source "$SCRIPT_DIR/prefill_bypass.sh"
+fi
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 LOG_DIR=${LOG_DIR:-/tmp/vllm-router-grpc-pd}
 mkdir -p "$LOG_DIR"
@@ -198,6 +203,10 @@ launch_worker() {
   local grpc=$4
   local side=$5
   local role=$6
+  local -a cache_args=(--enable-prefix-caching)
+  if [[ "$name" == "decode" && "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+    cache_args=("${BYPASS_DECODE_ARGS[@]}")
+  fi
   local kv
   kv=$(printf '{"kv_connector":"NixlConnector","kv_role":"%s"}' "$role")
   echo "launch ${name} gpus=${gpus} dp=${INTRA_NODE_DP_SIZE} http=${http} grpc=${grpc} side=${side} role=${role}"
@@ -217,7 +226,7 @@ launch_worker() {
       --block-size "$BLOCK_SIZE" \
       --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
       --enforce-eager \
-      --enable-prefix-caching \
+      "${BYPASS_HASH_ARGS[@]}" "${cache_args[@]}" \
       --disable-hybrid-kv-cache-manager \
       --served-model-name "$SERVED_MODEL" \
       --kv-transfer-config "$kv" \
@@ -275,6 +284,10 @@ then
   echo "chat accuracy failed" >&2
   tail -n 80 "${LOG_DIR}/router.log" || true
   exit 1
+fi
+
+if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  check_prefill_bypass "$ROUTER" "grpc://127.0.0.1:$PREFILL_GRPC_PORT" "grpc://127.0.0.1:$DECODE_GRPC_PORT" "$SERVED_MODEL" "$BLOCK_SIZE"
 fi
 
 if [[ "$RUN_LM_EVAL" == "1" ]]; then
