@@ -15,7 +15,12 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    "path", [".buildkite/pipeline.yml", "tests/python/buildkite/test_skip_docs.py"]
+    "path",
+    [
+        ".buildkite/pipeline.yml",
+        ".github/workflows/pre-commit.yml",
+        "tests/python/buildkite/test_skip_docs.py",
+    ],
 )
 def test_ci_and_test_changes_are_not_docs(path):
     assert not skip_docs.is_doc(path)
@@ -104,6 +109,20 @@ class TestDocsOnlyChanges:
         (self.root / "README.md").unlink()
         self.commit()
         assert skip_docs.docs_only_change(self.env)
+
+    def test_codeowners_with_ready_label(self):
+        env = {**self.env, "BUILDKITE_PULL_REQUEST_LABELS": "ready"}
+        self.write(".github/CODEOWNERS", "* @owner\n")
+        self.commit()
+        assert skip_docs.docs_only_change(env)
+
+        self.write("README.md", "updated\n")
+        self.commit()
+        assert skip_docs.docs_only_change(env)
+
+        self.write("src/main.rs", 'fn main() { println!("hi"); }\n')
+        self.commit()
+        assert not skip_docs.docs_only_change(env)
 
     def test_mixed_change(self):
         self.write("README.md", "updated\n")

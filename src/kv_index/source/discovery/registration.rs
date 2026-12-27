@@ -87,12 +87,14 @@ impl KvIndexSupervisor {
             Err(unavailable) => {
                 // A sibling add must not cancel or accelerate an existing retry.
                 // Only a refresh can disarm it on an unsupported endpoint.
-                if full_attention_http && observed.is_none() && unavailable.probe.retryable() {
+                if self.full_attention_http && observed.is_none() && unavailable.probe.retryable() {
                     if let Some(lifecycle) = &expected_lifecycle {
                         let mut state = lifecycle.state.lock();
+                        // A previously verified static or gRPC source can also
+                        // fail revalidation transiently during replacement.
                         if !state.retry_sources
                             && state.info.is_none()
-                            && state.descriptor.is_none()
+                            && (full_attention_http || state.descriptor.is_some())
                         {
                             state.retry_sources = true;
                             state.checked = None;
@@ -162,16 +164,17 @@ impl KvIndexSupervisor {
                     if !workers.contains_key(worker_url)
                         && self.lifecycle_is_current(worker_url, &previous)
                     {
-                        let lifecycle = Arc::new(WorkerLifecycle::new(
+                        let mut lifecycle = WorkerLifecycle::new(
                             Arc::new(AtomicBool::new(false)),
                             false,
                             descriptor,
-                        ));
+                        );
+                        lifecycle.admission = previous.admission;
                         lifecycle.state.lock().hash_fence =
                             HashFence::from_mismatch(Some(report), NATIVE_HASH_ALGORITHM, None);
                         self.publish_registration(
                             worker_url,
-                            lifecycle,
+                            Arc::new(lifecycle),
                             &info,
                             discovery.base_models,
                         );
@@ -342,6 +345,9 @@ impl KvIndexSupervisor {
         // Publish the new registration while holding the source-owner lock.
         let active = Arc::new(AtomicBool::new(!load_only));
         let mut lifecycle = WorkerLifecycle::new(active.clone(), !load_only, descriptor);
+        if let Some(previous) = &expected_lifecycle {
+            lifecycle.admission = previous.admission;
+        }
         // Keep the original single publisher even if hash admission rejected it.
         // A later metrics report can restore credit without a worker re-add.
         lifecycle.external_rank = publisher_rank.filter(|rank| {
@@ -472,6 +478,7 @@ impl KvIndexSupervisor {
                 worker_origin,
                 replay_endpoints,
                 live_sources,
+                single_publisher: sources.len() == 1 && !discovery.extra_publishers,
                 ranks: ranks.clone(),
                 indexer,
                 handles,
