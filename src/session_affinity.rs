@@ -26,9 +26,32 @@ pub enum AffinityOutcome {
     Bind,
     Rebind,
     RetryBypass,
-    /// Soft mode called the policy and it selected the current pin. The pin
-    /// stays. The policy already recorded this request.
+}
+
+/// Internal routing result. `Kept` stays inside this module: the policy ran
+/// and selected the current pin, so the request is not recorded again.
+/// Public callers see `StickyHit`, the outcome #658 already returns when the
+/// pin stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteResult {
+    NoSession,
+    StickyHit,
+    Bind,
+    Rebind,
+    RetryBypass,
     Kept,
+}
+
+impl RouteResult {
+    fn published(self) -> AffinityOutcome {
+        match self {
+            Self::NoSession => AffinityOutcome::NoSession,
+            Self::StickyHit | Self::Kept => AffinityOutcome::StickyHit,
+            Self::Bind => AffinityOutcome::Bind,
+            Self::Rebind => AffinityOutcome::Rebind,
+            Self::RetryBypass => AffinityOutcome::RetryBypass,
+        }
+    }
 }
 
 /// Live pins per worker registration, copied for one first pick.
@@ -348,13 +371,30 @@ impl SessionAffinity {
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, AffinityOutcome)> {
+        self.select_pin(policy, request, first_pick, prompt)
+            .map(|(idx, outcome)| (idx, outcome.published()))
+    }
+
+    pub(crate) fn select_pin<'p>(
+        &self,
+        policy: &dyn LoadBalancingPolicy,
+        request: PinRequest<'_>,
+        first_pick: impl FnOnce(&[String]) -> Option<usize>,
+        prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
+    ) -> Option<(usize, RouteResult)> {
         // P/D candidates report the stage sample. Regular candidates report
-        // in-flight load. Fair share reads that same sample.
-        let loads: Vec<usize> = request
-            .candidates
-            .iter()
-            .map(|worker| worker.load())
-            .collect();
+        // in-flight load. Fair share reads that same sample, and only in soft
+        // mode: hard hits and unkeyed requests do not scan the pool.
+        let loads: Vec<usize> = if self.mode == Mode::Soft {
+            request
+                .candidates
+                .iter()
+                .map(|worker| worker.load())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let load_view = (self.mode == Mode::Soft).then_some(loads.as_slice());
         let (idx, outcome) = self.route_with(
             request.key,
             request.registered,
@@ -362,7 +402,7 @@ impl SessionAffinity {
             policy.ranks_by_load(),
             RouteHold {
                 held: request.hold,
-                loads: Some(&loads),
+                loads: load_view,
             },
             |counts, avoid| {
                 let base = retry_exclusions(request.candidates, request.excluded);
@@ -381,7 +421,7 @@ impl SessionAffinity {
                 }
             },
         )?;
-        if outcome == AffinityOutcome::StickyHit {
+        if outcome == RouteResult::StickyHit {
             let prompt = prompt(&request.registered[idx]);
             policy.record_sticky_hit(request.candidates[idx].as_ref(), prompt, request.stage);
         }
@@ -453,6 +493,7 @@ impl SessionAffinity {
             },
             |counts, _avoid| first_pick(counts),
         )
+        .map(|(idx, outcome)| (idx, outcome.published()))
     }
 
     fn route_with<F>(
@@ -463,7 +504,7 @@ impl SessionAffinity {
         wants_session_counts: bool,
         route: RouteHold<'_>,
         first_pick: F,
-    ) -> Option<(usize, AffinityOutcome)>
+    ) -> Option<(usize, RouteResult)>
     where
         F: FnOnce(Option<&SessionCounts>, Option<usize>) -> Option<usize>,
     {
@@ -471,7 +512,7 @@ impl SessionAffinity {
         let loads = route.loads;
         if !self.is_enabled() {
             let idx = first_pick(None, None)?;
-            return Some((idx, AffinityOutcome::NoSession));
+            return Some((idx, RouteResult::NoSession));
         }
         let Some(key) = key.filter(|key| !key.is_empty()) else {
             {
@@ -479,14 +520,14 @@ impl SessionAffinity {
                 evict_expired(&mut store, self.ttl, Instant::now());
             }
             let idx = first_pick(None, None)?;
-            return Some((idx, AffinityOutcome::NoSession));
+            return Some((idx, RouteResult::NoSession));
         };
         // A deferred commit carries the admission binder. If finish_session
         // already aborted it, place without looking up the key — a new binder
         // would rebind a session that just ended.
         if held.is_some_and(SessionHold::aborted) {
             let idx = first_pick(None, None)?;
-            return Some((idx, AffinityOutcome::NoSession));
+            return Some((idx, RouteResult::NoSession));
         }
 
         let binder = match held.and_then(SessionHold::binder) {
@@ -510,7 +551,7 @@ impl SessionAffinity {
                 drop(_bind);
                 self.drop_unused_binder(key, binder);
                 let idx = first_pick(None, None)?;
-                return Some((idx, AffinityOutcome::NoSession));
+                return Some((idx, RouteResult::NoSession));
             }
             let snapshot = |store: &SessionStore| {
                 wants_session_counts.then(|| SessionCounts {
@@ -522,16 +563,17 @@ impl SessionAffinity {
                     let counts = snapshot(&store);
                     drop(store);
                     let idx = first_pick(counts.as_ref(), None)?;
-                    return Some((idx, AffinityOutcome::RetryBypass));
+                    return Some((idx, RouteResult::RetryBypass));
                 }
                 if self.mode != Mode::Soft {
                     touch(&mut store, key, self.ttl, now);
-                    return Some((idx, AffinityOutcome::StickyHit));
+                    return Some((idx, RouteResult::StickyHit));
                 }
-                // Fair share reads every candidate. Do that outside the map
-                // lock, then touch only if this pin is still the one we saw.
+                // Fair share reads the healthy workers this request can still
+                // use. Do that outside the map lock, then touch only if this
+                // pin is still the one we saw.
                 drop(store);
-                let holds = holds_under_fair_share(workers, idx, loads);
+                let holds = holds_under_fair_share(workers, idx, loads, excluded);
                 let mut store = self.store.lock().unwrap();
                 // finish_session can retire this binder during the scan. A new
                 // binder on the same worker must not be touched by the old request.
@@ -541,7 +583,7 @@ impl SessionAffinity {
                     .is_some_and(|current| Arc::ptr_eq(current, &binder));
                 if holds && same_binder && live_pin(&store, key, workers) == Some(idx) {
                     touch(&mut store, key, self.ttl, Instant::now());
-                    return Some((idx, AffinityOutcome::StickyHit));
+                    return Some((idx, RouteResult::StickyHit));
                 }
                 (snapshot(&store), store.pins.contains_key(key), Some(idx))
             } else {
@@ -565,17 +607,18 @@ impl SessionAffinity {
         if !self.insert_pin(&binder, key, worker, Instant::now()) {
             drop(_bind);
             self.drop_unused_binder(key, binder);
-            return Some((idx, AffinityOutcome::NoSession));
+            return Some((idx, RouteResult::NoSession));
         }
         // The policy already ran. Staying on the rejected pin is not a sticky
         // hit: that label means the policy was skipped, and the router would
-        // record the request a second time.
+        // record the request a second time. Callers see StickyHit, the same
+        // public outcome #658 already returns when the pin stays.
         let outcome = if !had_pin {
-            AffinityOutcome::Bind
+            RouteResult::Bind
         } else if rejected == Some(idx) {
-            AffinityOutcome::Kept
+            RouteResult::Kept
         } else {
-            AffinityOutcome::Rebind
+            RouteResult::Rebind
         };
         Some((idx, outcome))
     }
@@ -662,23 +705,33 @@ impl Drop for SessionHold {
 
 /// Same fair share as kv_aware decode: `ceil((sum(load) + 1) / n)`.
 /// The pin stays only while its load is strictly below that share.
+/// `n` and the sum cover healthy workers this request can still use.
 fn sampled_load(workers: &[Arc<dyn Worker>], index: usize, loads: Option<&[usize]>) -> usize {
     loads
         .and_then(|loads| loads.get(index).copied())
         .unwrap_or_else(|| workers[index].load())
 }
 
+fn eligible_for_share(worker: &dyn Worker, excluded: &[String]) -> bool {
+    worker.is_healthy() && worker.is_available() && !excluded.iter().any(|url| url == worker.url())
+}
+
 fn holds_under_fair_share(
     workers: &[Arc<dyn Worker>],
     pinned: usize,
     loads: Option<&[usize]>,
+    excluded: &[String],
 ) -> bool {
-    let width = workers.len() as u128;
-    if width == 0 {
+    let eligible: Vec<usize> = (0..workers.len())
+        .filter(|&index| eligible_for_share(workers[index].as_ref(), excluded))
+        .collect();
+    let width = eligible.len() as u128;
+    if width == 0 || !eligible.contains(&pinned) {
         return false;
     }
-    let sum = (0..workers.len())
-        .map(|index| sampled_load(workers, index, loads) as u128)
+    let sum = eligible
+        .iter()
+        .map(|&index| sampled_load(workers, index, loads) as u128)
         .sum::<u128>();
     let fair_share = (sum + 1).div_ceil(width);
     (sampled_load(workers, pinned, loads) as u128) < fair_share
@@ -940,6 +993,41 @@ mod tests {
     }
 
     #[test]
+    fn soft_fair_share_ignores_unhealthy_and_retry_excluded_workers() {
+        let policy = crate::policies::RoundRobinPolicy::new();
+        for exclude_busy in [false, true] {
+            let affinity = SessionAffinity::soft(7200);
+            let workers = with_loads(&[2, 0, 9]);
+            let excluded = if exclude_busy {
+                vec![workers[2].url().to_string()]
+            } else {
+                workers[2].set_healthy(false);
+                Vec::new()
+            };
+            affinity
+                .select(
+                    &policy,
+                    pin_request("chat", &workers, &[]),
+                    |_| Some(0),
+                    |_| None,
+                )
+                .unwrap();
+            let (again, outcome) = affinity
+                .select(
+                    &policy,
+                    pin_request("chat", &workers, &excluded),
+                    |skip| {
+                        assert!(skip.iter().any(|url| url == workers[0].url()));
+                        Some(1)
+                    },
+                    |_| None,
+                )
+                .unwrap();
+            assert_eq!((again, outcome), (1, AffinityOutcome::Rebind));
+        }
+    }
+
+    #[test]
     fn soft_over_share_skips_the_pin_when_another_worker_exists() {
         let affinity = SessionAffinity::soft(7200);
         let workers = with_loads(&[5, 0]);
@@ -986,14 +1074,11 @@ mod tests {
             .select(
                 &policy,
                 pin_request("chat", &workers, &excluded),
-                |skip| {
-                    assert!(!skip.iter().any(|url| url == workers[0].url()));
-                    Some(0)
-                },
+                |_| panic!("retry exclusion left only the pin eligible"),
                 |_| None,
             )
             .unwrap();
-        assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
+        assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
     }
 
@@ -1015,14 +1100,11 @@ mod tests {
             .select(
                 &policy,
                 pin_request("chat", &workers, &[]),
-                |skip| {
-                    assert!(skip.is_empty());
-                    Some(0)
-                },
+                |_| panic!("the only healthy worker is the pin"),
                 |_| None,
             )
             .unwrap();
-        assert_eq!((again, outcome), (0, AffinityOutcome::Kept));
+        assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
     }
 
@@ -1114,8 +1196,7 @@ mod tests {
     #[test]
     fn soft_same_worker_records_one_policy_decision() {
         let affinity = SessionAffinity::soft(7200);
-        let workers = with_loads(&[5, 0]);
-        workers[1].set_healthy(false);
+        let workers = with_loads(&[5, 0, 0]);
         let policy = crate::policies::RoundRobinPolicy::new();
         let calls = AtomicUsize::new(0);
         affinity
@@ -1140,7 +1221,7 @@ mod tests {
                 |_| None,
             )
             .unwrap();
-        assert_eq!(outcome, AffinityOutcome::Kept);
+        assert_eq!(outcome, AffinityOutcome::StickyHit);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

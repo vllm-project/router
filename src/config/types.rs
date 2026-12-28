@@ -12,6 +12,7 @@ use crate::program_core::{
 /// Session pin in front of `--policy`. `off` is the current behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SessionAffinityMode {
     #[default]
     Off,
