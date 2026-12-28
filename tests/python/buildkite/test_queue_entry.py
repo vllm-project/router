@@ -115,17 +115,31 @@ def test_reject_unverified_group(repo, failure):
         skip_docs.plan(env)
 
 
-def test_pr_labels_never_launch_gpu_jobs(repo):
-    plan = skip_docs.plan(
-        {
-            "BUILDKITE_PULL_REQUEST": "42",
-            "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "main",
-            "BUILDKITE_PULL_REQUEST_LABELS": "ready,nightly-test",
-        }
-    )
-    assert keys(plan) == {"build", "upload-precheck-pipeline"}
+PR = {
+    "BUILDKITE_PULL_REQUEST": "42",
+    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "main",
+}
+
+
+@pytest.mark.parametrize(
+    "labels", ["ready", "nightly-test", "ready,nightly-test", "bug,ready"]
+)
+def test_pr_uploads_one_cpu_suite(repo, labels):
+    plan = skip_docs.plan({**PR, "BUILDKITE_PULL_REQUEST_LABELS": labels})
+    assert [step["key"] for step in plan["steps"]] == [
+        "build",
+        "upload-precheck-pipeline",
+    ]
     assert len(plan["steps"][0]["steps"]) == 2
-    assert 'includes "ready"' in plan["steps"][-1]["if"]
+
+
+@pytest.mark.parametrize("labels", [None, "", "bug", "not-ready,nightly-test-extra"])
+def test_missing_test_label_blocks_before_l1(repo, labels):
+    env = PR.copy()
+    if labels is not None:
+        env["BUILDKITE_PULL_REQUEST_LABELS"] = labels
+    with pytest.raises(SystemExit, match="ready or nightly-test"):
+        skip_docs.plan(env)
 
 
 def test_main_push_docs_and_schedule(monkeypatch, repo):
@@ -133,6 +147,7 @@ def test_main_push_docs_and_schedule(monkeypatch, repo):
     assert skip_docs.plan(main) is None
     monkeypatch.setattr(skip_docs, "docs_only_change", lambda env: True)
     assert skip_docs.plan(QUEUE) is None
+    assert skip_docs.plan(PR) is None
     for override in ({"NIGHTLY": "1"}, {"BUILDKITE_SOURCE": "schedule"}):
         plan = skip_docs.plan({**main, **override})
         assert keys(plan) == {"build", "image-build", "upload-nightly-pipeline"}

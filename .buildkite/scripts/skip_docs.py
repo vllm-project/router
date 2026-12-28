@@ -90,17 +90,12 @@ def plan(env: Mapping[str, str]) -> dict | None:
         return None
     if docs_only_change(env):
         return None
-    pipeline = bootstrap({"precheck"})
-    if pr and env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") == default:
-        pipeline["steps"].append(
-            {
-                "label": "Require ready or nightly-test before queue admission",
-                "if": '!(build.pull_request.labels includes "ready") && !(build.pull_request.labels includes "nightly-test")',
-                "command": "echo 'Apply ready or nightly-test and rebuild before queueing.' && exit 1",
-                "agents": {"queue": "medium_cpu_queue_premerge"},
-            }
-        )
-    return pipeline
+    if pr and env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH", default) == default:
+        labels = env.get("BUILDKITE_PULL_REQUEST_LABELS", "").split(",")
+        if queue_entry.LABELS.isdisjoint(labels):
+            # A successful no-op would satisfy the required PR check without L1.
+            raise SystemExit("Apply ready or nightly-test and rebuild to start L1.")
+    return bootstrap({"precheck"})
 
 
 def main() -> None:

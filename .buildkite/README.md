@@ -25,13 +25,16 @@ Scheduled and explicit `NIGHTLY=1` builds bypass the docs exemption and filters.
 
 | Stage | Trigger | Work |
 | --- | --- | --- |
-| L1 | PR head | Fast release build and wheel, then `test-precheck.yml` on CPU. Keep Rust integration and mock KV coverage here until timing data supports moving them. |
+| L1 | PR head with `ready` or `nightly-test` | Fast release build and wheel, then `test-precheck.yml` on CPU. Keep Rust integration and mock KV coverage here until timing data supports moving them. |
 | L2 | Default branch merge group | Compile Rust test targets. `ready` selects `test-ready.yml`, including both AMD smokes. `nightly-test` selects `test-nightly.yml`, including both AMD matrices. |
 | L3 | Nightly schedule | Full `test-nightly.yml` with existing hardware controls, coverage and artifacts. |
 
-A label alone launches no GPU work. On code PRs to the default branch the
-admission check requires at least one test label. Rebuild after applying a
-missing label. Manual merge and Merge when ready use the same queue path.
+For code PRs to the default branch, the bootstrap fails before any build or
+test upload until a test label is present. Either label starts one CPU suite
+per build, even when both labels are present. New commits on a labeled PR
+rerun L1. Enable label change rebuilds or rebuild manually after labeling.
+Verified docs-only PRs remain exempt. GPU work waits for the merge queue.
+Manual merge and Merge when ready use the same queue path.
 With both labels, each suite filters independently. Ready smokes and Nightly
 accuracy, coverage and performance jobs are distinct. Both uploads share one
 build group and one NVIDIA image step. Nightly uses full optimization and
