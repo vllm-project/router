@@ -4916,7 +4916,7 @@ async fn test_add_worker_rejects_mixed_scheme() {
         binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
         ..Default::default()
     })));
-    let err = router.add_worker("http://worker:8000").await.unwrap_err();
+    let err = router.add_worker("https://worker:8000").await.unwrap_err();
     assert!(err.contains("gRPC workers"), "{err}");
 }
 
