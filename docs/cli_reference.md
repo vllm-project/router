@@ -295,6 +295,10 @@ Health checks for workers registered through `--enable-igw` remain anonymous.
 With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
 the token for health, inference and control RPCs.
 Clients authenticate to the router separately with `--api-key-validation-urls`.
+The router caches up to 4,096 successful client validations for 60 seconds each.
+Cache hits do not extend that interval. Concurrent requests for the same key
+can share a validation. Each validation URL gets up to five seconds to respond.
+Rejected keys and validation errors are retried on the next request.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
