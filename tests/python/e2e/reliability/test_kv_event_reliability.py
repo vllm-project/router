@@ -59,8 +59,8 @@ def test_missing_store_is_indexed_only_after_replay(acc_case):
 @pytest.mark.parametrize("operation", ["clear", "evict"])
 def test_02_missing_cache_removal_is_replayed(acc_case, operation):
     """Drop a worker Clear or eviction while B continues processing requests."""
-    from tests.python.e2e.acc.kv_events import batch_events
-    from tests.python.e2e.acc.runtime import wait_for
+    from tests.python.e2e.helpers.kv_events import batch_events
+    from tests.python.e2e.helpers.kv_runtime import wait_for
 
     case = acc_case
     target = case.a_prompts[0]
@@ -167,8 +167,8 @@ def test_05_progress_renews_idle_deadline(acc_case):
     "acc_case", [False, True], indirect=True, ids=["compatible", "strict"]
 )
 def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
-    from tests.python.e2e.acc.kv_events import batch_events
-    from tests.python.e2e.acc.runtime import wait_for
+    from tests.python.e2e.helpers.kv_events import batch_events
+    from tests.python.e2e.helpers.kv_runtime import wait_for
 
     case = acc_case
     missing, trigger, request = case.gap()
@@ -198,6 +198,10 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
     assert case.a.request_count() - requests_before_attempts == 3
     assert case.a.subscribed.wait(15), (
         "Router did not establish the replacement KV subscription"
+    )
+    wait_for(
+        lambda: case.metric("vllm_router_kv_source_state", state="fallback") == 1,
+        "only the exhausted source in fallback",
     )
     case.assert_a_credit(False, actual_cached=32)
     case.check_b(updates=True)
@@ -231,6 +235,10 @@ def test_06_retry_budget_uses_configured_recovery_mode(acc_case):
     renewed = case.new_prompt()
     case.prime(0, renewed)
     case.assert_a_credit(True, tokens=renewed, actual_cached=32)
+    wait_for(
+        lambda: case.metric("vllm_router_kv_source_state", state="exact") == 2,
+        "both sources exact after clear",
+    )
     assert trigger > missing[0]
 
 
@@ -284,7 +292,7 @@ def test_09_identical_live_replay_overlap(acc_case):
 
 
 def test_10_conflicting_overlap_survives_retry(acc_case):
-    from tests.python.e2e.acc.kv_events import empty_batch
+    from tests.python.e2e.helpers.kv_events import empty_batch
 
     case = acc_case
     missing, trigger, request = case.gap()
@@ -300,7 +308,7 @@ def test_10_conflicting_overlap_survives_retry(acc_case):
 
 @pytest.mark.parametrize("conflicting", [False, True], ids=["matching", "conflicting"])
 def test_11_long_replay_keeps_old_overlap_evidence(acc_case, conflicting):
-    from tests.python.e2e.acc.kv_events import empty_batch
+    from tests.python.e2e.helpers.kv_events import empty_batch
 
     case = acc_case
     missing, trigger, request = case.gap(count=1)
@@ -324,7 +332,7 @@ def test_11_long_replay_keeps_old_overlap_evidence(acc_case, conflicting):
 
 @pytest.mark.parametrize("acc_case", [True], indirect=True, ids=["strict"])
 def test_12_live_buffer_overflow_preserves_known_conflict(acc_case):
-    from tests.python.e2e.acc.kv_events import empty_batch
+    from tests.python.e2e.helpers.kv_events import empty_batch
 
     case = acc_case
     missing, trigger, request = case.gap(count=1)
@@ -356,7 +364,7 @@ def test_12_live_buffer_overflow_preserves_known_conflict(acc_case):
 
 
 def test_13_disconnect_during_replay_fences_old_reply(acc_case):
-    from tests.python.e2e.acc.runtime import wait_for
+    from tests.python.e2e.helpers.kv_runtime import wait_for
 
     case = acc_case
     missing, trigger, request = case.gap()
@@ -382,8 +390,8 @@ def test_13_disconnect_during_replay_fences_old_reply(acc_case):
 
 
 def test_14_worker_replacement_rejects_old_cache_evidence(acc_case):
-    from tests.python.e2e.acc.kv_events import batch_events
-    from tests.python.e2e.acc.runtime import wait_for
+    from tests.python.e2e.helpers.kv_events import batch_events
+    from tests.python.e2e.helpers.kv_runtime import wait_for
 
     case = acc_case
     target = case.a_prompts.pop()
@@ -452,7 +460,7 @@ def test_15_repeated_faults_recover(acc_case):
 
 def test_16_measure_routing_during_cache_credit_suspension(acc_case):
     """Measure cold-B diversion using fresh A-only prefixes, with normal routing."""
-    from tests.python.e2e.acc.runtime import wait_for
+    from tests.python.e2e.helpers.kv_runtime import wait_for
 
     case = acc_case
     # Keep B's health probes separate from the measured requests: while a cold

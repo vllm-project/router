@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 def proxy_transport():
     import zmq
 
-    from tests.python.e2e.acc.kv_events import KvEventProxy
+    from tests.python.e2e.helpers.kv_events import KvEventProxy
 
     context = zmq.Context()
     native = context.socket(zmq.XPUB)
@@ -48,7 +48,7 @@ def _receive(socket):
 
 
 def test_native_payload_survives_forwarding_and_replay(proxy_transport):
-    from tests.python.e2e.acc.kv_events import empty_batch
+    from tests.python.e2e.helpers.kv_events import empty_batch
 
     native, proxy, subscriber, dealer = proxy_transport
     payload = empty_batch()
@@ -129,7 +129,7 @@ def test_idle_boundary_arms_manual_replay(proxy_transport):
 
 
 def test_late_reply_retains_original_publisher_topic(proxy_transport):
-    from tests.python.e2e.acc.kv_events import empty_batch
+    from tests.python.e2e.helpers.kv_events import empty_batch
 
     _, proxy, _, dealer = proxy_transport
     proxy.pause()

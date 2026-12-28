@@ -114,6 +114,8 @@ pub struct MockVllmRs {
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
     pub server_info: pb::ServerInfo,
     pub served_model_name: String,
+    pub served_model_aliases: Vec<String>,
+    pub supports_token_ids_input: bool,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
     /// Remaining prefill tokens to stream before the output frames.
     pub progress: Vec<u64>,
@@ -187,10 +189,12 @@ impl Default for MockVllmRs {
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
             server_info: pb::ServerInfo {
-                engine_version: "mock".into(),
+                engine_version: "0.30.0".into(),
                 ..Default::default()
             },
             served_model_name: String::new(),
+            served_model_aliases: Vec::new(),
+            supports_token_ids_input: true,
             next_generate: Default::default(),
         }
     }
@@ -587,7 +591,8 @@ macro_rules! mock_control {
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),
-                    supports_token_ids_input: true,
+                    served_model_aliases: self.served_model_aliases.clone(),
+                    supports_token_ids_input: self.supports_token_ids_input,
                     ..Default::default()
                 }))
             }
