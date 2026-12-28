@@ -709,10 +709,13 @@ impl Router {
         let (tx, rx) = tokio::sync::watch::channel(HashMap::new());
         let worker_loads = Arc::new(rx);
 
-        // Check if default policy is power_of_two for load monitoring
-        let load_monitor_handle = if default_policy.name() == "power_of_two" {
+        let load_monitor_handle = if let crate::config::PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        } = &ctx.router_config.policy
+        {
             let monitor_urls = worker_urls.clone();
-            let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
+            // Direct AppContext users can bypass configuration validation.
+            let monitor_interval = (*load_check_interval_secs).max(1);
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
             let monitor_api_key = ctx.router_config.api_key.clone();
