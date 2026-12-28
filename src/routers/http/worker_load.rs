@@ -9,10 +9,12 @@
 
 use std::collections::HashMap;
 
+#[allow(dead_code)] // production poll is fetch_worker_load; tests lock this spelling
 pub(super) fn worker_load_url(worker_url: &str) -> String {
     format!("{worker_url}/load")
 }
 
+#[allow(dead_code)] // production poll is fetch_worker_load; tests lock this spelling
 pub(super) fn parse_worker_load(bytes: &[u8]) -> Option<isize> {
     let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     data.get("server_load")
