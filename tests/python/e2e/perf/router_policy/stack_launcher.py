@@ -303,7 +303,7 @@ def engine_command(run: RouterPolicyStack, i: int):
         "endpoint": f"tcp://127.0.0.1:{ports['kv_pub'][i]}",
         "replay_endpoint": f"tcp://127.0.0.1:{ports['kv_replay'][i]}",
         "buffer_steps": 10000,
-        # vLLM 0.30 has no instance_topic option; use a fresh topic per start.
+        # Give each worker start a unique topic, including after a retry.
         "topic": uuid4().hex,
     }
     return vllm_rs_serve_cmd(

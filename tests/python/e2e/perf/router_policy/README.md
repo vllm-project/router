@@ -99,16 +99,16 @@ report startup time. In `calibration.json`, `wall_seconds` includes startup
 and cleanup, while `makespan_seconds` is the measured request window.
 The 180-minute PD budget is provisional until measured on the four-L4 lane.
 
-All six scenarios use the same vLLM 0.30.0 KV-event contract described in the
+All six scenarios run on vLLM 0.36.0 in CI and follow the
 [KV-aware worker requirements](https://github.com/vllm-project/router/blob/main/docs/load_balancing/kv_aware.md#worker-requirements).
 Each case sets `workers.per_worker.prefix_caching_hash_algo` to `sha256_cbor`;
 the launcher passes `--prefix-caching-hash-algo sha256_cbor` after the `vllm-rs`
 `--` separator. Workers receive `VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES=0` so events
 carry complete 32-byte hashes. Every worker start gets a fresh UUID topic in
 `--kv-events-config`, alongside the reserved live and replay endpoints. This
-also applies to both Prefill and Decode in PD cells. The newer `instance_topic`
-option is not used because vLLM 0.30.0 does not support it. The effective flags
-and topic are retained in `engine*.log.command.json`.
+also applies to both Prefill and Decode in PD cells. The launcher sets `topic`
+directly because vLLM 0.36.0 has no `instance_topic` option. The effective
+flags and topic are retained in `engine*.log.command.json`.
 
 When replay exits, [`log_summary.py`](log_summary.py) writes **`calibration.json`** (TTFT, TPOT, JCT, concurrency, task count, and the other cell stats); when the cell is ok, the same JSON is copied to `tests/python/e2e/results/perf/router_policy/<scenario>_<run_suffix>/c<concurrency>_t<task_num>.json` and prints **`--- cell summary ---`**, **`STATS`**, and **`ARTIFACTS`** on stdout. Quantile blocks (`ttft_s`, `tpot_ms`, `jct_s`) include `n`, the actual number of samples used for that metric, which can differ from `success`. TTFT excludes missing timings; TPOT also excludes missing latency and outputs with at most one token. JCT counts the duration samples used; precomputed JCT preserves `n` or `count`, or reports `n: null` when unknown. Empty sample sets report `n: 0`. Cell-level request counts remain in `requests` and `success`. **`ARTIFACTS`** lists the run directory and the results JSON path (`results_json`). Workers and the router are stopped after that.
 
@@ -255,7 +255,7 @@ merged cells include all workers, which also perform Prefill.
 
 Counter label series are summed within each worker. The `local_cache_hit` and
 `external_kv_transfer` source series are excluded from locally computed tokens.
-The counter definitions follow [vLLM 0.30.0](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/v1/metrics/stats.py).
+The counter definitions follow [vLLM 0.36.0](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/stats.py).
 An aggregate is `null` if any contributing worker is unavailable. Zero counters
 stay zero; a hit rate with no queries or skew with no new tokens is `null`.
 These fields are report-only by default. A case can use `baseline_metrics` to
