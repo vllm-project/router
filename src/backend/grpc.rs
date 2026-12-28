@@ -937,9 +937,6 @@ async fn stream_openai(
                                 }
                             };
                         let generated_output = has_generated_output(&msg, &text);
-                        if on_first_output.is_some() {
-                            notify_first_output(&msg, generated_output, &mut on_first_output);
-                        }
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
                                 serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);

@@ -3,9 +3,9 @@
 //! is `backend::encoder`. Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0
 //! or later. `--epd-config` refuses startup and later worker adds when a
 //! gRPC encoder or consumer reports an older engine version, or an empty or
-//! unreadable version: that worker cannot return `PromptInfo.media`, the
-//! router would fall through to raw PD, and a Mooncake consumer would wait
-//! 60s for a push that never arrives. In E→P→D, "PD" below is P; D gets the
+//! unreadable version: an older encoder cannot return `PromptInfo.media`, so
+//! every request would be encoded and then sent raw, and an older consumer
+//! cannot take the features. In E→P→D, "PD" below is P; D gets the
 //! same media and prompt without `ec_transfer_params`.
 //!
 //! Each encoder call gets its items' template markers. Splicing the

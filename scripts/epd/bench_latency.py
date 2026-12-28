@@ -10,8 +10,8 @@ https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/stop_s
 Every label uses the same indexes, so stacks see the same requests at each
 concurrency. Warmup indexes are disjoint from the measured ones. c=1, c=4,
 c=8, and c=16 each get their own 24 images, so a later concurrency does not
-hit the encoder cache of an earlier one. The server still admits 8 sequences,
-so c=16 is 16 clients against that cap.
+hit the encoder cache of an earlier one. The server's `--max-num-seqs`
+decides whether a concurrency level queues.
 
 Usage: bench_latency.py --url URL --model PATH --label NAME
 Writes JSON to $BENCH_OUT (default: stdout only).
@@ -210,7 +210,7 @@ def main():
 
     # CUDA-graph capture happens on the first batches. The full matrix warms
     # with two serial requests, then a concurrency-8 burst and a concurrency-16
-    # burst. The engine admits 8 sequences, so the second burst queues.
+    # burst.
     # Measured indexes stay disjoint across c=1, c=4, c=8, and c=16.
     # Starts stay fixed so runs with the same count use the same images.
     starts = {1: 100, 4: 200, 8: 300, 16: 400}

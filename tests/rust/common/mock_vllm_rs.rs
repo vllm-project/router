@@ -119,6 +119,8 @@ pub struct MockVllmRs {
     pub served_model_aliases: Vec<String>,
     pub supports_token_ids_input: bool,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Keep answering with `next_generate` instead of using it once.
+    pub repeat_generate: bool,
     /// Remaining prefill tokens to stream before the output frames.
     pub progress: Vec<u64>,
     /// Hold the output until the test has observed the progress frames.
@@ -198,6 +200,7 @@ impl Default for MockVllmRs {
             served_model_aliases: Vec::new(),
             supports_token_ids_input: true,
             next_generate: Default::default(),
+            repeat_generate: false,
         }
     }
 }
@@ -451,7 +454,15 @@ impl Inference for MockVllmRs {
         {
             return Err(Status::unavailable("retry test"));
         }
-        if let Some(reply) = self.next_generate.lock().unwrap().take() {
+        let reply = {
+            let mut next = self.next_generate.lock().unwrap();
+            if self.repeat_generate {
+                next.clone()
+            } else {
+                next.take()
+            }
+        };
+        if let Some(reply) = reply {
             return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
         }
         if let Some(hold) = &self.hold {

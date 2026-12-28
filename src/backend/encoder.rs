@@ -478,26 +478,23 @@ pub fn splice_media(
     }
 
     let positions = positions.expect("featured items were placed");
-    let mut dispatch = Vec::with_capacity(prompt.len());
-    let mut routing = Vec::with_capacity(prompt.len());
+    let mut expanded = Vec::with_capacity(prompt.len());
     let mut cursor = 0;
     for (index, part) in parts.iter().enumerate() {
         let (at, marker) = (positions[index], &markers[index]);
-        dispatch.extend_from_slice(&prompt[cursor..at]);
-        routing.extend_from_slice(&prompt[cursor..at]);
+        expanded.extend_from_slice(&prompt[cursor..at]);
         cursor = at + marker.len();
         let published = outcomes[index]
             .as_ref()
             .expect("featured items are published");
         let tokens = published.tokens.as_deref().expect("featured items expand");
-        routing.extend_from_slice(tokens);
         media.items.push(pb::MediaItem {
             modality: part.raw.modality,
             source: Some(pb::media_item::Source::Features(
                 pb::PreprocessedMediaFeatures {
                     kwargs: published.kwargs.clone(),
                     identifier: published.identifier.clone(),
-                    offset: dispatch.len() as u64,
+                    offset: expanded.len() as u64,
                     length: tokens.len() as u64,
                     mm_hash: Some(published.mm_hash.clone()),
                     is_embed: published.is_embed.clone(),
@@ -505,12 +502,11 @@ pub fn splice_media(
             )),
             ..Default::default()
         });
-        dispatch.extend_from_slice(tokens);
+        expanded.extend_from_slice(tokens);
     }
-    dispatch.extend_from_slice(&prompt[cursor..]);
-    routing.extend_from_slice(&prompt[cursor..]);
-    media.prompt_token_ids = Some(dispatch.into());
-    media.routing_token_ids = Some(routing.into());
+    expanded.extend_from_slice(&prompt[cursor..]);
+    media.prompt_token_ids = Some(expanded.clone().into());
+    media.routing_token_ids = Some(expanded.into());
     Spliced {
         featured: parts.len(),
         media,

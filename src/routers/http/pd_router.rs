@@ -581,6 +581,11 @@ impl PdRouterBase {
         } else {
             "prefill"
         };
+        if self.epd_grpc_handoff && !crate::backend::is_grpc_url(&url) {
+            return Err(PDRouterError::InvalidConfiguration {
+                reason: format!("gRPC EPD needs a grpc:// worker, not {url}"),
+            });
+        }
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())

@@ -151,6 +151,14 @@ async fn split_router(
     prefill: &MockVllmRsServer,
     decode: &MockVllmRsServer,
 ) -> VllmPDRouter {
+    split_router_with(epd_config(encoder, None), prefill, decode).await
+}
+
+async fn split_router_with(
+    config: RouterConfig,
+    prefill: &MockVllmRsServer,
+    decode: &MockVllmRsServer,
+) -> VllmPDRouter {
     let prefill_urls = vec![(prefill.grpc_url.clone(), None)];
     let decode_urls = vec![decode.grpc_url.clone()];
     let config = RouterConfig {
@@ -161,7 +169,7 @@ async fn split_router(
             decode_policy: None,
             discovery_address: None,
         },
-        ..epd_config(encoder, None)
+        ..config
     };
     vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
     let context = create_test_context(config);
@@ -501,8 +509,8 @@ fn mock_requiring_key(key: &str) -> MockVllmRs {
 }
 
 /// `--epd-config` must not start against a worker that cannot return
-/// `PromptInfo.media`. A 0.30 encoder would otherwise fall through to raw PD
-/// and leave a Mooncake consumer waiting 60s.
+/// `PromptInfo.media`. A 0.30 encoder would otherwise encode every request
+/// only for it to be sent raw.
 #[tokio::test]
 async fn epd_startup_refuses_an_encoder_older_than_0_36() {
     let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
@@ -616,6 +624,74 @@ async fn epd_add_pd_server_refuses_a_consumer_older_than_0_36() {
         .unwrap_err();
     let error = error.to_string();
     assert!(error.contains("0.36.0"), "{error}");
+}
+
+/// An HTTP worker cannot take the gRPC handoff, so the add must fail before
+/// the worker is probed or registered.
+#[tokio::test]
+async fn epd_add_pd_server_refuses_an_http_worker() {
+    let encoder = spawn_epd().await;
+    let prefill = spawn_epd().await;
+    let decode = spawn_epd().await;
+    let router = split_router(&encoder, &prefill, &decode).await;
+    let url = "http://127.0.0.1:1".to_string();
+    for error in [
+        router.add_decode_server(url.clone()).await.unwrap_err(),
+        router
+            .add_prefill_server(url.clone(), None)
+            .await
+            .unwrap_err(),
+    ] {
+        let error = error.to_string();
+        assert!(error.contains("needs a grpc:// worker"), "{error}");
+    }
+}
+
+/// A retried E+PD request reaches PD featured again. Mooncake encodes per
+/// attempt, since the push goes to that attempt's worker; otherwise the first
+/// encode is reused.
+#[tokio::test]
+async fn retried_combined_request_encodes_again_only_for_mooncake() {
+    for mooncake in [false, true] {
+        let control = EcControl::start();
+        let encoder = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            repeat_generate: true,
+            ..mock_reporting("0.36.0")
+        })
+        .await;
+        let pd = spawn_epd().await;
+        let address = mooncake.then_some((pd.grpc_url.as_str(), control.address.as_str()));
+        let mut config = epd_config(&encoder, address);
+        config.disable_retries = false;
+        config.retry.initial_backoff_ms = 1;
+        let router = Router::new(vec![pd.grpc_url.clone()], &create_test_context(config))
+            .await
+            .unwrap();
+        router.pin_test_token_ids(PROMPT.to_vec());
+        encode_next(&encoder, FinishReason::Length);
+        fail_next(&pd);
+        assert_eq!(send(&router, false).await.0, StatusCode::OK);
+        assert_eq!(pd.captured().len(), 2);
+        assert_features(&last_request(&pd));
+        assert_eq!(encoder.captured().len(), if mooncake { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn split_request_is_not_replayed() {
+    let encoder = spawn_epd().await;
+    let prefill = spawn_epd().await;
+    let decode = spawn_epd().await;
+    let mut config = epd_config(&encoder, None);
+    config.disable_retries = false;
+    config.retry.initial_backoff_ms = 1;
+    let router = split_router_with(config, &prefill, &decode).await;
+    encode_next(&encoder, FinishReason::Length);
+    fail_next(&prefill);
+    assert!(!send(&router, false).await.0.is_success());
+    assert_eq!(encoder.captured().len(), 1);
+    assert_eq!(prefill.captured().len(), 1);
+    assert!(decode.captured().is_empty());
 }
 
 fn cache_aware_decode() -> PolicyConfig {

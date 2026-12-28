@@ -28,15 +28,12 @@ CPU. The header-only check is merged
 interface or design change, and is expected in v0.37. On v0.37 the same gRPC
 EPD path should be faster, including at c=1, by at least that parse.
 
-A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD.
-The encoder has no `PromptInfo.media` to send, the router treats the encode as
-failed and falls through to raw PD, and a Mooncake EC consumer then waits its
-`push_wait_timeout_s` (default 60s) for a push that never arrives, so the
-request sticks and then times out. Without that gate, a mixed featured/raw
-reply that still carries `ec_transfer_params` hits the same wait. Text-only
-requests never call the encoder, so they still work without `--epd-config`.
-PD needs the expanded token ranges and the metadata-only kwargs, not only the
-EC cache.
+A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD. An
+older encoder has no `PromptInfo.media` to send, so every request would be
+encoded and then sent raw, and the consumer would preprocess it again. An older
+consumer cannot take the features. Text-only requests never call the encoder,
+so they still work without `--epd-config`. PD needs the expanded token ranges
+and the metadata-only kwargs, not only the EC cache.
 
 `--epd-config` therefore refuses startup, and refuses a later `add_worker`,
 `add_prefill_server`, or `add_decode_server`, when a gRPC encoder, PD, P, or D
@@ -90,7 +87,7 @@ EPD proxy.
 Send ordinary OpenAI chat requests to `/v1/chat/completions`. Each raw media item
 is sent to an encoder. When every item comes back with an expansion and kwargs,
 the consumer receives those features and does not preprocess the media. vLLM
-rejects raw media mixed with features, so if any item cannot be featured the
+v0.36.0 rejects raw media mixed with features, so if any item cannot be featured the
 whole request is sent raw and the consumer preprocesses every item. In E→P→D
 with gRPC workers, that fallback runs P first and D receives the expanded prompt
 and features P returns, so a language-model-only D never sees raw media. Repeated
@@ -108,7 +105,14 @@ PD, or to P in E→P→D, so the consumer can preprocess. It omits
 `ec_transfer_params` on that fallback and cancels the published pushes, so a
 Mooncake consumer encodes locally instead of waiting for a transfer. HTTP EPD
 still returns the encoder failure without submitting a partially prepared PD
-request. There is no automatic replay of EPD requests in this prototype.
+request. 
+gRPC E+PD follows the router's retry settings (`--retry-max-retries`,
+`--disable-retries`). A retryable worker failure before the response starts is
+sent again. With Mooncake each attempt encodes again, because the push must go
+to the worker chosen for that attempt. Without Mooncake the first encode is
+reused. An encoder-stage error is not retried. gRPC E→P→D and HTTP EPD requests
+are not replayed.
+
 Abandoned Mooncake pushes receive best-effort cancellation over their existing
 ZMQ control channel; backend expiration remains the fallback if cancellation
 cannot reach the consumer. The consumer owns request completion/abort cleanup
