@@ -255,6 +255,27 @@ async fn combined_worker_gets_video_fps_only_with_raw_media() {
     assert_raw(&last_request(&pd));
 }
 
+/// A producer that could not keep the embedding still describes the item, but
+/// marks its handle `unavailable`. PD then has nothing to load, so it must get
+/// the raw media, without the handle.
+#[tokio::test]
+async fn unavailable_embedding_sends_raw_media() {
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
+    let router = combined_router(&encoder, &pd, None).await;
+
+    let mut reply = described(vec![2; 3], 0, FinishReason::Length, None);
+    let outputs = reply.outputs.as_mut().unwrap();
+    outputs.finish_info.as_mut().unwrap().ec_transfer_params = json_to_proto_struct(
+        &json!({"vid": {"metadata": {}, "item_indices": [0], "unavailable": true}}),
+    )
+    .ok();
+    answer_next(&encoder, reply);
+    assert_eq!(send(&router, false).await.0, StatusCode::OK);
+    assert_raw(&last_request(&pd));
+    assert!(!has_ec_params(&last_request(&pd)));
+}
+
 /// P's KV parameters carry a NIXL push identity, so the first request lets
 /// later ones start both legs together. The fallback must still wait for P.
 #[tokio::test]

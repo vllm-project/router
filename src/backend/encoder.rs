@@ -329,7 +329,9 @@ fn encoder_request(
 
 /// Split one encoder reply over its `items` items. Features come back in
 /// `PromptInfo.media`, one per item, ordered by offset after sorting. An item
-/// whose kwargs the encoder omitted cannot skip preprocessing.
+/// whose kwargs the encoder omitted cannot skip preprocessing. Neither can one
+/// whose embedding the producer could not keep: its handle says `unavailable`,
+/// and a consumer given only metadata would have nothing to load.
 ///
 /// The RPC also succeeds for an aborted request, whose reply can still describe
 /// the prompt. Its embeddings may never have been sent, so nothing in it counts.
@@ -391,6 +393,11 @@ fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<EncoderRepl
             if identifier.is_empty() {
                 return None;
             }
+            let unavailable = ec_transfer_params
+                .get(&identifier)
+                .and_then(|handle| handle.get("unavailable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let tokens = if tiles {
                 let start = feature.offset as usize;
                 let end = start + feature.length as usize;
@@ -407,7 +414,7 @@ fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<EncoderRepl
                     .filter(|hash| !hash.is_empty())
                     .unwrap_or_else(|| identifier.clone()),
                 identifier,
-                kwargs: feature.kwargs.clone(),
+                kwargs: feature.kwargs.clone().filter(|_| !unavailable),
             })
         })
         .collect();

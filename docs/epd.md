@@ -103,7 +103,8 @@ with HTTP 400: those handles may belong to a different consumer. Send raw media
 through the router instead. Unranked DP=1 and address-map-free NIXL/Example inputs
 retain their existing behavior. gRPC EPD then goes through the typed handler.
 
-When the encoder cannot feature every item, gRPC EPD sends the raw media to
+When the encoder cannot feature every item, or reports that it could not keep an
+embedding for the consumer to load (`unavailable`), gRPC EPD sends the raw media to
 PD, or to P in E→P→D, so the consumer can preprocess. It omits
 `ec_transfer_params` on that fallback and cancels the published pushes, so a
 Mooncake consumer encodes locally instead of waiting for a transfer. HTTP EPD
