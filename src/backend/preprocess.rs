@@ -392,6 +392,13 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'static str> {
+    match body.as_object() {
+        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
+        None => Ok(()),
+    }
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -399,11 +406,7 @@ pub(crate) fn router_token_inputs(
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
-    let checked = match body.as_object() {
-        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
-        None => Ok(()),
-    };
-    let input = checked.map(|()| HttpTokenInput {
+    let input = router_cache_identity(body).map(|()| HttpTokenInput {
         prompts: prompts.clone(),
         image: None,
         source: "prepared",

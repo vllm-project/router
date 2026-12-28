@@ -175,6 +175,26 @@ steps:
       # ============================================================================
       - label: ":test_tube: Function · HTTP P/D Disaggregation (4 GPUs) Test"
         key: "pd-disagg-test"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/policies/power_of_two.rs
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
         # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
         # as satisfied, so this job must use the same condition.
         if: build.env("ROCM_ONLY") != "1"
@@ -194,6 +214,34 @@ steps:
       # ============================================================================
       - label: ":test_tube: Function · gRPC P/D Disaggregation (4 GPUs) Test"
         key: "grpc-pd-disagg-test"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/policies/power_of_two.rs
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
+          - src/backend/
+          - src/routers/http/producer_stream.rs
+          - tests/python/integration/test_grpc_pd_disagg.py
+          - pytest.ini
+          - conftest.py
+          - tests/python/conftest.py
+          - tests/python/helpers/
+          - tests/python/integration/conftest.py
+          - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
+          - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 60
         mirror_hardwares: l4_4
@@ -215,6 +263,31 @@ steps:
       # ============================================================================
       - label: ":bar_chart: Perf · gRPC Prefix KV Test"
         key: "grpc-perf-e2e"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/backend/
+          - src/routers/http/producer_stream.rs
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - pytest.ini
+          - conftest.py
+          - tests/python/conftest.py
+          - tests/python/helpers/
+          - tests/python/e2e/perf/*.py
+          - src/routers/http/router.rs
+          - src/routers/http/router/
+          - src/policies/regular.rs
+          - src/tokenizer/
+          - benches/backend/bench_prefix_kvhit.py
+          - tests/python/e2e/perf/grpc/
         retry: *perf_job_retry
         # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
         # as satisfied, so this job must use the same condition.
@@ -252,6 +325,36 @@ steps:
       # ============================================================================
       - label: ":bar_chart: Perf · PD Merge Router Policy (c8) Test"
         key: "router-policy-perf-e2e"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/backend/
+          - src/routers/http/producer_stream.rs
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - pytest.ini
+          - conftest.py
+          - tests/python/conftest.py
+          - tests/python/helpers/
+          - tests/python/e2e/perf/*.py
+          - src/policies/kv_aware.rs
+          - src/policies/kv_aware/
+          - src/kv_index/
+          - tests/python/e2e/perf/router_policy/*.py
+          - tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py
+          - src/routers/http/router.rs
+          - src/routers/http/router/
+          - src/policies/regular.rs
+          - src/session_affinity.rs
+          - tests/python/e2e/perf/router_policy/cases/pd_merge_*.json
+          - tests/python/e2e/perf/router_policy/data/tracelab-ci-uniform-28.jsonl
         retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 90
@@ -270,6 +373,39 @@ steps:
 
       - label: ":bar_chart: Perf · PD Disaggregated Router Policy (c8) Test"
         key: "router-policy-pd-disagg-perf-e2e"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/backend/
+          - src/routers/http/producer_stream.rs
+          - src/policies/cache_aware.rs
+          - src/tree.rs
+          - pytest.ini
+          - conftest.py
+          - tests/python/conftest.py
+          - tests/python/helpers/
+          - tests/python/e2e/perf/*.py
+          - src/policies/kv_aware.rs
+          - src/policies/kv_aware/
+          - src/kv_index/
+          - tests/python/e2e/perf/router_policy/*.py
+          - tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/routers/http/pd_kv_state.rs
+          - tests/python/e2e/perf/router_policy/cases/pd_disagg_*.json
+          - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl
         retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 180
@@ -300,6 +436,27 @@ steps:
       # the lease plus 90 for readiness and test execution.
       - label: "ROCm MoRI XGMI (read_mode={{matrix.read_mode}}, 2 GPUs)"
         key: "pd-disagg-moriio-test"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/routers/http/vllm_service_discovery.rs
+          - src/policies/consistent_hash.rs
+          - src/routing_key/
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - .buildkite/requirements/lm-eval.txt
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/run_moriio_accuracy_test.sh
         depends_on: "upload-nightly-pipeline"
         if: |
           build.env("NIGHTLY") == "1" ||
@@ -346,6 +503,30 @@ steps:
       # and guarantees that both halves are cleaned up together.
       - label: ":large_purple_circle: ROCm MoRI RDMA P/D (read_mode={{matrix.read_mode}}, 2 nodes)"
         key: "pd-disagg-moriio-rdma-test"
+        source_file_dependencies:
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/routers/http/vllm_service_discovery.rs
+          - src/policies/consistent_hash.rs
+          - src/routing_key/
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - .buildkite/requirements/lm-eval.txt
+          - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+          - tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py
+          - .buildkite/requirements/pd-lifecycle.txt
+          - tests/python/helpers/completion_validation.py
+          - tests/python/e2e/pd_disagg_vllm/pd_lifecycle.py
+          - tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh
         if: |
           (build.source == "schedule" && build.env("NIGHTLY") == "1") ||
           (

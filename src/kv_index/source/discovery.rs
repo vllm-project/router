@@ -42,7 +42,7 @@ use probe::{
     server_instance_id, server_model_id,
 };
 pub use probe::{get_grpc_kv_event_sources, GrpcKvEventSourcesResponse};
-pub(crate) use probe::{inferred_lora_name, served_model_labels};
+pub(crate) use probe::{inferred_lora_name, served_model_labels, worker_base_model_names};
 
 /// The worker-stable core of a cache identity. One indexer per key.
 ///
@@ -416,6 +416,32 @@ impl KvIndexSupervisor {
             && lifecycle.trusted_at(&state, std::time::Instant::now)
             && state.info.as_ref()?.ranks.contains(&rank))
         .then_some(state.revision)
+    }
+
+    pub(crate) async fn verify_local_prefill_guard(
+        &self,
+        base: &str,
+        rank: u32,
+        revision: u64,
+        api_key: Option<&str>,
+    ) -> bool {
+        let Some((layout, sources)) = probe::fetch_guarded_prefill_layout(base, api_key).await
+        else {
+            return false;
+        };
+        let lifecycles = self.lifecycles.lock();
+        let Some(lifecycle) = lifecycles.get(base) else {
+            return false;
+        };
+        let Some(rank) = lifecycle.index_rank(rank) else {
+            return false;
+        };
+        let state = lifecycle.state.lock();
+        state.revision == revision
+            && lifecycle.trusted_at(&state, std::time::Instant::now)
+            && state.descriptor.as_ref().is_some_and(|descriptor| {
+                descriptor.matches_guarded_prefill(rank, &layout, &sources)
+            })
     }
 
     /// Resolve a worker's declared sources, folding per-rank declarations

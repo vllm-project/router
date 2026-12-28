@@ -76,6 +76,31 @@ vllm-router \
 
 `--policy` remains the native request-level fallback for requests without Program identity. `binding_strategy` in `program-scheduling.json` independently selects the initial Rank for a new Program. After startup, verify that the diagnostics contain the expected number of concrete DP Ranks and fresh backend observations before sending production traffic.
 
+With gRPC workers and `--policy kv_aware`, set `{"capacity_first_binding":true,"binding_strategy":"kv_aware"}` to delay the initial choice until a Rank has room. These options must be enabled together.
+Sessions and nested tasks retain separate identities. Both regular Workers and PD decode Ranks use the same admission checks.
+The policy scores a read-only candidate list. A stale choice consumes neither a seat nor a round-robin step.
+On a later turn the Program reuses its valid placement and checks the new demand.
+Unbound Programs wait by model pool. Each head scores the available ranks
+independently. The Router rechecks capacity at commit, so concurrent selections
+cannot spend the same slot. Bound Programs keep their existing resume order,
+force-resume deadlines and segment limits. With `global_queue` enabled,
+new heads join the same model queue as paused Programs. A colocated Program
+at its segment limit yields when a new head of equal or higher priority
+needs its seat and fits there.
+A retained Decode seat also passes the growth check before replacing its
+previous budget. A shorter turn cannot release KV still reported by the engine.
+Set `capacity_first_binding` to `false` and use a legacy strategy to restore binding before queuing.
+
+If no eligible rank can reuse any tokens, the Router chooses the rank with
+the fewest active requests, breaking ties by remaining Prefill tokens.
+A rank's active count is the larger of the gateway's in-flight count and
+the worker's latest fresh running count. With reusable KV, the score is
+remaining Prefill work plus new Prefill work, multiplied by the active
+count after the new request joins.
+KV-aware Program binding requires gRPC workers. Scoring uses the same
+post-truncation token IDs as dispatch and does not reserve worker load.
+If a registration changes during scoring, the Router retries placement.
+
 ```bash
 curl -fsS http://127.0.0.1:3001/health
 curl -fsS http://127.0.0.1:3001/scheduling/diagnostics | python -m json.tool
@@ -98,7 +123,8 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `global_queue` | `false` | When `false`, a paused Program can resume only on its bound Rank. When `true`, resume first tries the previous Rank and may then select another Rank that passes the cross-Rank capacity gates. |
 | `resume_order` | `mru` | Orders ordinary Rank-local resume candidates within the same force-resume, request-priority, and segment-yield tier. Supported values are `mru` and `fcfs`; cross-Rank resume is always FCFS. |
 | `cross_rank_headroom_ratio` | `1.2` | Controls cross-Rank migration conservatism. A destination must have at least the source Rank's free capacity plus this multiple of the Program's complete estimated context. It has no effect when `global_queue` is `false`. |
-| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, and `cache_aware`; it does not replace admission or resume decisions. |
+| `capacity_first_binding` | `false` | Enable only with `kv_aware` binding to rank targets that can admit the front turn. Incompatible with `binding_only`. |
+| `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, and `kv_aware`. The last option requires `capacity_first_binding` and prepared KV inputs for KV scoring. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |
 | `token_count_mode` | `exact` | Apply available prepared counts after matching Engine settlements, otherwise estimate. `estimated` is a supported compatibility override, not deprecated. `shadow` is an advanced diagnostic that keeps estimated decisions and records prepared counterfactuals even after verification. See [Input-token facts](#input-token-facts). |
@@ -106,7 +132,7 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `token_count_verification_settlements` | `1` | Matching Engine settlements a fingerprint needs before `exact` applies it (probation). The first settlement of a new class uses the estimate and only counts as verification; a mismatch revokes the class until Router restart. After correcting the mismatch, restart to begin fresh probation. `0` restores legacy trust-on-first-use. |
 | `metrics_base_urls` | `{}` | Maps a Program target base URL to the HTTP `/metrics` endpoint of the same Engine/DP rank. Required for `grpc://` targets: without a mapping the target keeps reporting a missing observation, and a stale sample is never promoted to live capacity. Keys are matched literally against the configured target base URL, including any trailing slash; values must be `http(s)://` URLs (config validation rejects anything else). |
 | `exact_text_endpoints` | `[]` | Text endpoints allowed to use a Router-tokenized exact count (for example `["/v1/chat/completions"]`). Only consulted when `token_count_mode` is not `estimated`; configuration validation rejects routes that are not `/v1/chat/completions` or `/v1/completions`, so a typo fails at startup instead of silently never matching. Enable it only after the Router renderer and tokenizer are verified equal to the Engine's; set `VLLM_ROUTER_TOKENIZER` to the deployed model directory, and watch `vllm_router_agent_aware_context_token_observation_delta_ratio` plus revocations for drift. |
-| `max_active_programs_per_target` | `64` | Limits active Programs on one Rank as a coarse concurrency guard. It is the primary capacity guard when token capacity is absent and remains a count guard when token capacity is configured; forced resume may override it. |
+| `max_active_programs_per_target` | `64` | Limits active Programs on one Rank as a coarse concurrency guard. It is the primary capacity guard when token capacity is absent and remains a count guard when token capacity is configured. Forced resume can bypass growth reserves, but must respect the active Program cap and immediate KV capacity in capacity-first and P/D scheduling. Legacy colocated scheduling can override the cap. |
 | `metrics_interval_seconds` | `1.0` | Sets the backend metrics polling and periodic scheduling interval. It also defines observation freshness and the minimum residence used by parts of cross-Rank resume. |
 | `admission_waiting_request_threshold` | `1` | Blocks ordinary admission or resume to a Rank when its native vLLM waiting-request count reaches this threshold. |
 | `queue_timeout_seconds` | `600.0` | Sets the hard deadline from registration through dispatch. PD also applies it to stage queues, preparation and pre-output retries. The request-scoped `deadline_seconds` hint controls force-resume priority only. |
@@ -273,7 +299,7 @@ If Engine prompt usage is absent or zero, settlement records `vllm_router_agent_
 
 Operational note: the `estimated` compatibility mode does not guarantee optimal scheduling performance. The tight-capacity E2E run showed estimated token facts plus Program scheduling can be **slower than no Program scheduling at all** (762.5 s vs 340.0 s wall) because false denials and forced resumes thrash; exact facts were faster than both (240.0 s). Measure under the deployment's token budget. Shadow can optionally quantify counterfactual decisions while retaining the estimator, but it is not a performance fallback or a required step before exact mode.
 
-Scope: the exact facts are an input to the Program scheduling algorithm only. They feed Program admission, context growth/occupancy accounting, Progress-TTL cost, Program binding/migration inputs, and the diagnostics above; they do not change KV-aware routing, DP routing, or the PD-disaggregated router, and the PD-disaggregated Program adapter (`pd_program_adapter`) still admits with the byte estimator. This PR therefore targets the colocated Program path (the regular router).
+These settings govern colocated Program admission, context accounting, Progress-TTL cost, binding, migration and diagnostics. [P/D scheduling](pd-program-scheduling.md) counts prepared gRPC token IDs after truncation and explicit HTTP completion token IDs directly. Other HTTP P/D requests use the byte estimator.
 
 Diagnostics expose the effective `token_count_mode`, `token_count_verification_settlements`, the model-pool and endpoint allowlists, the current revoked and verified fingerprint counts (excluding fingerprints still in probation), and per-pool saturation (`saturated_model_pools`), so an operator can see why exact mode fell back. Saturation also sets `vllm_router_agent_aware_context_token_pool_saturated{model_pool}` and the current revoked count is exported as `vllm_router_agent_aware_context_token_revoked_fingerprints`.
 
@@ -293,7 +319,17 @@ For `agent_hint`, `session_id` becomes both Program ID and session ID, `task_id`
 
 Resume first selects expired force-resume deadlines, then larger request priorities. Within each equal force/priority cohort, a Program paused because it reached `max_segment_rounds` ranks behind other candidates. Rank-local ordering defaults to MRU and can be changed to FCFS, while cross-Rank candidates always use FCFS. Successful resume clears the one-shot yield marker. Priority and yield ordering only change selection order and never grant a new capacity bypass; established force-resume admission behavior remains unchanged.
 
-The first implementation contains no automatic privileged Program, relationship handoff, privileged TTL, or privileged capacity demotion. Programs that consume a complete continuous segment yield once to other waiters, while force resume bounds starvation.
+With capacity-first admission, a new Program waits under its original queue timeout.
+Only bound resumes use force-resume deadlines and segment yield.
+In capacity-first mode, cancelling a queue head restores the next request’s own arrival time and deadline. Legacy queues keep the Program’s position and force-resume deadline on cancellation.
+
+With capacity-first colocated admission, a returning turn keeps the larger
+of its prompt and the retained context. Overlapping turns also keep the
+larger output budget. Only growth must pass ordinary admission again,
+including the backend queue threshold and growth reserve. The check replaces
+the Program's own seat and reservation. A return that cannot fit releases
+its idle seat and queues on the same binding so peers can make progress.
+Live turns keep their reservations.
 
 Acting Programs hold their seats until TTL expiry, terminal release or capacity repair. Waiting Programs never preempt in-flight work.
 

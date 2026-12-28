@@ -52,6 +52,8 @@ use uuid::Uuid;
 
 mod pd_runtime;
 mod prefill_bypass;
+mod program_decode;
+mod program_prefill;
 use pd_runtime::{AuthorizedTurn, PdStart};
 
 type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
@@ -969,21 +971,23 @@ impl PdRuntime {
 
     fn missing_mooncake_v2_handoff(&self, prefill_response: &Value) -> bool {
         self.kv_connector == KvConnector::MooncakeV2
-            && !prefill_response
-                .get("kv_transfer_params")
-                .is_some_and(Self::valid_mooncake_v2_handoff)
+            && !self.valid_pull_handoff(&prefill_response["kv_transfer_params"])
     }
 
-    fn invalid_grpc_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
-        const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
-        warn!(prefill_url = prefill, path, "{MESSAGE}");
+    fn invalid_grpc_handoff(&self, prefill: &str, path: &str, started: Instant) -> Response {
+        let message = if self.kv_connector == KvConnector::Nixl {
+            "Program Prefill returned no valid NIXL pull handoff"
+        } else {
+            "Prefill returned no valid Mooncake V2 KV handoff"
+        };
+        warn!(prefill_url = prefill, path, "{message}");
         RouterMetrics::record_pd_prefill_error(prefill);
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, started.elapsed());
-        (StatusCode::BAD_GATEWAY, MESSAGE).into_response()
+        (StatusCode::BAD_GATEWAY, message).into_response()
     }
 
-    fn valid_mooncake_v2_handoff(params: &Value) -> bool {
+    fn valid_pull_handoff(&self, params: &Value) -> bool {
         let Some(groups) = params["remote_block_ids"].as_array() else {
             return false;
         };
@@ -992,30 +996,35 @@ impl PdRuntime {
                 .as_array()
                 .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
         });
-        let has_peer_identity = ["remote_engine_id", "remote_request_id", "remote_host"]
-            .into_iter()
-            .all(|field| {
-                params[field]
-                    .as_str()
-                    .is_some_and(|value| !value.trim().is_empty())
-            });
+        let present = |field: &str| {
+            params[field]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
         let valid_port = params["remote_port"]
             .as_u64()
             .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port));
-        // Decode only renews a lease when Prefill supplies remote blocks.
-        let valid_lease = groups
+        let has_blocks = groups
             .iter()
-            .all(|group| group.as_array().is_some_and(Vec::is_empty))
-            || params["remote_kv_lease_duration"]
-                .as_u64()
-                .is_some_and(|seconds| seconds >= 6);
-
-        params["do_remote_prefill"].as_bool() == Some(true)
+            .any(|group| group.as_array().is_some_and(|ids| !ids.is_empty()));
+        params["do_remote_prefill"] == true
             && valid_groups
-            && has_peer_identity
+            && present("remote_engine_id")
+            && present("remote_host")
             && valid_port
-            && params["remote_num_prompt_tokens"].is_u64()
-            && valid_lease
+            && match self.kv_connector {
+                KvConnector::Nixl => has_blocks && !Self::is_nixl_push_mode(params),
+                KvConnector::MooncakeV2 => {
+                    // Decode only renews a lease when Prefill supplies remote blocks.
+                    present("remote_request_id")
+                        && params["remote_num_prompt_tokens"].is_u64()
+                        && (!has_blocks
+                            || params["remote_kv_lease_duration"]
+                                .as_u64()
+                                .is_some_and(|seconds| seconds >= 6))
+                }
+                _ => false,
+            }
     }
 
     /// Build kv_transfer_params for the decode request (Mooncake only).
@@ -1457,11 +1466,57 @@ impl VllmPDRouter {
         })
     }
 
-    /// One Program turn: the scheduler binds D, P is selected per turn, and P
-    /// capacity is bounded per target before dispatch.
-    ///
-    /// `None` means the request is not a Program turn after all, so the caller
-    /// must fall back to native PD routing.
+    /// Both transports bind D before choosing P. Only gRPC already has the
+    /// exact prompt IDs that will be sent to the engine.
+    async fn acquire_program_turn<'a>(
+        &self,
+        runtime: &'a PdProgramRuntime,
+        headers: Option<&HeaderMap>,
+        request: &Value,
+        path: &str,
+        prompts: Option<&Arc<[Vec<u32>]>>,
+    ) -> Result<Option<AuthorizedTurn<'a>>, crate::program_core::ScheduleError> {
+        let discovery = prompts.is_none() && self.runtime.use_discovery;
+        let decode_targets = pd_program_adapter::decode_targets(
+            &self.runtime.pd_router.worker_registry,
+            &self.runtime.service_registry,
+            discovery,
+            self.runtime.intra_node_data_parallel_size,
+        );
+        let eligibility = prompts.map(|_| {
+            Arc::new(program_decode::ProgramEligibility::new(
+                &self.runtime,
+                request,
+            )) as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
+        });
+        let scorer = program_decode::ProgramDecode {
+            runtime: &self.runtime,
+            headers,
+            request,
+            path,
+            prompts,
+        };
+        let completion = runtime
+            .acquire(
+                headers,
+                request,
+                path,
+                (&decode_targets, eligibility),
+                prompts.map(AsRef::as_ref),
+                runtime
+                    .scheduler
+                    .uses_kv_aware_binding()
+                    .then_some(&scorer as &dyn crate::program_core::SessionRankScorer),
+            )
+            .await?;
+        Ok(completion.map(|completion| AuthorizedTurn {
+            runtime: &runtime.execution,
+            completion,
+            decode_targets,
+            streaming: request["stream"] == true,
+        }))
+    }
+
     async fn process_program_request(
         &self,
         request: Value,
@@ -1469,41 +1524,12 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
     ) -> Option<Response> {
         let runtime = self.program_runtime.as_ref()?;
-        let streaming = request
-            .get("stream")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let decode_targets = if self.runtime.use_discovery {
-            pd_program_adapter::discovered_decode_instances(
-                &self.runtime.service_registry,
-                self.runtime.intra_node_data_parallel_size,
-            )
-            .iter()
-            .map(|(address, _)| pd_program_adapter::discovered_target(address))
-            .collect::<Vec<_>>()
-        } else {
-            self.runtime
-                .pd_router
-                .worker_registry
-                .get_decode_workers()
-                .into_iter()
-                .filter(|worker| worker.is_available())
-                .map(|worker| pd_program_adapter::worker_target(&worker))
-                .collect::<Vec<_>>()
-        };
-        let completion = match runtime
-            .acquire(headers, &request, path, &decode_targets)
+        let turn = match self
+            .acquire_program_turn(runtime, headers, &request, path, None)
             .await
         {
-            Ok(Some(completion)) => completion,
-            Ok(None) => return None,
+            Ok(turn) => turn?,
             Err(error) => return Some(pd_program_adapter::error_response(error)),
-        };
-        let turn = AuthorizedTurn {
-            runtime: &runtime.execution,
-            completion,
-            decode_targets,
-            streaming,
         };
         Some(
             self.runtime
@@ -1525,11 +1551,8 @@ impl PdRuntime {
         }
         self.pd_router
             .worker_registry
-            .get_decode_workers()
-            .into_iter()
-            .find(|worker| {
-                worker.is_available() && pd_program_adapter::worker_target(worker).id == target_id
-            })
+            .get_by_url(target_id)
+            .filter(|worker| worker.worker_type() == WorkerType::Decode && worker.is_available())
     }
 
     /// P candidates as `(admission id, worker)`. Discovered registrations stay
@@ -1583,12 +1606,7 @@ impl PdRuntime {
             .map(|(id, worker)| (id, worker, trace))
     }
 
-    /// The single place Program turns ask the prefill policy for an index.
-    ///
-    /// Warm-remote and cold dispatch share it so a turn consumes exactly one
-    /// selection and both paths feed the policy the same inputs: the prompt or
-    /// cache routing key when the policy reads the request, and the request
-    /// headers when it needs affinity.
+    /// Legacy HTTP selection uses shared request counts without reserving work.
     fn select_program_prefill_index(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -1600,14 +1618,25 @@ impl PdRuntime {
             return None;
         }
         let policy = self.policy_registry.get_prefill_policy();
-        // Discovery builds a new worker object every turn, so its local load
-        // counter starts at zero. Sample the shared prefill occupancy that
-        // `admit_bound` already charges, and hand the policy that view. Static
-        // workers already report the same count. It is a read, not a
-        // reservation: two concurrent turns can see the same load before either
-        // is charged. The unit is request count; unlike `select_stage`, Program
-        // does not rank kv_aware prefill by tokens.
+        // Discovery rebuilds worker objects each turn, so their local counters start at zero.
         let loads = self.pd_router.pd_load.prefill_loads(workers);
+        let (request_text, policy_headers) =
+            Self::program_policy_inputs(policy.as_ref(), request, path, headers);
+        pd::select_prefill(
+            policy.as_ref(),
+            workers,
+            &loads,
+            request_text.as_deref(),
+            policy_headers.as_ref(),
+        )
+    }
+
+    fn program_policy_inputs(
+        policy: &dyn LoadBalancingPolicy,
+        request: &Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+    ) -> (Option<String>, Option<crate::policies::RequestHeaders>) {
         let request_text = if policy.needs_cache_routing_key() {
             Some(crate::protocols::spec::cache_routing::for_route(
                 request, path,
@@ -1620,13 +1649,7 @@ impl PdRuntime {
         let policy_headers = policy
             .needs_headers()
             .then(|| header_utils::to_policy_headers(headers).unwrap_or_default());
-        pd::select_prefill(
-            policy.as_ref(),
-            workers,
-            &loads,
-            request_text.as_deref(),
-            policy_headers.as_ref(),
-        )
+        (request_text, policy_headers)
     }
 
     /// Resolve the bound endpoints after a capacity wait. Static pools only
@@ -1709,14 +1732,14 @@ impl VllmPDRouter {
                     .into_response();
             }
         };
-        self.runtime
-            .execute(
-                request_json,
-                "/v1/chat/completions",
-                headers,
-                PdStart::Grpc { prepared, workers },
-            )
-            .await
+        self.route_prepared_grpc(
+            request_json,
+            "/v1/chat/completions",
+            headers,
+            prepared,
+            workers,
+        )
+        .await
     }
 
     /// `/v1/completions` on static `grpc://` pools: the client already sends
@@ -1747,14 +1770,41 @@ impl VllmPDRouter {
                 return (prepare_error_status(&error), error.to_string()).into_response();
             }
         };
-        self.runtime
-            .execute(
-                request_json,
-                "/v1/completions",
-                headers,
-                PdStart::Grpc { prepared, workers },
-            )
+        self.route_prepared_grpc(request_json, "/v1/completions", headers, prepared, workers)
             .await
+    }
+
+    async fn route_prepared_grpc(
+        &self,
+        request: Value,
+        path: &str,
+        headers: Option<&HeaderMap>,
+        prepared: crate::backend::PreparedRequest,
+        workers: GrpcPdWorkers,
+    ) -> Response {
+        let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
+        if let Some(runtime) = &self.program_runtime {
+            match self
+                .acquire_program_turn(runtime, headers, &request, path, Some(&prompts))
+                .await
+            {
+                Ok(Some(turn)) => {
+                    return self
+                        .runtime
+                        .program_grpc(headers, request, path, prepared, prompts, turn)
+                        .await
+                        .unwrap_or_else(pd_program_adapter::error_response);
+                }
+                Ok(None) => {}
+                Err(error) => return pd_program_adapter::error_response(error),
+            }
+        }
+        let start = PdStart::Grpc {
+            prepared,
+            workers,
+            prompts,
+        };
+        self.runtime.execute(request, path, headers, start).await
     }
 }
 
@@ -1868,6 +1918,28 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        if let Some(program) = &ctx.router_config.program_scheduling {
+            program.validate_pd_transport(
+                !prefill_urls.is_empty()
+                    && !decode_urls.is_empty()
+                    && prefill_urls
+                        .iter()
+                        .all(|(url, _)| crate::backend::is_grpc_url(url))
+                    && decode_urls
+                        .iter()
+                        .all(|url| crate::backend::is_grpc_url(url)),
+                &ctx.router_config,
+            )?;
+            program.validate_pd_discovery(
+                discovery_address.is_some()
+                    || ctx.router_config.enable_igw
+                    || ctx
+                        .router_config
+                        .discovery
+                        .as_ref()
+                        .is_some_and(|d| d.enabled),
+            )?;
+        }
         // Carries the configured request/connect timeouts; a bare
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
@@ -2022,7 +2094,8 @@ impl VllmPDRouter {
                 info!("Mooncake bootstrap query complete for all prefill nodes");
             }
 
-            if !grpc_workers.is_empty() {
+            // Program registration already requires a compatible engine version.
+            if program_runtime.is_none() && !grpc_workers.is_empty() {
                 crate::backend::control::warn_old_grpc_pd_workers_with_auth(
                     grpc_workers.iter().map(String::as_str),
                     &pd_router.worker_auth,
@@ -2284,7 +2357,7 @@ impl RouterTrait for VllmPDRouter {
         ) {
             return response;
         }
-        if self.program_turn_enabled(headers, &body.other) {
+        if !self.uses_grpc_pools() && self.program_turn_enabled(headers, &body.other) {
             let request = match serde_json::to_value(body) {
                 Ok(request) => request,
                 Err(_) => {
@@ -3643,9 +3716,7 @@ mod tests {
                 router.runtime.pd_router.worker_registry.clone(),
                 Some(Arc::new(crate::policies::KvAwarePolicy::default())),
                 None,
-                false,
-                true,
-                true,
+                &Default::default(),
             )
             .await,
         );
@@ -7501,6 +7572,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(decode_params, pull_kvt);
+        assert!(router.runtime.valid_pull_handoff(&pull_kvt));
+        for (field, value) in [
+            ("do_remote_prefill", json!(false)),
+            ("remote_block_ids", json!([[]])),
+            ("transfer_mode", json!("push")),
+        ] {
+            let mut invalid = pull_kvt.clone();
+            invalid[field] = value;
+            assert!(!router.runtime.valid_pull_handoff(&invalid), "{field}");
+        }
     }
 
     #[tokio::test]
@@ -7708,6 +7789,7 @@ mod tests {
                 Arc::new(crate::policies::KvAwarePolicy::default());
             ctx.policy_registry.set_prefill_policy(policy.clone());
             let router = PdRouterBase::new(vec![], vec![], &ctx).await.unwrap();
+            ctx.worker_registry.register(worker.clone());
             let (inputs, _, _) = router
                 .kv_state
                 .as_ref()
