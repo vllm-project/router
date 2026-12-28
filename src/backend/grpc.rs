@@ -16,7 +16,7 @@ use dashmap::DashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::{mpsc, watch};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel};
 use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
@@ -1724,7 +1724,10 @@ mod tests {
         }
     }
 
-    async fn stream_ready(stream: ReadyFrames, timeout: Duration) -> Response {
+    async fn stream_ready<S>(stream: S, timeout: Duration) -> Response
+    where
+        S: Stream<Item = Result<GenerateResponse, tonic::Status>> + Unpin + Send + 'static,
+    {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         stream_openai(stream, None, reply_for(timeout), 0, deadline).await
     }
