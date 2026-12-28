@@ -54,6 +54,11 @@ impl TokenBucket {
     /// Try to acquire tokens immediately
     #[allow(clippy::result_unit_err)]
     pub async fn try_acquire(&self, tokens: f64) -> Result<(), ()> {
+        self.try_acquire_now(tokens)
+    }
+
+    // Queue selection and token acquisition must be atomic with respect to new arrivals.
+    pub(crate) fn try_acquire_now(&self, tokens: f64) -> Result<(), ()> {
         let mut inner = self.inner.lock();
 
         // Refill tokens based on elapsed time
@@ -126,15 +131,23 @@ impl TokenBucket {
                 return;
             }
 
-            tokio::select! {
-                _ = self.notify.notified() => {},
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
-            }
+            self.wait_for_refill().await;
+        }
+    }
+
+    pub(crate) async fn wait_for_refill(&self) {
+        tokio::select! {
+            _ = self.notify.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {},
         }
     }
 
     /// Return tokens to the bucket (for cancelled requests)
     pub async fn return_tokens(&self, tokens: f64) {
+        self.return_now(tokens);
+    }
+
+    pub(crate) fn return_now(&self, tokens: f64) {
         let mut inner = self.inner.lock();
         inner.tokens = (inner.tokens + tokens).min(self.capacity);
         self.notify.notify_waiters();

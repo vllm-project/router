@@ -103,6 +103,9 @@ pub struct RouterConfig {
     pub max_concurrent_requests: usize,
     /// Queue size for pending requests when max concurrent limit reached (0 = no queue, return 429 immediately)
     pub queue_size: usize,
+    /// HTTP admission classes. Zero keeps the original concurrency queue.
+    #[serde(default)]
+    pub queue_priority_levels: u8,
     /// Maximum time (in seconds) a request can wait in queue before timing out
     pub queue_timeout_secs: u64,
     /// Token bucket refill rate (tokens per second). If not set, defaults to max_concurrent_requests
@@ -1535,6 +1538,7 @@ impl Default for RouterConfig {
             request_id_headers: None,
             max_concurrent_requests: 32768,
             queue_size: 100,
+            queue_priority_levels: 0,
             queue_timeout_secs: 60,
             rate_limit_tokens_per_second: None,
             cors_allowed_origins: vec![],
@@ -2554,6 +2558,7 @@ mod tests {
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
+            queue_priority_levels: 0,
             queue_timeout_secs: 60,
             rate_limit_tokens_per_second: None,
             connection_mode: ConnectionMode::Http,
@@ -2635,6 +2640,7 @@ mod tests {
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
+            queue_priority_levels: 0,
             queue_timeout_secs: 60,
             rate_limit_tokens_per_second: None,
             connection_mode: ConnectionMode::Http,
@@ -2713,6 +2719,7 @@ mod tests {
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
+            queue_priority_levels: 0,
             queue_timeout_secs: 60,
             rate_limit_tokens_per_second: None,
             connection_mode: ConnectionMode::Http,

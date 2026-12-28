@@ -18,6 +18,21 @@ from vllm_router.router import Router, policy_from_str
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("levels", [0, 1, 5, 255])
+def test_queue_priority_levels(levels):
+    assert parse_router_args([]).queue_priority_levels == 0
+    args = parse_router_args(["--queue-priority-levels", str(levels)])
+    with patch("vllm_router.router._Router") as native:
+        Router.from_args(args)
+    assert native.call_args.kwargs["queue_priority_levels"] == levels
+
+
+@pytest.mark.parametrize("levels", [-1, 256])
+def test_queue_priority_levels_reject_out_of_range(levels):
+    with pytest.raises(ValueError, match="queue_priority_levels"):
+        RouterArgs(queue_priority_levels=levels)._validate_router_args()
+
+
 class TestListenBacklogArg:
     def test_default_keeps_existing_backlog(self):
         assert RouterArgs().listen_backlog == 128

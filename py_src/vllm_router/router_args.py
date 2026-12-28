@@ -130,6 +130,7 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    queue_priority_levels: int = 0
 
     @staticmethod
     def add_cli_args(
@@ -722,6 +723,12 @@ class RouterArgs:
             help="Maximum number of concurrent requests allowed (for rate limiting)",
         )
         parser.add_argument(
+            f"--{prefix}queue-priority-levels",
+            type=int,
+            default=RouterArgs.queue_priority_levels,
+            help="Trust X-Router-Priority from a controlled ingress. 0 disables classes.",
+        )
+        parser.add_argument(
             f"--{prefix}queue-size",
             type=int,
             default=RouterArgs.queue_size,
@@ -806,6 +813,8 @@ class RouterArgs:
         if self.worker_metric_label not in _WORKER_METRIC_LABELS:
             raise ValueError("worker_metric_label must be 'slot' or 'url'")
 
+        if not 0 <= self.queue_priority_levels <= 255:
+            raise ValueError("queue_priority_levels must be between 0 and 255")
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
         if self.sse_forward_stall_timeout_secs <= 0:
