@@ -19,7 +19,6 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
 };
 
 pub(super) struct WorkerAttempt {
@@ -107,12 +106,10 @@ impl WorkerOutcome {
 pub(super) struct OutcomeStream<S> {
     body: S,
     outcome: Option<WorkerOutcome>,
-    /// Time spent waiting for the worker to send more.
-    worker_wait: Duration,
-    /// Time spent waiting to be asked for the first or next chunk.
-    client_wait: Duration,
-    last_poll: Instant,
-    waiting_for_client: bool,
+    /// The last poll had to wait, so everything the worker sent has been read.
+    /// A slow client can't hold up the next poll: readers stop only after a chunk
+    /// they can't pass on yet.
+    waiting_for_worker: bool,
 }
 
 impl<S> OutcomeStream<S> {
@@ -120,10 +117,7 @@ impl<S> OutcomeStream<S> {
         Self {
             body,
             outcome,
-            worker_wait: Duration::ZERO,
-            client_wait: Duration::ZERO,
-            last_poll: Instant::now(),
-            waiting_for_client: true,
+            waiting_for_worker: false,
         }
     }
 }
@@ -135,21 +129,14 @@ where
     type Item = reqwest::Result<T>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let waited = self.last_poll.elapsed();
-        if self.waiting_for_client {
-            self.client_wait += waited;
-        } else {
-            self.worker_wait += waited;
-        }
         let item = Pin::new(&mut self.body).poll_next(cx);
-        self.last_poll = Instant::now();
-        self.waiting_for_client = item.is_ready();
+        let was_waiting_for_worker =
+            std::mem::replace(&mut self.waiting_for_worker, item.is_pending());
         let success = match &item {
             Poll::Ready(None) => true,
-            // A timeout is the worker's fault only if it used up more of the time.
-            Poll::Ready(Some(Err(error))) => {
-                error.is_timeout() && self.client_wait >= self.worker_wait
-            }
+            // The timeout is the worker's fault if it expired while waiting for the
+            // worker. Otherwise it expired while a slow client held up the reads.
+            Poll::Ready(Some(Err(error))) => error.is_timeout() && !was_waiting_for_worker,
             _ => return item,
         };
         if let Some(outcome) = self.outcome.take() {
@@ -402,7 +389,7 @@ mod tests {
                 .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
                     failure_threshold,
                     success_threshold: 1,
-                    timeout_duration: Duration::ZERO,
+                    timeout_duration: std::time::Duration::ZERO,
                     ..Default::default()
                 }),
         )

@@ -9065,22 +9065,58 @@ async fn circuit_breaker_counts_a_2xx_when_its_body_ends() {
     }
 }
 
-/// Starts a worker that answers 200 with one chunk and then either floods the
-/// router with data or goes silent, and a router that gives requests one second.
-async fn router_with_endless_body(flood: bool) -> (Router, Arc<dyn Worker>) {
+#[derive(Clone, Copy, Debug)]
+enum RestOfBody {
+    /// More data than the client will ever read.
+    Flood,
+    /// Small frames that end well within the request timeout.
+    Steady,
+    /// As `Steady`, but too much data for the socket buffers to hold.
+    SteadyLarge,
+    /// Nothing, and the body stays open.
+    Silent,
+}
+
+/// Starts a worker that answers 200 with one chunk and then `rest`, and a router
+/// that gives requests one second.
+async fn router_with_body(rest: RestOfBody) -> (Router, Arc<dyn Worker>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
         format!("http://{}", listener.local_addr().unwrap()),
         WorkerType::Regular,
     ));
     let app = axum::Router::new().fallback(move || async move {
-        let chunk = bytes::Bytes::from(format!("data: {}\n\n", "x".repeat(64 * 1024)));
-        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(chunk.clone())]);
-        let rest = futures_util::stream::repeat_with(move || Ok(chunk.clone()));
-        Response::new(if flood {
-            Body::from_stream(first.chain(rest))
-        } else {
-            Body::from_stream(first.chain(futures_util::stream::pending()))
+        let frame = bytes::Bytes::from_static(b"data: {}\n\n");
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(frame.clone())]);
+        Response::new(match rest {
+            RestOfBody::Flood => {
+                let chunk = bytes::Bytes::from(vec![b'x'; 64 * 1024]);
+                Body::from_stream(
+                    first.chain(futures_util::stream::repeat_with(move || Ok(chunk.clone()))),
+                )
+            }
+            RestOfBody::Steady => Body::from_stream(first.chain(
+                futures_util::stream::iter(0..12).then(move |_| {
+                    let frame = frame.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        Ok(frame)
+                    }
+                }),
+            )),
+            RestOfBody::SteadyLarge => {
+                let chunk = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+                Body::from_stream(
+                    first.chain(futures_util::stream::iter(0..40).then(move |_| {
+                        let chunk = chunk.clone();
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Ok(chunk)
+                        }
+                    })),
+                )
+            }
+            RestOfBody::Silent => Body::from_stream(first.chain(futures_util::stream::pending())),
         })
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -9101,9 +9137,17 @@ async fn router_with_endless_body(flood: bool) -> (Router, Arc<dyn Worker>) {
 #[tokio::test]
 async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
     for transparent in [false, true] {
-        for slow_client in [true, false] {
-            let case = format!("transparent={transparent} slow_client={slow_client}");
-            let (router, worker) = router_with_endless_body(slow_client).await;
+        for (rest, client_pause_ms, worker_failed) in [
+            (RestOfBody::Flood, 1500, false),
+            // Most of the time went into waiting for frames, but the timeout
+            // expired during the pause.
+            (RestOfBody::Steady, 1100, false),
+            (RestOfBody::Silent, 0, true),
+            // The client paused for longer, but was back before the timeout.
+            (RestOfBody::Silent, 600, true),
+        ] {
+            let case = format!("transparent={transparent} {rest:?} pause={client_pause_ms}");
+            let (router, worker) = router_with_body(rest).await;
             let payload = serde_json::json!({
                 "model": "test", "stream": true, "messages": [{"role": "user", "content": "hi"}],
             });
@@ -9119,9 +9163,7 @@ async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
             assert_eq!(response.status(), StatusCode::OK);
             let mut body = response.into_body().into_data_stream();
             assert!(body.next().await.unwrap().is_ok());
-            if slow_client {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-            }
+            tokio::time::sleep(Duration::from_millis(client_pause_ms)).await;
             // The timed-out body repeats its error, so stop at the first one.
             let ended = async { while body.next().await.is_some_and(|item| item.is_ok()) {} };
             tokio::time::timeout(Duration::from_secs(10), ended)
@@ -9130,9 +9172,71 @@ async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
             let breaker = worker.circuit_breaker();
             assert_eq!(
                 (breaker.total_successes(), breaker.total_failures()),
-                if slow_client { (1, 0) } else { (0, 1) },
+                if worker_failed { (0, 1) } else { (1, 0) },
                 "{case}"
             );
+        }
+    }
+}
+
+/// Here the server decides when to read the body. It must stop only after a
+/// chunk it can't send, never while the worker is being waited for.
+#[tokio::test]
+async fn circuit_breaker_ignores_a_body_timeout_during_connection_backpressure() {
+    for http2 in [false, true] {
+        for (rest, client_pause_ms, worker_failed) in [
+            (RestOfBody::SteadyLarge, 1500, false),
+            (RestOfBody::Silent, 600, true),
+        ] {
+            let case = format!("http2={http2} {rest:?}");
+            let (router, worker) = router_with_body(rest).await;
+            let router = Arc::new(router);
+            let app = axum::Router::new().fallback(move || {
+                let router = router.clone();
+                async move {
+                    let payload =
+                        serde_json::json!({"model": "test", "stream": true, "input": "hi"});
+                    router
+                        .route_transparent(None, "/v1/responses", &Method::POST, payload)
+                        .await
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let client = Client::builder();
+            let client = if http2 {
+                client.http2_prior_knowledge()
+            } else {
+                client.http1_only()
+            };
+            let response = client.build().unwrap().post(url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.bytes_stream();
+            assert!(body.next().await.unwrap().is_ok());
+            tokio::time::sleep(Duration::from_millis(client_pause_ms)).await;
+            let cut_off = async {
+                while let Some(item) = body.next().await {
+                    if item.is_err() {
+                        return true;
+                    }
+                }
+                false
+            };
+            let cut_off = tokio::time::timeout(Duration::from_secs(10), cut_off).await;
+            assert_eq!(
+                cut_off,
+                Ok(true),
+                "the request timeout did not expire: {case}"
+            );
+            let breaker = worker.circuit_breaker();
+            assert_eq!(
+                (breaker.total_successes(), breaker.total_failures()),
+                if worker_failed { (0, 1) } else { (1, 0) },
+                "{case}"
+            );
+            server.abort();
         }
     }
 }
@@ -9141,7 +9245,7 @@ async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
 /// leaves during the read must not make the outcome disappear.
 #[tokio::test]
 async fn circuit_breaker_counts_a_cancelled_buffered_read() {
-    let (mut router, worker) = router_with_endless_body(false).await;
+    let (mut router, worker) = router_with_body(RestOfBody::Silent).await;
     router.client = Client::new();
     router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
         ProgramSchedulerConfig::default(),
