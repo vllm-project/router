@@ -236,9 +236,9 @@ impl CircuitBreaker {
     /// Admit a request that is about to be sent. When the circuit is closed
     /// every request is admitted. When it is half-open only one request at a
     /// time is: it holds the probe slot until the returned admission is
-    /// dropped. Returns `None` when the circuit is open or the probe slot is
-    /// taken.
-    pub fn try_admit(&self) -> Option<CircuitAdmission> {
+    /// dropped. A refusal returns the state that refused: `Open`, or `HalfOpen`
+    /// when the probe slot is taken.
+    pub fn try_admit(&self) -> Result<CircuitAdmission, CircuitState> {
         self.check_and_update_state();
 
         // Hold the read lock across the slot claim: transitions take the write
@@ -247,10 +247,10 @@ impl CircuitBreaker {
         let state = self.state.read().unwrap();
         let epoch = self.epoch.load(Ordering::Acquire);
         match *state {
-            CircuitState::Closed => Some(CircuitAdmission { epoch, probe: None }),
-            CircuitState::Open => None,
+            CircuitState::Closed => Ok(CircuitAdmission { epoch, probe: None }),
+            CircuitState::Open => Err(CircuitState::Open),
             CircuitState::HalfOpen => {
-                let free = self.reclaimable_slot()?;
+                let free = self.reclaimable_slot().ok_or(CircuitState::HalfOpen)?;
                 let token = self.next_probe_token.fetch_add(1, Ordering::Relaxed);
                 let claim = |free| {
                     self.probe_slot.compare_exchange(
@@ -263,11 +263,11 @@ impl CircuitBreaker {
                 claim(free)
                     // The expired stream may have freed the slot itself.
                     .or_else(|found| if found == 0 { claim(0) } else { Err(found) })
-                    .ok()
                     .map(|_| CircuitAdmission {
                         epoch,
                         probe: Some((Arc::clone(&self.probe_slot), token)),
                     })
+                    .map_err(|_| CircuitState::HalfOpen)
             }
         }
     }
@@ -769,8 +769,8 @@ mod tests {
         // While the probe is in flight, nothing else is admitted, and the
         // worker is filtered out of selection for new traffic, but its status
         // stays available so pins and bindings are kept.
-        assert!(cb.try_admit().is_none());
-        assert!(cb.try_admit().is_none());
+        assert_eq!(cb.try_admit().err(), Some(CircuitState::HalfOpen));
+        assert!(cb.try_admit().is_err());
         assert!(!cb.can_admit());
         assert!(cb.can_execute());
 
@@ -781,7 +781,7 @@ mod tests {
 
         // The next probe is admitted only after the first finished.
         let second = cb.try_admit().expect("second probe is admitted");
-        assert!(cb.try_admit().is_none());
+        assert!(cb.try_admit().is_err());
         cb.record_success();
         drop(second);
         assert_eq!(cb.state(), CircuitState::Closed);
@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(cb.state(), CircuitState::Open);
         assert!(!cb.can_execute());
         assert!(!cb.can_admit());
-        assert!(cb.try_admit().is_none());
+        assert!(cb.try_admit().is_err());
     }
 
     #[test]
@@ -839,9 +839,9 @@ mod tests {
         let current = cb.try_admit().expect("new period admits a probe");
         drop(stale);
         // Dropping the stale admission must not free the current probe slot.
-        assert!(cb.try_admit().is_none());
+        assert!(cb.try_admit().is_err());
         drop(current);
-        assert!(cb.try_admit().is_some());
+        assert!(cb.try_admit().is_ok());
     }
 
     #[test]
@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(cb.total_successes(), 1);
         assert_eq!(cb.success_count(), 0);
         assert_eq!(cb.state(), CircuitState::HalfOpen);
-        assert!(cb.try_admit().is_none());
+        assert!(cb.try_admit().is_err());
 
         // Only the probe's own outcome closes it.
         assert!(cb.record_admitted_outcome(probe, true));
@@ -884,7 +884,7 @@ mod tests {
 
         assert!(!cb.record_admitted_outcome(stale_probe, false));
         assert_eq!(cb.state(), CircuitState::HalfOpen);
-        assert!(cb.try_admit().is_none(), "stale outcome kept the slot");
+        assert!(cb.try_admit().is_err(), "stale outcome kept the slot");
         assert_eq!(cb.total_failures(), 2);
 
         assert!(cb.record_admitted_outcome(probe, false));
@@ -932,7 +932,7 @@ mod tests {
             .collect();
         let admitted: Vec<_> = handles
             .into_iter()
-            .filter_map(|h| h.join().unwrap())
+            .filter_map(|h| h.join().unwrap().ok())
             .collect();
         assert_eq!(admitted.len(), 1);
     }

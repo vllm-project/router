@@ -2055,7 +2055,7 @@ impl Router {
                     Err(refusal) => {
                         // Let a retry pick another worker.
                         failed_workers.lock().push(worker.url().to_string());
-                        return refusal;
+                        return *refusal;
                     }
                 };
                 let mut admission = Some(admission);
@@ -3158,7 +3158,7 @@ impl RouterTrait for Router {
                 if let Some(completion) = &program_completion {
                     completion.finish(false);
                 }
-                return refusal;
+                return *refusal;
             }
         };
         self.send_transparent_request(

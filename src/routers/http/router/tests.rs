@@ -9554,7 +9554,7 @@ async fn streaming_probe_is_settled_when_it_outlives_the_limit() {
         for grpc in [false, true] {
             let case = format!("{case}, grpc={grpc}");
             let worker = half_open_worker("http://worker:8000".to_string());
-            let mut admission = worker.circuit_breaker().try_admit();
+            let mut admission = worker.circuit_breaker().try_admit().ok();
             let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
             let (upstream, body) = tokio::sync::mpsc::unbounded_channel::<Chunk>();
             let body = tokio_stream::wrappers::UnboundedReceiverStream::new(body);
@@ -9631,7 +9631,7 @@ async fn client_leaving_a_streaming_probe_around_the_limit() {
     let router = create_test_regular_router();
     for (gaps, expected, outcomes) in [(vec![3000], HalfOpen, 0), (vec![2000, 2000], Closed, 1)] {
         let worker = half_open_worker("http://worker:8000".to_string());
-        let mut admission = worker.circuit_breaker().try_admit();
+        let mut admission = worker.circuit_breaker().try_admit().ok();
         let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
         let (upstream, chunks) = tokio::sync::mpsc::unbounded_channel::<Result<u32, String>>();
         let chunks = tokio_stream::wrappers::UnboundedReceiverStream::new(chunks);
@@ -9667,7 +9667,7 @@ async fn paused_client_neither_passes_nor_keeps_a_streaming_probe() {
     for (resumes_at, sent_before_pause) in [(3700, true), (7300, true), (7300, false)] {
         let worker = half_open_worker("http://worker:8000".to_string());
         let breaker = worker.circuit_breaker();
-        let mut admission = breaker.try_admit();
+        let mut admission = breaker.try_admit().ok();
         let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
         let (upstream, chunks) = tokio::sync::mpsc::unbounded_channel::<Result<u32, String>>();
         let chunks = tokio_stream::wrappers::UnboundedReceiverStream::new(chunks);
@@ -9715,7 +9715,7 @@ async fn grpc_error_frame_at_the_limit_fails_the_probe() {
     let router = create_test_regular_router();
     for paused in [false, true] {
         let worker = half_open_worker("grpc://worker:50051".to_string());
-        let mut admission = worker.circuit_breaker().try_admit();
+        let mut admission = worker.circuit_breaker().try_admit().ok();
         let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
         let (upstream, body) =
             tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
@@ -9884,7 +9884,7 @@ async fn grpc_streaming_probe_is_judged_when_its_stream_ends() {
     let router = create_test_regular_router();
     for (end, expected) in PROBE_STREAM_ENDS {
         let worker = half_open_worker("grpc://worker:50051".to_string());
-        let mut admission = worker.circuit_breaker().try_admit();
+        let mut admission = worker.circuit_breaker().try_admit().ok();
         let probe = router.take_stream_probe(&worker, StatusCode::OK, &mut admission);
         assert!(probe.is_some() && admission.is_none());
 

@@ -248,13 +248,16 @@ impl super::super::RouterTrait for OpenAIRouter {
         // Held until the outcome is recorded: for a streaming 2xx, when the
         // stream ends, so a half-open circuit admits one probe at a time and
         // closes only on a stream that finished. Any early return frees it.
-        let Some(admission) = self.circuit_breaker.try_admit() else {
-            let reason = if self.circuit_breaker.state() == CircuitState::HalfOpen {
-                "Circuit breaker half-open with a probe in flight"
-            } else {
-                "Circuit breaker open"
-            };
-            return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+        let admission = match self.circuit_breaker.try_admit() {
+            Ok(admission) => admission,
+            Err(state) => {
+                let reason = if state == CircuitState::HalfOpen {
+                    "Circuit breaker half-open with a probe in flight"
+                } else {
+                    "Circuit breaker open"
+                };
+                return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+            }
         };
 
         // Serialize request body, removing VLLM-only fields

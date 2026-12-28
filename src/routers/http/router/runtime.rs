@@ -139,21 +139,21 @@ impl Router {
         worker: &Arc<dyn Worker>,
         route: &str,
         load: L,
-    ) -> Result<(CircuitAdmission, L), Response> {
-        if let Some(admission) = worker.circuit_breaker().try_admit() {
-            return Ok((admission, load));
-        }
+    ) -> Result<(CircuitAdmission, L), Box<Response>> {
+        let state = match worker.circuit_breaker().try_admit() {
+            Ok(admission) => return Ok((admission, load)),
+            Err(state) => state,
+        };
         drop(load);
-        if worker.circuit_breaker().state() == CircuitState::Open {
+        if state == CircuitState::Open {
             RouterMetrics::record_request_error(route, "no_available_workers");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Worker circuit opened before the request was sent",
-            )
-                .into_response());
+            let message = "Worker circuit opened before the request was sent";
+            return Err(Box::new(
+                (StatusCode::SERVICE_UNAVAILABLE, message).into_response(),
+            ));
         }
         RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
-        Err(Self::circuit_probe_in_flight_response())
+        Err(Box::new(Self::circuit_probe_in_flight_response()))
     }
 
     /// Called when selection found no worker: whether the request is held
