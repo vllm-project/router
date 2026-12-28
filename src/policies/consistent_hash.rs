@@ -39,9 +39,16 @@ impl ConsistentHashPolicy {
     }
 
     /// Create a consistent hashing policy with a custom number of virtual nodes.
+    ///
+    /// `0` is the historical unvalidated default: factory/registry callers
+    /// that skip `RouterConfig::validate` used to ignore the field and get 160.
     pub fn with_virtual_nodes(virtual_nodes: u32) -> Self {
         Self {
-            virtual_nodes,
+            virtual_nodes: if virtual_nodes == 0 {
+                VIRTUAL_NODES_PER_WORKER
+            } else {
+                virtual_nodes
+            },
             hash_ring: RwLock::new(BTreeMap::new()),
             current_workers: RwLock::new(Vec::new()),
         }
@@ -89,7 +96,7 @@ impl ConsistentHashPolicy {
         info!(
             "Updated consistent hash ring with {} workers and {} virtual nodes",
             workers.len(),
-            workers.len() as u32 * self.virtual_nodes
+            workers.len() as u64 * u64::from(self.virtual_nodes)
         );
     }
 
@@ -455,6 +462,15 @@ mod tests {
         let one_idx = one
             .select_worker(&workers, Some(request))
             .expect("one-node ring");
+        let many_idx = many
+            .select_worker(&workers, Some(request))
+            .expect("160-node ring");
+        let default_idx = ConsistentHashPolicy::new()
+            .select_worker(&workers, Some(request))
+            .expect("default constructor");
+        assert_eq!(workers[one_idx].url(), "http://b:8000");
+        assert_eq!(workers[many_idx].url(), "http://c:8000");
+        assert_eq!(many_idx, default_idx);
         assert_eq!(
             from_factory.select_worker(&workers, Some(request)),
             Some(one_idx)
@@ -463,10 +479,35 @@ mod tests {
             from_registry.select_worker(&workers, Some(request)),
             Some(one_idx)
         );
-        assert_ne!(
-            many.select_worker(&workers, Some(request)),
-            Some(one_idx),
-            "virtual_nodes=1 and the default 160 ring selected the same worker"
+    }
+
+    #[test]
+    fn zero_virtual_nodes_keep_the_default_ring() {
+        let workers = three_workers();
+        let request = r#"{"session_id":"0"}"#;
+        let default_idx = ConsistentHashPolicy::new()
+            .select_worker(&workers, Some(request))
+            .expect("default constructor");
+        assert_eq!(
+            ConsistentHashPolicy::with_virtual_nodes(0).select_worker(&workers, Some(request)),
+            Some(default_idx)
         );
+        assert_eq!(
+            crate::policies::PolicyFactory::create_from_config(
+                &crate::config::PolicyConfig::ConsistentHash { virtual_nodes: 0 },
+                None,
+            )
+            .select_worker(&workers, Some(request)),
+            Some(default_idx)
+        );
+        assert_eq!(
+            crate::policies::PolicyRegistry::new(crate::config::PolicyConfig::ConsistentHash {
+                virtual_nodes: 0,
+            })
+            .get_default_policy()
+            .select_worker(&workers, Some(request)),
+            Some(default_idx)
+        );
+        assert_eq!(workers[default_idx].url(), "http://c:8000");
     }
 }
