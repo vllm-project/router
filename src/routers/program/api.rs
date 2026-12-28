@@ -35,6 +35,13 @@ impl ProgramScheduler {
         self.admission.dispatch_is_current(dispatch)
     }
 
+    pub(crate) fn running_requests<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Vec<usize> {
+        self.admission.running_requests(targets)
+    }
+
     /// Fresh rank load for a calibrated PD decision; never grants capacity.
     pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
         self.admission.pd_rank_load(target)
@@ -170,14 +177,22 @@ impl ProgramScheduler {
         decode_seconds: Option<f64>,
         pd_ttl: Option<std::time::Duration>,
     ) {
-        self.admission.complete_with_pd_ttl(
-            dispatch,
-            success,
-            terminate,
-            usage,
-            decode_seconds,
-            pd_ttl,
-        )
+        self.settle_attempt(dispatch, success, terminate, usage, decode_seconds, pd_ttl);
+    }
+
+    /// Return whether this callback owned a live attempt. External feedback
+    /// is only valid after the same commit that accepted the resource release.
+    pub(crate) fn settle_attempt(
+        &self,
+        dispatch: &ProgramDispatch,
+        success: bool,
+        terminate: bool,
+        usage: ProgramUsageObservation,
+        decode_seconds: Option<f64>,
+        pd_ttl: Option<std::time::Duration>,
+    ) -> bool {
+        self.admission
+            .settle(dispatch, success, terminate, usage, decode_seconds, pd_ttl)
     }
 
     /// Evaluate deadlines, repair capacity, and admit rank-local waiters.

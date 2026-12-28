@@ -63,6 +63,45 @@ def test_readiness_detects_later_worker_exit_before_waiting(monkeypatch):
         )
 
 
+def test_readiness_rejects_http_200_from_another_process(monkeypatch):
+    monkeypatch.setattr(process_helpers, "_http_ok", lambda _: True)
+    monkeypatch.setattr(process_helpers, "owns_listener", lambda *args: False)
+    process = SimpleNamespace(returncode=None, poll=lambda: None)
+    with pytest.raises(TimeoutError):
+        wait_workers_ready(
+            [("http://127.0.0.1:12345/health", process, "worker")],
+            0.01,
+            prefix="test",
+            interval=0,
+            verify_ownership=True,
+        )
+
+
+def test_exit_after_readiness_cannot_be_retried_as_a_startup_collision(monkeypatch):
+    first = SimpleNamespace(returncode=None)
+    first.poll = lambda: first.returncode
+    other = SimpleNamespace(returncode=None, poll=lambda: None)
+
+    def health(url):
+        if url.endswith("/other"):
+            first.returncode = 1
+            return False
+        return True
+
+    monkeypatch.setattr(process_helpers, "_http_ok", health)
+    with pytest.raises(process_helpers.WorkerStartupError) as failure:
+        wait_workers_ready(
+            [
+                ("http://test/first", first, "first"),
+                ("http://test/other", other, "other"),
+            ],
+            1,
+            prefix="test",
+            interval=0,
+        )
+    assert not failure.value.before_ready
+
+
 @pytest.fixture
 def child_processes(monkeypatch):
     children = []

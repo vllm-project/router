@@ -124,6 +124,10 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
+    /// Use bounded prefix history to break eligible Regular kv_aware ties.
+    /// This heuristic is separate from worker-reported KV events and session affinity.
+    #[serde(default)]
+    pub kv_aware_completion_history: bool,
     /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
@@ -283,8 +287,22 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
-    /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
+    /// Maximum concurrently dispatched turns per bound Decode rank. Zero disables the gate.
+    pub max_decode_requests_per_target: usize,
+    /// Cost ordering with age-based FIFO protection. Zero selects FIFO.
+    pub decode_priority_max_wait_seconds: u32,
+    pub decode_priority_chunk_tokens: u32,
+    /// Apply the configured prefill bypass policy to static gRPC Program turns
+    /// when the Decode worker advertises the local-prefill guard.
+    pub guarded_local_prefill: bool,
+    /// Include queued work only when ranking Prefill for a Program.
+    pub reserve_prefill_work: bool,
+    /// Ranking multiplier only. The ledger always charges actual token estimates.
+    pub prefill_recompute_weight: u32,
+    /// Enable a bounded, explicit Acting TTL.
     pub explicit_ttl: bool,
+    /// Continue to fit the existing Acting TTL for cold P/D turns.
+    pub progress_ttl: bool,
     /// Treat native D occupancy and Program reservations as overlapping
     /// observations of the same KV instead of adding them. Enabled by default
     /// so a Program's KV is not charged twice.
@@ -357,7 +375,14 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            max_decode_requests_per_target: 0,
+            decode_priority_max_wait_seconds: 0,
+            decode_priority_chunk_tokens: 0,
+            guarded_local_prefill: false,
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
             explicit_ttl: false,
+            progress_ttl: false,
             exclusive_capacity_accounting: true,
             prefill_kv_high_watermark: 0.85,
             prefill_kv_window_seconds: 10.0,
@@ -397,6 +422,18 @@ impl PdProgramSchedulingConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.decode_priority_max_wait_seconds > 0 && self.max_decode_requests_per_target == 0 {
+            return Err(
+                "pd.decode_priority_max_wait_seconds requires max_decode_requests_per_target"
+                    .into(),
+            );
+        }
+        if self.decode_priority_chunk_tokens > 0 && self.decode_priority_max_wait_seconds == 0 {
+            return Err(
+                "pd.decode_priority_chunk_tokens requires decode_priority_max_wait_seconds".into(),
+            );
+        }
+
         if self.protocol_revision != "vllm-0.28.0-pd-feedback-v1"
             || !(1..=65536).contains(&self.max_candidates)
             || !(1..=1048576).contains(&self.max_prefix_tokens)
@@ -459,6 +496,8 @@ pub struct ProgramSchedulingConfig {
     pub enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     pub binding_only: bool,
+    /// Defer new home bindings until a target passes the full admission gate.
+    pub capacity_first_binding: bool,
     #[serde(default)]
     pub global_queue: bool,
     #[serde(default)]
@@ -606,7 +645,7 @@ impl ProgramSchedulingConfig {
     }
 
     /// Validate the token-count knobs before they can silently degrade.
-    fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
+    pub(super) fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
         const TEXT_ENDPOINTS: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
         for endpoint in &config.exact_text_endpoints {
             if !TEXT_ENDPOINTS.contains(&endpoint.as_str()) {
@@ -685,6 +724,7 @@ impl Default for ProgramSchedulingConfig {
             pd: PdProgramSchedulingConfig::default(),
             enable_key: ProgramSchedulingEnableKey::default(),
             binding_only: false,
+            capacity_first_binding: false,
             global_queue: false,
             resume_order: ProgramResumeOrder::default(),
             cross_rank_headroom_ratio: default_program_cross_rank_headroom_ratio(),
@@ -735,6 +775,8 @@ struct ProgramSchedulingConfigInput {
     enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     binding_only: bool,
+    #[serde(default)]
+    capacity_first_binding: bool,
     #[serde(default)]
     global_queue: bool,
     #[serde(default)]
@@ -880,6 +922,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             pd: input.pd,
             enable_key: input.enable_key,
             binding_only: input.binding_only,
+            capacity_first_binding: input.capacity_first_binding,
             global_queue: input.global_queue,
             resume_order: input.resume_order,
             cross_rank_headroom_ratio: input.cross_rank_headroom_ratio,
@@ -1500,6 +1543,7 @@ impl Default for RouterConfig {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -1517,6 +1561,49 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// The Program path enforces a pair allowlist only with a static gRPC
+    /// topology. Warm HTTP handoff requires an independent compatibility check.
+    pub(crate) fn supports_grpc_program_pairs(&self) -> bool {
+        self.kv_connector == KvConnector::Nixl
+            && self
+                .program_scheduling
+                .as_ref()
+                .is_some_and(|program| !program.pd.warm_remote_enabled())
+            && matches!(&self.mode, RoutingMode::VllmPrefillDecode {
+                prefill_urls, decode_urls, discovery_address: None, ..
+            } if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                && prefill_urls.iter().all(|(url, _)| crate::backend::is_grpc_url(url))
+                && decode_urls.iter().all(|url| crate::backend::is_grpc_url(url)))
+    }
+
+    pub(crate) fn allows_hybrid_pd_sources(&self) -> bool {
+        self.program_scheduling.is_none()
+            || (self.supports_grpc_program_pairs() && !self.pd_worker_pairs.is_empty())
+    }
+
+    /// Configuration-only gates. An enabled flag does not qualify a request or registration.
+    pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
+        if !matches!(self.mode, RoutingMode::Regular { .. }) {
+            return Err("not_regular");
+        }
+        if self.enable_igw {
+            return Err("inference_gateway");
+        }
+        if self.program_scheduling.is_some() {
+            return Err("program_scheduling");
+        }
+        if self.intra_node_data_parallel_size != 1 {
+            return Err("multi_rank");
+        }
+        match &self.policy {
+            PolicyConfig::KvAware {
+                router_temperature, ..
+            } if *router_temperature == 0.0 => Ok(()),
+            PolicyConfig::KvAware { .. } => Err("nonzero_router_temperature"),
+            _ => Err("not_kv_aware"),
+        }
+    }
+
     /// Create a new configuration with mode and policy
     pub fn new(mode: RoutingMode, policy: PolicyConfig) -> Self {
         Self {
@@ -1675,6 +1762,25 @@ mod tests {
         assert!(config.metrics.is_none());
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
+        assert!(!config.kv_aware_completion_history);
+    }
+
+    #[test]
+    fn test_completion_history_serde_opt_in() {
+        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("kv_aware_completion_history");
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!omitted.kv_aware_completion_history);
+        value["kv_aware_completion_history"] = serde_json::json!(true);
+        let enabled: RouterConfig = serde_json::from_value(value).unwrap();
+        assert!(enabled.kv_aware_completion_history);
+        assert_eq!(
+            serde_json::to_value(enabled).unwrap()["kv_aware_completion_history"],
+            true
+        );
     }
 
     #[test]
@@ -2441,6 +2547,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2521,6 +2628,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
@@ -2598,6 +2706,7 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,

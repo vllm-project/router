@@ -1,8 +1,9 @@
 //! Target discovery and recovery of invalidated generations.
 //! One topology update may invalidate homes in multiple model pools.
 use super::{
-    scheduler_state::RankObservationState, transaction::AdmissionTransaction, Admission,
-    ProgramIdentity, ProgramRef, ProgramTarget,
+    scheduler_state::{ProgramDecisionState, ProgramPauseReason, RankObservationState},
+    transaction::AdmissionTransaction,
+    Admission, ProgramIdentity, ProgramRef, ProgramTarget,
 };
 use crate::metrics::RouterMetrics;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +22,72 @@ pub(crate) struct Rebinding {
     target_disappeared: bool,
 }
 
+impl Rebinding {
+    fn idle(
+        program: &ProgramRef,
+        decision: &ProgramDecisionState,
+        waiting_requests: usize,
+    ) -> Self {
+        Self {
+            program: program.clone(),
+            identity: ProgramIdentity::for_rebinding(
+                program,
+                decision.placement_hash_key.clone(),
+                decision.placement_key.clone(),
+                decision.expected_resume,
+            ),
+            waiting_requests,
+            target_disappeared: false,
+        }
+    }
+}
+
 impl AdmissionTransaction<'_> {
+    /// A live Decode can lose its only compatible Prefill without a topology
+    /// change. Move only this idle FIFO head, never another Program on the rank.
+    pub(super) fn detach_ineligible_head(&mut self, program: &ProgramRef) {
+        let state = &mut *self.state;
+        let decision = &state.decisions[program];
+        let Some(target) = decision.last_target.as_ref() else {
+            return;
+        };
+        let Some(view) = state.runtime.view(program) else {
+            return;
+        };
+        if view.in_flight_requests != 0 {
+            return;
+        }
+        let now = Instant::now();
+        if !state
+            .model_targets
+            .get(program.model_pool())
+            .into_iter()
+            .flatten()
+            .any(|other| other != target && decision.target_is_eligible(other))
+        {
+            // Keep the binding until Prefill recovers, but free the shared Decode seat.
+            if self
+                .ledger
+                .pause_idle(state, program, ProgramPauseReason::CapacityRepair, now)
+            {
+                self.ledger.queue_head(state, program, now);
+                self.ledger.reschedule_waiters(state, now);
+            }
+            return;
+        }
+        let item = Rebinding::idle(program, decision, view.waiting_requests);
+        let target = target.clone();
+        // Unlike removal, this rank keeps its observation and ledger.
+        if view.placement.is_some() {
+            let tokens =
+                decision.private_tokens(self.ledger.config.progress_ttl.decode_buffer_tokens);
+            Admission::adjust_usage(state, &target, -tokens);
+        }
+        self.detach(&item, &[target]);
+        self.requeue(item, None);
+        self.ledger.reschedule_waiters(&mut self.state, now);
+    }
+
     pub(crate) fn update_targets(
         &mut self,
         model_pool: &str,
@@ -58,6 +124,9 @@ impl AdmissionTransaction<'_> {
             .target_snapshot_revision
             .checked_add(1)
             .expect("Program target snapshot revision exhausted");
+        state
+            .target_pool_revisions
+            .insert(model_pool.to_string(), state.target_snapshot_revision);
         state
             .model_target_snapshots
             .insert(model_pool.to_string(), targets);
@@ -132,6 +201,11 @@ impl AdmissionTransaction<'_> {
             .cloned()
             .collect::<BTreeSet<_>>();
         state.targets.retain(|id, _| referenced.contains(id));
+        // Detaching a target can free its last slot for a different pool
+        // before these heads can reacquire the lock.
+        for program in &state.capacity_waiters {
+            state.runtime.notify_front(program);
+        }
         Some(TopologyChange { removed, affected })
     }
 
@@ -149,15 +223,17 @@ impl AdmissionTransaction<'_> {
             }
         }
         state.bindings.release_program(program);
-        for queue in state.rank_queues.values_mut() {
-            queue.retain(|queued| queued != program);
-        }
-        for queue in state.global_queues.values_mut() {
-            queue.retain(|queued| queued != program);
-        }
+        state.dequeue_bound(program);
 
         if placement_invalidated || item.target_disappeared {
             if let Some(decision) = state.decisions.get_mut(program) {
+                // Invalidated attempts will never settle their output budget.
+                if self.ledger.capacity_first() {
+                    decision.output_token_reservation = state
+                        .runtime
+                        .front_request_hints(program)
+                        .and_then(|hints| hints.expected_output_tokens);
+                }
                 let now = Instant::now();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
@@ -179,18 +255,10 @@ impl AdmissionTransaction<'_> {
             decision.last_target = replacement.clone();
         }
         if item.waiting_requests > 0 {
-            if self.ledger.config.global_queue {
-                state
-                    .global_queues
-                    .entry(program.model_pool().to_string())
-                    .or_default()
-                    .push_back(program.clone());
-            } else if let Some(target) = replacement {
-                state
-                    .rank_queues
-                    .entry(target)
-                    .or_default()
-                    .push_back(program.clone());
+            if self.ledger.capacity_first() {
+                self.ledger.queue_head(state, &program, Instant::now());
+            } else {
+                self.ledger.enqueue(state, &program, replacement.as_deref());
             }
             state.runtime.notify_front(&program);
         }

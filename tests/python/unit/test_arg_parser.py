@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("allow_plaintext_grpc_worker_auth")
+            names.index("kv_aware_completion_history")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
@@ -83,6 +84,22 @@ def test_worker_metric_label_for_direct_callers():
 
 
 class TestKvLauncherArgs:
+    @pytest.mark.parametrize(
+        "strict,history", [(False, False), (True, False), (False, True), (True, True)]
+    )
+    def test_strict_and_history_construct_native_router(self, strict, history):
+        from vllm_router_rs import Router as NativeRouter
+
+        flags = ["--policy", "kv_aware"]
+        if strict:
+            flags.append("--kv-event-strict-recovery")
+        if history:
+            flags.append("--kv-aware-completion-history")
+        args = parse_router_args(flags)
+        assert args.kv_event_strict_recovery is strict
+        assert args.kv_aware_completion_history is history
+        assert isinstance(Router.from_args(args)._router, NativeRouter)
+
     def test_mooncake_store_events_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.
         result = subprocess.run(
@@ -106,6 +123,7 @@ class TestKvLauncherArgs:
     def test_defaults(self):
         args = parse_router_args([])
         assert args.kv_aware_session_affinity_ttl_secs is None
+        assert args.kv_aware_completion_history is False
         assert args.pd_kv_events == []
         assert args.pd_bypass_policy is None
         assert args.pd_bypass_d_max_tokens == 2048
@@ -128,6 +146,7 @@ class TestKvLauncherArgs:
                 "kv_aware",
                 f"--{prefix}kv-aware-session-affinity-ttl-secs",
                 "1800",
+                f"--{prefix}kv-aware-completion-history",
                 f"--{prefix}pd-kv-events",
                 sources[0],
                 f"--{prefix}pd-kv-events",
@@ -138,6 +157,7 @@ class TestKvLauncherArgs:
         )
         args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
         assert args.kv_aware_session_affinity_ttl_secs == 1800
+        assert args.kv_aware_completion_history is True
         assert args.pd_kv_events == sources
         assert args.pd_bypass_policy == "busy_prefill"
         assert args.pd_bypass_p_busy_ratio == 0.8
@@ -253,7 +273,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("allow_plaintext_grpc_worker_auth")
+            names.index("kv_aware_completion_history")
+            > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
             > names.index("pd_bypass_policy")
@@ -265,6 +286,7 @@ class TestSessionAffinityArgs:
             > names.index("listen_backlog")
         )
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
+        assert signature.parameters["kv_aware_completion_history"].default is False
 
         from vllm_router_rs import PolicyType
 
@@ -787,6 +809,7 @@ class TestParseRouterArgs:
                 "1800",
                 "--router-temperature",
                 "0.25",
+                "--kv-aware-completion-history",
                 "--kv-penalty-host",
                 "0.7",
                 "--kv-penalty-external",
@@ -806,6 +829,7 @@ class TestParseRouterArgs:
 
         assert captured["policy"] == PolicyType.KvAware
         assert captured["kv_aware_session_affinity_ttl_secs"] == 1800
+        assert captured["kv_aware_completion_history"] is True
         assert captured["router_temperature"] == 0.25
         assert captured["kv_penalty_host"] == 0.7
         assert captured["kv_penalty_external"] == 0.5
