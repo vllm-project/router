@@ -3,6 +3,7 @@
 //! dispatches and read-only snapshots. Transport and execution permits live
 //! outside this module.
 
+mod capacity;
 mod diagnostics;
 mod lineage;
 mod request_pool;
@@ -30,6 +31,7 @@ use crate::program_core::{
 };
 
 pub use crate::program_core::{ProgramResumeOrder, ProgramSchedulerConfig};
+pub(crate) use capacity::BindingTask;
 pub use diagnostics::{
     ProgramDiagnostic, ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
 };
@@ -55,15 +57,16 @@ impl ProgramScheduler {
         now: std::time::Instant,
         text: Option<&str>,
     ) {
-        let home = if state.decisions.contains_key(&reference) {
-            None
-        } else {
-            self.select_legacy(
-                identity,
-                &self.test_ledger().binding_candidates(state, identity, now),
-                text,
-            )
-        };
+        let home =
+            if state.decisions.contains_key(&reference) || self.test_ledger().capacity_first() {
+                None
+            } else {
+                self.select_legacy(
+                    identity,
+                    &self.test_ledger().binding_candidates(state, identity, now),
+                    text,
+                )
+            };
         self.test_ledger()
             .ensure_decision_state(state, identity, reference, context, now, home);
     }

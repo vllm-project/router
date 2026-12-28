@@ -8,11 +8,26 @@ No PyTorch dependency or tensor deserialization is needed in the router.
 
 The `Prompt.Media` handoff below is the gRPC path. HTTP workers still use the
 metadata rewrite described in [HTTP workers](#http-workers). Rust gRPC EPD
-support with `Prompt.Media` starts at vLLM v0.36.0, which returns the handoff
-from `ResponseOptions.prompt_media`. A v0.30 frontend does not compile this path:
+function and design landed at vLLM v0.36.0 with `PromptInfo.media`: the encoder
+returns the handoff from `ResponseOptions.prompt_media`. That is the design
+and the wire contract. A v0.30 frontend does not compile this path:
 `PromptInfo` has no `media` field and `ResponseOptions` has no `prompt_media`.
 Dropping those fields would send the raw pixels to PD, PD would preprocess
 again, and that is the extra latency this handoff exists to remove.
+
+v0.36.0 still pays a separate frontend cost on every raw `data:` image:
+`validate_media_uri` runs `Url::parse` over the whole data URI only to read
+the scheme ([vllm#76671](https://github.com/vllm-project/vllm/issues/76671)).
+That parse is about 20 ms on a ~3 MB PNG and is paid once per request. It
+can make current gRPC EPD look the same as, or a few milliseconds slower
+than, Python HTTP, especially at c=1. The gRPC path is still the cheaper
+transport; the extra time is this URI parse on the Rust frontend, not the
+router handoff. The cost is per request, not a one-shot startup fee: more
+requests add more parse work, and concurrent requests can queue on the
+worker CPU. The header-only check is merged
+([vllm#76673](https://github.com/vllm-project/vllm/pull/76673)) with no
+interface or design change, and is expected in v0.37. On v0.37 the same
+gRPC EPD path should be greatly faster, including at c=1.
 
 A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD.
 The encoder has no `PromptInfo.media` to send, the router treats the encode as
@@ -108,6 +123,10 @@ output over gRPC.
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
   refuses startup, and later worker adds, when a gRPC encoder or consumer is
   older than that, or when the engine version is empty or unreadable.
+  v0.36.0 is where this function and `PromptInfo.media` design landed.
+  v0.37 is expected to include the data-URI header check, which removes the
+  extra gRPC frontend parse without changing this interface and should
+  greatly improve latency.
 - `grpc://` encoder, prefill, decode, and combined PD workers, or the HTTP
   workers in [HTTP workers](#http-workers). The client still speaks HTTP to
   the router.

@@ -396,9 +396,10 @@ pub(crate) struct HttpTokenInput {
 
 /// Adapter and embedding fields still have no cache identity. Multimodal
 /// parts are already in the supplied token ids, so they stay scoreable.
-fn router_cache_identity(
-    fields: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), &'static str> {
+pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'static str> {
+    let Some(fields) = body.as_object() else {
+        return Ok(());
+    };
     for field in [
         "features",
         "prompt_embeds",
@@ -423,11 +424,7 @@ pub(crate) fn router_token_inputs(
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
-    let checked = match body.as_object() {
-        Some(fields) => router_cache_identity(fields),
-        None => Ok(()),
-    };
-    let input = checked.map(|()| HttpTokenInput {
+    let input = router_cache_identity(body).map(|()| HttpTokenInput {
         prompts: prompts.clone(),
         image: None,
         source: "prepared",

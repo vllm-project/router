@@ -272,13 +272,16 @@ an equivalent parser/response adapter in this router.
 
 Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
 `--epd-config` and `grpc://` workers, Rust gRPC EPD with `Prompt.Media` sends
-encoder features to PD or P. That handoff needs vLLM 0.36.0 or later: a v0.30
-frontend does not compile `PromptInfo.media` / `ResponseOptions.prompt_media`,
-and a v0.36 frontend against a v0.30 worker falls through to raw PD while a
-Mooncake consumer waits for a push that never arrives (default 60s, then
-timeout). `--epd-config` refuses startup and later worker adds when a gRPC
-encoder or consumer is older, or when the engine version is empty or
-unreadable. HTTP EPD workers are a separate path and do not use this handoff.
+encoder features to PD or P. That function and design landed at vLLM 0.36.0
+with `PromptInfo.media`. A v0.30 frontend does not compile
+`PromptInfo.media` / `ResponseOptions.prompt_media`, and a v0.36 frontend
+against a v0.30 worker falls through to raw PD while a Mooncake consumer
+waits for a push that never arrives (default 60s, then timeout).
+`--epd-config` refuses startup and later worker adds when a gRPC encoder or
+consumer is older, or when the engine version is empty or unreadable. On
+v0.36 the Rust frontend still parses a whole `data:` URI to read the scheme;
+that extra cost is merged upstream and expected in v0.37, with no interface
+change. HTTP EPD workers are a separate path and do not use this handoff.
 See [EPD routing](../epd.md).
 Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
 is that same Inference server: Python starts `vllm-rs` for you.

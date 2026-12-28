@@ -233,8 +233,8 @@ fn has_ec_params(request: &pb::GenerateRequest) -> bool {
 
 #[tokio::test]
 async fn combined_worker_gets_video_fps_only_with_raw_media() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     let router = combined_router(&encoder, &pd, None).await;
 
     encode_next(&encoder, FinishReason::Length);
@@ -261,13 +261,14 @@ async fn decode_never_receives_raw_media() {
         "tp_size": 1,
         "transfer_mode": "push",
     });
-    let encoder = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(push_identity.clone()),
+        server_info: mock_reporting("mock").server_info,
         ..Default::default()
     })
     .await;
-    let decode = MockVllmRsServer::spawn().await;
+    let decode = spawn_epd().await;
     let router = split_router(&encoder, &prefill, &decode).await;
 
     encode_next(&encoder, FinishReason::Length);
@@ -385,10 +386,11 @@ fn pushed_transfer(encoder: &MockVllmRsServer) -> String {
 #[tokio::test]
 async fn streaming_ec_push_is_cancelled_unless_the_worker_generates() {
     let control = EcControl::start();
-    let encoder = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
     // A progress frame comes before the failure and proves nothing consumed.
     let pd = MockVllmRsServer::spawn_with_state(MockVllmRs {
         progress: vec![4],
+        server_info: mock_reporting("mock").server_info,
         ..Default::default()
     })
     .await;
@@ -416,8 +418,8 @@ async fn streaming_ec_push_is_cancelled_unless_the_worker_generates() {
 #[tokio::test]
 async fn aborted_encoder_reply_is_discarded_and_its_push_cancelled() {
     let control = EcControl::start();
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     let router = combined_router(&encoder, &pd, Some(&control.address)).await;
 
     encode_next(&encoder, FinishReason::Aborted);
@@ -433,8 +435,8 @@ async fn aborted_encoder_reply_is_discarded_and_its_push_cancelled() {
 
 #[tokio::test]
 async fn failed_encoder_rpc_aborts_its_engine_request() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     let router = combined_router(&encoder, &pd, None).await;
 
     encode_next(&encoder, FinishReason::Length);
@@ -452,8 +454,8 @@ async fn failed_encoder_rpc_aborts_its_engine_request() {
 
 #[tokio::test]
 async fn empty_pool_accepts_only_the_encoder_transport() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     // Healthy, so only its scheme can keep it out.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let http_url = format!("http://{}", listener.local_addr().unwrap());
@@ -485,9 +487,16 @@ fn mock_reporting(version: &str) -> MockVllmRs {
     }
 }
 
+/// Default mock reports 0.30.0 so Program P/D can start. The EPD 0.36 gate
+/// already accepts the unrecognized `"mock"` version.
+async fn spawn_epd() -> MockVllmRsServer {
+    MockVllmRsServer::spawn_with_state(mock_reporting("mock")).await
+}
+
 fn mock_requiring_key(key: &str) -> MockVllmRs {
     MockVllmRs {
         authorization: common::mock_vllm_rs::AuthorizationCheck::Bearer(key.into()),
+        server_info: mock_reporting("mock").server_info,
         ..Default::default()
     }
 }
@@ -498,7 +507,7 @@ fn mock_requiring_key(key: &str) -> MockVllmRs {
 #[tokio::test]
 async fn epd_startup_refuses_an_encoder_older_than_0_36() {
     let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("0.30.0")).await;
-    let pd = MockVllmRsServer::spawn().await;
+    let pd = spawn_epd().await;
     let error = Router::new(
         vec![pd.grpc_url.clone()],
         &create_test_context(epd_config(&encoder, None)),
@@ -512,7 +521,7 @@ async fn epd_startup_refuses_an_encoder_older_than_0_36() {
 
 #[tokio::test]
 async fn epd_startup_refuses_a_consumer_older_than_0_36() {
-    let encoder = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
     let pd = MockVllmRsServer::spawn_with_state(mock_reporting("0.35.0")).await;
     let error = Router::new(
         vec![pd.grpc_url.clone()],
@@ -527,7 +536,7 @@ async fn epd_startup_refuses_a_consumer_older_than_0_36() {
 #[tokio::test]
 async fn epd_startup_refuses_an_empty_engine_version() {
     let encoder = MockVllmRsServer::spawn_with_state(mock_reporting("")).await;
-    let pd = MockVllmRsServer::spawn().await;
+    let pd = spawn_epd().await;
     let error = Router::new(
         vec![pd.grpc_url.clone()],
         &create_test_context(epd_config(&encoder, None)),
@@ -625,15 +634,16 @@ fn cache_aware_decode() -> PolicyConfig {
 /// expansion is chosen. Scoring the marker prompt would keep the other worker.
 #[tokio::test]
 async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let prefill = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let prefill = spawn_epd().await;
     let hold = HoldGate::new(1);
     let marker_decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
         hold: Some(hold.clone()),
+        server_info: mock_reporting("mock").server_info,
         ..Default::default()
     })
     .await;
-    let expanded_decode = MockVllmRsServer::spawn().await;
+    let expanded_decode = spawn_epd().await;
     let prefill_urls = vec![(prefill.grpc_url.clone(), None)];
     let decode_urls = vec![marker_decode.grpc_url.clone()];
     let config = RouterConfig {
@@ -705,8 +715,8 @@ async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
 /// the encoder default, so gRPC EPD returns 400 and does not call the encoder.
 #[tokio::test]
 async fn video_num_frames_is_client_error_without_encoder_call() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     let router = combined_router(&encoder, &pd, None).await;
     let request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "test-model",
@@ -727,8 +737,8 @@ async fn video_num_frames_is_client_error_without_encoder_call() {
 /// `media_io_kwargs.video.num_frames` is the other spelling of the same knob.
 #[tokio::test]
 async fn media_io_kwargs_num_frames_is_client_error_without_encoder_call() {
-    let encoder = MockVllmRsServer::spawn().await;
-    let pd = MockVllmRsServer::spawn().await;
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
     let router = combined_router(&encoder, &pd, None).await;
     let request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "test-model",

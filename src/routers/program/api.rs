@@ -35,6 +35,13 @@ impl ProgramScheduler {
         self.admission.dispatch_is_current(dispatch)
     }
 
+    pub(crate) fn running_requests<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+    ) -> Vec<usize> {
+        self.admission.running_requests(targets)
+    }
+
     /// Fresh rank load for a calibrated PD decision; never grants capacity.
     pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
         self.admission.pd_rank_load(target)
