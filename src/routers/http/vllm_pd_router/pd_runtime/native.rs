@@ -21,6 +21,7 @@ impl PdRuntime {
             headers,
             forward_policy_headers,
             None,
+            None,
             defer_decode,
         )
         .await
@@ -38,6 +39,7 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
         forward_policy_headers: bool,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
+        discovered: Option<DecodeRegistrations>,
         defer_decode: bool,
     ) -> Option<Admission> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
@@ -168,7 +170,15 @@ impl PdRuntime {
         Some(Admission {
             selection,
             attempt,
-            decode_tokens: decode_cache.map(|_| decode_tokens),
+            decode_tokens: decode_cache
+                .filter(|_| defer_decode)
+                .map(|_| PreparedDecodeTokens {
+                    tokens: decode_tokens,
+                    // These are the original handles passed to preparation, even
+                    // if the registry changed while rendering the request.
+                    registrations: discovered
+                        .unwrap_or_else(|| static_registrations(decode_workers)),
+                }),
             affinity_key,
         })
     }
@@ -186,20 +196,22 @@ impl PdRuntime {
                 .get_instance_snapshots(ServiceType::Prefill),
             ServiceType::Prefill,
         )?;
-        let decode_workers = self.discovery_candidates(
-            self.service_registry
-                .get_instance_snapshots(ServiceType::Decode),
-            ServiceType::Decode,
-        )?;
+        let defer_decode = self.decode_commit_can_defer(&prefill_workers);
+        let mut registrations = (defer_decode
+            && self.policy_registry.get_decode_policy().name() == "cache_aware")
+            .then(DecodeRegistrations::new);
+        let decode_workers = self.discovered_decodes(registrations.as_mut())?;
         let admission = self
-            .admit_pair(
+            .admit_pair_with_tokens(
                 &prefill_workers,
                 &decode_workers,
                 request,
                 path,
                 headers,
                 true,
-                self.decode_commit_can_defer(&prefill_workers),
+                None,
+                registrations,
+                defer_decode,
             )
             .await
             .ok_or_else(|| "No eligible P/D pair".to_string())?;

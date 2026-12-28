@@ -30,6 +30,7 @@ impl PdRuntime {
                 headers,
                 true,
                 Some(&router_prompts),
+                None,
                 self.decode_commit_can_defer(&prefill_workers),
             )
             .await

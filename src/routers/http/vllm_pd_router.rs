@@ -45,7 +45,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Once, RwLock};
+use std::sync::{Arc, Once, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn, Instrument};
@@ -199,8 +199,57 @@ impl DecodeCommitError {
     }
 }
 
+/// The registry retains the worker object. Discovery rebuilds workers on every
+/// poll, but retains the sender handle across heartbeats.
+#[derive(Clone)]
+enum DecodeRegistration {
+    Static(Weak<dyn Worker>),
+    Discovery(Weak<[u8]>),
+}
+
+type DecodeRegistrations = HashMap<String, DecodeRegistration>;
+
+fn static_registrations(workers: &[Arc<dyn Worker>]) -> DecodeRegistrations {
+    workers
+        .iter()
+        .map(|worker| {
+            (
+                worker.url().to_owned(),
+                DecodeRegistration::Static(Arc::downgrade(worker)),
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct PreparedDecodeTokens {
+    tokens: WorkerTokenInputs,
+    registrations: DecodeRegistrations,
+}
+
+impl PreparedDecodeTokens {
+    fn revalidate(&mut self, workers: &[Arc<dyn Worker>], current: DecodeRegistrations) {
+        use DecodeRegistration::{Discovery, Static};
+        // Ranks share a single render. A changed rank invalidates the entire
+        // origin, including when the next render fails or times out.
+        let mut unchanged = HashMap::new();
+        for worker in workers {
+            let url = worker.url();
+            let same = match (self.registrations.get(url), current.get(url)) {
+                (Some(Static(a)), Some(Static(b))) => a.ptr_eq(b),
+                (Some(Discovery(a)), Some(Discovery(b))) => a.ptr_eq(b),
+                _ => false,
+            };
+            *unchanged.entry(worker.base_url()).or_insert(true) &= same;
+        }
+        self.tokens
+            .retain_origins(|url| unchanged.get(url) == Some(&true));
+        self.registrations = current;
+    }
+}
+
 struct DecodeCommitRefresh {
-    tokens: Option<WorkerTokenInputs>,
+    tokens: Option<PreparedDecodeTokens>,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -222,7 +271,7 @@ pub(super) struct DecodeCommitInput {
     /// Admission-time provisional pick, used only for the changed counter.
     pub provisional_endpoint: PdEndpoint,
     /// Admission-time token inputs, reused to refresh cache matches at dispatch.
-    pub decode_tokens: Option<WorkerTokenInputs>,
+    decode_tokens: Option<PreparedDecodeTokens>,
     /// Prompts admission already tokenized for the policy.
     pub router_prompts: Option<Arc<[Vec<u32>]>>,
     pub affinity_key: Option<AffinityKey>,
@@ -239,7 +288,7 @@ impl DecodeCommitInput {
     fn for_request(
         pool: DecodePoolSource,
         provisional_endpoint: PdEndpoint,
-        decode_tokens: Option<WorkerTokenInputs>,
+        decode_tokens: Option<PreparedDecodeTokens>,
         affinity_key: Option<AffinityKey>,
         request: &Value,
         route: &str,
@@ -287,7 +336,7 @@ struct AdmittedPair {
 struct Admission {
     selection: super::pd_types::ObservedPdSelection,
     attempt: PdAttempt,
-    decode_tokens: Option<WorkerTokenInputs>,
+    decode_tokens: Option<PreparedDecodeTokens>,
     /// Resolved once at admission so the commitment does not re-read the
     /// headers and body.
     affinity_key: Option<AffinityKey>,
@@ -1338,24 +1387,49 @@ impl PdRuntime {
         request
     }
 
-    /// Decode candidates as they stand now, from the same source admission used.
-    fn live_decode_candidates(&self, source: DecodePoolSource) -> Vec<Arc<dyn Worker>> {
-        match source {
-            DecodePoolSource::Registry => self.pd_router.worker_registry.get_decode_workers(),
+    /// Capture the registration and its expanded ranks under the same snapshot.
+    fn discovered_decodes(
+        &self,
+        mut registrations: Option<&mut DecodeRegistrations>,
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        Self::expand_discovery_candidates(
+            self.service_registry.registrations(ServiceType::Decode),
+            ServiceType::Decode,
+            self.discovery_min_dp(),
+            |url, owner| {
+                if let Some(map) = registrations.as_mut() {
+                    map.insert(url.to_owned(), DecodeRegistration::Discovery(owner.clone()));
+                }
+            },
+        )
+    }
+
+    /// Validate tokens against the same pool snapshot used for selection.
+    fn live_decode_candidates(
+        &self,
+        source: DecodePoolSource,
+        prepared: Option<&mut PreparedDecodeTokens>,
+    ) -> Vec<Arc<dyn Worker>> {
+        let mut registrations = DecodeRegistrations::new();
+        let workers = match source {
+            DecodePoolSource::Registry => {
+                let workers = self.pd_router.worker_registry.get_decode_workers();
+                if prepared.is_some() {
+                    registrations = static_registrations(&workers);
+                }
+                workers
+            }
             DecodePoolSource::Discovery => self
-                .discovery_candidates(
-                    self.service_registry
-                        .get_instance_snapshots(ServiceType::Decode),
-                    ServiceType::Decode,
-                )
+                .discovered_decodes(prepared.is_some().then_some(&mut registrations))
                 .unwrap_or_else(|error| {
-                    // A malformed registration is a configuration error that
-                    // admission already reported; at commit it can only mean
-                    // "no candidate", which the caller surfaces as a 503.
                     warn!(%error, "Could not rebuild the discovered decode pool");
                     Vec::new()
                 }),
+        };
+        if let Some(prepared) = prepared {
+            prepared.revalidate(&workers, registrations);
         }
+        workers
     }
 
     fn discovered_base_url(address: &str) -> String {
@@ -1372,12 +1446,20 @@ impl PdRuntime {
         instances: Vec<(String, String, Option<usize>)>,
         service_type: ServiceType,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        Self::expand_discovery_candidates(
+            instances,
+            service_type,
+            self.discovery_min_dp(),
+            |_, _| {},
+        )
+    }
+
+    fn discovery_min_dp(&self) -> usize {
         // Keep the single-rank MoRI-IO default when no DP size is advertised.
-        let min_dp = match self.kv_connector {
+        match self.kv_connector {
             KvConnector::MoriIO => 1,
             _ => self.intra_node_data_parallel_size,
-        };
-        Self::expand_discovery_candidates(instances, service_type, min_dp, |_, _| {})
+        }
     }
 
     fn expand_discovery_candidates<T>(
@@ -3020,6 +3102,180 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deferred_decode_replacement_invalidates_only_the_shared_origin() {
+        let rank = |i| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(
+                "http://shared".into(),
+                i,
+                2,
+                WorkerType::Decode,
+            ))
+        };
+        let other: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://other".into(), WorkerType::Decode));
+        let mut workers = [rank(0), rank(1), other];
+        let mut prepared = PreparedDecodeTokens {
+            tokens: workers
+                .iter()
+                .map(|worker| (worker.base_url().to_owned(), Arc::from([vec![1]])))
+                .collect(),
+            registrations: static_registrations(&workers),
+        };
+        workers[1] = rank(1);
+        prepared.revalidate(&workers, static_registrations(&workers));
+        assert!(!prepared.tokens.contains_key("http://shared"));
+        assert!(prepared.tokens.contains_key("http://other"));
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_reuses_tokens_only_for_the_same_registration() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        use crate::protocols::spec::cache_routing::token_ids;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Change {
+            Unchanged,
+            Replace,
+            RenderFails,
+            ReplaceDuringRender,
+        }
+        use Change::*;
+        use DecodePoolSource::{Discovery, Registry};
+        for (pool, change) in [
+            (Registry, Unchanged),
+            (Registry, Replace),
+            (Registry, RenderFails),
+            (Registry, ReplaceDuringRender),
+            (Discovery, Unchanged),
+            (Discovery, Replace),
+        ] {
+            let mut router = test_vllm_pd_router().await;
+            let runtime = &mut router.runtime;
+            runtime.kv_connector = KvConnector::Mooncake;
+            runtime.use_discovery = matches!(pool, Discovery);
+            runtime.pd_decode_commit_wait = Duration::from_secs(2);
+            let policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+                eviction_interval_secs: 0,
+                ..Default::default()
+            }));
+            runtime.policy_registry.set_decode_policy(policy.clone());
+            let registry = &runtime.pd_router.worker_registry;
+            let renders = Arc::new(AtomicUsize::new(0));
+            let render = {
+                let registry = registry.clone();
+                let renders = renders.clone();
+                move || {
+                    let id = renders.fetch_add(1, Ordering::Relaxed) + 1;
+                    if id == 2 && change == ReplaceDuringRender {
+                        let url = registry.get_decode_workers()[0].url().to_owned();
+                        registry.register(Arc::new(BasicWorker::new(url, WorkerType::Decode)));
+                    }
+                    async move {
+                        if id == 2 && change == RenderFails {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        axum::Json(json!([{"token_ids": [id], "features": null}])).into_response()
+                    }
+                }
+            };
+            let url = spawn_test_server(
+                axum::Router::new().route("/v1/completions/render", axum::routing::post(render)),
+            )
+            .await;
+            let register = || match pool {
+                Registry => {
+                    registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)));
+                }
+                Discovery => runtime.service_registry.register_service(
+                    url.clone(),
+                    "tcp://decode:5557".into(),
+                    ServiceType::Decode,
+                ),
+            };
+            register();
+            let request = json!({"model": "test", "prompt": "hello"});
+            let route = "/v1/completions";
+            let admission = match pool {
+                Registry => {
+                    let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        "http://prefill".into(),
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    ));
+                    runtime
+                        .admit_pair(
+                            &[prefill],
+                            &registry.get_decode_workers(),
+                            &request,
+                            route,
+                            None,
+                            true,
+                            true,
+                        )
+                        .await
+                        .unwrap()
+                }
+                Discovery => {
+                    runtime.service_registry.register_service(
+                        "prefill:8000".into(),
+                        "tcp://prefill:5557".into(),
+                        ServiceType::Prefill,
+                    );
+                    runtime
+                        .admit_discovered_pair(&request, route, None)
+                        .await
+                        .unwrap()
+                        .admission
+                }
+            };
+            assert_eq!(renders.load(Ordering::Relaxed), 1);
+            let input = DecodeCommitInput::for_request(
+                pool,
+                admission.selection.decode.endpoint,
+                admission.decode_tokens,
+                admission.affinity_key,
+                &request,
+                route,
+                None,
+            );
+            // Only credit inserted by the final selection should be visible.
+            policy.remove_worker_by_url(&url);
+            admission.attempt.finish_prefill();
+            let commit =
+                runtime.select_and_commit_decode(&admission.attempt, &input, &request, None, false);
+            tokio::pin!(commit);
+            if matches!(pool, Registry) {
+                // Force a retry, then recover or replace the exact same address.
+                let worker = registry.get_decode_workers().remove(0);
+                worker.set_healthy(false);
+                assert!(futures_util::poll!(commit.as_mut()).is_pending());
+                if change == Unchanged {
+                    worker.set_healthy(true);
+                } else {
+                    register();
+                }
+            } else if change == Replace {
+                register();
+            }
+            let selected = commit.await.unwrap();
+            assert_eq!(
+                renders.load(Ordering::Relaxed),
+                1 + usize::from(change != Unchanged),
+                "{change:?}"
+            );
+            let credit = |id| {
+                let key = token_ids(&[id]);
+                policy.tenant_prefix_credit(&key, selected.url()) == key.len()
+            };
+            assert_eq!(credit(1), change == Unchanged, "{change:?}");
+            assert_eq!(credit(2), change == Replace, "{change:?}");
+            admission.attempt.release();
+        }
+    }
+
     #[tokio::test]
     async fn deferred_decode_retry_preparation_obeys_deadline() {
         use crate::config::PolicyConfig;
@@ -3074,6 +3330,7 @@ mod tests {
                 None,
                 true,
                 Some(&prompts),
+                None,
                 true,
             )
             .await
@@ -6741,7 +6998,7 @@ mod tests {
         let busy = pick();
         let decode = router
             .runtime
-            .live_decode_candidates(DecodePoolSource::Discovery)
+            .live_decode_candidates(DecodePoolSource::Discovery, None)
             .remove(0);
         let held: Vec<_> = (0..40)
             .map(|_| {
