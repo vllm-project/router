@@ -7263,9 +7263,8 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2995eb9ff015f306fc3060251b50f23fdb0ba2bd9bfe3ac01c44d6dafa9ebda"
+version = "0.8.0"
+source = "git+https://github.com/vllm-project/vllm?rev=d1f09404cf1272932d6f2f8f00c2404b68b3a709#d1f09404cf1272932d6f2f8f00c2404b68b3a709"
 dependencies = [
  "prost 0.14.4",
  "prost-types",
@@ -7322,7 +7321,7 @@ dependencies = [
 
 [[package]]
 name = "vllm_router_rs"
-version = "0.1.18"
+version = "0.1.18+1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -7344,6 +7343,7 @@ dependencies = [
  "hf-hub 0.4.3",
  "http",
  "http-body-util",
+ "hyper",
  "k8s-openapi",
  "kube",
  "lazy_static",

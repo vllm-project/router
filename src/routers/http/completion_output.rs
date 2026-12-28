@@ -1,13 +1,25 @@
-//! Conservative model-output detection for proxied Completion SSE streams.
+//! Bounded HTTP output observation for Completion and Chat.
+
+use std::ops::ControlFlow;
+
+use serde_json::Value;
 
 use super::sse::{sse_lines, FrameScanner};
 
-const MAX_EVENT_BYTES: usize = 1024 * 1024;
+const MAX_OBSERVABLE_BYTES: usize = 1024 * 1024;
+
+pub(super) fn observe_body_with(
+    body: &[u8],
+    predicate: impl FnOnce(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
+) -> bool {
+    body.len() <= MAX_OBSERVABLE_BYTES && matches!(predicate(None, body), ControlFlow::Break(true))
+}
 
 pub(super) struct CompletionOutputObserver {
     event: Vec<u8>,
     scanner: FrameScanner,
     first_event: bool,
+    pending_cr_at_limit: bool,
     stopped: bool,
 }
 
@@ -17,30 +29,69 @@ impl CompletionOutputObserver {
             event: Vec::new(),
             scanner: FrameScanner::default(),
             first_event: true,
+            pending_cr_at_limit: false,
             stopped: disabled,
         }
     }
 
+    fn stop(&mut self) {
+        self.event = Vec::new();
+        self.stopped = true;
+    }
+
+    pub(super) fn observe(&mut self, chunk: Option<&[u8]>) -> bool {
+        self.observe_with(chunk, |event_type, data| {
+            let (load, _) = inspect_output(event_type, data, None);
+            if load {
+                ControlFlow::Break(true)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    }
+
     /// Return true only once, after a complete SSE event proves model output.
-    /// No EOF flush: an unterminated event is not evidence. Oversized events
-    /// permanently disable detection for this attempt without affecting bytes.
+    /// None is clean EOF, not an empty chunk. It only resolves a pending CR
+    /// delimiter; an unterminated event is never evidence.
     /// The bound counts wire bytes, including CRLF delimiters.
-    pub(super) fn observe(&mut self, mut chunk: &[u8]) -> bool {
+    pub(super) fn observe_with(
+        &mut self,
+        chunk: Option<&[u8]>,
+        mut predicate: impl FnMut(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
+    ) -> bool {
         if self.stopped {
             return false;
         }
-        while !chunk.is_empty() {
-            let scan_len = chunk.len().min(MAX_EVENT_BYTES - self.event.len() + 1);
-            let end = self.scanner.frame_end(&chunk[..scan_len]);
+        let eof = chunk.is_none();
+        let mut chunk = chunk.unwrap_or_default();
+        // A split LF belongs to the completed event, not the next one's budget.
+        if self.event.is_empty() && self.scanner.skip_lf && chunk.starts_with(b"\n") {
+            self.scanner.skip_lf = false;
+            chunk = &chunk[1..];
+        }
+        while !chunk.is_empty() || (eof && self.pending_cr_at_limit) {
+            let remaining = MAX_OBSERVABLE_BYTES - self.event.len();
+            let scan_len = chunk.len().min(remaining + 1);
+            let end = if std::mem::take(&mut self.pending_cr_at_limit) {
+                self.scanner.skip_lf = false;
+                Some(usize::from(chunk.starts_with(b"\n")))
+            } else {
+                self.scanner.frame_end(&chunk[..scan_len])
+            };
             let consumed = end.unwrap_or(scan_len);
-            if consumed > MAX_EVENT_BYTES - self.event.len() {
-                self.event.clear();
-                self.stopped = true;
+            if consumed > remaining {
+                self.stop();
                 return false;
             }
             self.event.extend_from_slice(&chunk[..consumed]);
             chunk = &chunk[consumed..];
             if end.is_some() {
+                // Only a CR in the last available byte needs lookahead: an
+                // optional LF would make this event too large to observe.
+                if consumed == remaining && chunk.is_empty() && self.scanner.skip_lf {
+                    self.pending_cr_at_limit = true;
+                    return false;
+                }
                 let event = if std::mem::take(&mut self.first_event) {
                     self.event
                         .strip_prefix(b"\xef\xbb\xbf")
@@ -48,19 +99,24 @@ impl CompletionOutputObserver {
                 } else {
                     &self.event
                 };
-                let output = event_has_output(event);
-                self.event.clear();
-                if output {
-                    self.stopped = true;
-                    return true;
+                if let ControlFlow::Break(output) = inspect_event(event, &mut predicate) {
+                    self.stop();
+                    return output;
                 }
+                self.event.clear();
             }
+        }
+        if eof {
+            self.stop();
         }
         false
     }
 }
 
-fn event_has_output(event: &[u8]) -> bool {
+fn inspect_event(
+    event: &[u8],
+    predicate: impl FnOnce(Option<&[u8]>, &[u8]) -> ControlFlow<bool>,
+) -> ControlFlow<bool> {
     let mut data = Vec::new();
     let mut event_type = None;
     for (line, _) in sse_lines(event) {
@@ -73,24 +129,59 @@ fn event_has_output(event: &[u8]) -> bool {
             event_type = Some(value.strip_prefix(b" ").unwrap_or(value));
         }
     }
-    if event_type == Some(b"error".as_slice()) {
-        return false;
+    predicate(event_type, &data)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputRoute {
+    Completion,
+    ChatDelta,
+    ChatMessage,
+}
+
+/// Inspect once for Completion load and, optionally, route-specific generated text.
+/// Load ignores rejected events and keeps looking. A terminal event ends text
+/// observation even if another choice in the same event contains text.
+pub(super) fn inspect_output(
+    event_type: Option<&[u8]>,
+    data: &[u8],
+    route: Option<OutputRoute>,
+) -> (bool, ControlFlow<bool>) {
+    if event_type == Some(b"error".as_slice()) || data.trim_ascii() == b"[DONE]" {
+        return (false, ControlFlow::Break(false));
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&data) else {
-        return false;
+    let mut terminal = event_type == Some(b"abort".as_slice());
+    let mut generated = false;
+    let mut load = false;
+    if let Ok(value) = serde_json::from_slice::<Value>(data) {
+        terminal |= route.is_some() && super::response_usage::is_failed_response(&value);
+        let choices = value.get("choices").and_then(Value::as_array);
+        for choice in choices.into_iter().flatten() {
+            let text = match route {
+                None | Some(OutputRoute::Completion) => choice.get("text"),
+                Some(OutputRoute::ChatDelta) => choice.get("delta").and_then(|v| v.get("content")),
+                Some(OutputRoute::ChatMessage) => {
+                    choice.get("message").and_then(|v| v.get("content"))
+                }
+            };
+            generated |= text.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if route.is_some() {
+                terminal |= choice.get("finish_reason").and_then(Value::as_str) == Some("error");
+            } else if generated {
+                break;
+            }
+        }
+        // Completion load rejects even an explicit null error field.
+        load = matches!(route, None | Some(OutputRoute::Completion))
+            && generated
+            && value.get("error").is_none();
+    }
+    let output = if terminal || generated {
+        ControlFlow::Break(generated && !terminal)
+    } else {
+        ControlFlow::Continue(())
     };
-    value.get("error").is_none()
-        && value
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|choices| {
-                choices.iter().any(|choice| {
-                    choice
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|text| !text.is_empty())
-                })
-            })
+    (load, output)
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -102,21 +193,21 @@ mod tests {
         for split in 0..=event.len() {
             let mut observer = CompletionOutputObserver::new(false);
             assert_eq!(
-                observer.observe(&event[..split]),
+                observer.observe(Some(&event[..split])),
                 split >= complete_at,
                 "split {split}"
             );
             assert_eq!(
-                observer.observe(&event[split..]),
+                observer.observe(Some(&event[split..])),
                 split < complete_at,
                 "split {split}"
             );
-            assert!(!observer.observe(event), "output transition is idempotent");
+            assert!(!observer.observe(Some(event)), "repeated output");
         }
         let mut observer = CompletionOutputObserver::new(false);
         for (index, byte) in event.iter().enumerate() {
             assert_eq!(
-                observer.observe(&[*byte]),
+                observer.observe(Some(&[*byte])),
                 index + 1 == complete_at,
                 "byte {index}"
             );
@@ -148,8 +239,8 @@ mod tests {
             let event = format!("{prefix}data: {{\"choices\":[{{\"text\":\"not output\"}}]}}\r\r");
             for split in 0..=event.len() {
                 let mut observer = CompletionOutputObserver::new(false);
-                assert!(!observer.observe(&event.as_bytes()[..split]));
-                assert!(!observer.observe(&event.as_bytes()[split..]));
+                assert!(!observer.observe(Some(&event.as_bytes()[..split])));
+                assert!(!observer.observe(Some(&event.as_bytes()[split..])));
             }
         }
     }
@@ -183,28 +274,149 @@ mod tests {
             "data: not-json\n\n",
             "data: {\"choices\":[{\"text\":42}]}\n\n",
         ] {
-            assert!(!observer.observe(event.as_bytes()), "{event:?}");
+            assert!(!observer.observe(Some(event.as_bytes())), "{event:?}");
         }
-        assert!(observer.observe(b"data: {\"choices\":[{\"text\":\"yes\"}]}\n\n"));
+        assert!(observer.observe(Some(b"data: {\"choices\":[{\"text\":\"yes\"}]}\n\n")));
     }
 
     #[test]
     fn disabled_and_unterminated_events_cannot_prove_output() {
         let event = b"data: {\"choices\":[{\"text\":\"prompt echo\"}]}\n\n";
-        assert!(!CompletionOutputObserver::new(true).observe(event));
+        assert!(!CompletionOutputObserver::new(true).observe(Some(event)));
         let mut observer = CompletionOutputObserver::new(false);
-        assert!(!observer.observe(&event[..event.len() - 1]));
+        assert!(!observer.observe(Some(&event[..event.len() - 1])));
         assert!(!observer.stopped);
+        assert!(!observer.observe(None));
+        assert_eq!(observer.event.capacity(), 0);
+    }
+
+    #[test]
+    fn split_crlf_and_bare_cr_respect_the_event_budget() {
+        let mut event = br#"data: {"choices":[{"text":"output"}]}"#.to_vec();
+        event.resize(MAX_OBSERVABLE_BYTES - 4, b' ');
+        event.extend_from_slice(b"\r\n\r\n");
+        let mut exact = CompletionOutputObserver::new(false);
+        assert!(!exact.observe(Some(b": ping\r\n\r")));
+        assert!(exact.observe(Some(&[b"\n", event.as_slice()].concat())));
+
+        event.insert(6, b' ');
+        assert!(!CompletionOutputObserver::new(false).observe(Some(&event)));
+        let (prefix, lf) = event.split_at(event.len() - 1);
+        for (next, expected) in [
+            (Some(lf), false),
+            (Some(b":".as_slice()), true),
+            (None, true),
+        ] {
+            let mut observer = CompletionOutputObserver::new(false);
+            assert!(!observer.observe(Some(prefix)));
+            assert!(!observer.observe(Some(b"")));
+            assert_eq!(observer.observe(next), expected, "lookahead {next:?}");
+            assert!(!observer.observe(None));
+            assert_eq!(observer.event.capacity(), 0);
+        }
     }
 
     #[test]
     fn oversized_event_disables_detection_before_buffer_growth() {
+        let pending = vec![b'x'; MAX_OBSERVABLE_BYTES];
         let mut observer = CompletionOutputObserver::new(false);
-        assert!(!observer.observe(&vec![b'x'; MAX_EVENT_BYTES]));
-        assert_eq!(observer.event.len(), MAX_EVENT_BYTES);
-        assert!(!observer.observe(b"x\n\ndata: {\"choices\":[{\"text\":\"false positive\"}]}\n\n"));
-        assert!(observer.event.is_empty());
+        let unexpected = |_: Option<&[u8]>, _: &[u8]| panic!("oversized event reached callback");
+        assert!(!observer.observe_with(Some(&pending), unexpected));
+        assert_eq!(observer.event.len(), MAX_OBSERVABLE_BYTES);
+        assert!(!observer.observe_with(Some(b"x\n\ndata: too late\n\n"), unexpected));
+        assert_eq!(observer.event.capacity(), 0);
         assert!(observer.stopped);
-        assert!(!observer.observe(b"data: {\"choices\":[{\"text\":\"still disabled\"}]}\n\n"));
+        assert!(!observer.observe_with(Some(b"data: still disabled\n\n"), unexpected));
+    }
+
+    #[test]
+    fn callback_can_stop_without_evidence_and_skip_later_events() {
+        let mut observer = CompletionOutputObserver::new(false);
+        let inspect = |event: Option<&[u8]>, data: &[u8]| match (event, data) {
+            (None, b"wait") => ControlFlow::Continue(()),
+            (Some(b"stop"), b"first\nsecond") => ControlFlow::Break(false),
+            _ => panic!("stopped observer inspected another event"),
+        };
+        assert!(!observer.observe_with(Some(b"data: wait\n\n"), inspect));
+        assert!(!observer.stopped);
+        assert!(observer.event.capacity() > 0);
+        assert!(!observer.observe_with(
+            Some(b"event: stop\r\ndata: first\r\ndata: second\r\n\r\ndata: too late\n\n"),
+            inspect,
+        ));
+        assert!(observer.stopped);
+        assert_eq!(observer.event.capacity(), 0);
+        assert!(!observer.observe_with(Some(b"data: still stopped\n\n"), inspect));
+    }
+
+    #[test]
+    fn complete_body_observation_is_bounded_before_callback() {
+        let mut body = vec![b' '; MAX_OBSERVABLE_BYTES];
+        assert!(observe_body_with(&body, |event, bytes| {
+            assert!(event.is_none());
+            assert_eq!(bytes, body.as_slice());
+            ControlFlow::Break(true)
+        }));
+        body.push(b' ');
+        assert!(!observe_body_with(&body, |_, _| panic!(
+            "oversized body reached callback"
+        )));
+    }
+
+    #[test]
+    fn generated_text_respects_route_and_terminal_precedence() {
+        use OutputRoute::{ChatDelta, ChatMessage, Completion};
+
+        let wait = ControlFlow::Continue(());
+        let text = ControlFlow::Break(true);
+        let stop = ControlFlow::Break(false);
+        for (json, expected) in [
+            (
+                r#"{"error":null,"choices":[{"text":" ","finish_reason":"stop"}]}"#,
+                [text, wait, wait],
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+                [wait, text, wait],
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"length"}]}"#,
+                [wait, wait, text],
+            ),
+            (
+                r#"{"choices":[{"text":"","delta":{"content":42},"message":{"content":[]}}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[{"prompt_token_ids":[1],"delta":{"role":"assistant","reasoning":"hidden","tool_calls":[{}]},"message":{"role":"assistant","reasoning_content":"hidden","tool_calls":[{}]}}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
+                [wait; 3],
+            ),
+            (r#"{"choices":[{"text":"partial"}"#, [wait; 3]),
+            (
+                r#"{"choices":[{"text":"","finish_reason":"stop"},{"finish_reason":"length"}]}"#,
+                [wait; 3],
+            ),
+            (
+                r#"{"choices":[{"text":"x"},{"finish_reason":"abort"}]}"#,
+                [stop; 3],
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"x"}},{"finish_reason":"error"}]}"#,
+                [stop; 3],
+            ),
+            (r#"{"object":"error","choices":[{"text":"x"}]}"#, [stop; 3]),
+            (
+                r#"{"error":{},"choices":[{"message":{"content":"x"}}]}"#,
+                [stop; 3],
+            ),
+        ] {
+            let actual = [Completion, ChatDelta, ChatMessage]
+                .map(|route| inspect_output(None, json.as_bytes(), Some(route)).1);
+            assert_eq!(actual, expected, "{json}");
+        }
     }
 }
