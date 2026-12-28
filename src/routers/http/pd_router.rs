@@ -980,7 +980,8 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // gRPC workers have no HTTP /get_load and use local in-flight load.
+                // grpc:// workers serve no HTTP /load. A failed probe would
+                // cache load 0 and hide their local in-flight count.
                 let monitor_urls: Vec<String> = all_urls
                     .iter()
                     .filter(|url| !crate::backend::is_grpc_url(url))
@@ -992,6 +993,7 @@ impl PdRouterBase {
                 let prefill_policy_clone = Arc::clone(&prefill_policy);
                 let decode_policy_clone = Arc::clone(&decode_policy);
 
+                let monitor_workers = ctx.worker_registry.clone();
                 Some(Arc::new(tokio::spawn(async move {
                     Self::monitor_worker_loads_with_client(
                         monitor_urls,
@@ -1001,6 +1003,7 @@ impl PdRouterBase {
                         monitor_auth,
                         prefill_policy_clone,
                         decode_policy_clone,
+                        monitor_workers,
                     )
                     .await;
                 })))
@@ -1066,6 +1069,7 @@ impl PdRouterBase {
     }
 
     // Background task to monitor worker loads with shared client
+    #[allow(clippy::too_many_arguments)]
     async fn monitor_worker_loads_with_client(
         worker_urls: Vec<String>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
@@ -1074,6 +1078,7 @@ impl PdRouterBase {
         admin_auth: PdAdminAuth,
         prefill_policy: Arc<dyn LoadBalancingPolicy>,
         decode_policy: Arc<dyn LoadBalancingPolicy>,
+        workers: Arc<WorkerRegistry>,
     ) {
         loop {
             let mut loads = HashMap::new();
@@ -1094,16 +1099,18 @@ impl PdRouterBase {
             let results = futures_util::future::join_all(futures).await;
 
             for (url, load) in results {
-                if let Some(load) = load {
-                    loads.insert(url, load);
-                }
+                super::worker_load::insert_probe(&mut loads, url, load);
             }
 
             debug!("Worker loads updated: {:?}", loads);
 
-            // Update both policies with current loads
-            prefill_policy.update_loads(&loads);
-            decode_policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled, not a real sample.
+            // Publish an empty map so watchers do not keep a tracking-off
+            // ranking. Selection already uses local as a floor for a cached 0.
+            let loads = super::worker_load::loads_for_policy(loads);
+            let locals = super::worker_load::local_loads(&workers);
+            prefill_policy.on_sampled_loads(&loads, &locals);
+            decode_policy.on_sampled_loads(&loads, &locals);
 
             // Check if receiver is still active
             if tx.send(loads).is_err() {
@@ -1592,6 +1599,127 @@ mod tests {
         start_admin_auth_mock_server, start_pd_admin_auth_mock_server,
     };
 
+    #[tokio::test]
+    async fn pd_load_monitor_omits_a_failed_probe_beside_a_positive_load() {
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{routing::get, Router as AxumRouter};
+
+        async fn serve(status: StatusCode, json: &'static str) -> String {
+            let app = AxumRouter::new().route("/load", get(move || async move { (status, json) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            url
+        }
+
+        let up = serve(StatusCode::OK, r#"{"server_load":4}"#).await;
+        let down = serve(StatusCode::NOT_FOUND, "").await;
+        let client = Client::new();
+        assert!(client
+            .get(format!("{up}/load"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert_eq!(
+            client
+                .get(format!("{down}/load"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            vec![up.clone(), down.clone()],
+            tx,
+            60,
+            client,
+            PdAdminAuth::new(None, [up.as_str(), down.as_str()].into_iter()),
+            policy.clone(),
+            policy.clone(),
+            Arc::new(WorkerRegistry::new()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let published = rx.borrow_and_update().clone();
+        assert_eq!(published.get(&up), Some(&4));
+        assert!(!published.contains_key(&down));
+
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new(up, WorkerType::Regular)),
+            Arc::new(BasicWorker::new(
+                "http://other:9".to_string(),
+                WorkerType::Regular,
+            )),
+        ];
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+        monitor.abort();
+    }
+
+    #[tokio::test]
+    async fn pd_load_monitor_strips_dp_rank_from_the_load_url() {
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{extract::OriginalUri, routing::get, Router as AxumRouter};
+        use std::sync::Mutex;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = {
+            let seen = seen.clone();
+            AxumRouter::new().route(
+                "/load",
+                get(move |uri: OriginalUri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.0.path().to_string());
+                        r#"{"server_load":4}"#
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ranked0 = format!("{url}@0");
+        let ranked1 = format!("{url}@1");
+        let client = Client::new();
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            vec![ranked0.clone(), ranked1.clone()],
+            tx,
+            60,
+            client,
+            PdAdminAuth::new(None, [ranked0.as_str(), ranked1.as_str()].into_iter()),
+            policy.clone(),
+            policy,
+            Arc::new(WorkerRegistry::new()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let published = rx.borrow_and_update().clone();
+        assert_eq!(published.get(&ranked0), Some(&4));
+        assert_eq!(published.get(&ranked1), Some(&4));
+        let paths = seen.lock().unwrap().clone();
+        assert!(
+            paths.iter().all(|path| path == "/load"),
+            "ranked URLs must not be dialed: {paths:?}"
+        );
+        assert_eq!(paths.len(), 2);
+        monitor.abort();
+    }
+
     fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =
@@ -1832,16 +1960,16 @@ mod tests {
             requests
                 .borrow()
                 .iter()
-                .filter(|(path, _)| path.ends_with("get_load"))
+                .filter(|(path, _)| path == "/load")
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        // The mock answers only an authorized `/get_load`; `//get_load` is a 404.
+        // The mock answers only an authorized `/load`; `//load` is a 404.
         let assert_one_probe_each = |expected: usize| {
             for requests in requests {
                 assert_eq!(
                     load_probes(requests),
-                    vec![("/get_load".to_string(), StatusCode::OK); expected]
+                    vec![("/load".to_string(), StatusCode::OK); expected]
                 );
             }
         };
@@ -1874,6 +2002,7 @@ mod tests {
             router.admin_auth.clone(),
             Arc::clone(&policy),
             policy,
+            Arc::new(WorkerRegistry::new()),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await
@@ -1978,6 +2107,7 @@ mod tests {
             ),
             prefill_policy.clone(),
             decode_policy.clone(),
+            Arc::new(WorkerRegistry::new()),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await
@@ -1988,11 +2118,11 @@ mod tests {
         assert_eq!(batch, HashMap::from([(healthy_url, 7)]));
         assert_eq!(
             requests.borrow().last(),
-            Some(&("/get_load".into(), StatusCode::UNAUTHORIZED))
+            Some(&("/load".into(), StatusCode::UNAUTHORIZED))
         );
         assert_eq!(
             *healthy_requests.borrow(),
-            [("/get_load".into(), StatusCode::OK)]
+            [("/load".into(), StatusCode::OK)]
         );
         for policy in [prefill_policy, decode_policy] {
             assert_eq!(policy.select_worker(&workers, None), Some(0));
