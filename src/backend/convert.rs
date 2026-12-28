@@ -150,6 +150,10 @@ pub fn chat_to_generate_request(
         // OpenAI when the model has no configured default; protobuf omission
         // cannot be used because vLLM gRPC rewrites it to greedy 0.0.
         temperature: Some(request.temperature.unwrap_or(1.0)),
+        // Omitted knobs stay unset. vLLM 0.32+ treats a present 0 as an
+        // explicit value, and rejects top_p outside (0, 1]. vLLM 0.30 and
+        // 0.31 read a missing field as 0, which is their default, so an
+        // older worker still accepts the request.
         sampling: Some(pb::RandomSampling {
             num_sequences: request.n.unwrap_or(0),
             top_k: request.top_k.map(|k| k as u32),
@@ -789,6 +793,31 @@ mod tests {
         }));
         let proto = chat_to_generate_request(&req, vec![1], "r".into()).unwrap();
         assert_eq!(proto.model, "");
+    }
+
+    #[test]
+    fn omitted_sampling_stays_unset_so_older_workers_keep_their_default() {
+        let req = chat(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let proto = chat_to_generate_request(&req, vec![1], "r".into()).unwrap();
+        let sampling = proto.sampling.unwrap();
+        assert_eq!(sampling.top_k, None);
+        assert_eq!(sampling.top_p, None);
+        assert_eq!(sampling.min_p, None);
+        assert_eq!(proto.stopping.unwrap().thinking_token_budget, None);
+
+        let set = chat(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "top_k": 40,
+            "top_p": 0.9,
+            "min_p": 0.05
+        }));
+        let proto = chat_to_generate_request(&set, vec![1], "r".into()).unwrap();
+        let sampling = proto.sampling.unwrap();
+        assert_eq!(sampling.top_k, Some(40));
+        assert_eq!(sampling.top_p, Some(0.9));
+        assert_eq!(sampling.min_p, Some(0.05));
     }
 
     #[test]

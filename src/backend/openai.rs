@@ -10,7 +10,8 @@ use crate::backend::pb;
 use crate::protocols::spec::{
     ChatChoice, ChatCompletionResponse, ChatCompletionStreamResponse, ChatMessage,
     ChatMessageDelta, ChatStreamChoice, CompletionChoice, CompletionResponse,
-    CompletionStreamChoice, CompletionStreamResponse, Usage, UserMessageContent,
+    CompletionStreamChoice, CompletionStreamResponse, PromptTokenUsageInfo, Usage,
+    UserMessageContent,
 };
 
 pub fn now_secs() -> u64 {
@@ -122,6 +123,23 @@ pub fn sse_chunk(
     }
 }
 
+/// OpenAI usage object. `cached_tokens` is omitted when the worker did not
+/// report it, which is what vLLM 0.30 and 0.31 do.
+pub fn usage_counts(
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: Option<u32>,
+) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+        prompt_tokens_details: cached_tokens
+            .map(|cached_tokens| PromptTokenUsageInfo { cached_tokens }),
+        completion_tokens_details: None,
+    }
+}
+
 /// Final usage frame (`stream_options.include_usage`), shape-matched.
 pub fn sse_usage_chunk(
     shape: ResponseShape,
@@ -189,6 +207,7 @@ pub fn completion_final_response(
     finish_reason: Option<String>,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_tokens: Option<u32>,
     token_ids: Option<Vec<u32>>,
     prompt_token_ids: Option<Vec<u32>>,
 ) -> CompletionResponse {
@@ -207,18 +226,18 @@ pub fn completion_final_response(
             prompt_token_ids,
             token_ids,
         }],
-        usage: Some(Usage {
+        usage: Some(usage_counts(
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            completion_tokens_details: None,
-        }),
+            cached_tokens,
+        )),
         system_fingerprint: None,
     }
 }
 
 pub const SSE_DONE: &str = "data: [DONE]\n\n";
 
+#[allow(clippy::too_many_arguments)]
 pub fn final_response(
     id: &str,
     model: &str,
@@ -227,6 +246,7 @@ pub fn final_response(
     finish_reason: Option<String>,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_tokens: Option<u32>,
 ) -> ChatCompletionResponse {
     ChatCompletionResponse {
         id: id.to_string(),
@@ -248,12 +268,11 @@ pub fn final_response(
             matched_stop: None,
             hidden_states: None,
         }],
-        usage: Some(Usage {
+        usage: Some(usage_counts(
             prompt_tokens,
             completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            completion_tokens_details: None,
-        }),
+            cached_tokens,
+        )),
         system_fingerprint: None,
     }
 }
@@ -299,12 +318,7 @@ mod tests {
             "cmpl-1",
             "m",
             1,
-            Usage {
-                prompt_tokens: 3,
-                completion_tokens: 2,
-                total_tokens: 5,
-                completion_tokens_details: None,
-            },
+            usage_counts(3, 2, None),
         );
         assert!(line.contains("\"object\":\"text_completion\""));
         assert!(line.contains("\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2"));
@@ -320,6 +334,7 @@ mod tests {
             Some("stop".to_string()),
             3,
             2,
+            None,
             None,
             None,
         );
@@ -341,6 +356,7 @@ mod tests {
             Some("stop".to_string()),
             3,
             2,
+            None,
             Some(vec![7, 8]),
             Some(vec![1, 2]),
         );
@@ -357,6 +373,7 @@ mod tests {
             Some("stop".to_string()),
             3,
             0,
+            None,
             Some(Vec::new()),
             Some(vec![1, 2]),
         );
@@ -379,5 +396,56 @@ mod tests {
             format_sse(&chunk),
             format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
         );
+    }
+
+    #[test]
+    fn omitted_cached_tokens_stay_off_the_usage_object() {
+        let line = sse_usage_chunk(
+            ResponseShape::Chat,
+            "chatcmpl-1",
+            "m",
+            1,
+            usage_counts(10, 2, None),
+        );
+        assert!(line.contains("\"prompt_tokens\":10"));
+        assert!(!line.contains("prompt_tokens_details"));
+
+        let body = final_response(
+            "chatcmpl-1",
+            "m",
+            1,
+            "hi".to_string(),
+            Some("stop".to_string()),
+            10,
+            2,
+            None,
+        );
+        let json = serde_json::to_string(&body).unwrap();
+        assert!(!json.contains("prompt_tokens_details"));
+    }
+
+    #[test]
+    fn reported_cached_tokens_are_copied_onto_usage() {
+        let line = sse_usage_chunk(
+            ResponseShape::Completion,
+            "cmpl-1",
+            "m",
+            1,
+            usage_counts(10, 2, Some(4)),
+        );
+        assert!(line.contains("\"prompt_tokens_details\":{\"cached_tokens\":4}"));
+
+        let body = final_response(
+            "chatcmpl-1",
+            "m",
+            1,
+            "hi".to_string(),
+            Some("stop".to_string()),
+            10,
+            2,
+            Some(0),
+        );
+        let json = serde_json::to_string(&body).unwrap();
+        assert!(json.contains("\"prompt_tokens_details\":{\"cached_tokens\":0}"));
     }
 }
