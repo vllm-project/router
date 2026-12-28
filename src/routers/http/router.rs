@@ -1964,7 +1964,7 @@ impl Router {
             grpc_tokens: prepared
                 .as_ref()
                 .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+                .map(|prepared| prepared.routing_token_ids()),
             identity,
             tokens: ProgramTokenEvidence {
                 prepared: prepared_facts,

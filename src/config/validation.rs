@@ -402,6 +402,13 @@ impl ConfigValidator {
                 reason: "EPD currently requires proxy mode".into(),
             });
         }
+        // Program P/D takes `program_grpc`, which does not run the encoder
+        // stage. A pending media request then fails at dispatch with 500.
+        if config.program_scheduling.is_some() {
+            return Err(ConfigError::ValidationFailed {
+                reason: "EPD cannot be combined with Program scheduling".into(),
+            });
+        }
         if epd.encoder_urls.is_empty() {
             return Err(ConfigError::MissingRequired {
                 field: "epd.encoder_urls".into(),
@@ -1651,6 +1658,20 @@ mod tests {
             .insert("grpc://prefill:9000".into(), "tcp://prefill:5555".into());
         config.epd = Some(mooncake);
         ConfigValidator::validate(&config).unwrap();
+    }
+
+    #[test]
+    fn test_validate_epd_rejects_program_scheduling() {
+        let mut config = grpc_program_config();
+        config.epd = Some(EpdConfig {
+            encoder_urls: vec!["grpc://encoder:8000".into()],
+            consumer_zmq_addrs: Default::default(),
+        });
+        let error = ConfigValidator::validate(&config).unwrap_err().to_string();
+        assert!(
+            error.contains("EPD cannot be combined with Program scheduling"),
+            "{error}"
+        );
     }
 
     #[test]
