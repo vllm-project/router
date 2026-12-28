@@ -204,12 +204,14 @@ mod service_contract {
     fn role_annotation_parses_prefill_and_decode() {
         for (value, expected) in [("prefill", Role::Prefill), ("decode", Role::Decode)] {
             let mut input = service();
+            // Use the literal annotation key here so an accidental rename of
+            // ROLE_ANNOTATION cannot keep this test green while breaking manifests.
             input
                 .metadata
                 .annotations
                 .as_mut()
                 .unwrap()
-                .insert(ROLE_ANNOTATION.into(), value.into());
+                .insert("router.vllm.ai/role".into(), value.into());
             let binding = parse_service(&input).unwrap();
             assert_eq!(binding.role, Some(expected));
             assert_eq!(binding.model_id, "model-a");

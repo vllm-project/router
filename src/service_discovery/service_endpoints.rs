@@ -7,14 +7,16 @@ use std::net::{IpAddr, SocketAddr};
 use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
 
 pub const MODEL_ID_ANNOTATION: &str = "router.vllm.ai/model-id";
-pub const INFERENCE_PORT_ANNOTATION: &str = "router.vllm.ai/inference-port";
 pub const ROLE_ANNOTATION: &str = "router.vllm.ai/role";
+pub const INFERENCE_PORT_ANNOTATION: &str = "router.vllm.ai/inference-port";
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 const ENDPOINTSLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
 
-/// Stage role declared by the `router.vllm.ai/role` annotation. Absent means
-/// a regular (D1) worker; an unrecognized value is an error, never normalized.
+/// Stage role declared by the `router.vllm.ai/role` annotation. An absent
+/// annotation is `None` on the binding; how that is interpreted (regular
+/// worker vs. pending) is decided by the consumer, not here. An
+/// unrecognized value is an error, never normalized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Prefill,
@@ -38,6 +40,10 @@ pub struct ServiceBinding {
     pub uid: String,
     pub model_id: String,
     pub port_name: String,
+    /// Stage role from `router.vllm.ai/role`, or `None` when the annotation is
+    /// absent. A regular-mode consumer treats `None` as a regular worker but
+    /// must skip or reject stage roles; a P/D-only consumer keeps `None`
+    /// pending instead of admitting it to a stage pool.
     pub role: Option<Role>,
 }
 
