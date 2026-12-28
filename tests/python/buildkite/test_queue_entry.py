@@ -78,8 +78,12 @@ def test_label_selection(repo, labels):
         expected.add("upload-nightly-pipeline")
     assert keys(plan) == expected
     jobs = plan["steps"][0]["steps"]
-    assert len(jobs) == 3
-    assert jobs[0]["key"] == "queue-rust-tests"
+    variant = "full" if "nightly-test" in labels else "fast"
+    assert [job["key"] for job in jobs] == [
+        "queue-rust-tests",
+        f"build-rust-{variant}",
+        f"build-wheel-{variant}",
+    ]
     assert ("full optimization" in jobs[1]["label"]) == ("nightly-test" in labels)
     assert "variant:" not in yaml.safe_dump(plan)
     assert plan["steps"][-2] == "wait"
@@ -130,7 +134,10 @@ def test_pr_uploads_one_cpu_suite(repo, labels):
         "build",
         "upload-precheck-pipeline",
     ]
-    assert len(plan["steps"][0]["steps"]) == 2
+    assert [job["key"] for job in plan["steps"][0]["steps"]] == [
+        "build-rust-fast",
+        "build-wheel-fast",
+    ]
 
 
 @pytest.mark.parametrize("labels", [None, "", "bug", "not-ready,nightly-test-extra"])
@@ -151,4 +158,7 @@ def test_main_push_docs_and_schedule(monkeypatch, repo):
     for override in ({"NIGHTLY": "1"}, {"BUILDKITE_SOURCE": "schedule"}):
         plan = skip_docs.plan({**main, **override})
         assert keys(plan) == {"build", "image-build", "upload-nightly-pipeline"}
-        assert len(plan["steps"][0]["steps"]) == 2
+        assert [job["key"] for job in plan["steps"][0]["steps"]] == [
+            "build-rust-full",
+            "build-wheel-full",
+        ]

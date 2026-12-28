@@ -40,7 +40,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":rust: Build Rust (Release)"
-        variant: fast
+        key: "build-rust-fast"
         command: bash .buildkite/scripts/build-premerge.sh rust
         artifact_paths:
           - "target/release/vllm-router"
@@ -48,7 +48,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":rust: Build Rust (Release, full optimization)"
-        variant: full
+        key: "build-rust-full"
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
@@ -72,7 +72,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Build Python Wheel"
-        variant: fast
+        key: "build-wheel-fast"
         command: bash .buildkite/scripts/build-premerge.sh wheel
         artifact_paths:
           - "dist/*.whl"
@@ -81,7 +81,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Build Python Wheel (full optimization)"
-        variant: full
+        key: "build-wheel-full"
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"

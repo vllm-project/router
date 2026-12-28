@@ -32,12 +32,11 @@ def bootstrap(suites: set[str], snapshot: str | None = None) -> dict:
     steps = {step["key"]: step for step in pipeline["steps"]}
     build = steps["build"]
     variant = "full" if "nightly" in suites else "fast"
-    build["steps"] = [
-        job
-        for job in build["steps"]
-        if job.pop("variant", variant) == variant
-        and (snapshot or job.get("key") != "queue-rust-tests")
-    ]
+    jobs = {job["key"]: job for job in build["steps"]}
+    keys = [f"build-rust-{variant}", f"build-wheel-{variant}"]
+    if snapshot:
+        keys.insert(0, "queue-rust-tests")
+    build["steps"] = [jobs[key] for key in keys]
     selected = [build]
     if suites & {"ready", "nightly"}:
         selected.append(steps["image-build"])
