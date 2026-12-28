@@ -28,7 +28,7 @@ identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
 | `random` | Simple deployments | With `--session-affinity hard` or `soft` | No |
 | `consistent_hash` | Multi-turn conversations, KV cache reuse | Yes | No |
 | `power_of_two` | Load-sensitive workloads | With `--session-affinity hard` or `soft` | Yes |
-| `cache_aware` | Prefix caching optimization | Yes (cache-based); hard pin holds the session worker | Yes |
+| `cache_aware` | Prefix caching optimization | Yes (cache-based); `--session-affinity hard` or `soft` holds the session worker while the pin holds | Yes |
 | `kv_aware` | KV reuse and stage-aware load scoring | Optional | Yes |
 
 `--session-affinity` defaults to `off`. See [Session pin](#session-pin).

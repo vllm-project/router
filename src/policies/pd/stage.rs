@@ -37,6 +37,36 @@ fn stateless_stage_pick(
     }
 }
 
+/// Rank the stage pool after dropping URLs the pin asked to skip.
+/// Soft over-share appends the pinned worker to that list. The returned
+/// index is into `projected`, not into the filtered subset.
+fn stage_pick_excluding(
+    stage: Stage,
+    projected: &[Arc<dyn Worker>],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    skip: &[String],
+) -> Option<usize> {
+    if skip.is_empty() {
+        return stateless_stage_pick(stage, projected, policy, context);
+    }
+    let allowed: Vec<usize> = projected
+        .iter()
+        .enumerate()
+        .filter(|(_, worker)| !skip.iter().any(|url| url == worker.url()))
+        .map(|(idx, _)| idx)
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    let subset: Vec<_> = allowed
+        .iter()
+        .map(|&idx| Arc::clone(&projected[idx]))
+        .collect();
+    let chosen = stateless_stage_pick(stage, &subset, policy, context)?;
+    allowed.get(chosen).copied()
+}
+
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
     stage: Stage,
@@ -193,7 +223,7 @@ pub(super) fn select_stage(
                 stage: stage_label(stage),
                 hold,
             },
-            |_| stateless_stage_pick(stage, &projected, policy, context),
+            |skip| stage_pick_excluding(stage, &projected, policy, context, skip),
             |_| context.stage_cache(stage),
         )?;
         (
