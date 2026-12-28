@@ -187,7 +187,9 @@ class RouterManager:
                 "max_payload_size": "--max-payload-size",
                 "intra_node_data_parallel_size": "--intra-node-data-parallel-size",
                 "api_key": "--api-key",
+                "allow_plaintext_grpc_worker_auth": "--allow-plaintext-grpc-worker-auth",
                 # Health/monitoring
+                "worker_metric_label": "--worker-metric-label",
                 "worker_startup_check_interval": "--worker-startup-check-interval",
                 "worker_startup_timeout_secs": "--worker-startup-timeout-secs",
                 # Cache-aware tuning
@@ -199,6 +201,15 @@ class RouterManager:
                 "kv_penalty_host": "--kv-penalty-host",
                 "kv_penalty_external": "--kv-penalty-external",
                 "kv_penalty_disk": "--kv-penalty-disk",
+                "pd_bypass_policy": "--pd-bypass-policy",
+                "pd_bypass_d_max_tokens": "--pd-bypass-d-max-tokens",
+                "pd_bypass_d_max_ratio": "--pd-bypass-d-max-ratio",
+                "pd_bypass_p_busy_ratio": "--pd-bypass-p-busy-ratio",
+                "pd_kv_events": "--pd-kv-events",
+                "kv_event_replay_source": "--kv-event-replay-source",
+                "kv_event_topic": "--kv-event-topic",
+                "kv_event_model": "--kv-event-model",
+                "kv_event_block_size": "--kv-event-block-size",
                 # kv_aware decode session affinity
                 "kv_aware_session_affinity_ttl_secs": "--kv-aware-session-affinity-ttl-secs",
                 "session_affinity": "--session-affinity",

@@ -18,12 +18,22 @@ use vllm_router_rs::{
 struct MockState {
     prefill: bool,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
+    next_profile: Arc<Mutex<Option<Arc<ProfileGate>>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     body_gate: Option<Arc<tokio::sync::Semaphore>>,
     push: bool,
+}
+struct ProfileGate {
+    entered: tokio::sync::Barrier,
+    release: tokio::sync::Notify,
 }
 struct Mock {
     url: String,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
+    next_error: Arc<Mutex<Option<axum::http::StatusCode>>>,
+    next_profile: Arc<Mutex<Option<Arc<ProfileGate>>>>,
+    release_failure: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -44,7 +54,13 @@ async fn mock_with_options(
 ) -> Mock {
     let dp_size = if body_gate.is_some() { 1 } else { 2 };
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let next_error = Arc::default();
+    let next_profile = Arc::default();
+    let release_failure = Arc::new(tokio::sync::Notify::new());
     let state = MockState {
+        next_error: Arc::clone(&next_error),
+        next_profile: Arc::clone(&next_profile),
+        release_failure: release_failure.clone(),
         prefill,
         calls: calls.clone(),
         body_gate,
@@ -57,13 +73,31 @@ async fn mock_with_options(
             (0..dp_size).map(|rank| format!("vllm:kv_cache_usage_perc{{engine=\"{rank}\"}} 0\nvllm:num_requests_running{{engine=\"{rank}\"}} 0\nvllm:num_requests_waiting{{engine=\"{rank}\"}} 0\n")).collect::<String>()
         }))
         .route("/v1/completions", post(generate))
+        .route("/start_profile", post(start_profile))
+        .route("/stop_profile", post(|| async { "ok" }))
         .route("/v1/chat/completions", post(generate)).with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    Mock { url, calls, task }
+    Mock {
+        url,
+        calls,
+        task,
+        next_error,
+        next_profile,
+        release_failure,
+    }
+}
+async fn start_profile(State(state): State<MockState>) -> axum::http::StatusCode {
+    let gate = state.next_profile.lock().unwrap().take();
+    let Some(gate) = gate else {
+        return axum::http::StatusCode::NOT_FOUND;
+    };
+    gate.entered.wait().await;
+    gate.release.notified().await;
+    axum::http::StatusCode::OK
 }
 async fn generate(
     State(state): State<MockState>,
@@ -76,7 +110,20 @@ async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("none")
         .to_string();
+    let failed_phase = request.get("mock_error_phase").and_then(Value::as_str);
+    let fail = failed_phase == Some(if state.prefill { "prefill" } else { "decode" });
     state.calls.lock().unwrap().push((rank, request));
+    if fail {
+        if state.prefill && state.push {
+            state.release_failure.notified().await;
+        }
+        let status = if state.prefill {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        };
+        return (status, [("retry-after", "7")], "private worker diagnostic").into_response();
+    }
     let mut value = if state.prefill {
         json!({"kv_transfer_params":{"do_remote_prefill":true,"do_remote_decode":false,
             "remote_engine_id":"registered-prefill","remote_block_ids":[1]},
@@ -90,6 +137,25 @@ async fn generate(
         params["transfer_mode"] = json!("push");
         params["remote_host"] = json!("127.0.0.1");
         params["remote_port"] = json!(49999);
+    }
+    let failure = state.next_error.lock().unwrap().take();
+    if let Some(status) = failure {
+        if let Some(gate) = state.body_gate {
+            gate.acquire().await.unwrap().forget();
+            if state.prefill {
+                // Let the test release the failure headers and error body separately.
+                let stream = futures_util::stream::once(async move {
+                    gate.acquire().await.unwrap().forget();
+                    Ok::<_, std::convert::Infallible>(r#"{"error":{"message":"stage failed"}}"#)
+                });
+                return axum::http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from_stream(stream))
+                    .unwrap();
+            }
+        }
+        return (status, "stage failed").into_response();
     }
     if let Some(gate) = state.body_gate {
         // P sends headers immediately, then stalls its body. D stalls before headers.
@@ -126,6 +192,79 @@ async fn prefill_slot_covers_full_p_body_but_not_decode_wait() {
 async fn concurrent_push_releases_p_slot_before_decode_headers() {
     check_prefill_slot(true).await;
 }
+
+async fn prime_prefill_ranks(router: &VllmPDRouter, p: &Mock) {
+    // Push identities are cached per rank. Warm both before the tested turn.
+    for _ in 0..2 {
+        let response = router
+            .route_completion(None, &request(true), Some("test"))
+            .await;
+        assert!(response.status().is_success());
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+    }
+    let mut ranks: Vec<_> = p
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(rank, _)| rank.clone())
+        .collect();
+    ranks.sort();
+    assert_eq!(ranks, ["0", "1"]);
+}
+
+#[tokio::test]
+async fn program_failures_preserve_phase_and_status_and_allow_readmission() {
+    for push in [false, true] {
+        for phase in ["prefill", "decode"] {
+            let p = mock_with_options(true, None, push).await;
+            let d = mock(false).await;
+            let router = router(&p, &d, true).await;
+            if push {
+                prime_prefill_ranks(&router, &p).await;
+            }
+            let mut value = serde_json::to_value(request(true)).unwrap();
+            value["mock_error_phase"] = json!(phase);
+            let failed = serde_json::from_value(value).unwrap();
+            let turn = router.route_completion(None, &failed, Some("test"));
+            let response = if push && phase == "prefill" {
+                let release = async {
+                    wait_calls(&p, 3).await;
+                    wait_calls(&d, 3).await;
+                    p.release_failure.notify_one();
+                };
+                tokio::join!(turn, release).0
+            } else {
+                turn.await
+            };
+            assert_eq!(
+                response.status().as_u16(),
+                if phase == "prefill" { 503 } else { 429 }
+            );
+            assert_eq!(response.headers()["retry-after"], "7");
+            assert_eq!(response.headers()["content-type"], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(error["error"]["message"].as_str().unwrap().contains(phase));
+            assert!(!String::from_utf8_lossy(&bytes).contains("private worker diagnostic"));
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                router.route_completion(None, &request(true), Some("test")),
+            )
+            .await
+            .expect("failed Program turns must release admission state");
+            assert!(response.status().is_success());
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 async fn check_prefill_slot(push: bool) {
     let p_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let d_gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -203,6 +342,16 @@ async fn router_with_capacity(
     dp_size: usize,
     capacity: usize,
 ) -> VllmPDRouter {
+    router_from_config(p, d, router_config(p, d, enabled, dp_size, capacity)).await
+}
+
+fn router_config(
+    p: &Mock,
+    d: &Mock,
+    enabled: bool,
+    dp_size: usize,
+    capacity: usize,
+) -> RouterConfig {
     let mut config = RouterConfig {
         mode: RoutingMode::VllmPrefillDecode {
             prefill_urls: vec![(p.url.clone(), None)],
@@ -227,6 +376,10 @@ async fn router_with_capacity(
             .unwrap(),
         );
     }
+    config
+}
+
+async fn router_from_config(p: &Mock, d: &Mock, config: RouterConfig) -> VllmPDRouter {
     ConfigValidator::validate(&config).unwrap();
     let ctx = Arc::new(AppContext::new(config, reqwest::Client::new(), 64, None, vec![]).unwrap());
     let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
@@ -478,4 +631,270 @@ async fn chat_program_turns_use_the_same_decode_rank() {
     let calls = d.calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].0, calls[1].0);
+}
+
+#[tokio::test]
+async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profiling() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    for push in [false, true] {
+        let p = mock_with_options(true, None, push).await;
+        let d = mock(false).await;
+        let mut config = router_config(&p, &d, true, 2, 100_000);
+        config.enable_profiling = true;
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.queue_timeout_seconds = 0.6;
+        program.force_resume_timeout_seconds = 0.35;
+        program.pd.max_prefill_requests_per_target = 1;
+        let router = router_from_config(&p, &d, config).await;
+
+        prime_prefill_ranks(&router, &p).await;
+
+        let blocked = Arc::new(ProfileGate {
+            entered: tokio::sync::Barrier::new(2),
+            release: tokio::sync::Notify::new(),
+        });
+        // Only concurrent dispatch starts D profiling before sending P.
+        let stalled = if push { &d } else { &p };
+        *stalled.next_profile.lock().unwrap() = Some(blocked.clone());
+        let next_request = request(true);
+        let mut next = Box::pin(router.route_completion(None, &next_request, Some("test")));
+        // Start the assertion clock before dispatch so this deadline also
+        // precedes the profiler's independent one-second transport timeout.
+        let mut response_deadline = Box::pin(tokio::time::sleep(Duration::from_millis(900)));
+        tokio::select! {
+            biased;
+            () = &mut response_deadline => panic!("the successor did not reach profiling in time, push={push}"),
+            _ = &mut next => panic!("the successor must reach profiling after taking P capacity"),
+            _ = blocked.entered.wait() => {}
+        }
+        assert_eq!(
+            p.calls.lock().unwrap().len(),
+            2,
+            "P sent before profiling finished, push={push}"
+        );
+        let rejected = tokio::select! {
+            biased;
+            () = &mut response_deadline => panic!("queue expiry must return while profiling is blocked, push={push}"),
+            response = &mut next => response,
+        };
+        assert_eq!(
+            rejected.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "push={push}"
+        );
+        blocked.release.notify_one();
+        assert_eq!(p.calls.lock().unwrap().len(), 2);
+        assert_eq!(d.calls.lock().unwrap().len(), 2);
+        assert!(router
+            .worker_registry()
+            .get_all()
+            .iter()
+            .all(|worker| worker.load() == 0));
+        let following = router
+            .route_completion(None, &request(true), Some("test"))
+            .await;
+        assert_eq!(
+            following.status(),
+            StatusCode::OK,
+            "the successor can take P capacity and the Program slot while the 429 body is untouched"
+        );
+        drop(rejected);
+    }
+}
+
+#[tokio::test]
+async fn serial_program_holds_permit_until_prefill_error_body_ends() {
+    check_program_prefill_error(false, false).await;
+}
+
+#[tokio::test]
+async fn push_program_records_failure_before_body_and_releases_on_cancellation() {
+    check_program_prefill_error(true, true).await;
+}
+
+async fn check_program_prefill_error(push: bool, cancel: bool) {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let p = mock_with_options(true, Some(gate.clone()), push).await;
+    let d = controlled_mock(false, Some(Arc::new(tokio::sync::Semaphore::new(3)))).await;
+    let mut config = router_config(&p, &d, true, 1, 100_000);
+    config
+        .program_scheduling
+        .as_mut()
+        .unwrap()
+        .pd
+        .max_prefill_requests_per_target = 1;
+    let router = router_from_config(&p, &d, config).await;
+    let req = request(true);
+    let first = router.route_completion(None, &req, Some("test")).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    axum::body::to_bytes(first.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    *p.next_error.lock().unwrap() = Some(StatusCode::UNPROCESSABLE_ENTITY);
+    let mut failing = Box::pin(router.route_completion(None, &req, Some("test")));
+    let decode = &router.worker_registry().get_decode_workers()[0];
+    let wait_headers = async {
+        wait_calls(&p, 2).await;
+        if push {
+            wait_calls(&d, 2).await;
+        }
+        gate.add_permits(1);
+        while decode.load() != 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = &mut failing => panic!("the error body is still blocked"),
+        result = tokio::time::timeout(Duration::from_secs(2), wait_headers) => result.unwrap(),
+    }
+    let check_metrics = || {
+        let rendered = handle.render();
+        for expected in [
+            format!(
+                "vllm_router_pd_prefill_errors_total{{worker=\"{}\"}} 1",
+                p.url
+            ),
+            "vllm_router_pd_requests_total{route=\"/v1/completions\"} 2".to_owned(),
+            "vllm_router_pd_request_duration_seconds_count{route=\"/v1/completions\"} 2".to_owned(),
+        ] {
+            assert!(
+                rendered.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
+    };
+    check_metrics();
+    assert_eq!(router.worker_registry().get_prefill_workers()[0].load(), 1);
+
+    // A distinct Program can be admitted to D but must wait for the single P slot.
+    let mut other = serde_json::to_value(&req).unwrap();
+    other["vllm_xargs"]["agentic_context"]["program_id"] = json!("other-task");
+    let other = serde_json::from_value(other).unwrap();
+    let mut waiting = Box::pin(router.route_completion(None, &other, Some("test")));
+    tokio::select! {
+        _ = &mut waiting => panic!("the next Prefill must wait"),
+        _ = wait_calls(&p, 3) => panic!("Prefill permit released at error headers"),
+        _ = tokio::time::sleep(Duration::from_millis(75)) => {}
+    }
+    if cancel {
+        drop(failing);
+    } else {
+        gate.add_permits(1);
+        let response = failing.await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("stage failed"));
+    }
+    check_metrics();
+    gate.add_permits(2);
+    let response = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(p.calls.lock().unwrap().len(), 3);
+    assert!(router
+        .worker_registry()
+        .get_all()
+        .iter()
+        .all(|w| w.load() == 0));
+}
+
+#[tokio::test]
+async fn program_push_prefill_gates_decode_errors_and_cancels_decode_on_failure() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+    for (fail_p, fail_d) in [(true, false), (false, true), (true, true)] {
+        let p_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let d_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let p = mock_with_options(true, Some(p_gate.clone()), true).await;
+        let d = controlled_mock(false, Some(d_gate.clone())).await;
+        let router = Arc::new(router_with_dp(&p, &d, true, 1).await);
+        let start = || {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let response = router
+                    .route_completion(None, &request(true), Some("test"))
+                    .await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, body)
+            })
+        };
+        // Prime push mode using the identity supplied by the first P.
+        assert_eq!(start().await.unwrap().0, StatusCode::OK);
+        let status = if fail_p {
+            *p.next_error.lock().unwrap() = Some(StatusCode::UNPROCESSABLE_ENTITY);
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        if fail_d {
+            *d.next_error.lock().unwrap() = Some(StatusCode::BAD_GATEWAY);
+        }
+        let mut failing = start();
+        wait_calls(&p, 2).await;
+        wait_calls(&d, 2).await;
+        let decode = &router.worker_registry().get_decode_workers()[0];
+        assert_eq!(decode.load(), 1);
+        if fail_d {
+            d_gate.add_permits(1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut failing)
+                    .await
+                    .is_err(),
+                "Decode error must wait for Prefill's outcome"
+            );
+        }
+        p_gate.add_permits(1);
+        if fail_p {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while decode.load() != 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("Prefill failure headers must cancel Decode before the error body arrives");
+            assert!(!failing.is_finished(), "the error body is still pending");
+            assert_eq!(router.worker_registry().get_prefill_workers()[0].load(), 1);
+            p_gate.add_permits(1);
+        }
+        let (result, body) = tokio::time::timeout(Duration::from_secs(1), failing)
+            .await
+            .expect("the request must finish after Prefill resolves")
+            .unwrap();
+        assert_eq!(result, status);
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        let phase = if fail_p { "prefill" } else { "decode" };
+        assert!(error["error"]["message"].as_str().unwrap().contains(phase));
+        assert_eq!(error["error"]["code"], status.as_u16().to_string());
+        assert_eq!(
+            String::from_utf8_lossy(&body).contains("stage failed"),
+            fail_p
+        );
+        // The same Program can dispatch again using the only P slot.
+        p_gate.add_permits(2);
+        d_gate.add_permits(2);
+        let next = tokio::time::timeout(Duration::from_secs(1), start())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.0, StatusCode::OK);
+        assert_eq!(p.calls.lock().unwrap().len(), 3);
+        assert_eq!(d.calls.lock().unwrap().len(), 3);
+    }
 }
