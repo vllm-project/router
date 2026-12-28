@@ -1,0 +1,99 @@
+# PR head CPU checks. Keep the existing integration and mock suites until measured.
+env:
+  RUST_IMAGE: "rust:1.95.0-bookworm"
+  # Pin the ROCm nightly used by the MoRI lane so dependency changes are explicit.
+  ROCM_VLLM_IMAGE: "vllm/vllm-openai-rocm:nightly@sha256:d22922d540810d90c5a3eafe91d3b4a62c2b881f3e990d0b7180b2875a5d176d"
+  # Disable incremental compilation for consistent CI builds
+  CARGO_INCREMENTAL: "0"
+  # Enable full Rust backtraces for debugging
+  RUST_BACKTRACE: "1"
+
+
+steps:
+  # ============================================================================
+  # Tests - Run comprehensive test suite
+  # ============================================================================
+  - group: ":test_tube: Tests"
+    key: "tests"
+    depends_on: "upload-precheck-pipeline"
+    steps:
+      - label: ":rust: Rust Unit Tests"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              command:
+                - bash
+                - -c
+                - |
+                  bash .buildkite/scripts/install_packages.sh rust
+                  cargo test --features cpu,ready --lib --bins
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":rust: Rust Integration Tests"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              command:
+                - bash
+                - -c
+                - |
+                  bash .buildkite/scripts/install_packages.sh rust
+                  cargo test --features cpu,ready --test '*'
+        agents:
+          queue: "medium_cpu_queue_premerge"
+
+      - label: ":python: Python Tests"
+        timeout_in_minutes: 25
+        env:
+          KV_RELIABILITY_ARTIFACTS: "1"
+        plugins:
+          - docker#v5.11.0:
+              image: "$RUST_IMAGE"
+              workdir: /workdir
+              volumes:
+                - ".:/workdir"
+                - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID:/tmp/kv-reliability"
+              add-caps:
+                - SYS_PTRACE
+              environment:
+                - "CARGO_INCREMENTAL=0"
+                - "RUST_BACKTRACE=1"
+              mount-buildkite-agent: true
+              command:
+                - bash
+                - -c
+                - |
+                  source .buildkite/scripts/setup_kv_reliability.sh
+                  source .buildkite/scripts/install_packages.sh python
+                  pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
+                  prepare_kv_reliability
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v -n 4 \
+                    -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
+                    --junitxml=/tmp/kv-reliability/release/junit.xml
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
+                    -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
+                    --junitxml=/tmp/kv-reliability/timing/junit.xml
+                  prepare_kv_reliability_debug
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
+                    -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
+                    --junitxml=/tmp/kv-reliability/gdb/junit.xml
+        artifact_paths:
+          - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
+        agents:
+          queue: "medium_cpu_queue_premerge"

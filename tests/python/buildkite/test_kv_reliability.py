@@ -32,7 +32,7 @@ def bash_executable():
     return bash
 
 
-@pytest.mark.parametrize("pipeline", ["test-ready.yml", "test-nightly.yml"])
+@pytest.mark.parametrize("pipeline", ["test-precheck.yml", "test-nightly.yml"])
 @pytest.mark.parametrize(
     "failed_stage",
     [

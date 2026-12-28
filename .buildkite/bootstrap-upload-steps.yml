@@ -1,10 +1,4 @@
-# vLLM Router test pipeline bootstrap.
-# Builds the release binary and wheel, pushes the NVIDIA CI image, then
-# uploads L1–L3 (issue #273).
-# Image publish stays in release-pipeline.yml.
-# NIGHTLY=1 on this pipeline selects tests. NIGHTLY=1 on router-release
-# publishes images. Those are different pipelines.
-
+# skip_docs.py selects build variants and uploads before submitting this template.
 env:
   RUST_IMAGE: "rust:1.95.0-bookworm"
   # Pin the ROCm nightly used by the MoRI lane so dependency changes are explicit.
@@ -46,9 +40,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":rust: Build Rust (Release)"
-        if: |
-          build.env("NIGHTLY") != "1" &&
-          !(build.pull_request.labels includes "nightly-test")
+        variant: fast
         command: bash .buildkite/scripts/build-premerge.sh rust
         artifact_paths:
           - "target/release/vllm-router"
@@ -56,9 +48,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":rust: Build Rust (Release, full optimization)"
-        if: |
-          build.env("NIGHTLY") == "1" ||
-          build.pull_request.labels includes "nightly-test"
+        variant: full
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
@@ -82,9 +72,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Build Python Wheel"
-        if: |
-          build.env("NIGHTLY") != "1" &&
-          !(build.pull_request.labels includes "nightly-test")
+        variant: fast
         command: bash .buildkite/scripts/build-premerge.sh wheel
         artifact_paths:
           - "dist/*.whl"
@@ -93,9 +81,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Build Python Wheel (full optimization)"
-        if: |
-          build.env("NIGHTLY") == "1" ||
-          build.pull_request.labels includes "nightly-test"
+        variant: full
         plugins:
           - docker#v5.11.0:
               image: "$RUST_IMAGE"
@@ -117,84 +103,31 @@ steps:
         agents:
           queue: "medium_cpu_queue_premerge"
 
-  # After the CPU build, copy target/release/vllm-router into the image.
-  # Steps that depend only on "build" start without waiting for this.
-  # Ready smoke, nightly GSM8K, and nightly gRPC perf depend on this key.
   - label: ":docker: Build NVIDIA CI image"
     key: "image-build"
     depends_on: "build"
-    if: |
-      build.env("ROCM_ONLY") != "1" &&
-      (
-        (
-          build.branch != pipeline.default_branch &&
-          build.pull_request.labels includes "ready"
-        ) ||
-        (
-          build.branch == pipeline.default_branch &&
-          build.env("NIGHTLY") == "1"
-        ) ||
-        (
-          build.branch != pipeline.default_branch &&
-          build.pull_request.labels includes "nightly-test"
-        )
-      )
+    if: build.env("ROCM_ONLY") != "1"
     command: bash .buildkite/scripts/build-ci-image.sh
     agents:
       queue: "medium_cpu_queue_premerge"
 
-  # Uploads wait for the build group, not for image-build, and not for each other.
-  # Uploaded jobs depend on their upload step. NVIDIA P/D jobs and the L3
-  # gRPC perf job also wait for image-build.
-  # L1: same gate as Omni READY_LABEL_IF. ROCM_ONLY stays on the smoke job.
-  - label: ":pipeline: Upload L1 ready"
+  - label: ":pipeline: Upload precheck"
+    key: "upload-precheck-pipeline"
+    depends_on: "build"
+    command: python3 .buildkite/scripts/upload_pipeline.py --upload .buildkite/test-precheck.yml
+    agents:
+      queue: "medium_cpu_queue_premerge"
+
+  - label: ":pipeline: Upload ready"
     key: "upload-ready-pipeline"
     depends_on: "build"
-    if: |
-      build.branch != pipeline.default_branch &&
-      build.pull_request.labels includes "ready"
-    command: |
-      python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-ready.yml
+    command: python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-ready.yml
     agents:
       queue: "medium_cpu_queue_premerge"
 
-  # L2: default-branch push, its merge queue, or any other branch labeled
-  # merge-test. test-merge.yml has no per-job gate. Scheduled main +
-  # NIGHTLY=1 stays on L3 (same split as Omni MERGE_MAIN_IF).
-  - label: ":pipeline: Upload L2 merge"
-    key: "upload-merge-pipeline"
-    depends_on: "build"
-    if: |
-      (
-        build.branch == pipeline.default_branch &&
-        build.env("NIGHTLY") != "1"
-      ) ||
-      build.merge_queue.base_branch == pipeline.default_branch ||
-      (
-        build.branch != pipeline.default_branch &&
-        build.pull_request.labels includes "merge-test"
-      )
-    command: |
-      python3 .buildkite/scripts/upload_pipeline.py --upload .buildkite/test-merge.yml
-    agents:
-      queue: "medium_cpu_queue_premerge"
-
-  # L3: default-branch NIGHTLY=1, or any other branch labeled nightly-test.
-  # Job-only gates stay in test-nightly.yml: ready overlap, ROCM_ONLY,
-  # RUN_ROCM_XGMI, and the RDMA schedule/label/manual gate.
-  - label: ":pipeline: Upload L3 nightly"
+  - label: ":pipeline: Upload nightly"
     key: "upload-nightly-pipeline"
     depends_on: "build"
-    if: |
-      (
-        build.branch == pipeline.default_branch &&
-        build.env("NIGHTLY") == "1"
-      ) ||
-      (
-        build.branch != pipeline.default_branch &&
-        build.pull_request.labels includes "nightly-test"
-      )
-    command: |
-      python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-nightly.yml
+    command: python3 .buildkite/scripts/upload_pipeline.py --upload --filter-pr-changes .buildkite/test-nightly.yml
     agents:
       queue: "medium_cpu_queue_premerge"

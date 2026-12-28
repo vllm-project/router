@@ -34,9 +34,9 @@ revision when practical. Record the evidence available when the base cannot run.
   [hardware helpers](../../../tests/python/helpers/mark.py) for accelerator SKU,
   platform, and card count. Follow a nearby hardware test with the same backend.
 - **Buildkite.** Use the [pipeline guide](../../../.buildkite/README.md#pipeline-files)
-  and inspect the selected job. [Ready](../../../.buildkite/test-ready.yml) runs
+  and inspect the selected job. [Precheck](../../../.buildkite/test-precheck.yml) runs
   Rust `cpu,ready` tests and Python `ready and cpu` tests, excluding the Python
-  E2E tree from the CPU job. GPU, [merge](../../../.buildkite/test-merge.yml),
+  E2E tree from the CPU job. [Ready](../../../.buildkite/test-ready.yml)
   and [nightly](../../../.buildkite/test-nightly.yml) jobs have their own paths,
   filters, and hardware requirements. Confirm the job actually selects the new
   test before changing CI wiring. For pytest, `--collect-only` with the job's
