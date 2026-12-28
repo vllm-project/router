@@ -3,13 +3,13 @@ use super::*;
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
-    program: Option<&ProgramPrefill>,
+    deadline: Option<tokio::time::Instant>,
     prepare: impl Future<Output = T>,
 ) -> Result<T, PdRequestError> {
-    let Some(program) = program else {
+    let Some(deadline) = deadline else {
         return Ok(prepare.await);
     };
-    pd_program_adapter::within_queue_deadline(program.deadline, prepare)
+    pd_program_adapter::within_queue_deadline(deadline, prepare)
         .await
         .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
@@ -150,12 +150,14 @@ impl PdRuntime {
             )
                 .into_response());
         }
+        let deadline = program_prefill.as_ref().map(|program| program.deadline);
         // One kv_transfer_params describes one engine request's KV; vLLM answers
         // with the first prompt's and applies it to every prompt in Decode.
         if path == "/v1/completions"
             && completion_prompt_count(&original_request) > 1
             && self.decode_copies_prefill_handoff(prefill_worker.as_ref())
         {
+            // Prefill never runs: release its permit and keep the queue deadline.
             drop(program_prefill);
             return self
                 .dispatch_decode_only(
@@ -165,6 +167,7 @@ impl PdRuntime {
                     headers,
                     &attempt,
                     commit,
+                    deadline,
                     request_metrics,
                     profiling,
                 )
@@ -193,7 +196,7 @@ impl PdRuntime {
                     headers,
                     api_key.as_deref(),
                 );
-                match prepare_before_dispatch(program_prefill.as_ref(), preparing).await {
+                match prepare_before_dispatch(deadline, preparing).await {
                     Ok(Ok(prepared)) => prepared,
                     Ok(Err(error)) => return Ok(error.into_response()),
                     Err(error) => return Err(error.into()),
@@ -307,7 +310,7 @@ impl PdRuntime {
         );
 
         let dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
-        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+        let prepared = prepare_before_dispatch(deadline, async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
             let builder = self
                 .pd_router
@@ -518,6 +521,7 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
         attempt: &PdAttempt,
         commit: Option<&DecodeCommitInput>,
+        deadline: Option<tokio::time::Instant>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
@@ -529,22 +533,33 @@ impl PdRuntime {
         if let Some(object) = request.as_object_mut() {
             object.remove("kv_transfer_params");
         }
-        if let Some(commit) = commit {
-            match self
-                .select_and_commit_decode(attempt, commit, &request, headers, false)
-                .await
-            {
-                Ok(worker) => decode_worker = worker,
-                Err((status, message)) => {
-                    RouterMetrics::record_pd_error("server_selection");
-                    request_metrics.record();
-                    return Ok((status, message).into_response());
-                }
+        // Decode is this request's first dispatch, so the Program queue
+        // deadline covers its preparation as it covers Prefill's on P/D.
+        let prepared = prepare_before_dispatch(deadline, async {
+            if let Some(commit) = commit {
+                decode_worker = self
+                    .select_and_commit_decode(attempt, commit, &request, headers, false)
+                    .await?;
+            }
+            profiling.decode = self.profiler.start(decode_worker.base_url()).await;
+            Ok::<_, (StatusCode, String)>(())
+        })
+        .await;
+        match prepared {
+            Ok(Ok(())) => {}
+            Ok(Err((status, message))) => {
+                RouterMetrics::record_pd_error("server_selection");
+                request_metrics.record();
+                return Ok((status, message).into_response());
+            }
+            Err(error) => {
+                self.profiler
+                    .stop_detached(decode_worker.base_url(), profiling.decode.take());
+                return Err(error.into());
             }
         }
         let base = decode_worker.base_url().to_owned();
         let url = decode_worker.endpoint_url(path);
-        profiling.decode = self.profiler.start(&base).await;
         attempt.begin_decode();
         let id = Uuid::new_v4().to_string();
         let target = (url.as_str(), decode_worker.dp_rank());
@@ -714,7 +729,8 @@ impl PdRuntime {
                 prepared.send().instrument(dispatch)
             };
 
-        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+        let deadline = program_prefill.as_ref().map(|program| program.deadline);
+        let prepared = prepare_before_dispatch(deadline, async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
             profiling.decode = self.profiler.start(&decode_base_url).await;
             let prefill = prepare_stage(

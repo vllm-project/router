@@ -708,6 +708,67 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
 }
 
 #[tokio::test]
+async fn decode_only_program_batch_does_not_dispatch_after_queue_budget_expires_during_profiling() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let p = mock(true).await;
+    let d = mock(false).await;
+    let mut config = router_config(&p, &d, true, 2, 100_000);
+    config.enable_profiling = true;
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.queue_timeout_seconds = 0.6;
+    program.force_resume_timeout_seconds = 0.35;
+    let router = router_from_config(&p, &d, config).await;
+
+    // A batch skips Prefill, so Decode profiling is its last wait before dispatch.
+    let blocked = Arc::new(ProfileGate {
+        entered: tokio::sync::Barrier::new(2),
+        release: tokio::sync::Notify::new(),
+    });
+    *d.next_profile.lock().unwrap() = Some(blocked.clone());
+    let mut value = serde_json::to_value(request(true)).unwrap();
+    value["prompt"] = json!([[100000, 100001], [100002, 100003]]);
+    let batch = serde_json::from_value(value).unwrap();
+    let mut turn = Box::pin(router.route_completion(None, &batch, Some("test")));
+    let mut response_deadline = Box::pin(tokio::time::sleep(Duration::from_millis(900)));
+    tokio::select! {
+        biased;
+        () = &mut response_deadline => panic!("the batch did not reach Decode profiling in time"),
+        _ = &mut turn => panic!("the batch must reach Decode profiling"),
+        _ = blocked.entered.wait() => {}
+    }
+    let rejected = tokio::select! {
+        biased;
+        () = &mut response_deadline => panic!("queue expiry must return while Decode profiling is blocked"),
+        response = &mut turn => response,
+    };
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(rejected.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        body,
+        "Program request exceeded its admission queue timeout".as_bytes()
+    );
+    blocked.release.notify_one();
+    assert!(p.calls.lock().unwrap().is_empty());
+    assert!(
+        d.calls.lock().unwrap().is_empty(),
+        "Decode must not be called"
+    );
+    assert!(router
+        .worker_registry()
+        .get_all()
+        .iter()
+        .all(|worker| worker.load() == 0));
+    let following = router
+        .route_completion(None, &request(true), Some("test"))
+        .await;
+    assert_eq!(following.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn serial_program_holds_permit_until_prefill_error_body_ends() {
     check_program_prefill_error(false, false).await;
 }
