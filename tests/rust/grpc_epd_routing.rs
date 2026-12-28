@@ -874,6 +874,40 @@ async fn video_num_frames_is_client_error_without_encoder_call() {
     assert!(pd.captured().is_empty());
 }
 
+/// A field the worker request cannot carry must not cost an encode.
+#[tokio::test]
+async fn unsupported_sampling_is_client_error_without_encoder_call() {
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
+    let router = combined_router(&encoder, &pd, None).await;
+    let mut request = video_chat(false);
+    request.top_k = Some(-1);
+    let (status, body) = read(router.route_chat(None, &request, None).await).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("top_k=-1"), "{body}");
+    assert!(encoder.captured().is_empty());
+    assert!(pd.captured().is_empty());
+}
+
+/// EPD option limits apply to media. A text request keeps the ordinary path.
+#[tokio::test]
+async fn text_request_keeps_media_options_on_an_epd_pool() {
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
+    let router = combined_router(&encoder, &pd, None).await;
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "media_io_kwargs": {"image": {"mode": "RGB"}},
+        "max_tokens": 8,
+    }))
+    .unwrap();
+    let (status, body) = read(router.route_chat(None, &request, None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(encoder.captured().is_empty());
+    assert!(last_request(&pd).media_io_kwargs.is_some());
+}
+
 /// `media_io_kwargs.video.num_frames` is the other spelling of the same knob.
 #[tokio::test]
 async fn media_io_kwargs_num_frames_is_client_error_without_encoder_call() {

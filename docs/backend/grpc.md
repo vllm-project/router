@@ -257,6 +257,11 @@ and HTTP worker pools. Multimodal gRPC chat without `--epd-config` stays
 text-only; Rust gRPC EPD with `Prompt.Media` is the multimodal path and needs
 vLLM 0.36.0 or later.
 
+The router's gRPC frontend reads the model's multimodal config on every gRPC
+pool, to learn its placeholder tokens. If that config cannot be loaded, it logs
+`multimodal chat unavailable` and loads the model as text-only. Text requests
+are not affected.
+
 ## Capability Boundaries
 
 Reasoning/tool history, tool definitions, tool choice, template kwargs,

@@ -30,6 +30,7 @@ use super::{
     ec_item, encoder_request_id, new_transfer_id, push_params, stage_request_id, EcTransferGuard,
     EncoderStage, EpdError,
 };
+use crate::backend::convert::chat_to_generate_request;
 use crate::backend::encoder::{
     collect_media_parts, splice_media, EncoderCall, EncoderError, EncoderOptions, EncoderReply,
     MediaPart, Published,
@@ -115,12 +116,16 @@ impl EncoderStage {
         request_id: &str,
     ) -> Result<Option<EcTransferGuard>, EpdError> {
         let started = Instant::now();
-        let options = EncoderOptions::from_request(&prepared.request)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         if items.is_empty() {
             prepared.set_media(GrpcMedia::default());
             return Ok(None);
         }
+        // Fields the consumer request cannot carry are refused before an
+        // encoder spends time on the media.
+        chat_to_generate_request(&prepared.request, Vec::new(), String::new())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let options = EncoderOptions::from_request(&prepared.request)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let mut pending = self.consumer_transfers(
             consumer_url,
             items.iter().map(|item| item.transfer_id.as_str()),
