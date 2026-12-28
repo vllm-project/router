@@ -401,7 +401,7 @@ mod tests {
             worker: worker.clone(),
             registry: Arc::new(WorkerRegistry::new()),
         };
-        let error = || reqwest::Client::new().get("http://").build().unwrap_err();
+        let error = || reqwest::Client::new().get("https://").build().unwrap_err();
         let items = if broken { vec![Err(error())] } else { vec![] };
         OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
     }
