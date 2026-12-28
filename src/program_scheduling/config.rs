@@ -24,6 +24,7 @@ pub struct ProgramSchedulerConfig {
     /// PD enforces serial turns and immediate capacity even after force timeout.
     pub pd_mode: bool,
     pub pd_explicit_ttl: bool,
+    pub pd_progress_ttl: bool,
     /// PD treats native occupancy and Program reservations as overlapping KV.
     pub pd_exclusive_capacity_accounting: bool,
     /// Configured P prefill permits; also the tightened cap under P KV pressure.
@@ -36,6 +37,8 @@ pub struct ProgramSchedulerConfig {
     pub enable_key: ProgramSchedulingEnableKey,
     /// Preserve Program identity and binding but bypass Router admission.
     pub binding_only: bool,
+    /// Defer new home bindings until a target passes the full admission gate.
+    pub capacity_first_binding: bool,
     /// Permit paused reasoning Programs to resume on another target.
     pub global_queue: bool,
     /// Ordinary resume order after force-resume, priority, and one-shot yield.
@@ -83,12 +86,14 @@ impl Default for ProgramSchedulerConfig {
         Self {
             pd_mode: false,
             pd_explicit_ttl: false,
+            pd_progress_ttl: false,
             pd_exclusive_capacity_accounting: true,
             pd_prefill_permits: 1,
             pd_prefill_kv_high: 0.85,
             pd_prefill_kv_window: Duration::from_secs(10),
             enable_key: ProgramSchedulingEnableKey::default(),
             binding_only: false,
+            capacity_first_binding: false,
             global_queue: false,
             resume_order: ProgramResumeOrder::default(),
             cross_rank_headroom_ratio: 1.2,
@@ -160,12 +165,14 @@ impl ProgramSchedulerConfig {
         Self {
             pd_mode,
             pd_explicit_ttl: config.pd.explicit_ttl,
+            pd_progress_ttl: config.pd.progress_ttl,
             pd_exclusive_capacity_accounting: config.pd.exclusive_capacity_accounting,
             pd_prefill_permits: config.pd.max_prefill_requests_per_target.max(1),
             pd_prefill_kv_high: config.pd.prefill_kv_high_watermark,
             pd_prefill_kv_window: Duration::from_secs_f64(config.pd.prefill_kv_window_seconds),
             enable_key: config.enable_key,
             binding_only: config.binding_only,
+            capacity_first_binding: config.capacity_first_binding,
             global_queue: config.global_queue,
             resume_order: config.resume_order,
             cross_rank_headroom_ratio: config.cross_rank_headroom_ratio,

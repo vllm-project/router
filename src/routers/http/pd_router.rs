@@ -7,6 +7,7 @@ use super::pd_types::{
     PdRequestContext,
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
+use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
@@ -81,6 +82,7 @@ pub struct PdRouterBase {
     pub client: Client,
     api_key: Option<String>,
     admin_auth: PdAdminAuth,
+    program_scheduling: Option<Arc<ProgramSchedulingConfig>>,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
@@ -93,6 +95,7 @@ fn build_dp_workers(
     dp_size: usize,
     worker_type: WorkerType,
     api_key: Option<Arc<str>>,
+    labels: HashMap<String, String>,
     circuit_breaker_config: &CircuitBreakerConfig,
     health_config: Option<&HealthConfig>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
@@ -102,6 +105,7 @@ fn build_dp_workers(
     // IPv6+DP URL corruption where HTTP clients read @N as userinfo (RFC 3986).
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
+            .with_labels(labels.clone())
             .with_selected_worker_api_key(api_key.clone())
             .with_circuit_breaker_config(circuit_breaker_config.clone());
         let worker = match health_config {
@@ -117,6 +121,7 @@ fn build_dp_workers(
             Some(rank) => dp_worker(rank),
             None => {
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
+                    .with_labels(labels.clone())
                     .with_selected_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
                     .with_circuit_breaker_config(circuit_breaker_config.clone());
@@ -128,6 +133,25 @@ fn build_dp_workers(
             }
         })
         .collect())
+}
+
+async fn program_worker_labels(
+    url: &str,
+    api_key: Option<&str>,
+    role: &WorkerType,
+    program: Option<&ProgramSchedulingConfig>,
+    dp_size: usize,
+) -> Result<HashMap<String, String>, String> {
+    let Some(program) = program else {
+        return Ok(HashMap::new());
+    };
+    if crate::backend::is_grpc_url(url) {
+        let labels =
+            crate::backend::control::validate_grpc_program_worker(url, api_key, dp_size).await?;
+        program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
+        return Ok(labels);
+    }
+    Ok(HashMap::new())
 }
 
 impl PdRouterBase {
@@ -537,31 +561,45 @@ impl PdRouterBase {
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.add_server(url, "prefill", WorkerType::Prefill { bootstrap_port })
+        self.add_server(url, WorkerType::Prefill { bootstrap_port })
             .await
     }
 
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
-        self.add_server(url, "decode", WorkerType::Decode).await
+        self.add_server(url, WorkerType::Decode).await
     }
 
     async fn add_server(
         &self,
         url: String,
-        role: &str,
         worker_type: WorkerType,
     ) -> Result<String, PDRouterError> {
+        let role = if worker_type == WorkerType::Decode {
+            "decode"
+        } else {
+            "prefill"
+        };
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
 
+        let labels = program_worker_labels(
+            &url,
+            self.probe_key(&url),
+            &worker_type,
+            self.program_scheduling.as_deref(),
+            self.dp_size,
+        )
+        .await
+        .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
         let workers = build_dp_workers(
             &url,
             dp_size,
             worker_type,
             api_key,
+            labels,
             &self.circuit_breaker_config,
             None,
         )
@@ -573,6 +611,9 @@ impl PdRouterBase {
         {
             return Err(PDRouterError::WorkerAlreadyExists { url });
         }
+        self.worker_registry
+            .register_pd_batch(&workers, self.program_scheduling.is_some())
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
         info!(
             "Added {} server {} as {} worker(s)",
@@ -581,15 +622,20 @@ impl PdRouterBase {
             workers.len()
         );
         for worker in workers {
-            self.register_and_notify(worker);
+            self.notify_registered(worker);
         }
 
         Ok(format!("Successfully added {} server: {}", role, url))
     }
 
-    /// Register a worker and notify the policy registry.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {
         self.worker_registry.register(worker_arc.clone());
+        self.notify_registered(worker_arc);
+    }
+
+    fn notify_registered(&self, worker_arc: Arc<dyn Worker>) {
         let model_id = worker_arc.model_id();
         let policy = self.policy_registry.on_worker_added(model_id, None);
         if let Some(cache_aware) = cache_aware_policy(policy.as_ref()) {
@@ -867,19 +913,40 @@ impl PdRouterBase {
             )
         });
         let decode_workers = decode_urls.iter().map(|url| (url, WorkerType::Decode));
-        for (url, worker_type) in prefill_workers.chain(decode_workers) {
+        // Honor the startup grace period and validate the entire pool before
+        // publishing any rank. Dynamic registration uses the same probe.
+        let program_scheduling = ctx.router_config.program_scheduling.as_ref();
+        let probes = prefill_workers
+            .chain(decode_workers)
+            .map(|(url, worker_type)| {
+                let key = worker_auth.key_for(url);
+                async move {
+                    let labels = program_worker_labels(
+                        url,
+                        key.as_deref(),
+                        &worker_type,
+                        program_scheduling,
+                        fallback_dp_size,
+                    )
+                    .await?;
+                    Ok::<_, String>((url, worker_type, key, labels))
+                }
+            });
+        let mut workers = Vec::new();
+        for (url, worker_type, key, labels) in futures_util::future::try_join_all(probes).await? {
             let dp_size = dp_utils::discover_dp_size(&ctx.client, url, fallback_dp_size).await;
-            for worker in build_dp_workers(
+            workers.extend(build_dp_workers(
                 url,
                 dp_size,
                 worker_type,
-                worker_auth.key_for(url),
+                key,
+                labels,
                 &core_cb_config,
                 Some(&health_config),
-            )? {
-                ctx.worker_registry.register(worker);
-            }
+            )?);
         }
+        ctx.worker_registry
+            .register_pd_batch(&workers, program_scheduling.is_some())?;
 
         if let Some(config) = &ctx.router_config.epd {
             super::epd::EncoderStage::validate_consumers(
@@ -969,9 +1036,7 @@ impl PdRouterBase {
                     kv_aware_ops(decode_policy.as_ref())
                         .is_some()
                         .then(|| decode_policy.clone()),
-                    ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.program_scheduling.is_none(),
-                    ctx.router_config.epd.is_none(),
+                    &ctx.router_config,
                 )
                 .await,
             )
@@ -993,6 +1058,7 @@ impl PdRouterBase {
             client: ctx.client.clone(),
             api_key: ctx.router_config.api_key.clone(),
             admin_auth,
+            program_scheduling: program_scheduling.cloned().map(Arc::new),
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
@@ -1543,6 +1609,7 @@ mod tests {
             client: Client::new(),
             api_key: None,
             admin_auth: PdAdminAuth::default(),
+            program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
@@ -1567,6 +1634,7 @@ mod tests {
             client: Client::new(),
             api_key: None,
             admin_auth: PdAdminAuth::default(),
+            program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
@@ -1577,6 +1645,24 @@ mod tests {
         let worker = BasicWorker::new(url, worker_type);
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    #[tokio::test]
+    async fn mixed_program_transport_is_a_configuration_error() {
+        let (url, server, _) = start_admin_auth_mock_server(None).await;
+        let mut router = create_test_pd_router();
+        router.program_scheduling = Some(Arc::default());
+        router.worker_registry.register(Arc::new(BasicWorker::new(
+            "grpc://d:50051".into(),
+            WorkerType::Decode,
+        )));
+        let error = router.add_prefill_server(url, None).await.unwrap_err();
+        server.abort();
+        assert!(
+            error.to_string().contains("mixed worker schemes"),
+            "{error}"
+        );
+        assert!(router.worker_registry.get_prefill_workers().is_empty());
     }
 
     #[tokio::test]
@@ -4114,6 +4200,125 @@ mod admission_tests {
         assert_eq!(selection.worker_index, 1);
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn queued_prefill_preserves_native_least_load() {
+        use crate::policies::pd::ProgramPick;
+        let manager = PdLoadManager::default();
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let policy = crate::policies::LeastLoadPolicy::new();
+        let _active = [0, 1, 1].map(|i| manager.admit_bound(p[i].clone(), d[0].clone()));
+        let native_pick = || {
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &context(), true))
+                .unwrap()
+                .0
+                .prefill
+                .worker_index
+        };
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
+        assert_eq!(native_pick(), 0);
+        let registry = Arc::new(crate::core::WorkerRegistry::new());
+        for worker in &p {
+            registry.register(worker.clone());
+        }
+        let waiting = [0, 1].map(|prior| {
+            manager
+                .reserve_prefill(&p, &registry, |loads| {
+                    use crate::policies::pd::PdReadLoad;
+                    assert_eq!(
+                        loads
+                            .sample(Stage::Prefill, &PdEndpoint::for_worker(p[0].as_ref()))
+                            .requests,
+                        1 + prior
+                    );
+                    Some(ProgramPick {
+                        index: 0,
+                        missing_tokens: Some(32),
+                        context_tokens: Some(32),
+                    })
+                })
+                .unwrap()
+                .1
+        });
+        assert_eq!(native_pick(), 0);
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
+        drop(waiting);
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
+        assert_eq!(native_pick(), 0);
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn queued_prefill_prices_verified_work_then_degrades_the_whole_pool() {
+        use crate::policies::pd::ProgramPrefillInput;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let p = pool("p", 2);
+        let tokens = vec![42; 33];
+        let policy = resident_prefix_policy(&p, &tokens);
+        let (_, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
+        let mut input = ProgramPrefillInput {
+            workers: &p,
+            key: Some(("model", "program")),
+            prompt_tokens: 33,
+            recompute_weight: 8,
+        };
+        let mut loads = Loads::new();
+        let key = (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref()));
+        loads.insert(
+            key.clone(),
+            PdLoadSample {
+                prefill_requests: 1,
+                active_prefill_tokens: 40,
+                ..Default::default()
+            },
+        );
+        let pick = input.select(&policy, &loads, Some(&validated)).unwrap();
+        assert_eq!(pick.index, 1);
+        assert_eq!(pick.missing_tokens, Some(1));
+        // Equalize the 32-token prefix advantage. Occupancy still wins.
+        loads.get_mut(&key).unwrap().active_prefill_tokens = 32 * 8;
+        assert_eq!(
+            input
+                .select(&policy, &loads, Some(&validated))
+                .unwrap()
+                .index,
+            0
+        );
+        let other = (Stage::Prefill, PdEndpoint::for_worker(p[0].as_ref()));
+        loads.entry(other.clone()).or_default().prefill_requests = 1;
+        for id in ["a", "b", "c", "d"] {
+            let program = ("model", id);
+            input.key = Some(program);
+            let expected = (0..p.len())
+                .max_by_key(|&i| {
+                    let mut hash = DefaultHasher::new();
+                    (program, PdEndpoint::for_worker(p[i].as_ref())).hash(&mut hash);
+                    hash.finish()
+                })
+                .unwrap();
+            assert_eq!(
+                input
+                    .select(&policy, &loads, Some(&validated))
+                    .unwrap()
+                    .index,
+                expected
+            );
+        }
+        loads.remove(&other);
+        loads.get_mut(&key).unwrap().active_prefill_tokens = 40;
+        loads.get_mut(&key).unwrap().unknown_prefill_requests = 1;
+        assert_eq!(
+            input
+                .select(&policy, &loads, Some(&validated))
+                .unwrap()
+                .index,
+            0
+        );
+    }
+
     #[test]
     fn pair_selection_and_deferred_decode_only_read_the_input_snapshot() {
         let p = pool("prefill", 3);
@@ -5235,6 +5440,28 @@ mod admission_tests {
                 )
             })
             .is_none());
+        let aliased = |url: &str, role| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), role).with_labels(HashMap::from([
+                    ("model_id".into(), "model-a".into()),
+                    ("served_model_aliases".into(), "alias-a".into()),
+                ])),
+            )
+        };
+        let p = [aliased(
+            "grpc://p:50051",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )];
+        let d = [aliased("grpc://d:50051", WorkerType::Decode)];
+        assert!(manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("alias-a"), true))
+            .is_none());
+        let (_, attempt) = manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("model-a"), true))
+            .unwrap();
+        drop(attempt);
         assert!(manager.snapshot().is_empty());
     }
 
