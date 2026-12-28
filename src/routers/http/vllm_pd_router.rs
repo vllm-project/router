@@ -3276,6 +3276,76 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn deferred_decode_timed_out_rebind_keeps_previous_target() {
+        use crate::policies::{KvAffinityTable, KvAwarePolicy};
+
+        let router = test_vllm_pd_router().await;
+        let runtime = &router.runtime;
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(KvAwarePolicy::default().with_shared_affinity(Arc::new(
+                KvAffinityTable::with_ttl(Some(Duration::from_secs(60))),
+            )));
+        runtime.policy_registry.set_decode_policy(policy.clone());
+        let prefill = [Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )) as Arc<dyn Worker>];
+        let decode = ["http://a", "http://b"].map(|url| {
+            Arc::new(BasicWorker::new(url.into(), WorkerType::Decode)) as Arc<dyn Worker>
+        });
+        let request = json!({"model": "test", "session_id": "session", "prompt": "hello"});
+        let route = "/v1/completions";
+        let admit =
+            |defer| runtime.admit_pair(&prefill, &decode, &request, route, None, true, defer);
+
+        // Keep A occupied so the next request for this session must pick B.
+        let first = admit(false).await.unwrap();
+        let original = first.selection.decode.affinity.unwrap();
+        let retry = admit(true).await.unwrap();
+        retry.attempt.finish_prefill();
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            retry.selection.decode.endpoint,
+            retry.decode_tokens,
+            retry.affinity_key,
+            &request,
+            route,
+            None,
+        );
+        let budget = Duration::from_millis(10);
+        let result = runtime.commit_decode(
+            &retry.attempt,
+            &input,
+            &request,
+            &decode,
+            (&policy, None, None),
+            Some(tokio::time::Instant::now() + budget),
+            |_, _| {
+                // Expire after the initial deadline check, before the final one.
+                // advance moves the paused clock on its first poll, then yields.
+                let _ = futures::FutureExt::now_or_never(tokio::time::advance(budget));
+                true
+            },
+        );
+        assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
+        assert!(retry.attempt.decode_pending_commit());
+        drop((retry.attempt, first.attempt));
+        assert_eq!(original.in_flight(), 0);
+
+        // Both workers are idle. A sticky hit must reuse the exact original record.
+        let next = admit(false).await.unwrap();
+        assert_eq!(next.selection.decode.affinity_outcome, Some("sticky_hit"));
+        assert!(Arc::ptr_eq(
+            &original,
+            &next.selection.decode.affinity.unwrap()
+        ));
+        next.attempt.release();
+        assert!(runtime.pd_router.pd_load.snapshot().is_empty());
+    }
+
     #[tokio::test]
     async fn deferred_decode_retry_preparation_obeys_deadline() {
         use crate::config::PolicyConfig;

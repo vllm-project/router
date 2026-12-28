@@ -232,18 +232,9 @@ impl PdRuntime {
                         .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
-                let selected =
-                    pd::select_decode(loads, candidates, decode_policy.as_ref(), &context);
-                if deadline_reached() {
-                    if let Some((decision, _)) = selected {
-                        if let Some(binding) = decision.affinity {
-                            binding.release_ref();
-                        }
-                    }
-                    None
-                } else {
-                    selected
-                }
+                pd::select_decode_if(loads, candidates, decode_policy.as_ref(), &context, || {
+                    !deadline_reached()
+                })
             })
         };
         let Some(decision) = committed else {
