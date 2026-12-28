@@ -183,7 +183,7 @@ impl Router {
         // worker_key_overrides_auth a configured worker api_key also wins
         // over the client's Authorization, matching route_transparent.
         let worker_key = if worker_key_overrides_auth {
-            self.api_key.as_deref()
+            self.api_key.as_ref().map(|key| key.as_str())
         } else {
             None
         };
@@ -565,7 +565,7 @@ impl Router {
                         body,
                         worker.url(),
                         headers,
-                        self.api_key.as_deref(),
+                        self.api_key.as_ref().map(|key| key.as_str()),
                     )
                     .await
                 {
@@ -637,7 +637,8 @@ impl Router {
             }
         }
         if let Some(ref key) = self.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
+            request_builder =
+                request_builder.header("Authorization", format!("Bearer {}", key.as_str()));
         }
 
         // Send request

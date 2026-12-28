@@ -27,6 +27,12 @@ impl From<String> for RedactedWorkerKey {
     }
 }
 
+impl From<&str> for RedactedWorkerKey {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 impl fmt::Debug for RedactedWorkerKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
