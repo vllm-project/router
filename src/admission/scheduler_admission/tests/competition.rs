@@ -10,13 +10,13 @@ async fn serial_successors_sleep_until_the_active_attempt_settles() {
     scheduler.test_ledger_mut().config.queue_timeout = Duration::from_secs(30);
     let register = || {
         scheduler
-            .register(identity("pd"), 100.into(), None)
+            .register(identity("pd"), 100.into(), None, None)
             .unwrap()
     };
     let first = register();
     let middle = register();
     let last = register();
-    let active = scheduler.wait_dispatch(first).await.unwrap();
+    let active = scheduler.wait_dispatch(first, None).await.unwrap();
     drop(middle);
     let mut wake = Box::pin(last.wait_for_change());
     assert!(futures::poll!(&mut wake).is_pending());
@@ -26,7 +26,7 @@ async fn serial_successors_sleep_until_the_active_attempt_settles() {
     wake.now_or_never()
         .expect("settlement signals the successor")
         .unwrap();
-    let next = scheduler.wait_dispatch(last).await.unwrap();
+    let next = scheduler.wait_dispatch(last, None).await.unwrap();
     scheduler.complete(&next, true, true, None, None);
 }
 
@@ -122,6 +122,29 @@ async fn check_pd_fallback_after_tick(acting_ttl: bool) {
 }
 
 #[tokio::test]
+async fn relieving_prefill_pressure_wakes_unbound_heads_before_refresh() {
+    let mut scheduler = pd_scheduler(1_000);
+    let config = &mut scheduler.test_ledger_mut().config;
+    config.capacity_first_binding = true;
+    config.max_active_programs_per_target = 2;
+    config.pd_prefill_permits = 1;
+    config.pd_prefill_kv_high = 0.5;
+    config.metrics_interval = Duration::from_secs(5);
+    let first = scheduler
+        .acquire(identity("first"), 100, &[target()], None)
+        .await
+        .unwrap();
+    scheduler.observe_prefill_kv_usage(0.9);
+    let second = register_turn(&scheduler, identity("second"), 100);
+    assert!(second.binding_task().unwrap().is_none());
+    scheduler.observe_prefill_kv_usage(0.1);
+    assert!(futures::poll!(Box::pin(second.handle().notified())).is_ready());
+    let next = scheduler.wait_dispatch(second, None).await.unwrap();
+    scheduler.complete(&next, true, true, None, None);
+    scheduler.complete(&first, true, true, None, None);
+}
+
+#[tokio::test]
 async fn pd_fallback_after_tick_checks_prefill_pressure() {
     check_pd_fallback_after_tick(false).await;
 }
@@ -198,9 +221,19 @@ async fn pd_private_deadline_takes_precedence_over_a_later_metrics_interval() {
 
 #[tokio::test]
 async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
-    for (global_queue, migrate) in [(false, false), (true, false), (true, true)] {
+    use futures::FutureExt;
+    for (global_queue, migrate, capacity_first_binding, initial_waiting) in [
+        (false, false, false, 1),
+        (true, false, false, 1),
+        (true, true, false, 1),
+        (false, false, true, 1),
+        (true, false, true, 1),
+        (false, false, true, 0),
+        (true, false, true, 0),
+    ] {
         let mut config = ProgramSchedulerConfig {
             global_queue,
+            capacity_first_binding,
             max_active_programs_per_target: 3,
             queue_timeout: Duration::from_secs(10),
             ..Default::default()
@@ -220,6 +253,16 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
             .unwrap()
             .unwrap()
         };
+        // Keep First cold while Second and Third return to the same rank.
+        if capacity_first_binding {
+            for name in ["second", "third"] {
+                let turn = scheduler
+                    .acquire(request(name, 0, 10, 0), 30, &[target()], None)
+                    .await
+                    .unwrap();
+                scheduler.complete(&turn, true, false, Some(30), Some(2.0));
+            }
+        }
         // One Acting Program uses 400 tokens. A 100-token growth sample
         // leaves a reserve of 300 for the first contender.
         for (prompt, cached, ttl) in [(200, 0, 0), (300, 200, 60)] {
@@ -250,7 +293,7 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
         let register = |name, priority, prompt: usize, output, rank: &ProgramTarget| {
             ledger
                 .arrive(request(name, priority, output, 0), prompt.into(), None)
-                .register(Some(rank.id.clone()))
+                .register((!capacity_first_binding).then(|| rank.id.clone()))
                 .unwrap()
         };
         if migrate {
@@ -258,7 +301,7 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
             scheduler.sync_targets("model", &[target(), source.clone()]);
             for (name, priority) in [("second", 2), ("third", 1)] {
                 let turn = scheduler
-                    .wait_dispatch(register(name, priority, 30, 10, &source))
+                    .wait_dispatch(register(name, priority, 30, 10, &source), None)
                     .await
                     .unwrap();
                 scheduler.complete(&turn, true, false, Some(30), Some(2.0));
@@ -283,14 +326,37 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
             }
             scheduler.apply_observations(scheduler.begin_observation(&targets), samples);
         };
-        observe(1);
+        observe(initial_waiting);
         let first = register("first", 3, 220, 100, &target());
+        // With no backend queue, Second unlocks a cold scorer without another scrape.
+        let mut wake = Box::pin(first.wait_for_change());
+        if initial_waiting == 0 {
+            assert!(first.binding_task().unwrap().is_none());
+            assert!(futures::poll!(&mut wake).is_pending());
+        }
         let second = register("second", 2, 30, 10, home);
+        if initial_waiting == 0 {
+            wake.now_or_never().expect("skipped head asleep").unwrap();
+        }
         let third = register("third", 1, 30, 10, home);
         observe(0);
         // Migrants must have waited for at least one observation interval.
         let mut state = ledger.state.lock();
         ledger.schedule_waiting(&mut state, Instant::now() + ledger.config.metrics_interval);
+
+        if capacity_first_binding {
+            // Both returns are admitted by the existing resume queue. A new
+            // Program cannot preempt either through a speculative KV score.
+            for turn in [&second, &third] {
+                assert_eq!(
+                    state.runtime.placement(turn.handle().program()),
+                    Some("rank-0")
+                );
+            }
+            drop(state);
+            assert!(first.binding_task().unwrap().is_none());
+            continue;
+        }
 
         if migrate {
             // A waiting local Program protects the destination from a migrant,
@@ -340,7 +406,7 @@ async fn fifo_expired_head_cannot_claim_or_block_a_live_waiter() {
     arrival.arrived_at = Instant::now() - Duration::from_secs(11);
     let expired = arrival.register(Some("rank-0".into())).unwrap();
     let live = scheduler
-        .register(identity("live"), ContextTokens::estimated(100), None)
+        .register(identity("live"), ContextTokens::estimated(100), None, None)
         .unwrap();
     scheduler.complete(&owner, true, true, None, None);
     assert!(scheduler.claim_dispatch(expired.handle()).is_none());
@@ -353,10 +419,10 @@ async fn fifo_expired_head_cannot_claim_or_block_a_live_waiter() {
         Some("rank-0")
     );
     assert!(matches!(
-        scheduler.wait_dispatch(expired).await,
+        scheduler.wait_dispatch(expired, None).await,
         Err(ScheduleError::QueueTimeout)
     ));
-    let dispatch = scheduler.wait_dispatch(live).await.unwrap();
+    let dispatch = scheduler.wait_dispatch(live, None).await.unwrap();
     scheduler.complete(&dispatch, true, true, None, None);
     assert_eq!(ledger.state.lock().runtime.retained_request_count(), 0);
 }

@@ -205,6 +205,13 @@ impl RouterManager {
                     code: "INVALID_WORKER_URL".into(),
                 }
             })?;
+        } else if self.config.program_scheduling.is_some()
+            && crate::backend::is_grpc_url(&config.url)
+        {
+            return Err(WorkerErrorResponse {
+                error: "gRPC Program P/D requires a static worker pool".into(),
+                code: "INVALID_PD_WORKER".into(),
+            });
         }
         // Build labels from configuration
         let mut labels = config.labels.clone();
@@ -1061,6 +1068,21 @@ mod tests {
     use crate::core::BasicWorker;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn program_pd_rejects_dynamic_grpc_registration() {
+        let mut manager = manager_with_models(&[]);
+        manager.config.program_scheduling = Some(Default::default());
+        for role in ["prefill", "decode"] {
+            let request = serde_json::from_value(serde_json::json!({
+                "url": "grpc://worker:50051", "model_id": "model", "worker_type": role
+            }))
+            .unwrap();
+            let error = manager.add_worker(request).await.unwrap_err();
+            assert_eq!(error.code, "INVALID_PD_WORKER");
+        }
+        assert!(manager.worker_registry.get_all().is_empty());
+    }
 
     #[tokio::test]
     async fn alias_probe_only_runs_when_kv_policy_can_use_it() {

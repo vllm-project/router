@@ -5,8 +5,8 @@
 
 use super::scheduler::Admission;
 use super::scheduler_admission::RankAdmissionPlan;
-use super::scheduler_state::ProgramSchedulerState;
-use super::{ProgramRef, ProgramState, ProgramStatus};
+use super::scheduler_state::{ProgramPauseReason, ProgramSchedulerState};
+use super::{ProgramRef, ProgramState};
 use std::time::Instant;
 
 impl Admission {
@@ -19,12 +19,28 @@ impl Admission {
         let mut changed = false;
         for model_pool in model_pools {
             loop {
-                let queued = self.global_local_resume_order(state, &model_pool, now);
-                let Some((program, target_id, plan)) = queued.into_iter().find_map(|program| {
-                    let target_id = state.decisions.get(&program)?.last_target.clone()?;
-                    self.rank_admission_plan(state, &program, &target_id, now)
-                        .map(|plan| (program, target_id, plan))
-                }) else {
+                let queued = self.ordered_waiters(state, state.global_queues.get(&model_pool), now);
+                let Some((program, target_id, plan)) =
+                    queued.iter().enumerate().find_map(|(i, &program)| {
+                        let decision = state.decisions.get(program)?;
+                        let target_id = decision.last_target.as_ref()?;
+                        let plan = self.rank_admission_plan(state, program, target_id, now)?;
+                        // First placement is scored outside the lock. A yielded
+                        // owner must not take its seat back during that comparison.
+                        if decision.last_pause_reason == Some(ProgramPauseReason::MaxSegmentYield)
+                            && !self.config.pd_mode
+                            && queued[..i].iter().any(|head| {
+                                state.decisions[*head].last_target.is_none()
+                                    && self
+                                        .rank_admission_plan(state, head, target_id, now)
+                                        .is_some()
+                            })
+                        {
+                            return None;
+                        }
+                        Some((program.clone(), target_id.clone(), plan))
+                    })
+                else {
                     break;
                 };
                 self.commit_admission(state, &program, &target_id, plan, now);
@@ -46,17 +62,6 @@ impl Admission {
         changed
     }
 
-    fn global_local_resume_order(
-        &self,
-        state: &ProgramSchedulerState,
-        model_pool: &str,
-        now: Instant,
-    ) -> Vec<ProgramRef> {
-        let mut queued = self.global_reasoning_waiters(state, model_pool, now);
-        self.order_resume_candidates(state, &mut queued, now);
-        queued
-    }
-
     /// Cross-rank escape preserves force, priority, and one-shot yield tiers,
     /// then uses FCFS independently of the configured local resume order.
     fn global_cross_rank_order(
@@ -66,40 +71,17 @@ impl Admission {
         now: Instant,
     ) -> Vec<ProgramRef> {
         let mut queued = self
-            .global_reasoning_waiters(state, model_pool, now)
-            .into_iter()
-            .filter(|program| {
+            .reasoning_waiters(state, state.global_queues.get(model_pool), now)
+            .filter(|&program| {
                 state
                     .decisions
                     .get(program)
                     .is_some_and(|decision| decision.last_pause_reason.is_some())
             })
+            .cloned()
             .collect::<Vec<_>>();
         self.order_cross_rank_candidates(state, &mut queued, now);
         queued
-    }
-
-    fn global_reasoning_waiters(
-        &self,
-        state: &ProgramSchedulerState,
-        model_pool: &str,
-        now: Instant,
-    ) -> Vec<ProgramRef> {
-        state
-            .global_queues
-            .get(model_pool)
-            .into_iter()
-            .flatten()
-            .filter(|program| {
-                self.head_within_timeout(state, program, now)
-                    && state.runtime.view(program).is_some_and(|runtime| {
-                        runtime.state == ProgramState::Paused
-                            && runtime.status == ProgramStatus::Reasoning
-                            && runtime.waiting_requests > 0
-                    })
-            })
-            .cloned()
-            .collect()
     }
 
     fn select_cross_rank_admission(
@@ -165,19 +147,9 @@ impl Admission {
         destination: &str,
         now: Instant,
     ) -> bool {
-        state
-            .global_queues
-            .get(candidate.model_pool())
-            .into_iter()
-            .flatten()
+        self.reasoning_waiters(state, state.global_queues.get(candidate.model_pool()), now)
             .any(|program| {
                 program != candidate
-                    && self.head_within_timeout(state, program, now)
-                    && state.runtime.view(program).is_some_and(|runtime| {
-                        runtime.state == ProgramState::Paused
-                            && runtime.status == ProgramStatus::Reasoning
-                            && runtime.waiting_requests > 0
-                    })
                     && state
                         .decisions
                         .get(program)
@@ -240,10 +212,9 @@ impl Admission {
         let Some(source) = state.decisions[candidate].last_target.as_deref() else {
             return 0;
         };
-        self.global_reasoning_waiters(state, candidate.model_pool(), now)
-            .into_iter()
-            .filter(|program| program != candidate)
-            .filter(|program| {
+        self.reasoning_waiters(state, state.global_queues.get(candidate.model_pool()), now)
+            .filter(|&program| program != candidate)
+            .filter(|&program| {
                 state.decisions.get(program).is_some_and(|decision| {
                     decision.last_target.as_deref() == Some(source)
                         && decision.queued_at.is_some_and(|queued_at| {
@@ -418,13 +389,14 @@ mod tests {
                 .push_back(handle.program().clone());
             programs.push(handle.program().clone());
         }
-        let local = scheduler
-            .test_ledger()
-            .global_local_resume_order(&state, "model", now);
+        let local =
+            scheduler
+                .test_ledger()
+                .ordered_waiters(&state, state.global_queues.get("model"), now);
         let cross = scheduler
             .test_ledger()
             .global_cross_rank_order(&state, "model", now);
-        assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
+        assert_eq!(local, [&programs[0], &programs[1]]);
         assert_eq!(cross, vec![programs[1].clone(), programs[0].clone()]);
     }
 
@@ -478,13 +450,14 @@ mod tests {
                 .push_back(handle.program().clone());
             programs.push(handle.program().clone());
         }
-        let local = scheduler
-            .test_ledger()
-            .global_local_resume_order(&state, "model", now);
+        let local =
+            scheduler
+                .test_ledger()
+                .ordered_waiters(&state, state.global_queues.get("model"), now);
         let cross = scheduler
             .test_ledger()
             .global_cross_rank_order(&state, "model", now);
-        assert_eq!(local, vec![programs[0].clone(), programs[1].clone()]);
+        assert_eq!(local, [&programs[0], &programs[1]]);
         assert_eq!(cross, vec![programs[0].clone(), programs[1].clone()]);
     }
 }

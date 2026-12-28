@@ -1369,6 +1369,27 @@ fn declared_full_worker(
     }
 }
 
+#[test]
+fn guarded_prefill_requires_the_registered_publisher_for_the_live_rank() {
+    let worker = declared_full_worker("m", "i", 3, "tcp://p:1", "tcp://p:2", "boot");
+    let descriptor = probe::worker_descriptor(&worker).unwrap();
+    let layout = worker.hybrid.unwrap();
+    let mut live = worker.sources.unwrap();
+    assert!(descriptor.matches_guarded_prefill(3, &layout, &live));
+    let mut extra = live["3"].clone();
+    extra.endpoint = "tcp://p:8".into();
+    live.insert("0".into(), extra);
+    assert!(!descriptor.matches_guarded_prefill(3, &layout, &live));
+    live.remove("0");
+    let mut publisher = live.remove("3").unwrap();
+    assert!(!descriptor.matches_guarded_prefill(3, &layout, &live));
+    live.insert("0".into(), publisher.clone());
+    assert!(!descriptor.matches_guarded_prefill(3, &layout, &live));
+    publisher.endpoint = "tcp://p:9".into();
+    live.insert("3".into(), publisher);
+    assert!(!descriptor.matches_guarded_prefill(3, &layout, &live));
+}
+
 #[tokio::test]
 async fn source_installation_keeps_live_streams_replays_and_index_targets_independent() {
     let worker_a = "http://worker-a:8000";
