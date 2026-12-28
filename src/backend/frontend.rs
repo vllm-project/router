@@ -455,6 +455,7 @@ impl EngineFrontend {
             })?,
         };
         let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut chat).await?;
+        // Same cache salt chat uses, so L0 entries are salted identically.
         let cache_salt = chat
             .other
             .get("cache_salt")
@@ -478,6 +479,8 @@ impl EngineFrontend {
                     add_special_tokens,
                     cache_salt.as_deref(),
                 )
+                // The tokenizer is already resolved at this point, so an
+                // encode failure is the client's input, not an outage: 400.
                 .map_err(|error| PrepareError::Invalid(error.to_string()))?,
             };
             if tokenized.token_ids.is_empty() {

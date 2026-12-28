@@ -132,7 +132,9 @@ is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 consistent-hash virtual-node count, which is `160`. In the regular router,
 `power_of_two` load polling uses `--worker-startup-check-interval` (default
 `30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
+`load_check_interval_secs` value is not used by this polling loop. The poll
+is vLLM `GET /load`. Enable `--enable-server-load-tracking` on each HTTP
+worker; the default all-zero body is discarded. See
 [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A
@@ -293,13 +295,13 @@ has tracing support.
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
 When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
-requests to workers, including health checks, cache flushes, and load queries.
-For P/D, flush and load probes send it only to workers configured at startup.
-Health checks for workers registered through `--enable-igw` remain anonymous.
-With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports,
-including encoder URLs from `--epd-config`, use the token for health,
-inference and control RPCs.
-Clients authenticate to the router separately with `--api-key-validation-urls`.
+requests to workers, including health checks, cache flushes, and load queries
+(`GET /load`). For P/D, flush and load probes send it only to workers
+configured at startup. Health checks for workers registered through
+`--enable-igw` remain anonymous. With `--allow-plaintext-grpc-worker-auth`,
+configured `grpc://` transports, including encoder URLs from `--epd-config`,
+use the token for health, inference and control RPCs. Clients authenticate to
+the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
