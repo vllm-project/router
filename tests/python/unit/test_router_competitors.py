@@ -343,6 +343,11 @@ def test_competitor_cases_share_workload_and_run_independently(
             16,
             34 if layout == "pd_disagg" else 64,
         )
+        assert replay_validator.keywords["expected_waves"] == (
+            scenarios._AGENTX_MERGE_WAVES
+            if layout == "pd_merge"
+            else scenarios._AGENTX_WAVES
+        )
         assert replay_validator.keywords["validate_usage"]
         assert case.scenario in out_dir.parent.name
         if case.router["competitor"] == "dynamo":

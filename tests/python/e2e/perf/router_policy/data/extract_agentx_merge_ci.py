@@ -15,7 +15,7 @@ else:
 TRACE_FILE = "agentx-l4-pd-merge-c8.jsonl"
 TRACE_SHA256 = "1b594542fe1a8a183b257deef366d7bf96b11eef6c05be613fd3d0989e1a4cfd"
 # The start index of four contiguous direct requests in each source session.
-# Order is the first seeded AgentInfer sampling cycle.
+# Keep extraction order fixed for the trace digest. AgentInfer shuffles sessions.
 WINDOWS = {
     "3317a925c2a7f40e9eafe5f5532793a23c67": 11,
     "68309c98b493f2ec4584da82f72709bc4f4e": 2,

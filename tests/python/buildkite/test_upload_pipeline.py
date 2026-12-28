@@ -569,6 +569,13 @@ def test_nightly_agentx_job(upload_pipeline, target):
         for item in _leaf_steps(pipeline["steps"])
         if item.get("key") == f"router-{target}-perf-e2e"
     ]
+    pd = next(
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == "router-policy-pd-disagg-perf-e2e"
+    )
+    for key in ("AGENTX_CELL_GAP_SEC", "AGENTX_PORT_SETTLE_SEC"):
+        assert step["env"][key] == pd["env"][key]
     pod = step["plugins"][0]["kubernetes"]["podSpec"]
     assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
     assert pod["nodeSelector"]["vllm.ai/ci-pool"] == "l4-isolated"

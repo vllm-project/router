@@ -30,6 +30,7 @@ from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import (
 )
 from tests.python.e2e.perf.router_policy.data.extract_agentx_merge_ci import (
     TRACE_FILE as AGENTX_MERGE_TRACE_FILE,
+    WINDOWS as MERGE_WINDOWS,
 )
 from tests.python.e2e.perf.router_policy.stack_launcher import run_router_policy_cell
 
@@ -38,6 +39,12 @@ _AGENTX_SOURCES = tuple(f"agentx-{source}" for source in WINDOWS)
 _AGENTX_WAVES = tuple(
     frozenset(_AGENTX_SOURCES[start : start + _AGENTX_WAVE_SIZE])
     for start in range(0, len(_AGENTX_SOURCES), _AGENTX_WAVE_SIZE)
+)
+# AgentInfer 0.2.0, seed 4773. The merged file is in extraction order.
+_MERGE_SOURCES = tuple(f"agentx-{source}" for source in MERGE_WINDOWS)
+_AGENTX_MERGE_WAVES = tuple(
+    frozenset(_MERGE_SOURCES[i] for i in indices)
+    for indices in ((3, 12, 2, 14, 9, 0, 11, 1), (6, 4, 10, 15, 13, 8, 5, 7))
 )
 # The first pinned source in each wave starts with the priming request.
 _AGENTX_PRIMING_KEYS = {
@@ -134,7 +141,15 @@ def _expected_requests(
             raise ValueError(
                 f"planned request coverage differs from source session {source_id}"
             )
-        if expected_waves and (prime := _AGENTX_PRIMING_KEYS.get(source_id)):
+        if expected_waves == _AGENTX_MERGE_WAVES:
+            turns = [f"{source_id}-{index:08d}-00000000" for index in range(4)]
+            if keys != turns or any(
+                node.get("send_after") != parent
+                or node.get("context_after") is not None
+                for node, parent in zip(nodes, [None, *turns[:-1]], strict=True)
+            ):
+                raise ValueError(f"expected four serial AgentX turns in {source_id}")
+        elif expected_waves and (prime := _AGENTX_PRIMING_KEYS.get(source_id)):
             if len(nodes) != 3 or prime not in keys:
                 raise ValueError(
                     f"planned AgentX fork differs in {source_id}: expected a prime and two branches"
@@ -272,8 +287,9 @@ def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) 
         inflight = 2 if trace_file == AGENTX_TRACE_FILE else 1
         if case.max_inflight != inflight:
             raise ValueError(f"pinned AgentX replay requires max_inflight={inflight}")
-        if trace_file == AGENTX_TRACE_FILE:
-            expected_waves = _AGENTX_WAVES
+        expected_waves = (
+            _AGENTX_WAVES if trace_file == AGENTX_TRACE_FILE else _AGENTX_MERGE_WAVES
+        )
     if (
         case.trace_type == "tracelab"
         and not case.trace_sha256

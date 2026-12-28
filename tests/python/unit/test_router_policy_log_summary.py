@@ -15,6 +15,8 @@ from tests.python.e2e.perf.baseline import (
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
 from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import WINDOWS
 from tests.python.e2e.perf.router_policy.test_router_policy_scenarios import (
+    _AGENTX_MERGE_WAVES,
+    _MERGE_SOURCES,
     validate_replay,
 )
 
@@ -1545,3 +1547,46 @@ def test_program_requires_dispatch_and_kv_activity(tmp_path, prefill):
     for missing in metrics:
         snapshot.write_text("\n".join(line for line in metrics if line != missing))
         assert log_summary._router_policy_checks(run, 4)["errors"]
+
+
+@pytest.mark.parametrize(
+    "change", [None, "reverse_waves", "missing_parent", "wrong_parent"]
+)
+def test_merged_agentx_requires_two_waves_of_serial_turns(tmp_path, change):
+    import hashlib
+
+    # Reproduce AgentInfer 0.2.0 sampler._cycle_key independently of the pinned waves.
+    sources = sorted(
+        _MERGE_SOURCES,
+        key=lambda name: hashlib.sha256(
+            f"4773\x000\x00{name}\x00sampler".encode()
+        ).hexdigest(),
+    )
+    keys = {
+        source: [f"{source}-{i:08d}-00000000" for i in range(4)] for source in sources
+    }
+    dependencies = {
+        turn: {"send_after": parent}
+        for turns in keys.values()
+        for turn, parent in zip(turns[1:], turns[:-1], strict=True)
+    }
+    turns = keys[sources[0]]
+    if change == "reverse_waves":
+        sources = sources[8:] + sources[:8]
+    elif change == "missing_parent":
+        dependencies.clear()
+    elif change == "wrong_parent":
+        dependencies[turns[-1]]["send_after"] = turns[0]
+    rows = _write_replay_artifacts(tmp_path, keys, sources, dependencies)
+    checks = validate_replay(
+        tmp_path,
+        rows,
+        task_num=16,
+        expected_inventory=(16, 64),
+        expected_waves=_AGENTX_MERGE_WAVES,
+    )
+    if change is None:
+        assert not checks["errors"]
+    else:
+        expected = "waves differ" if change == "reverse_waves" else "four serial"
+        assert any(expected in error for error in checks["errors"])
