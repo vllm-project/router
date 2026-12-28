@@ -16,19 +16,17 @@ pub(super) fn worker_load_url(worker_url: &str) -> String {
 
 #[allow(dead_code)] // production poll is fetch_worker_load; tests lock this spelling
 pub(super) fn parse_worker_load(bytes: &[u8]) -> Option<isize> {
-    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    data.get("server_load")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as isize)
+    crate::core::worker::parse_reported_server_load(bytes)
 }
 
 /// Keep a parsed sample. `None` is a failed probe and must not become `0`.
+/// A negative report is invalid telemetry, not idle.
 pub(super) fn insert_probe(
     samples: &mut HashMap<String, isize>,
     url: String,
     probe: Option<isize>,
 ) {
-    if let Some(load) = probe {
+    if let Some(load) = probe.filter(|load| *load >= 0) {
         samples.insert(url, load);
     }
 }
@@ -64,6 +62,7 @@ mod tests {
     fn parse_reads_server_load_and_ignores_the_old_field() {
         assert_eq!(parse_worker_load(br#"{"server_load":7}"#), Some(7));
         assert_eq!(parse_worker_load(br#"{"server_load":0}"#), Some(0));
+        assert_eq!(parse_worker_load(br#"{"server_load":-3}"#), None);
         assert_eq!(parse_worker_load(br#"{"load":7}"#), None);
         assert_eq!(parse_worker_load(br#"not-json"#), None);
     }
@@ -83,10 +82,12 @@ mod tests {
         insert_probe(&mut samples, "http://busy:8000".to_string(), Some(4));
         insert_probe(&mut samples, "http://idle:8000".to_string(), Some(0));
         insert_probe(&mut samples, "http://down:8000".to_string(), None);
+        insert_probe(&mut samples, "http://neg:8000".to_string(), Some(-3));
         let published = loads_for_policy(samples);
         assert_eq!(published.get("http://busy:8000"), Some(&4));
         assert_eq!(published.get("http://idle:8000"), Some(&0));
         assert!(!published.contains_key("http://down:8000"));
+        assert!(!published.contains_key("http://neg:8000"));
 
         let mut failed = HashMap::new();
         insert_probe(&mut failed, "http://a:8000".to_string(), None);

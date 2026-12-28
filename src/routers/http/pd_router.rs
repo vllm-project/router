@@ -1656,6 +1656,61 @@ mod tests {
         monitor.abort();
     }
 
+    #[tokio::test]
+    async fn pd_load_monitor_strips_dp_rank_from_the_load_url() {
+        use crate::policies::PowerOfTwoPolicy;
+        use axum::{extract::OriginalUri, routing::get, Router as AxumRouter};
+        use std::sync::Mutex;
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = {
+            let seen = seen.clone();
+            AxumRouter::new().route(
+                "/load",
+                get(move |uri: OriginalUri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.0.path().to_string());
+                        r#"{"server_load":4}"#
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let ranked0 = format!("{url}@0");
+        let ranked1 = format!("{url}@1");
+        let client = Client::new();
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            vec![ranked0.clone(), ranked1.clone()],
+            tx,
+            60,
+            client,
+            PdAdminAuth::new(None, [ranked0.as_str(), ranked1.as_str()].into_iter()),
+            policy.clone(),
+            policy,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let published = rx.borrow_and_update().clone();
+        assert_eq!(published.get(&ranked0), Some(&4));
+        assert_eq!(published.get(&ranked1), Some(&4));
+        let paths = seen.lock().unwrap().clone();
+        assert!(
+            paths.iter().all(|path| path == "/load"),
+            "ranked URLs must not be dialed: {paths:?}"
+        );
+        assert_eq!(paths.len(), 2);
+        monitor.abort();
+    }
+
     fn create_test_pd_router() -> PdRouterBase {
         let worker_registry = Arc::new(WorkerRegistry::new());
         let policy_registry =

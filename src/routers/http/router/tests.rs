@@ -8272,6 +8272,52 @@ async fn load_monitor_publishes_server_load_and_clears_it_when_probes_fail() {
 }
 
 #[tokio::test]
+async fn load_monitor_omits_a_negative_server_load_beside_a_positive_one() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let negative = serve(r#"{"server_load":-3}"#).await;
+    let positive = serve(r#"{"server_load":4}"#).await;
+    let client = reqwest::Client::new();
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![negative.clone(), positive.clone()],
+        tx,
+        1,
+        policy.clone(),
+        client,
+        None,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let published = rx.borrow_and_update().clone();
+    assert_eq!(published.get(&positive), Some(&4));
+    assert!(!published.contains_key(&negative));
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(BasicWorker::new(negative, WorkerType::Regular)),
+        Arc::new(BasicWorker::new(positive, WorkerType::Regular)),
+    ];
+    workers[1].increment_load();
+    // Cached -3 would make the first worker look idle. Omitting it keeps
+    // the local counter, so the loaded positive reporter loses.
+    assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
 async fn test_load_poll_clears_stale_samples_after_rejected_key() {
     let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
     let app = axum::Router::new().route(

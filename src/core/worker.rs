@@ -79,9 +79,9 @@ pub(crate) async fn fetch_worker_load(
             return None;
         }
     };
-    match response.json::<serde_json::Value>().await {
-        Ok(body) => match body.get("server_load").and_then(|load| load.as_i64()) {
-            Some(load) => Some(load as isize),
+    match response.bytes().await {
+        Ok(bytes) => match parse_reported_server_load(&bytes) {
+            Some(load) => Some(load),
             None => {
                 tracing::debug!(%base_url, "no integer server_load in load response");
                 None
@@ -92,6 +92,13 @@ pub(crate) async fn fetch_worker_load(
             None
         }
     }
+}
+
+/// vLLM `GET /load` body. A negative count is not a sample; keep the local counter.
+pub(crate) fn parse_reported_server_load(bytes: &[u8]) -> Option<isize> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let load = data.get("server_load").and_then(|v| v.as_i64())?;
+    (load >= 0).then_some(load as isize)
 }
 
 /// Core worker abstraction that represents a backend service
