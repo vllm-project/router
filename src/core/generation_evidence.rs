@@ -14,7 +14,7 @@
 //!   process started, derived from an [`Instant`], never from `SystemTime`, so
 //!   a wall-clock jump cannot make evidence look fresh forever;
 //! * the bounded body scan ([`body_shows_generated_tokens`]) used by the
-//!   non-streaming relay paths to decide whether a 2xx response actually
+//!   HTTP relay paths to decide whether a 2xx response actually
 //!   carries a generation. It applies the same bar as the probe itself: a bare
 //!   2xx with an empty `choices: []` is *not* evidence.
 //!
@@ -57,185 +57,72 @@ pub fn now_millis() -> u64 {
 /// Never credit a prefix. A trailing usage field can veto earlier choice text.
 pub(crate) const MAX_SCAN_BYTES: usize = 64 * 1024;
 
-/// Whether a non-streaming completion body demonstrates that the worker
-/// generated tokens.
-///
-/// This is deliberately a bounded byte scan rather than a full JSON parse: it
-/// runs on every proxied non-streaming response, including large ones. It
-/// accepts a response when it carries a non-empty `choices` array plus either
-///
-/// * `usage.completion_tokens` present and `>= 1`, or
-/// * a non-empty `text` / `content` string in the first choice **and no
-///   `completion_tokens` field at all**,
-///
-/// and, for a body with no `choices` key at all (a bare usage document), when
-/// `usage.completion_tokens` is present and `>= 1`.
-///
-/// A 2xx with `choices: []`, a zero token count, or an error-shaped body is not
-/// evidence — the same bar `probe_inference` uses for a successful probe. In
-/// particular an **explicit** empty `choices` array is authoritative and stays
-/// a failure even alongside a positive token count: that is exactly the shape
-/// of the usage-only terminal chunk of an SSE stream, and of the probe's own
-/// `no_choice` outcome, neither of which is a completed generation on its own.
-/// An **explicit** `completion_tokens: 0` is equally authoritative: it vetoes
-/// the text fallback, because `probe_inference` classifies exactly that body
-/// (`text: "."`, `finish_reason: "length"`, `completion_tokens: 0`) as
-/// `zero_tokens`. Counting it as evidence would let a worker that never
-/// generates tokens keep its sweep skipped and its `inference_ok` pinned to 1
-/// for as long as it keeps answering.
+/// Deserialize only the fields used to qualify a complete JSON response or
+/// SSE event. Metadata and logprobs must never supply generation evidence.
+#[derive(serde::Deserialize)]
+struct Generation {
+    choices: Option<Vec<Choice>>,
+    usage: Option<serde_json::Value>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct Choice {
+    finish_reason: Option<String>,
+    text: Option<String>,
+    message: Option<Message>,
+    delta: Option<Message>,
+}
+
+#[derive(serde::Deserialize)]
+struct Message {
+    content: Option<String>,
+}
+
 pub fn body_shows_generated_tokens(body: &[u8]) -> bool {
-    // Clean HTTP EOF can still leave a truncated JSON document. Validate the
-    // frame without building a JSON tree on the proxy path.
-    if body.len() > MAX_SCAN_BYTES || serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err()
+    if body.len() > MAX_SCAN_BYTES {
+        return false;
+    }
+    let Ok(frame) = serde_json::from_slice::<Generation>(body) else {
+        return false;
+    };
+    let choices = frame.choices.as_deref();
+    if frame.error.is_some()
+        || choices.is_some_and(|items| {
+            items.is_empty()
+                || items.iter().any(|choice| {
+                    matches!(
+                        choice.finish_reason.as_deref(),
+                        Some("error" | "abort" | "content_filter")
+                    )
+                })
+        })
     {
         return false;
     }
-    let tokens = completion_tokens_state(body);
-    if !choices_present(body) {
-        // A bare usage document is only evidence when it reports generation.
-        return tokens == TokenCount::AtLeastOne;
-    }
-    if !choices_is_non_empty(body) {
-        return false;
-    }
-    match tokens {
-        TokenCount::AtLeastOne => true,
-        TokenCount::Zero => false,
-        TokenCount::Absent => choice_carries_text(body),
-    }
-}
 
-/// How a body reports the number of tokens the worker generated.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TokenCount {
-    /// No `usage.completion_tokens` field is present at all.
-    Absent,
-    /// The field is present and reports zero, or is present but unreadable.
-    Zero,
-    /// The field reports at least one token.
-    AtLeastOne,
-}
-
-/// Whether the body has a `"choices"` key at all, regardless of its value.
-fn choices_present(body: &[u8]) -> bool {
-    find(body, b"\"choices\"", 0).is_some()
-}
-
-/// Classify the `completion_tokens` field, tolerating arbitrary whitespace
-/// around the separator (serde_json may be pretty-printed).
-///
-/// Every occurrence is inspected: a positive count anywhere wins, otherwise a
-/// present field is [`TokenCount::Zero`]. A field that is present but does not
-/// hold a number (a string, `null`) counts as zero — it is not a count this
-/// scan can trust, and treating it as absent would let the text fallback accept
-/// a body whose token count is unreadable.
-fn completion_tokens_state(body: &[u8]) -> TokenCount {
-    const KEY: &[u8] = b"\"completion_tokens\"";
-    let mut saw_field = false;
-    let mut search_from = 0;
-    while let Some(offset) = find(body, KEY, search_from) {
-        search_from = offset + KEY.len();
-        let mut index = skip_whitespace(body, search_from);
-        if body.get(index) != Some(&b':') {
-            continue;
-        }
-        saw_field = true;
-        index = skip_whitespace(body, index + 1);
-        let digits_start = index;
-        while index < body.len() && body[index].is_ascii_digit() {
-            index += 1;
-        }
-        if index == digits_start {
-            continue;
-        }
-        let value = body[digits_start..index].iter().fold(0u64, |acc, digit| {
-            acc.saturating_mul(10)
-                .saturating_add(u64::from(digit - b'0'))
-        });
-        if value >= 1 {
-            return TokenCount::AtLeastOne;
-        }
-    }
-    if saw_field {
-        TokenCount::Zero
-    } else {
-        TokenCount::Absent
-    }
-}
-
-/// A non-empty `"choices"` array whose first object carries a non-empty `"text"`
-/// or `"content"` string.
-///
-/// `choices` being an array with at least one element is the structural half
-/// (an empty `choices: []` must not count); the string half is what
-/// distinguishes a completed generation from a metadata-only or error body.
-fn choice_carries_text(body: &[u8]) -> bool {
-    if !choices_is_non_empty(body) {
-        return false;
-    }
-    [b"\"text\"".as_slice(), b"\"content\"".as_slice()]
-        .iter()
-        .any(|key| has_non_empty_string_value(body, key))
-}
-
-/// Whether the `"choices"` array is present, non-empty, and non-empty after
-/// arbitrary whitespace (e.g. `"choices": [ {...} ]`).
-fn choices_is_non_empty(body: &[u8]) -> bool {
-    const KEY: &[u8] = b"\"choices\"";
-    let Some(offset) = find(body, KEY, 0) else {
-        return false;
-    };
-    let mut index = skip_whitespace(body, offset + KEY.len());
-    if body.get(index) != Some(&b':') {
-        return false;
-    }
-    index = skip_whitespace(body, index + 1);
-    if body.get(index) != Some(&b'[') {
-        return false;
-    }
-    !matches!(
-        body.get(skip_whitespace(body, index + 1)),
-        None | Some(&b']')
-    )
-}
-
-/// Whether `key` is followed by a JSON string whose value is not empty.
-///
-/// An escaped first byte (e.g. `"\""`) counts as non-empty; the scan only has
-/// to avoid calling an explicitly empty `""` a generation.
-fn has_non_empty_string_value(body: &[u8], key: &[u8]) -> bool {
-    let Some(offset) = find(body, key, 0) else {
-        return false;
-    };
-    let mut index = skip_whitespace(body, offset + key.len());
-    if body.get(index) != Some(&b':') {
-        return false;
-    }
-    index = skip_whitespace(body, index + 1);
-    if body.get(index) != Some(&b'"') {
-        return false;
-    }
-    body.get(index + 1).is_some_and(|byte| *byte != b'"')
-}
-
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= haystack.len() {
-        return None;
-    }
-    haystack[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|position| position + from)
-}
-
-fn skip_whitespace(body: &[u8], mut index: usize) -> usize {
-    while body
-        .get(index)
-        .is_some_and(|byte| byte.is_ascii_whitespace())
+    // An explicit zero or malformed count vetoes the text fallback. A bare
+    // usage document can qualify, but the empty choices of an SSE trailer cannot.
+    if let Some(count) = frame
+        .usage
+        .as_ref()
+        .and_then(|usage| usage.get("completion_tokens"))
     {
-        index += 1;
+        return count.as_u64().is_some_and(|tokens| tokens > 0);
     }
-    index
+
+    choices.is_some_and(|items| {
+        items.iter().any(|choice| {
+            [
+                choice.text.as_deref(),
+                choice.message.as_ref().and_then(|m| m.content.as_deref()),
+                choice.delta.as_ref().and_then(|m| m.content.as_deref()),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|text| !text.is_empty())
+        })
+    })
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -298,6 +185,18 @@ mod tests {
         // `inference_ok` pinned to 1 for as long as it keeps answering.
         let body = br#"{"choices":[{"text":".","finish_reason":"length"}],"usage":{"completion_tokens":0}}"#;
         assert!(!body_shows_generated_tokens(body));
+    }
+
+    #[test]
+    fn rejects_failed_choices_and_unrelated_token_counts() {
+        for body in [
+            r#"{"choices":[{"text":".","finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"."}],"usage":{"completion_tokens":0},"metadata":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"."}],"usage":{"completion_tokens":null}}"#,
+            r#"{"choices":[{"text":"."}],"error":{"message":"aborted"}}"#,
+        ] {
+            assert!(!body_shows_generated_tokens(body.as_bytes()), "{body}");
+        }
     }
 
     #[test]

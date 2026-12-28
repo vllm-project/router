@@ -89,6 +89,9 @@ async fn probe_reports_a_serving_worker_without_changing_health() {
 /// exactly as the health checker left it.
 #[tokio::test]
 async fn periodic_sweep_never_mutates_worker_health() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let mut mock = MockWorker::new(MockWorkerConfig {
         health_status: HealthStatus::Healthy,
         fail_rate: 1.0,
@@ -101,6 +104,10 @@ async fn periodic_sweep_never_mutates_worker_health() {
 
     let registry = Arc::new(WorkerRegistry::new());
     registry.register(worker.clone() as Arc<dyn Worker>);
+    registry.register(Arc::new(BasicWorker::new(
+        "grpc://127.0.0.1:50051".into(),
+        WorkerType::Regular,
+    )));
 
     let handle = registry.start_inference_probe(1, 5, 32);
 
@@ -108,6 +115,9 @@ async fn periodic_sweep_never_mutates_worker_health() {
     tokio::time::sleep(tokio::time::Duration::from_millis(2500)).await;
     handle.stop();
 
+    let scrape = metrics.render();
+    assert!(scrape.contains(r#"vllm_router_worker_inference_ok{worker="0"} 0"#));
+    assert!(!scrape.contains(r#"vllm_router_worker_inference_ok{worker="1"}"#));
     assert!(
         worker.is_healthy(),
         "a full sweep of a failing worker must not change its health"

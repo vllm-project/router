@@ -806,6 +806,10 @@ impl WorkerRegistry {
         let outcome = if worker.has_fresh_generation_evidence(evidence_window_ms) {
             None
         } else {
+            // This snapshot may have gone stale while an earlier batch ran.
+            if self.with_registered_worker(id, worker, || {}).is_none() {
+                return;
+            }
             Some(crate::core::inference_probe::probe_inference(worker.as_ref(), timeout_secs).await)
         };
 
@@ -1014,10 +1018,13 @@ mod tests {
 
             // Release the failed HTTP response only after the registration changes.
             // Replacement reuses the ID, removal and re-registration reuse the Arc.
+            let requests = Arc::new(AtomicU64::new(0));
+            let hits = requests.clone();
             let state = (registry.clone(), id.clone(), worker.clone());
             let app = Router::new().route(
                 "/v1/completions",
                 post(move || {
+                    hits.fetch_add(1, Ordering::Relaxed);
                     let (registry, id, worker) = state.clone();
                     async move {
                         if replace {
@@ -1038,6 +1045,9 @@ mod tests {
             assert_eq!(registry.get(&id).is_some(), replace);
             assert_eq!(registry.is_current(&worker), !replace);
             registry.probe_worker(&id, &worker, 5, 60_000).await;
+            // A queued batch must not send another request with the old registration.
+            registry.probe_worker(&id, &worker, 5, 0).await;
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
             assert_samples(
                 &handle,
                 &[

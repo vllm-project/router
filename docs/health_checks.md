@@ -60,8 +60,8 @@ vllm-router --inference-probe ...
 python -m vllm_router.launch_router --inference-probe ...
 ```
 
-In the YAML config the probe is a **top-level** key, a sibling of
-`health_check` rather than a child of it:
+When deserializing `RouterConfig`, `inference_probe` is a top-level key
+alongside `health_check`.
 
 ```yaml
 inference_probe:
@@ -143,7 +143,9 @@ the fleet is being verified by real traffic rather than by the probe.
 The router checks complete JSON responses and individual SSE events from
 successful HTTP requests. A positive `usage.completion_tokens` counts as
 evidence unless `choices` is empty. Choice text counts only when the token
-count is absent. An explicit zero vetoes the text fallback. The router skips
+count is absent. An explicit zero or an error vetoes the text fallback.
+Only the first qualifying event of a stream refreshes the evidence clock.
+A long stream can therefore receive a probe on a later sweep. The router skips
 inspection of JSON documents larger than 64 KiB and encoded responses.
 In P/D mode the decode response can qualify the decode worker only.
 Evidence expires after one interval, so a stalled stream cannot suppress
