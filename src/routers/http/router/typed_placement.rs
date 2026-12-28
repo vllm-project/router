@@ -190,7 +190,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         &self,
         policy: &dyn LoadBalancingPolicy,
         pin: Option<&SessionAffinity>,
-        target: Option<&str>,
+        target: Option<(&str, Option<&str>)>,
         excluded: &[String],
         attempt: u32,
         history: Option<&CompletionHistoryRequest>,
@@ -242,9 +242,9 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             KvRequestTokens::Shared(None)
         };
         let destination = match target {
-            Some(target) => Destination::Program {
+            Some((target, expected_model)) => Destination::Program {
                 target,
-                expected_model: self.model_id,
+                expected_model,
             },
             None => Destination::Native {
                 workers: &workers,
