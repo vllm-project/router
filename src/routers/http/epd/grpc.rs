@@ -45,8 +45,6 @@ use std::time::Instant;
 
 /// Response extension marking an encoder-stage failure. The regular router's
 /// retry loop returns it as-is: not retried and not charged to the PD worker.
-/// The P/D path returns the encoder response before that loop, so the
-/// extension is unused there.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::routers::http) struct EncoderStageFailure;
 

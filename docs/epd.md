@@ -44,9 +44,8 @@ worker.
 Plain gRPC P/D (no `--epd-config`) has a lower floor: workers older than
 v0.30.0 still pass the health probe, but integer connector fields such as
 ports reach the engine as floats, so decode finishes `abort` with no tokens.
-The router warns on those versions. That is a different failure from the EPD
-Mooncake wait above; EPD needs 0.36 because of `Prompt.Media`, not only because
-of KV.
+The router warns on those versions. EPD needs 0.36 because of
+`Prompt.Media`.
 
 Workers speak the Rust `Inference` API on `--grpc-port`. On v0.36,
 `vllm serve --grpc-port` is that same Inference server: Python starts
@@ -79,6 +78,8 @@ target/release/vllm-router \
 `consumer_zmq_addrs` is for Mooncake PUSH and must map each configured PD
 consumer URL (`grpc://` for this path) to that worker's configured EC control
 address. For NIXL PULL or the shared-file example connector, omit this map.
+A worker added at runtime must use the pool's transport, and a PD or P worker
+that is not in a nonempty map is refused.
 The PD worker is selected before encoding so the producer and the request use
 the same destination. Media items are assigned to encoders round-robin; images
 landing on the same encoder are batched into a single request, like the Python
@@ -91,7 +92,9 @@ v0.36.0 rejects raw media mixed with features, so if any item cannot be featured
 whole request is sent raw and the consumer preprocesses every item. In E→P→D
 with gRPC workers, that fallback runs P first and D receives the expanded prompt
 and features P returns, so a language-model-only D never sees raw media. Repeated
-images keep their original positions and independent transfer IDs.
+images keep their original positions and independent transfer IDs. KV-aware
+routing scores gRPC EPD prompts by token ids without the image hash, so it does
+not credit cached blocks from the first image onward.
 Sampling options pass through unchanged. On gRPC, request options the proto
 cannot express are rejected with 400, including `image_embeds`. Text-only
 inputs do not call the encoders. Mooncake consumers
@@ -105,7 +108,8 @@ PD, or to P in E→P→D, so the consumer can preprocess. It omits
 `ec_transfer_params` on that fallback and cancels the published pushes, so a
 Mooncake consumer encodes locally instead of waiting for a transfer. HTTP EPD
 still returns the encoder failure without submitting a partially prepared PD
-request. 
+request.
+
 gRPC E+PD follows the router's retry settings (`--retry-max-retries`,
 `--disable-retries`). A retryable worker failure before the response starts is
 sent again. With Mooncake each attempt encodes again, because the push must go

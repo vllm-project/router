@@ -376,19 +376,23 @@ impl Drop for EcControl {
 
 /// The transfer the last encoder call was told to push.
 fn pushed_transfer(encoder: &MockVllmRsServer) -> String {
+    pushed_to(&last_request(encoder)).1
+}
+
+/// The control address and transfer id an encoder request pushes to.
+fn pushed_to(request: &pb::GenerateRequest) -> (String, String) {
     use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
-    let Some(EcTransferParamsJson(params)) = last_request(encoder)
-        .kv
-        .unwrap()
-        .ec_transfer_params_encoding
+    let Some(EcTransferParamsJson(params)) =
+        &request.kv.as_ref().unwrap().ec_transfer_params_encoding
     else {
         panic!("encoder request carries EC parameters as JSON");
     };
-    let params: Value = serde_json::from_str(&params).unwrap();
-    params["ec_items"][0]["transfer_id"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    let params: Value = serde_json::from_str(params).unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    (
+        text(&params["consumer_zmq"]),
+        text(&params["ec_items"][0]["transfer_id"]),
+    )
 }
 
 #[tokio::test]
@@ -643,37 +647,98 @@ async fn epd_add_pd_server_refuses_an_http_worker() {
             .unwrap_err(),
     ] {
         let error = error.to_string();
-        assert!(error.contains("needs a grpc:// worker"), "{error}");
+        assert!(error.contains("need a grpc:// worker"), "{error}");
     }
 }
 
-/// A retried E+PD request reaches PD featured again. Mooncake encodes per
-/// attempt, since the push goes to that attempt's worker; otherwise the first
-/// encode is reused.
+/// Mooncake has no push address for a consumer outside the map, so its media
+/// requests would fail after it joined the pool. D receives no embeddings.
+#[tokio::test]
+async fn epd_add_refuses_an_unmapped_mooncake_consumer() {
+    let (encoder, pd, other) = (spawn_epd().await, spawn_epd().await, spawn_epd().await);
+    let router = combined_router(&encoder, &pd, Some("tcp://127.0.0.1:1")).await;
+    let error = router.add_worker(&other.grpc_url).await.unwrap_err();
+    assert!(
+        error.contains("consumer_zmq_addrs has no address"),
+        "{error}"
+    );
+
+    let config = epd_config(&encoder, Some((&pd.grpc_url, "tcp://127.0.0.1:1")));
+    let router = split_router_with(config, &pd, &spawn_epd().await).await;
+    let error = router
+        .add_prefill_server(other.grpc_url.clone(), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("consumer_zmq_addrs has no address"),
+        "{error}"
+    );
+    router
+        .add_decode_server(other.grpc_url.clone())
+        .await
+        .unwrap();
+}
+
+/// A retried E+PD request reaches the next PD featured. Mooncake encodes per
+/// attempt and pushes to that attempt's worker, and the failed attempt's push
+/// is cancelled. Otherwise the first encode is reused.
 #[tokio::test]
 async fn retried_combined_request_encodes_again_only_for_mooncake() {
     for mooncake in [false, true] {
-        let control = EcControl::start();
         let encoder = MockVllmRsServer::spawn_with_state(MockVllmRs {
             repeat_generate: true,
             ..mock_reporting("0.36.0")
         })
         .await;
-        let pd = spawn_epd().await;
-        let address = mooncake.then_some((pd.grpc_url.as_str(), control.address.as_str()));
-        let mut config = epd_config(&encoder, address);
+        // One shared counter: whichever PD is tried first fails.
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let spawn_pd = || {
+            MockVllmRsServer::spawn_with_state(MockVllmRs {
+                failures_remaining: failures.clone(),
+                ..mock_reporting("0.36.0")
+            })
+        };
+        let pds = [spawn_pd().await, spawn_pd().await];
+        let controls = [EcControl::start(), EcControl::start()];
+        let mut config = epd_config(&encoder, None);
         config.disable_retries = false;
         config.retry.initial_backoff_ms = 1;
-        let router = Router::new(vec![pd.grpc_url.clone()], &create_test_context(config))
+        if mooncake {
+            config.epd.as_mut().unwrap().consumer_zmq_addrs = pds
+                .iter()
+                .zip(&controls)
+                .map(|(pd, control)| (pd.grpc_url.clone(), control.address.clone()))
+                .collect();
+        }
+        let urls = pds.iter().map(|pd| pd.grpc_url.clone()).collect();
+        let router = Router::new(urls, &create_test_context(config))
             .await
             .unwrap();
         router.pin_test_token_ids(PROMPT.to_vec());
         encode_next(&encoder, FinishReason::Length);
-        fail_next(&pd);
-        assert_eq!(send(&router, false).await.0, StatusCode::OK);
-        assert_eq!(pd.captured().len(), 2);
-        assert_features(&last_request(&pd));
-        assert_eq!(encoder.captured().len(), if mooncake { 2 } else { 1 });
+        let (status, body) = send(&router, false).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for pd in &pds {
+            assert_eq!(pd.captured().len(), 1);
+            assert_features(&last_request(pd));
+        }
+        let encodes = encoder.captured();
+        if !mooncake {
+            assert_eq!(encodes.len(), 1);
+            continue;
+        }
+        let pushes: Vec<_> = encodes.iter().map(|e| pushed_to(&e.request)).collect();
+        assert_eq!(pushes.len(), 2);
+        // The first push went to the PD that failed, and only it is cancelled.
+        let failed = usize::from(pushes[0].0 != controls[0].address);
+        assert_eq!(pushes[0].0, controls[failed].address);
+        assert_eq!(pushes[1].0, controls[1 - failed].address);
+        assert_eq!(
+            controls[failed].wait_for_cancels(1).await,
+            [pushes[0].1.clone()]
+        );
+        assert!(controls[1 - failed].cancelled().is_empty());
     }
 }
 

@@ -16,6 +16,28 @@ impl EpdConfig {
     pub fn is_grpc(&self) -> bool {
         self.transport() == Some(WorkerPoolKind::Grpc)
     }
+
+    /// Why a worker added at runtime cannot join this pool. `embeds` is true
+    /// for a combined PD or P worker, which receives the embeddings. A push
+    /// connector has no address for a consumer that is not in the map, so its
+    /// media requests would fail.
+    pub(crate) fn worker_error(&self, url: &str, embeds: bool) -> Option<String> {
+        let expected = match (self.is_grpc(), crate::backend::is_grpc_url(url)) {
+            (true, false) => "a grpc://",
+            (false, true) => "an http(s)://",
+            _ if embeds
+                && !self.consumer_zmq_addrs.is_empty()
+                && !self
+                    .consumer_zmq_addrs
+                    .keys()
+                    .any(|key| key == url || key.rsplit_once('@').is_some_and(|k| k.0 == url)) =>
+            {
+                return Some(format!("EPD consumer_zmq_addrs has no address for {url}"));
+            }
+            _ => return None,
+        };
+        Some(format!("EPD encoders need {expected} worker, not {url}"))
+    }
 }
 
 impl ProgramSchedulingConfig {

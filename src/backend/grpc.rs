@@ -1544,6 +1544,77 @@ mod tests {
         assert_eq!(decode_started.load(Ordering::Relaxed), 1);
     }
 
+    /// The first output must not be reported once the client is gone: the
+    /// callback commits routing history and releases the EC transfer guard.
+    #[tokio::test]
+    async fn first_output_after_client_disconnect_is_not_reported() {
+        use prost::Message;
+        use tonic::codec::Codec;
+
+        for disconnect in [false, true] {
+            let output = GenerateResponse {
+                outputs: Some(SequenceOutput {
+                    text: "hi".into(),
+                    num_tokens: 1,
+                    token_ids: vec![42],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            let mut frame = vec![0];
+            frame.extend_from_slice(&(output.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&output);
+            let stream = tonic::Streaming::new_response(
+                tonic_prost::ProstCodec::<GenerateResponse, GenerateResponse>::default().decoder(),
+                Body::from(frame),
+                StatusCode::OK,
+                None,
+                None,
+            );
+            let reported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let callback = reported.clone();
+            let timeout = Duration::from_secs(5);
+            let reply = ChatReply {
+                request_id: "r".into(),
+                model: "m".into(),
+                created: 0,
+                tok: None,
+                prompt_ids: Arc::from([1]),
+                skip_special: true,
+                prefer_worker_text: true,
+                include_usage: false,
+                shape: ResponseShape::Chat,
+                emit_token_ids: false,
+                request_timeout: timeout,
+                stages: serde_json::json!({}),
+                t_req: Instant::now(),
+                on_first_output: Some(Box::new(move || callback.store(true, Ordering::Relaxed))),
+                on_progress: None,
+                fail_on_abort: false,
+                abort: EngineAbortGuard {
+                    target: None,
+                    timeout,
+                    authorization: None,
+                    answered: true,
+                    done: None,
+                },
+                observer: None,
+            };
+            let deadline = tokio::time::Instant::now() + timeout;
+            // The producer has not run yet on this single-threaded runtime.
+            let (parts, body) = stream_openai(stream, None, reply, 1, deadline)
+                .await
+                .into_parts();
+            let body = (!disconnect).then_some(body);
+            let outcome = parts.extensions.get::<GrpcStreamTask>().unwrap().outcome();
+            // The stream has no finish frame, so the producer ends as failed.
+            assert!(tokio::time::timeout(timeout, outcome).await.unwrap());
+            assert_eq!(reported.load(Ordering::Relaxed), !disconnect);
+            drop(body);
+        }
+    }
+
     #[test]
     fn aborted_response_does_not_notify_first_output() {
         for token_ids in [vec![], vec![42]] {

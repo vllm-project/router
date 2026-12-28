@@ -149,20 +149,9 @@ impl EncoderStage {
         self.config.is_grpc()
     }
 
-    /// Why `worker_url` cannot join this pool: encoders and workers share one
-    /// transport, and a pool that starts empty has no scheme of its own yet.
-    pub(super) fn worker_scheme_error(&self, worker_url: &str) -> Option<String> {
-        let expected = match (
-            self.config.is_grpc(),
-            crate::backend::is_grpc_url(worker_url),
-        ) {
-            (true, false) => "a grpc://",
-            (false, true) => "an http(s)://",
-            _ => return None,
-        };
-        Some(format!(
-            "EPD encoders need {expected} worker, not {worker_url}"
-        ))
+    /// See [`EpdConfig::worker_error`]; this router's workers are combined PD.
+    pub(super) fn worker_error(&self, url: &str) -> Option<String> {
+        self.config.worker_error(url, true)
     }
 
     /// Whether the encoder stage must wait for the consumer to be selected:

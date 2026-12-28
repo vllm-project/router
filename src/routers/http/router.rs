@@ -2286,7 +2286,7 @@ impl Router {
         if let Some(error) = self
             .epd
             .as_ref()
-            .and_then(|epd| epd.worker_scheme_error(worker_url))
+            .and_then(|epd| epd.worker_error(worker_url))
         {
             return Err(error);
         }

@@ -71,8 +71,8 @@ impl PdAdminAuth {
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
-    /// gRPC `--epd-config` consumers added later still need `PromptInfo.media`.
-    epd_grpc_handoff: bool,
+    /// Checks workers added later against the EPD pool.
+    epd: Option<crate::config::EpdConfig>,
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
@@ -581,16 +581,22 @@ impl PdRouterBase {
         } else {
             "prefill"
         };
-        if self.epd_grpc_handoff && !crate::backend::is_grpc_url(&url) {
-            return Err(PDRouterError::InvalidConfiguration {
-                reason: format!("gRPC EPD needs a grpc:// worker, not {url}"),
-            });
+        if let Some(reason) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode))
+        {
+            return Err(PDRouterError::InvalidConfiguration { reason });
         }
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
-        if self.epd_grpc_handoff {
+        if self
+            .epd
+            .as_ref()
+            .is_some_and(crate::config::EpdConfig::is_grpc)
+        {
             crate::backend::control::refuse_grpc_epd_without_prompt_media(
                 [url.as_str()],
                 &self.worker_auth,
@@ -1082,11 +1088,7 @@ impl PdRouterBase {
         };
         Ok(PdRouterBase {
             worker_auth,
-            epd_grpc_handoff: ctx
-                .router_config
-                .epd
-                .as_ref()
-                .is_some_and(crate::config::EpdConfig::is_grpc),
+            epd: ctx.router_config.epd.clone(),
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
@@ -1641,7 +1643,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
-            epd_grpc_handoff: false,
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -1667,7 +1669,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
-            epd_grpc_handoff: false,
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,

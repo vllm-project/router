@@ -139,11 +139,7 @@ impl PdRuntime {
                 Ok(guard) => handoff = EpdHandoff::new(guard),
                 Err(error) => {
                     RouterMetrics::record_request_error(path, "encoder_error");
-                    let mut response = error.into_response();
-                    response
-                        .extensions_mut()
-                        .insert(crate::routers::http::epd::EncoderStageFailure);
-                    return attempt.track_response(response);
+                    return attempt.track_response(error.into_response());
                 }
             }
         }
