@@ -33,12 +33,16 @@ use axum::{
     serve::{Listener, ListenerExt},
     Json, Router,
 };
+use futures::future::{BoxFuture, FutureExt, WeakShared};
+use lru::LruCache;
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     net::SocketAddr,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
     time::Duration,
@@ -46,9 +50,28 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     signal, spawn,
-    sync::RwLock,
+    time::Instant,
 };
 use tracing::{error, info, warn, Level};
+
+const API_KEY_CACHE_CAPACITY: usize = 4096;
+const API_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+const API_KEY_VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct ApiKeyCache {
+    valid: LruCache<[u8; 32], Instant>,
+    pending: LruCache<[u8; 32], WeakShared<BoxFuture<'static, bool>>>,
+}
+
+impl Default for ApiKeyCache {
+    fn default() -> Self {
+        let capacity = NonZeroUsize::new(API_KEY_CACHE_CAPACITY).unwrap();
+        Self {
+            valid: LruCache::sparse(capacity),
+            pending: LruCache::sparse(capacity),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -59,7 +82,7 @@ pub struct AppContext {
     pub policy_registry: Arc<PolicyRegistry>,
     pub router_manager: Option<Arc<RouterManager>>,
     pub response_storage: SharedResponseStorage,
-    pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
+    pub api_key_cache: Arc<Mutex<ApiKeyCache>>,
     pub api_key_validation_urls: Arc<Vec<String>>,
 }
 
@@ -123,7 +146,7 @@ impl AppContext {
             policy_registry,
             router_manager,
             response_storage,
-            api_key_cache: Arc::new(RwLock::new(HashMap::new())),
+            api_key_cache: Default::default(),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
     }
@@ -673,46 +696,64 @@ async fn authorize_request(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())?;
 
-    if let Some(valid) = state.context.api_key_cache.read().await.get(token).copied() {
-        if valid {
-            return Ok(());
+    let key: [u8; 32] = Sha256::digest(token).into();
+    let pending = {
+        let mut cache = state.context.api_key_cache.lock();
+        if let Some(validated) = cache.valid.get(&key) {
+            if validated.elapsed() < API_KEY_CACHE_TTL {
+                return Ok(());
+            }
+            cache.valid.pop(&key);
         }
-        return Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response());
-    }
+        if let Some(check) = cache.pending.get(&key).and_then(WeakShared::upgrade) {
+            check
+        } else {
+            let client = state.context.client.clone();
+            let urls = state.context.api_key_validation_urls.clone();
+            let token = token.to_owned();
+            let check = async move { validate_api_key(&client, &urls, &token).await }
+                .boxed()
+                .shared();
+            // Only active requests keep the validation and its credential alive.
+            cache.pending.put(key, check.downgrade().unwrap());
+            check
+        }
+    };
 
-    let mut validated = false;
-    for url in validation_urls {
-        let request = state
-            .context
-            .client
-            .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
-        match crate::otel_http::send_request(request).await {
-            Ok(response) if response.status() == StatusCode::OK => {
-                validated = true;
-                break;
-            }
-            Ok(_) => {
-                continue;
-            }
-            Err(err) => {
-                warn!("Failed to validate API key against {url}: {err}");
-            }
+    let validated = pending.clone().await;
+    let mut cache = state.context.api_key_cache.lock();
+    // A pending check can be evicted and replaced while the validator runs.
+    if cache
+        .pending
+        .peek(&key)
+        .and_then(WeakShared::upgrade)
+        .is_some_and(|entry| entry.ptr_eq(&pending))
+    {
+        cache.pending.pop(&key);
+        if validated {
+            cache.valid.put(key, Instant::now());
         }
     }
-
-    state
-        .context
-        .api_key_cache
-        .write()
-        .await
-        .insert(token.to_string(), validated);
-
     if validated {
         Ok(())
     } else {
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
+}
+
+async fn validate_api_key(client: &Client, validation_urls: &[String], token: &str) -> bool {
+    for url in validation_urls {
+        let request = client.get(url).bearer_auth(token);
+        let response = crate::otel_http::send_request(request);
+        match tokio::time::timeout(API_KEY_VALIDATION_TIMEOUT, response).await {
+            Ok(Ok(response)) if response.status() == StatusCode::OK => return true,
+            Ok(Ok(_)) => continue,
+            Ok(Err(err)) => warn!("Failed to validate API key against {url}: {err}"),
+            Err(_) => warn!("API key validation timed out"),
+        }
+    }
+
+    false
 }
 
 async fn add_worker(
@@ -1638,6 +1679,188 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
 mod tests {
     use super::*;
 
+    async fn serve_local(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { serve(listener, app).await.unwrap() });
+        url
+    }
+
+    async fn validation_app(validator: Router) -> (Arc<AppContext>, Router) {
+        let context = Arc::new(
+            AppContext::new(
+                RouterConfig::default(),
+                Client::new(),
+                32,
+                None,
+                vec![serve_local(validator).await],
+            )
+            .unwrap(),
+        );
+        let state = AppState {
+            router: RouterFactory::create_router(&context).await.unwrap().into(),
+            context: context.clone(),
+            concurrency_queue_tx: None,
+            router_manager: None,
+        };
+        let app = build_app(Arc::new(state), 1024, vec![], vec![], false);
+        (context, app)
+    }
+
+    #[tokio::test]
+    async fn api_key_validation_retries_failures_and_expires_successes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let validator = Router::new().route(
+            "/",
+            get(move || async move {
+                match attempts.fetch_add(1, Ordering::SeqCst) {
+                    0 => StatusCode::SERVICE_UNAVAILABLE,
+                    2 => StatusCode::OK,
+                    _ => StatusCode::UNAUTHORIZED,
+                }
+            }),
+        );
+        let (context, app) = validation_app(validator).await;
+        let url = format!("{}/liveness", serve_local(app).await);
+        let request = || context.client.get(&url).bearer_auth("test-key").send();
+        for _ in 0..2 {
+            assert_eq!(request().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            assert!(context.api_key_cache.lock().valid.is_empty());
+        }
+        assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+        tokio::time::pause();
+        tokio::time::advance(API_KEY_CACHE_TTL / 2).await;
+        tokio::time::resume();
+        assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        tokio::time::pause();
+        tokio::time::advance(API_KEY_CACHE_TTL / 2).await;
+        tokio::time::resume();
+        assert_eq!(request().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(context.api_key_cache.lock().valid.is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_key_validation_shares_concurrent_refreshes() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+        use tower::ServiceExt;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempts = calls.clone();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (ready, proceed) = (started.clone(), release.clone());
+        let validator = Router::new().route(
+            "/",
+            get(move || async move {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+                    ready.notify_one();
+                    proceed.notified().await;
+                }
+                StatusCode::OK
+            }),
+        );
+        let (context, app) = validation_app(validator).await;
+        let request = || {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri("/liveness")
+                    .header(http::header::AUTHORIZATION, "Bearer shared")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+        assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+        tokio::time::pause();
+        tokio::time::advance(API_KEY_CACHE_TTL).await;
+        tokio::time::resume();
+        let first = tokio::spawn(request());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let mut requests = std::pin::pin!(futures::future::join_all((0..3).map(|_| request())));
+        assert!(futures::poll!(&mut requests).is_pending());
+        assert_eq!(context.api_key_cache.lock().pending.len(), 1);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        for result in requests.await {
+            assert_eq!(result.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(context.api_key_cache.lock().pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_key_validation_times_out_and_retries() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        let validator = Router::new().route(
+            "/",
+            get(move || async move {
+                if first.swap(false, Ordering::SeqCst) {
+                    signal.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                StatusCode::OK
+            }),
+        );
+        let (context, app) = validation_app(validator).await;
+        let url = format!("{}/liveness", serve_local(app).await);
+        let request = || context.client.get(&url).bearer_auth("retry").send();
+        let stalled = tokio::spawn(request());
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(API_KEY_VALIDATION_TIMEOUT).await;
+        tokio::time::resume();
+        let response = tokio::time::timeout(Duration::from_secs(2), stalled)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_key_validation_evicts_least_recently_used_success() {
+        let validator = Router::new().route("/", get(|| async { StatusCode::OK }));
+        let (context, app) = validation_app(validator).await;
+        let url = format!("{}/liveness", serve_local(app).await);
+        let cache = &context.api_key_cache;
+        assert_eq!(cache.lock().valid.cap().get(), API_KEY_CACHE_CAPACITY);
+        cache.lock().valid.resize(NonZeroUsize::new(2).unwrap());
+        for token in ["first", "second", "first", "third"] {
+            let response = context
+                .client
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let second: [u8; 32] = Sha256::digest("second").into();
+        assert!(!cache.lock().valid.contains(&second));
+        let results = futures::future::join_all(
+            (0..4).map(|id| context.client.get(&url).bearer_auth(id).send()),
+        )
+        .await;
+        assert!(results
+            .into_iter()
+            .all(|result| result.unwrap().status() == StatusCode::OK));
+        assert_eq!(cache.lock().valid.len(), 2);
+    }
+
     #[tokio::test]
     async fn completion_extractor_matches_locked_axum_json() {
         use axum::body::{to_bytes, Body, Bytes};
@@ -1755,7 +1978,9 @@ mod tests {
         let backend = tokio::spawn(async move {
             axum::serve(
                 listener,
-                Router::new().route("/v1/completions", post(|raw: Bytes| async { raw })),
+                Router::new()
+                    .route("/validate", get(|| async { StatusCode::OK }))
+                    .route("/v1/completions", post(|raw: Bytes| async { raw })),
             )
             .await
             .unwrap();
@@ -1776,15 +2001,10 @@ mod tests {
                 Client::new(),
                 32,
                 None,
-                vec!["http://unused.invalid".into()],
+                vec![format!("{worker_url}/validate")],
             )
             .unwrap(),
         );
-        context
-            .api_key_cache
-            .write()
-            .await
-            .insert("valid".into(), true);
         let router = crate::routers::http::router::Router::new(Vec::new(), &context)
             .await
             .unwrap();
