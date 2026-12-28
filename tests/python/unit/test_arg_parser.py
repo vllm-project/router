@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("epd_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -273,7 +274,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("epd_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -287,6 +289,7 @@ class TestSessionAffinityArgs:
         )
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
+        assert signature.parameters["epd_config"].default is None
 
         from vllm_router_rs import PolicyType
 
@@ -352,6 +355,7 @@ class TestRouterArgs:
         assert args.decode_urls == []
         assert args.enable_program_scheduling is False
         assert args.program_scheduling_config_json is None
+        assert args.epd_config is None
         assert args.router_temperature == 0.0
         assert args.kv_penalty_host == 0.8
         assert args.kv_penalty_external == 0.6
@@ -870,6 +874,33 @@ class TestParseRouterArgs:
         )
         assert router_args.enable_program_scheduling is True
         assert router_args.program_scheduling_config_json == config
+
+    def test_parse_epd_config_json(self):
+        """Keep the encoder JSON opaque until Rust validation."""
+        config = '{"encoder_urls":["http://e0:8000"]}'
+        router_args = parse_router_args(["--epd-config", config])
+        assert router_args.epd_config == config
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(router_args)
+        assert native_router.call_args.kwargs["epd_config"] == config
+
+    def test_epd_config_reaches_native_config(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router.launch_router import parse_router_args\n"
+                "from vllm_router.router import Router\n"
+                "args = parse_router_args(['--worker-urls', 'http://pd0:8000', '--epd-config', '{'])\n"
+                "Router.from_args(args).start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "Invalid --epd-config" in result.stderr
 
     def test_parse_pd_args(self):
         """Test parsing PD disaggregated mode arguments."""

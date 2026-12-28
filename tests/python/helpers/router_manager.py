@@ -217,6 +217,7 @@ class RouterManager:
                 # Program scheduling
                 "enable_program_scheduling": "--enable-program-scheduling",
                 "program_scheduling_config_json": "--program-scheduling-config-json",
+                "epd_config": "--epd-config",
                 # Retry
                 "retry_max_retries": "--retry-max-retries",
                 "retry_initial_backoff_ms": "--retry-initial-backoff-ms",

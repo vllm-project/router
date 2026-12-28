@@ -118,7 +118,7 @@ output over gRPC.
 
 ## Scope
 
-- Native binary CLI only; the Python launcher does not expose `--epd-config` yet.
+- Native binary CLI and Python launcher both accept `--epd-config`.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
 - gRPC E/P/D `--epd-config` cannot be combined with Program scheduling. HTTP EPD still can.
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`

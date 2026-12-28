@@ -130,6 +130,8 @@ class RouterArgs:
     # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
     allow_plaintext_grpc_worker_auth: bool = False
     kv_aware_completion_history: bool = False
+    # JSON encoder orchestration. Appended so existing positional slots stay put.
+    epd_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -184,6 +186,15 @@ class RouterArgs:
             help=(
                 "JSON object overriding Program-level scheduling defaults (requires the enable flag). "
                 'For compatible byte-estimated counts, use {"token_count_mode":"estimated"}; HTTP text tokenization is opt-in'
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}epd-config",
+            type=str,
+            default=None,
+            help=(
+                "JSON encoder orchestration for E+PD or E/P/D routing. "
+                "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later."
             ),
         )
 
