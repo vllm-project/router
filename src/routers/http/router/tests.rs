@@ -9080,7 +9080,7 @@ fn test_admit_dispatch_refusal_releases_load() {
     assert!(
         router
             .admit_dispatch(&worker, "/v1/chat/completions", load)
-            .is_none(),
+            .is_err(),
         "second request is refused while the probe is in flight"
     );
     assert_eq!(worker.load(), 0, "refusal must release the reserved load");
@@ -9089,6 +9089,50 @@ fn test_admit_dispatch_refusal_releases_load() {
     assert!(worker.is_available(), "status is kept during the probe");
     drop(probe);
     assert!(worker.circuit_breaker().can_admit());
+}
+
+/// A request whose worker's circuit opens between selection and dispatch is
+/// refused as unavailable. It is not counted as refused by a probe.
+#[tokio::test]
+async fn test_admit_dispatch_reports_an_open_circuit() {
+    use crate::core::CircuitState;
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+
+    // Selected while closed; another request's failure then opens the circuit.
+    let load = RequestLoadGuard::from_selection(worker.clone(), None, true);
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::Open);
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let response = router
+        .admit_dispatch(&worker, "/v1/chat/completions", load)
+        .err()
+        .expect("an open circuit admits nothing");
+
+    assert_eq!(worker.load(), 0, "refusal must release the reserved load");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit opened before the request was sent"
+    );
+    let metrics = handle.render();
+    assert!(metrics.contains("no_available_workers"), "{metrics}");
+    assert!(!metrics.contains("circuit_probe_in_flight"), "{metrics}");
 }
 
 /// A refused request releases the KV request slot its selection reserved,
@@ -9128,7 +9172,7 @@ fn test_admit_dispatch_refusal_releases_kv_slot() {
 
     assert!(router
         .admit_dispatch(&worker, "/v1/chat/completions", load)
-        .is_none());
+        .is_err());
     assert_eq!(worker.load(), 0, "refusal releases the reserved load");
     assert_eq!(
         slots.sample(&target).active_requests,

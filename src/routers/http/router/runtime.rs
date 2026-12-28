@@ -3,7 +3,9 @@
 //! This module never selects a fallback worker or creates a Program binding.
 use super::Router;
 use crate::backend::stream_output::OutputFrameConsumer;
-use crate::core::{CircuitAdmission, ProbeChunk, ProbeLimit, Worker, WorkerRegistry, WorkerType};
+use crate::core::{
+    CircuitAdmission, CircuitState, ProbeChunk, ProbeLimit, Worker, WorkerRegistry, WorkerType,
+};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -128,24 +130,30 @@ impl Router {
     /// request's load guard) is built. A half-open worker admits one probe at
     /// a time; when the slot is taken, `load` is dropped here, which releases
     /// any worker load or KV slot that selection reserved, and the caller gets
-    /// `None` and returns `circuit_probe_in_flight_response()`, a retryable
-    /// 503. The worker's status (`is_available`) does not change while the
-    /// probe runs, so pins and KV bindings stay; the typed path's retry
-    /// excludes the worker without rebinding.
+    /// the retryable 503 to return. The worker's status (`is_available`) does
+    /// not change while the probe runs, so pins and KV bindings stay; the typed
+    /// path's retry excludes the worker without rebinding. A circuit that
+    /// opened since selection is reported as unavailable, not as a probe.
     pub(super) fn admit_dispatch<L>(
         &self,
         worker: &Arc<dyn Worker>,
         route: &str,
         load: L,
-    ) -> Option<(CircuitAdmission, L)> {
-        match worker.circuit_breaker().try_admit() {
-            Some(admission) => Some((admission, load)),
-            None => {
-                drop(load);
-                RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
-                None
-            }
+    ) -> Result<(CircuitAdmission, L), Response> {
+        if let Some(admission) = worker.circuit_breaker().try_admit() {
+            return Ok((admission, load));
         }
+        drop(load);
+        if worker.circuit_breaker().state() == CircuitState::Open {
+            RouterMetrics::record_request_error(route, "no_available_workers");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Worker circuit opened before the request was sent",
+            )
+                .into_response());
+        }
+        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+        Err(Self::circuit_probe_in_flight_response())
     }
 
     /// Called when selection found no worker: whether the request is held

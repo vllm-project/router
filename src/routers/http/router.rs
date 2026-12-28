@@ -2050,10 +2050,13 @@ impl Router {
                 // admission is held until the outcome is recorded (for a
                 // probe's stream, when it ends), and freed on any early
                 // return or cancellation.
-                let Some((admission, load)) = self.admit_dispatch(&worker, route, load) else {
-                    // Let a retry pick another worker.
-                    failed_workers.lock().push(worker.url().to_string());
-                    return Self::circuit_probe_in_flight_response();
+                let (admission, load) = match self.admit_dispatch(&worker, route, load) {
+                    Ok(admitted) => admitted,
+                    Err(refusal) => {
+                        // Let a retry pick another worker.
+                        failed_workers.lock().push(worker.url().to_string());
+                        return refusal;
+                    }
                 };
                 let mut admission = Some(admission);
                 let history = history.zip(observation).map(|(capture, observation)| {
@@ -3149,11 +3152,14 @@ impl RouterTrait for Router {
         // A half-open worker admits one probe at a time. The admission is
         // freed when the outcome is recorded (for a probe's stream, when it
         // ends), or on any early return or cancellation.
-        let Some((admission, load)) = self.admit_dispatch(&worker, path, load) else {
-            if let Some(completion) = &program_completion {
-                completion.finish(false);
+        let (admission, load) = match self.admit_dispatch(&worker, path, load) {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                if let Some(completion) = &program_completion {
+                    completion.finish(false);
+                }
+                return refusal;
             }
-            return Self::circuit_probe_in_flight_response();
         };
         self.send_transparent_request(
             dispatch::TransparentDispatch {
