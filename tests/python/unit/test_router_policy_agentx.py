@@ -91,7 +91,7 @@ def test_router_policy_workers_use_portable_kv_hashes(worker_case):
         assert events["endpoint"] == f"tcp://127.0.0.1:{ports['kv_pub'][i]}"
         assert events["replay_endpoint"] == f"tcp://127.0.0.1:{ports['kv_replay'][i]}"
         assert events["topic"]
-        assert "instance_topic" not in events
+        assert "instance_topic" not in events  # Not available in vLLM 0.30.0.
         topics.append(events["topic"])
         if worker_case.prefill_count:
             transfer = json.loads(engine[engine.index("--kv-transfer-config") + 1])

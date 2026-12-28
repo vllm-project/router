@@ -8,8 +8,8 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use vllm_chat::{
     load_model_backends, ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatTool,
-    ChatToolChoice, EffortValue, GenerationPromptMode, LoadModelBackendsOptions,
-    LoadedModelBackends, ResolvedToolContext, SamplingParams,
+    ChatToolChoice, GenerationPromptMode, LoadModelBackendsOptions, LoadedModelBackends,
+    ReasoningEffort, ResolvedToolContext, SamplingParams,
 };
 use vllm_text::{Prompt, TextDecodeOptions};
 
@@ -35,8 +35,6 @@ impl VllmFrontend {
         cache: Option<Arc<FrontendCache>>,
         l1_cache: Option<Arc<L1Cache>>,
     ) -> vllm_chat::Result<Self> {
-        let mut registry = vllm_chat::ModelRegistry::new();
-        registry.register(vllm_chat::register_builtin_models);
         let backends = load_model_backends(
             model_id,
             LoadModelBackendsOptions {
@@ -44,7 +42,6 @@ impl VllmFrontend {
                 default_chat_template_kwargs,
                 ..Default::default()
             },
-            &registry,
         )
         .await?;
         let cache = if cache.is_some() {
@@ -152,10 +149,10 @@ pub struct OpenAiChatRequest {
     pub tools: Vec<ChatTool>,
     pub tool_choice: Option<ChatToolChoice>,
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: Option<EffortValue>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub response_format: Option<Value>,
     pub add_special_tokens: bool,
-    pub documents: Option<Vec<vllm_chat::ChatDocument>>,
+    pub documents: Option<Vec<Value>>,
     pub priority: i32,
     pub cache_salt: Option<String>,
     pub data_parallel_rank: Option<u32>,
@@ -163,7 +160,7 @@ pub struct OpenAiChatRequest {
 }
 
 pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest> {
-    // Keep this lowering aligned with vLLM 0.36
+    // Keep this lowering aligned with vLLM 0.30
     // server/routes/openai/chat_completions/convert.rs::prepare_chat_request.
     // That function is pub(super) and route-owned, so importing it would
     // require vllm-server. Replace this adapter if upstream exposes a public,
@@ -210,7 +207,6 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         data_parallel_rank: input.data_parallel_rank,
         session_id: input.session_id,
         lora_request: None,
-        return_prompt_text: false,
     };
     request.validate()?;
     Ok(request)

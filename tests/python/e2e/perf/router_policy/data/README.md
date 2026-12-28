@@ -48,7 +48,7 @@ replayed once per policy, for 402,624 input tokens and 19,148 output tokens.
 AgentInfer assigns each runtime session its own token hash namespace.
 
 Each worker uses a 65,536-token context and 12 GiB of GPU KV cache. CI runs
-2P2D on four L4 GPUs with vLLM 0.36.0 and NIXL.
+2P2D on four L4 GPUs with vLLM 0.30.0 and NIXL.
 
 Regenerate the committed subset with [`extract_agentx_ci.py`](extract_agentx_ci.py):
 

@@ -74,20 +74,13 @@ struct CountingTokenizer {
 }
 
 impl Tokenizer for CountingTokenizer {
-    fn encode_with(
-        &self,
-        text: &str,
-        add_special_tokens: bool,
-        added_tokens: vllm_tokenizer::AddedTokens,
-    ) -> vllm_tokenizer::Result<Vec<u32>> {
-        assert_eq!(
-            added_tokens,
-            vllm_tokenizer::AddedTokens::All,
-            "completion preparation must preserve added-token matching"
-        );
+    fn encode(&self, text: &str, add_special_tokens: bool) -> vllm_tokenizer::Result<Vec<u32>> {
         self.encodes.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .encode_with(text, add_special_tokens, added_tokens)
+        self.inner.encode(text, add_special_tokens)
+    }
+
+    fn encode_ordinary(&self, _text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
+        panic!("completion preparation must preserve added-token matching")
     }
 
     fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> vllm_tokenizer::Result<String> {

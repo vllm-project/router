@@ -21,14 +21,8 @@ impl ReadableSocket {
     pub(in crate::kv_index) fn new(socket: zmq::Socket) -> Self {
         #[cfg(unix)]
         {
-            // SAFETY: AsyncFd owns the ZMQ socket, whose signalling fd stays
-            // open and unchanged until the socket is closed on drop.
-            match unsafe {
-                tokio::io::unix::AsyncFd::register_with_interest(
-                    socket,
-                    tokio::io::Interest::READABLE,
-                )
-            } {
+            match tokio::io::unix::AsyncFd::try_with_interest(socket, tokio::io::Interest::READABLE)
+            {
                 Ok(socket) => Self::Ready(socket),
                 Err(error) => {
                     let (socket, error) = error.into_parts();

@@ -1,6 +1,6 @@
 # Hybrid KV-aware acceptance
 
-To match ready CI, use vLLM **0.36.0**, a router binary built from the revision under test, and
+Use vLLM **0.30.0**, a router binary built from the revision under test, and
 the checkpoint named by each case in `cases/hybrid_model/`. Each case's
 `local_model_env` can point to an existing local checkpoint.
 
@@ -66,7 +66,7 @@ for existing processes before running; a Slurm allocation does not remove them.
 The tiny case uses `inference-optimization/DeepSeek-V4-2.7B-tiny`, pinned to
 revision `ae76ff0eb13a6fefcb93daf1210c96c8ec3c634d`. It runs HTTP Merge with
 one worker and TP=1, using the checkpoint's real BF16 weights. Use H100/H20
-or another GPU supported by the DeepSeek V4 backend in vLLM 0.36.0.
+or another GPU supported by the vLLM 0.30 V4 backend.
 
 The checkpoint uses Transformers parameter names. The test-only
 `DeepseekV4TinyForCausalLM` subclass translates those names before delegating

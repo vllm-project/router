@@ -18,8 +18,8 @@ RUN uv venv --python 3.12 --seed /opt/vllm-router-ci/.venv
 ENV VIRTUAL_ENV=/opt/vllm-router-ci/.venv
 ENV PATH="/opt/vllm-router-ci/.venv/bin:/root/.local/bin:${PATH}"
 
-# Match the vLLM git tag in Cargo.toml. Use PyPI for the CUDA 13 wheels:
-# the cu130 index lacks torchaudio 2.11.1 and torchvision 0.29.2.
+# Use PyPI for the CUDA 13 wheels required by vLLM 0.36.0.
+# The cu130 index lacks torchaudio 2.11.1 and torchvision 0.29.2.
 RUN uv pip install 'vllm==0.36.0' \
     && uv pip install nixl-cu13 \
     && uv pip install nixl --no-deps \
