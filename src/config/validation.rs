@@ -402,11 +402,15 @@ impl ConfigValidator {
                 reason: "EPD currently requires proxy mode".into(),
             });
         }
-        // Program P/D takes `program_grpc`, which does not run the encoder
-        // stage. A pending media request then fails at dispatch with 500.
-        if config.program_scheduling.is_some() {
+        // gRPC Program P/D takes `program_grpc`, which does not run the
+        // encoder stage. A pending media request then fails at dispatch
+        // with 500. HTTP Program P/D still encodes in the two-stage path.
+        if config.program_scheduling.is_some()
+            && epd.is_grpc()
+            && matches!(config.mode, RoutingMode::VllmPrefillDecode { .. })
+        {
             return Err(ConfigError::ValidationFailed {
-                reason: "EPD cannot be combined with Program scheduling".into(),
+                reason: "gRPC E/P/D cannot be combined with Program scheduling".into(),
             });
         }
         if epd.encoder_urls.is_empty() {
@@ -1669,9 +1673,23 @@ mod tests {
         });
         let error = ConfigValidator::validate(&config).unwrap_err().to_string();
         assert!(
-            error.contains("EPD cannot be combined with Program scheduling"),
+            error.contains("gRPC E/P/D cannot be combined with Program scheduling"),
             "{error}"
         );
+
+        let mut http = pd_config_with_static_kv_sources();
+        http.program_scheduling = Some(
+            serde_json::from_value(serde_json::json!({
+                "token_capacity_per_dp_rank": 100000,
+                "enable_batch_gain_admission": false
+            }))
+            .unwrap(),
+        );
+        http.epd = Some(EpdConfig {
+            encoder_urls: vec!["http://encoder:8000".into()],
+            consumer_zmq_addrs: Default::default(),
+        });
+        ConfigValidator::validate(&http).unwrap();
     }
 
     #[test]
