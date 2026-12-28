@@ -7,7 +7,7 @@ use super::{
     QualifiedKvInput, RequestHeaders, SelectionIdentity,
 };
 use crate::core::Worker;
-use crate::session_affinity::{AffinityOutcome, SessionAffinity, SessionCounts};
+use crate::session_affinity::{PinRequest, SessionAffinity, SessionCounts};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -79,32 +79,30 @@ impl RegularRequest<'_> {
         }
 
         let index = if let Some(affinity) = pin {
-            let (index, outcome) = affinity.route(
-                session_key,
-                available,
-                excluded,
-                self.policy.ranks_by_load(),
-                |counts| {
-                    self.first_pick(available, excluded, counts, || {
-                        legacy_input(LegacyText::Request)
-                    })
+            // Prepare the cache-aware prompt once so a sticky hit can record
+            // it without ranking again. Bind and miss still go through first_pick.
+            let prepared = cache_aware_policy(self.policy).and_then(|cache| {
+                cache.prepare_selection(
+                    available,
+                    self.tokens,
+                    self.model_id,
+                    self.lora_name,
+                    self.cache_salt,
+                )
+            });
+            let (index, _) = affinity.select(
+                self.policy,
+                PinRequest {
+                    key: session_key,
+                    registered: available,
+                    candidates: available,
+                    excluded,
+                    stage: "regular",
+                    hold: None,
                 },
+                |skip| self.first_pick(available, skip, None, || legacy_input(LegacyText::Request)),
+                |_| prepared.as_ref(),
             )?;
-            if outcome == AffinityOutcome::StickyHit {
-                let worker = available.get(index)?;
-                // A sticky hit skips policy selection. Record the prompt
-                // on the pinned worker and account for that decision once.
-                if let Some(cache) = cache_aware_policy(self.policy) {
-                    cache.record_prompt(
-                        worker,
-                        self.tokens,
-                        self.model_id,
-                        self.lora_name,
-                        self.cache_salt,
-                    );
-                }
-                worker.record_processed_policy_decision(self.policy.name());
-            }
             index
         } else if kv_aware_ops(self.policy).is_some() {
             // A retry exclusion must not rewrite a still-valid binding.

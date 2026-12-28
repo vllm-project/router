@@ -28,7 +28,6 @@ pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
@@ -156,6 +155,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         _loads: &[(usize, usize)],
     ) -> Option<usize> {
         None
+    }
+
+    /// Count a request that a session pin placed on `worker` without running
+    /// this policy. `prompt` is the prefix selection prepared for that worker;
+    /// a policy that keeps a prefix tree records it there.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        _prompt: Option<&PreparedCacheSelection>,
+        _stage: &'static str,
+    ) {
+        worker.record_processed_policy_decision(self.name());
     }
 
     /// Update policy state after request completion

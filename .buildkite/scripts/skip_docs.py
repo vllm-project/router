@@ -18,7 +18,11 @@ from changed_files import ROOT, resolve_changed_files
 
 
 def is_doc(path: str) -> bool:
-    return path.startswith("docs/") or path.endswith(".md") or path == "mkdocs.yml"
+    return (
+        path.startswith("docs/")
+        or path.endswith(".md")
+        or path in {"mkdocs.yml", ".github/CODEOWNERS"}
+    )
 
 
 def docs_only_change(env: Mapping[str, str]) -> bool:

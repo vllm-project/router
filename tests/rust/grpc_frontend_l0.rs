@@ -193,6 +193,10 @@ async fn grpc_frontend_cache_parity_metrics_streaming_and_retries() {
         kv_aware_session_affinity_ttl_secs: None,
         session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
         session_affinity_ttl_secs: 7200,
+        prefill_session_affinity: None,
+        decode_session_affinity: None,
+        prefill_session_affinity_ttl_secs: None,
+        decode_session_affinity_ttl_secs: None,
         retry: RetryConfig {
             max_retries: 2,
             initial_backoff_ms: 1,
