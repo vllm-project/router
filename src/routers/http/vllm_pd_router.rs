@@ -3277,6 +3277,121 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn deferred_decode_timeout_preserves_cache_history_and_accounting() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        use crate::protocols::spec::cache_routing::token_ids;
+
+        let router = test_vllm_pd_router().await;
+        let runtime = &router.runtime;
+        let cache = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        }));
+        let policy: Arc<dyn LoadBalancingPolicy> = cache.clone();
+        runtime.policy_registry.set_decode_policy(policy.clone());
+        let prefill = Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let registry = &runtime.pd_router.worker_registry;
+        registry.register(Arc::new(BasicWorker::new(
+            "http://d".into(),
+            WorkerType::Decode,
+        )));
+        let decode = registry.get_decode_workers();
+        let request = json!({"model": "test", "prompt": "hello"});
+        let route = "/v1/completions";
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3]]);
+        let key = token_ids(&prompts[0]);
+        let admission = runtime
+            .admit_pair_with_tokens(
+                &[prefill],
+                &decode,
+                &request,
+                route,
+                None,
+                true,
+                Some(&prompts),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let attempt = admission.attempt;
+        attempt.finish_prefill();
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            admission.selection.decode.endpoint,
+            admission.decode_tokens,
+            admission.affinity_key,
+            &request,
+            route,
+            Some(prompts),
+        );
+        let prepared = cache
+            .prepare_cache_selection(
+                &decode,
+                &input.decode_tokens.as_ref().unwrap().tokens,
+                input.model_id.as_deref(),
+                None,
+                None,
+            )
+            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        // The recorder only observes this Decode, regardless of its metric slot.
+        let processed = "vllm_router_processed_requests_total{";
+        let budget = Duration::from_millis(10);
+        // Both the prefix path and the missing-token fallback must be discardable.
+        for selection in [Some(prepared), None] {
+            let result = runtime.commit_decode(
+                &attempt,
+                &input,
+                &request,
+                &decode,
+                (&policy, selection, None),
+                Some(tokio::time::Instant::now() + budget),
+                |_, _| {
+                    // Expire between the two checks while the load lock is held.
+                    let _ = futures::FutureExt::now_or_never(tokio::time::advance(budget));
+                    true
+                },
+            );
+            assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
+            assert!(attempt.decode_pending_commit());
+            assert_eq!(cache.tenant_prefix_credit(&key, decode[0].url()), 0);
+            let scrape = handle.render();
+            assert!(!scrape.contains(processed), "{scrape}");
+            assert!(
+                !scrape.contains("vllm_router_policy_decisions_total{"),
+                "{scrape}"
+            );
+            assert!(
+                !scrape.contains("vllm_router_prefix_routing_decisions_total"),
+                "{scrape}"
+            );
+        }
+
+        let selected = runtime
+            .select_and_commit_decode(&attempt, &input, &request, None, false)
+            .await
+            .unwrap();
+        assert_eq!(cache.tenant_prefix_credit(&key, selected.url()), key.len());
+        assert_eq!(selected.processed_requests(), 1);
+        let scrape = handle.render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line.starts_with(processed) && line.ends_with("} 1")),
+            "{scrape}"
+        );
+        attempt.release();
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn deferred_decode_timed_out_rebind_keeps_previous_target() {
         use crate::policies::{KvAffinityTable, KvAwarePolicy};
 
