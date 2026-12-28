@@ -144,6 +144,7 @@ pub(super) fn select_stage(
         }
     }
     let mut decode_prices_used = false;
+    let mut cache_plan = None;
     let (picked, decode_plan) = if let (Stage::Decode, Some(kv)) = (stage, kv) {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
@@ -195,7 +196,7 @@ pub(super) fn select_stage(
         } else {
             context.decode_cache
         };
-        let picked = cache.select_prepared(
+        let plan = cache.plan_prepared(
             &projected,
             prepared,
             if stage == Stage::Prefill {
@@ -205,6 +206,8 @@ pub(super) fn select_stage(
             },
             context.probe,
         )?;
+        let picked = plan.index;
+        cache_plan = Some(plan);
         (picked, None)
     } else {
         let picked =
@@ -324,9 +327,12 @@ pub(super) fn select_stage(
         }),
     );
     // The caller holds the load ledger lock. Check the deadline after scoring,
-    // before publishing affinity and returning the decision for reservation.
+    // before publishing session affinity, cache history or cache accounting.
     if !can_commit() {
         return None;
+    }
+    if let Some(plan) = cache_plan {
+        plan.commit();
     }
     if let Some(plan) = decode_plan {
         let pick = plan.commit();
