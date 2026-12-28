@@ -32,7 +32,8 @@ Scheduled and explicit `NIGHTLY=1` builds bypass the docs exemption and filters.
 For code PRs to the default branch, the bootstrap fails before any build or
 test upload until a test label is present. Either label starts one CPU suite
 per build, even when both labels are present. New commits on a labeled PR
-rerun L1. Enable label change rebuilds or rebuild manually after labeling.
+rerun L1. Label changes must trigger a new build. Rebuilding an old build
+reuses its original labels.
 Verified docs-only PRs remain exempt. GPU work waits for the merge queue.
 Manual merge and Merge when ready use the same queue path.
 With both labels, each suite filters independently. Ready smokes and Nightly
@@ -47,7 +48,8 @@ continues in `release-pipeline.yml`.
 1. Pilot on a protected target with a matching Buildkite pipeline default
    branch. Enable GitHub Merge groups events and Buildkite Build merge queues
    and Cancel builds for destroyed merge groups. Avoid duplicate branch builds
-   for `gh-readonly-queue/*`. Enable PR builds and label change rebuilds.
+   for `gh-readonly-queue/*`. Enable PR builds and
+   [Build when pull request labels are changed](https://buildkite.com/docs/pipelines/source-control/github).
 2. Install PyYAML on bootstrap agents. Supply a short-lived, read-only GitHub
    App token as `ROUTER_QUEUE_READ_TOKEN` only to the queue bootstrap and final
    verification jobs through a trusted agent hook. Limit it to public Router

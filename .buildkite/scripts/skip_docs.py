@@ -94,7 +94,7 @@ def plan(env: Mapping[str, str]) -> dict | None:
         labels = env.get("BUILDKITE_PULL_REQUEST_LABELS", "").split(",")
         if queue_entry.LABELS.isdisjoint(labels):
             # A successful no-op would satisfy the required PR check without L1.
-            raise SystemExit("Apply ready or nightly-test and rebuild to start L1.")
+            raise SystemExit("Apply ready or nightly-test to trigger a new L1 build.")
     return bootstrap({"precheck"})
 
 
