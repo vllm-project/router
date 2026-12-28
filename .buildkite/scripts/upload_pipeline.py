@@ -10,8 +10,9 @@ env entry of the same name, so the secret stays under the alias until the job
 shell runs.
 
 With ``--filter-pr-changes``, omit steps whose ``source_file_dependencies``
-match no changed files. A dependency is a file path or a directory ending in
-``/``. Steps without dependencies and builds without a verified diff run.
+match no changed files. Use exact paths, directories ending in ``/``, or a
+filename glob within one directory. Steps without dependencies and builds
+without a verified diff run.
 
 Usage:
   python3 .buildkite/scripts/upload_pipeline.py .buildkite/test-ready.yml
@@ -25,6 +26,7 @@ import copy
 import os
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +113,17 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
+def _matches_dependency(path: str, dependency: str) -> bool:
+    if dependency.endswith("/"):
+        return path.startswith(dependency)
+    if "*" not in dependency:
+        return path == dependency
+    # Keep shared helpers such as perf/*.py separate from individual suites.
+    directory, _, name = path.rpartition("/")
+    parent, _, pattern = dependency.rpartition("/")
+    return directory == parent and fnmatchcase(name, pattern)
+
+
 def expand_steps(
     steps: list[Any],
     presets: dict[str, dict[str, Any]],
@@ -134,8 +147,7 @@ def expand_steps(
                     f"in step {_step_label(step)!r}"
                 )
             if changed_files is not None and not any(
-                path == dependency
-                or (dependency.endswith("/") and path.startswith(dependency))
+                _matches_dependency(path, dependency)
                 for path in changed_files
                 for dependency in dependencies
             ):
@@ -209,10 +221,15 @@ def main(argv: list[str] | None = None) -> int:
     changed_files = None
     if args.filter_pr_changes:
         pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
-        if pull_request.isdecimal():
-            changed_files = resolve_changed_files(os.environ)
-        else:
+        if not pull_request.isdecimal():
             print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
+        elif args.pipeline.name == "test-nightly.yml" and any(
+            os.environ.get(flag) == "1"
+            for flag in ("ROCM_ONLY", "RUN_ROCM_XGMI", "RUN_ROCM_RDMA")
+        ):
+            print("Skipping PR path filtering for explicit ROCm runs.", file=sys.stderr)
+        else:
+            changed_files = resolve_changed_files(os.environ)
     content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)

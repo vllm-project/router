@@ -1,10 +1,13 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
+use super::pd_request_gate::{gate_key, Cost, Permit, RequestGates};
+use super::pd_types::ProgramWork;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
 use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
+use crate::program_core::binding::ProgramTargetEligibility;
 use crate::program_core::{
     max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramDispatch,
     ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
@@ -53,6 +56,12 @@ pub(super) struct PdProgramExecution {
     pub discovery: bool,
     prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
     prefill_limit: usize,
+    decode_gates: RequestGates,
+    decode_priority_chunk_tokens: u32,
+    pub worker_check_interval: Duration,
+    pub reserve_prefill_work: bool,
+    pub prefill_recompute_weight: u32,
+    pub guarded_local_prefill: bool,
     queue_timeout: Duration,
 }
 
@@ -114,10 +123,21 @@ impl PdProgramRuntime {
         let observation_scheduler = scheduler.clone();
         let workers = ctx.worker_registry.clone();
         let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let grpc = !discovery
+            && workers
+                .get_decode_workers()
+                .iter()
+                .any(|w| crate::backend::is_grpc_url(w.url()));
+        let pressure_urls = if grpc {
+            scheduler.metrics_base_urls()
+        } else {
+            Default::default()
+        };
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(pressure_urls.clone());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -200,7 +220,8 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let metrics_url = pressure_urls.get(&url).unwrap_or(&url);
+                            let endpoint = format!("{}/metrics", metrics_url.trim_end_matches('/'));
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -250,7 +271,14 @@ impl PdProgramRuntime {
                 for pool in observation_scheduler.model_pools() {
                     observation_scheduler.sync_targets(&pool, &targets);
                 }
-                let epoch = observation_scheduler.begin_observation(&targets);
+                let mut epoch = observation_scheduler.begin_observation(&targets);
+                if grpc {
+                    super::program_adapter::guard_registered_samples(
+                        &mut epoch,
+                        &workers,
+                        WorkerType::Decode,
+                    );
+                }
                 let (observations, failures) = provider.observe(&targets).await;
                 for failure in failures {
                     warn!(error = %failure.error, "PD metrics scrape failed");
@@ -261,13 +289,13 @@ impl PdProgramRuntime {
                     services
                         .get_prefill_instances()
                         .iter()
-                        .map(|(url, _)| discovered_target(url).id)
+                        .map(|(url, _)| gate_key(&discovered_target(url).id))
                         .collect()
                 } else {
                     workers
                         .get_prefill_workers()
                         .iter()
-                        .map(|w| w.url().to_string())
+                        .map(|w| gate_key(w.url()))
                         .collect()
                 };
                 observer_gates.lock().retain(|id, gate| {
@@ -286,6 +314,15 @@ impl PdProgramRuntime {
                 discovery,
                 prefill_gates,
                 prefill_limit: config.pd.max_prefill_requests_per_target,
+                decode_gates: RequestGates::new(
+                    config.pd.max_decode_requests_per_target,
+                    config.pd.decode_priority_max_wait_seconds,
+                ),
+                decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                guarded_local_prefill: config.pd.guarded_local_prefill,
+                worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
+                reserve_prefill_work: config.pd.reserve_prefill_work,
+                prefill_recompute_weight: config.pd.prefill_recompute_weight,
                 queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             },
             scheduler,
@@ -301,9 +338,11 @@ impl PdProgramRuntime {
         headers: Option<&HeaderMap>,
         request: &Value,
         path: &str,
-        targets: &[ProgramTarget],
+        (targets, eligibility): (&[ProgramTarget], Option<Arc<dyn ProgramTargetEligibility>>),
+        prepared_prompts: Option<&[Vec<u32>]>,
+        scorer: Option<&dyn crate::program_scheduling::SessionRankScorer>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
-        let pool = model_pool(headers, request);
+        let pool = model_pool(headers, request, eligibility.is_some());
         let Some(mut identity) = ProgramIdentity::from_request_with_enable_key(
             headers,
             Some(request),
@@ -313,11 +352,20 @@ impl PdProgramRuntime {
         else {
             return Ok(None);
         };
+        if eligibility
+            .as_ref()
+            .is_some_and(|eligibility| !targets.iter().any(|target| eligibility.allows(&target.id)))
+        {
+            return Err(ScheduleError::NoTargets);
+        }
         // The whole request includes templates, tools and multimodal envelopes.
         // HTTP token estimation is advisory; engine physical limits remain authoritative.
-        let (tokens, calibration) = if let Some(tokens) = explicit_completion_tokens(request, path)
+        let prepared_tokens = prepared_prompts.map(|batch| batch.iter().map(Vec::len).sum());
+        let (tokens, calibration) = if let Some(tokens) =
+            prepared_tokens.or_else(|| explicit_completion_tokens(request, path))
         {
-            // A flat token-ID prompt is already tokenized. Counting its JSON
+            // gRPC has already truncated the prompt to the dispatched IDs.
+            // A flat HTTP token-ID prompt is also tokenized. Counting its JSON
             // digits over-reserves admission and can strand first-turn waiters.
             // Empty calibration input keeps this exact count from changing the
             // byte estimator used for text/chat requests in the same pool.
@@ -331,14 +379,24 @@ impl PdProgramRuntime {
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
         let default_output = self.scheduler.decode_buffer_tokens();
-        reserve_output_budget(&mut identity, request, path, default_output);
+        reserve_output_budget(
+            &mut identity,
+            request,
+            path,
+            default_output,
+            prepared_tokens.is_some(),
+        );
+        self.scheduler.sync_targets(identity.model_pool(), targets);
         let dispatch = self
             .scheduler
-            .acquire(
+            .acquire_with_scorer(
                 identity,
                 crate::program_core::ContextTokens::estimated(tokens),
                 targets,
+                // Keep legacy Decode binding independent of the request prefix.
                 None,
+                scorer,
+                eligibility,
             )
             .await?;
         Ok(Some(ProgramCompletion::new(
@@ -366,6 +424,29 @@ impl PdProgramExecution {
         check_queue_deadline(self.queue_deadline(dispatch))
     }
 
+    pub async fn reserve_decode(
+        &self,
+        dispatch: &ProgramDispatch,
+        work: ProgramWork,
+    ) -> Result<Option<Arc<Permit>>, ScheduleError> {
+        if !self.decode_gates.enabled() {
+            return Ok(None);
+        }
+        let remaining = self
+            .queue_deadline(dispatch)
+            .saturating_duration_since(tokio::time::Instant::now());
+        let context = work.context_tokens;
+        let cost = Cost::new(
+            work.missing_tokens.or(context),
+            context,
+            self.decode_priority_chunk_tokens,
+        );
+        self.decode_gates
+            .acquire(&dispatch.target_id, cost, remaining)
+            .await
+            .map(|permit| Some(Arc::new(permit)))
+    }
+
     pub async fn reserve_prefill(
         &self,
         worker_id: &str,
@@ -373,10 +454,11 @@ impl PdProgramExecution {
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
         self.check_queue_budget(dispatch)?;
         let deadline = self.queue_deadline(dispatch);
+        let key = gate_key(worker_id);
         let gate = self
             .prefill_gates
             .lock()
-            .entry(worker_id.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
         within_queue_deadline(deadline, gate.acquire_owned())
@@ -430,7 +512,7 @@ async fn refresh_kv_workers(
     *previous = urls;
 }
 
-fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
+pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
     if path != "/v1/completions" {
         return None;
     }
@@ -469,12 +551,20 @@ fn completion_prompt_count(request: &Value, path: &str) -> usize {
     }
 }
 
-fn requested_output_budget(request: &Value, path: &str, default_output: usize) -> Option<usize> {
+fn reserve_output_budget(
+    identity: &mut ProgramIdentity,
+    request: &Value,
+    path: &str,
+    default_output: usize,
+    grpc: bool,
+) {
     let wire_limit = request
         .get("max_completion_tokens")
         .or_else(|| request.get("max_tokens"))
         .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok());
+        .and_then(|n| usize::try_from(n).ok())
+        // GenerateStream encodes both omission and zero as max_new_tokens = 0.
+        .filter(|&n| !grpc || n != 0);
     let choices = request.get("n").and_then(Value::as_u64).unwrap_or(1).max(1);
     let best_of = if path == "/v1/completions" {
         request
@@ -492,25 +582,13 @@ fn requested_output_budget(request: &Value, path: &str, default_output: usize) -
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
     let prompt_count = completion_prompt_count(request, path);
-    let per_choice = wire_limit.unwrap_or(default_output);
-    if wire_limit.is_none() && choices == 1 && prompt_count == 1 {
-        return None;
-    }
-    Some(
-        per_choice
-            .saturating_mul(choices)
-            .saturating_mul(prompt_count),
-    )
-}
-
-fn reserve_output_budget(
-    identity: &mut ProgramIdentity,
-    request: &Value,
-    path: &str,
-    default_output: usize,
-) {
-    if let Some(limit) = requested_output_budget(request, path, default_output) {
-        identity.reserve_pd_output(limit);
+    if wire_limit.is_some() || choices > 1 || prompt_count > 1 {
+        identity.reserve_pd_output(
+            wire_limit
+                .unwrap_or(default_output)
+                .saturating_mul(choices)
+                .saturating_mul(prompt_count),
+        );
     }
 }
 
@@ -526,21 +604,28 @@ impl Drop for PdProgramRuntime {
     }
 }
 
-pub(super) fn model_pool(headers: Option<&HeaderMap>, request: &Value) -> String {
+fn model_pool(
+    headers: Option<&HeaderMap>,
+    request: &Value,
+    distinguish_missing_model: bool,
+) -> String {
     // Isolate credentials without retaining or logging them. With gateway auth,
     // deploy one authoritative Router shard per authenticated tenant/pool.
     let principal = headers
         .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let model = request.get("model").and_then(Value::as_str);
     let mut digest = Sha256::new();
     digest.update((principal.len() as u64).to_le_bytes());
     digest.update(principal);
-    digest.update(model.as_bytes());
+    // Model-aware admission can use any worker when no model is named. Its
+    // eligibility differs from an explicit model named "default".
+    digest.update(match model {
+        Some(model) => model.as_bytes(),
+        None if distinguish_missing_model => &[0xff],
+        None => b"default",
+    });
     format!("pd:{:x}", digest.finalize())
 }
 
@@ -646,7 +731,7 @@ fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usi
     reported_dp.unwrap_or(configured_dp).max(1)
 }
 
-fn decode_targets(
+pub(super) fn decode_targets(
     workers: &WorkerRegistry,
     services: &ServiceRegistry,
     discovery: bool,
@@ -1020,101 +1105,63 @@ mod tests {
         );
     }
 
+    fn output_budget(body: &Value, path: &str, grpc: bool) -> Option<usize> {
+        let mut identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{"program_id":"budget","expected_resume":true}}})),
+            Some("model"),
+        ).unwrap().unwrap();
+        reserve_output_budget(&mut identity, body, path, 100, grpc);
+        identity.request_hints().expected_output_tokens
+    }
+
+    #[test]
+    fn grpc_default_wire_limit_has_one_reservation() {
+        use crate::backend::convert::{chat_to_generate_request, prepare_grpc_completion};
+        for limit in [None, Some(0), Some(12)] {
+            let body = json!({"prompt":[1,2], "max_tokens":limit});
+            let prepared =
+                prepare_grpc_completion(&serde_json::from_value(body.clone()).unwrap()).unwrap();
+            let wire = chat_to_generate_request(&prepared.chat, prepared.token_ids, "id".into())
+                .unwrap()
+                .stopping
+                .unwrap()
+                .max_new_tokens;
+            let budget = output_budget(&body, "/v1/completions", true);
+            assert_eq!(budget, (wire > 0).then_some(wire as usize));
+            assert_eq!(output_budget(&body, "/v1/completions", false), limit);
+        }
+    }
+
     #[test]
     fn generated_choices_are_included_in_pd_output_reservation() {
-        const DEFAULT_OUTPUT: usize = 100;
-        let identity = || {
-            ProgramIdentity::from_request(
-                None,
-                Some(&json!({"vllm_xargs":{"agentic_context":{
-                    "program_id":"budget","expected_resume":true
-                }}})),
-                Some("model"),
-            )
-            .unwrap()
-            .unwrap()
-        };
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_completion_tokens":128,"n":2}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(192));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":["first","second","third"]}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(300));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(512));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(400));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":1}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, None);
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":0}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
+        let chat = "/v1/chat/completions";
+        let completions = "/v1/completions";
+        for (path, body, expected) in [
+            (chat, json!({"max_tokens":256,"n":4}), Some(1024)),
+            (chat, json!({"max_completion_tokens":128,"n":2}), Some(256)),
+            (
+                completions,
+                json!({"max_tokens":256,"n":2,"best_of":4}),
+                Some(1024),
+            ),
+            (
+                completions,
+                json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
+                Some(192),
+            ),
+            (
+                completions,
+                json!({"prompt":["first","second","third"]}),
+                Some(300),
+            ),
+            (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
+            (chat, json!({"n":4}), Some(400)),
+            (chat, json!({"n":1}), None),
+            (chat, json!({"max_tokens":256,"n":0}), Some(256)),
+        ] {
+            assert_eq!(output_budget(&body, path, false), expected, "{path} {body}");
+        }
     }
 
     #[test]
@@ -1125,8 +1172,8 @@ mod tests {
         assert_eq!(decode_instance_size(None, 0), 1);
     }
 
-    #[tokio::test]
-    async fn prefill_inherits_arrival_and_rejects_a_late_ready_permit() {
+    #[tokio::test(start_paused = true)]
+    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
         let (scheduler, turn) = completion().await;
         let gate = Arc::new(Semaphore::new(1));
         let runtime = PdProgramExecution {
@@ -1135,15 +1182,34 @@ mod tests {
             worker_registry: Arc::new(WorkerRegistry::new()),
             discovery: false,
             prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            guarded_local_prefill: false,
+            worker_check_interval: Duration::from_millis(10),
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
+            decode_gates: RequestGates::new(1, 1),
+            decode_priority_chunk_tokens: 0,
             prefill_limit: 1,
-            queue_timeout: Duration::from_millis(40),
+            queue_timeout: Duration::from_secs(100),
         };
-        let held = gate.clone().acquire_owned().await.unwrap();
+        let work = ProgramWork {
+            missing_tokens: Some(5),
+            context_tokens: Some(10),
+        };
+        let acquire_decode = || runtime.reserve_decode(turn.dispatch(), work);
+        let first_decode = acquire_decode().await.unwrap().unwrap();
+        let held_prefill = gate.clone().acquire_owned().await.unwrap();
+        let mut waiting_decode = Box::pin(acquire_decode());
+        assert!(futures::poll!(&mut waiting_decode).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        drop(first_decode);
+        let waiting_decode = waiting_decode.await.unwrap().unwrap();
+
         let mut pending = Box::pin(runtime.reserve_prefill("P", turn.dispatch()));
         assert!(futures::poll!(&mut pending).is_pending());
-        // Do not poll until *both* the deadline and the permit are ready.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(held);
+        // Prefill has 40 seconds left from the original arrival, including
+        // the wait before Decode granted its permit.
+        tokio::time::advance(Duration::from_secs(41)).await;
+        drop(held_prefill);
         assert!(matches!(pending.await, Err(ScheduleError::QueueTimeout)));
         // A retry with the original registration gets no new time, even at an idle P.
         assert!(matches!(
@@ -1151,6 +1217,7 @@ mod tests {
             Err(ScheduleError::QueueTimeout)
         ));
         assert_eq!(gate.available_permits(), 1);
+        drop(waiting_decode);
         turn.finish(false);
     }
 
@@ -1185,14 +1252,18 @@ mod tests {
         let mut b = HeaderMap::new();
         b.insert("authorization", "Bearer tenant-b".parse().unwrap());
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&b), &json!({"model":"m"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&b), &json!({"model":"m"}), false)
         );
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&a), &json!({"model":"m2"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&a), &json!({"model":"m2"}), false)
         );
-        assert!(!model_pool(Some(&a), &json!({"model":"m"})).contains("tenant-a"));
+        assert!(!model_pool(Some(&a), &json!({"model":"m"}), false).contains("tenant-a"));
+        assert_ne!(
+            model_pool(None, &json!({}), true),
+            model_pool(None, &json!({"model":"default"}), true)
+        );
     }
 
     #[tokio::test]
