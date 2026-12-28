@@ -2023,7 +2023,13 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
-                } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                } = WorkerAttempt::start(
+                    selection,
+                    policy.as_ref(),
+                    program_completion.is_some(),
+                    pin.as_ref()
+                        .is_some_and(|pin| pin.needs_request_load(policy.name())),
+                );
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -3100,8 +3106,13 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
-        let attempt =
-            WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        let attempt = WorkerAttempt::start(
+            selection,
+            policy.as_ref(),
+            program_completion.is_some(),
+            pin.as_ref()
+                .is_some_and(|pin| pin.needs_request_load(policy.name())),
+        );
         self.send_transparent_request(
             dispatch::TransparentDispatch {
                 headers,
