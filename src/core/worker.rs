@@ -657,7 +657,7 @@ impl BasicWorker {
         self
     }
 
-    /// Engine-discovered P/D workers are built per request outside WorkerRegistry.
+    /// Engine-discovered P/D workers are built outside WorkerRegistry.
     pub(crate) fn with_discovery_metrics(mut self) -> Self {
         self.load = Arc::new(WorkerLoad {
             discovery_load_key: Some(RouterMetrics::worker_load_key(self.url())),
