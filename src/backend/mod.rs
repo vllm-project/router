@@ -80,6 +80,7 @@ pub(crate) mod stream_output {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    #[cfg(test)]
     use tokio::sync::mpsc::UnboundedSender;
 
     pub(crate) struct OutputFrameProducer {
@@ -110,6 +111,9 @@ pub(crate) mod stream_output {
 
     impl OutputFrameProducer {
         /// Own both indexing and enqueueing so every emitted chunk is counted.
+        /// Unbounded path is test-only; production gRPC/HTTP SSE uses `send_bounded`.
+        #[cfg(test)]
+        #[cfg_attr(coverage_nightly, coverage(off))]
         pub(crate) fn send<T, E>(
             &mut self,
             tx: &UnboundedSender<Result<T, E>>,
