@@ -51,7 +51,12 @@ fn resolve(slices: &[EndpointSlice]) -> EndpointResolution {
     )
 }
 
-fn expected_endpoint(uid: &str, address: &str, model_id: &str) -> DiscoveredEndpoint {
+fn expected_endpoint(
+    uid: &str,
+    address: &str,
+    model_id: &str,
+    role: Option<Role>,
+) -> DiscoveredEndpoint {
     DiscoveredEndpoint {
         service: ServiceBinding {
             namespace: "inference".into(),
@@ -59,6 +64,7 @@ fn expected_endpoint(uid: &str, address: &str, model_id: &str) -> DiscoveredEndp
             uid: "svc-1".into(),
             model_id: model_id.into(),
             port_name: "http".into(),
+            role,
         },
         pod_uid: uid.into(),
         address: address.parse().unwrap(),
@@ -119,6 +125,7 @@ mod service_contract {
             (INFERENCE_PORT_ANNOTATION, " http"),
             (INFERENCE_PORT_ANNOTATION, "http "),
             (INFERENCE_PORT_ANNOTATION, "\thttp\n"),
+            (ROLE_ANNOTATION, " prefill"),
         ] {
             let mut input = service();
             input
@@ -172,6 +179,64 @@ mod service_contract {
             assert_eq!(error.field, "spec.ports", "{ports}");
         }
     }
+
+    #[test]
+    fn absent_role_yields_none_for_every_absent_form() {
+        for annotations in [
+            json!({
+                "router.vllm.ai/model-id": "model-a",
+                "router.vllm.ai/inference-port": "http"
+            }),
+            json!({
+                "router.vllm.ai/model-id": "model-a",
+                "router.vllm.ai/inference-port": "http",
+                "example.com/unrelated": "ignored"
+            }),
+        ] {
+            let mut input = service_json();
+            input["metadata"]["annotations"] = annotations.clone();
+            let binding = parse_service(&serde_json::from_value(input).unwrap()).unwrap();
+            assert_eq!(binding.role, None, "{annotations}");
+        }
+    }
+
+    #[test]
+    fn role_annotation_parses_prefill_and_decode() {
+        for (value, expected) in [("prefill", Role::Prefill), ("decode", Role::Decode)] {
+            let mut input = service();
+            input
+                .metadata
+                .annotations
+                .as_mut()
+                .unwrap()
+                .insert(ROLE_ANNOTATION.into(), value.into());
+            let binding = parse_service(&input).unwrap();
+            assert_eq!(binding.role, Some(expected));
+            assert_eq!(binding.model_id, "model-a");
+            assert_eq!(binding.port_name, "http");
+        }
+    }
+
+    #[test]
+    fn unrecognized_role_values_are_rejected_with_pointing_diagnostics() {
+        for value in ["perfill", "Prefill", "BOTH", ""] {
+            let mut input = service();
+            input
+                .metadata
+                .annotations
+                .as_mut()
+                .unwrap()
+                .insert(ROLE_ANNOTATION.into(), value.into());
+            let error = parse_service(&input).unwrap_err();
+            assert_eq!(error.resource, "Service inference/chat", "{value}");
+            assert_eq!(
+                error.field,
+                format!("metadata.annotations[{ROLE_ANNOTATION}]"),
+                "{value}"
+            );
+            assert_eq!(error.message, "must be prefill or decode", "{value}");
+        }
+    }
 }
 
 mod endpoint_resolution {
@@ -200,8 +265,8 @@ mod endpoint_resolution {
             assert_eq!(
                 result.endpoints,
                 vec![
-                    expected_endpoint("pod-1", "10.0.0.1:8000", model_id),
-                    expected_endpoint("pod-2", "10.0.0.2:8000", model_id),
+                    expected_endpoint("pod-1", "10.0.0.1:8000", model_id, None),
+                    expected_endpoint("pod-2", "10.0.0.2:8000", model_id, None),
                 ]
             );
             assert_diagnostics(&result, &[]);
@@ -220,8 +285,8 @@ mod endpoint_resolution {
         assert_eq!(
             result.endpoints,
             vec![
-                expected_endpoint("pod-1", "10.0.0.1:8000", "model-a"),
-                expected_endpoint("pod-1", "10.0.0.1:9000", "model-a"),
+                expected_endpoint("pod-1", "10.0.0.1:8000", "model-a", None),
+                expected_endpoint("pod-1", "10.0.0.1:9000", "model-a", None),
             ]
         );
         assert_diagnostics(&result, &[]);
@@ -243,9 +308,9 @@ mod endpoint_resolution {
         assert_eq!(
             result.endpoints,
             vec![
-                expected_endpoint("pod-z", "10.0.0.1:8000", "model-a"),
-                expected_endpoint("pod-a", "10.0.0.2:8000", "model-a"),
-                expected_endpoint("pod-m", "10.0.0.3:8000", "model-a"),
+                expected_endpoint("pod-z", "10.0.0.1:8000", "model-a", None),
+                expected_endpoint("pod-a", "10.0.0.2:8000", "model-a", None),
+                expected_endpoint("pod-m", "10.0.0.3:8000", "model-a", None),
             ]
         );
         assert_diagnostics(&result, &[]);
@@ -268,7 +333,7 @@ mod endpoint_resolution {
     fn removing_one_duplicate_slice_keeps_the_remaining_endpoint() {
         let a = slice("a", 8000, vec![endpoint("pod-1", "10.0.0.1")]);
         let b = slice("b", 8000, vec![endpoint("pod-1", "10.0.0.1")]);
-        let expected = vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a")];
+        let expected = vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a", None)];
         assert_eq!(resolve(&[a, b.clone()]).endpoints, expected);
         assert_eq!(resolve(&[b]).endpoints, expected);
     }
@@ -293,6 +358,28 @@ mod endpoint_resolution {
                 &result,
                 &[("EndpointSlice inference/invalid-port", "ports")],
             );
+        }
+    }
+
+    #[test]
+    fn role_annotation_flows_through_to_discovered_endpoints() {
+        for (value, expected) in [("prefill", Role::Prefill), ("decode", Role::Decode)] {
+            let mut input = service();
+            input
+                .metadata
+                .annotations
+                .as_mut()
+                .unwrap()
+                .insert(ROLE_ANNOTATION.into(), value.into());
+            let slices = [slice("a", 8000, vec![endpoint("pod-1", "10.0.0.1")])];
+            let result = resolve_endpoints(
+                &parse_service(&input).unwrap(),
+                &slices,
+                AddressFamily::Ipv4,
+            );
+            assert_eq!(result.endpoints.len(), 1, "{value}");
+            assert_eq!(result.endpoints[0].service.role, Some(expected), "{value}");
+            assert_diagnostics(&result, &[]);
         }
     }
 }
@@ -323,7 +410,7 @@ mod readiness {
                     });
                     let result = resolve(&[slice("a", 8000, vec![target])]);
                     let expected = if eligible.contains(&(ready, serving, terminating)) {
-                        vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a")]
+                        vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a", None)]
                     } else {
                         vec![]
                     };
@@ -353,7 +440,7 @@ mod readiness {
         let result = resolve(&[a.clone(), b.clone()]);
         assert_eq!(
             result.endpoints,
-            vec![expected_endpoint("pod-2", "10.0.0.2:8000", "model-a")]
+            vec![expected_endpoint("pod-2", "10.0.0.2:8000", "model-a", None)]
         );
         assert_diagnostics(
             &result,
@@ -397,7 +484,12 @@ mod slice_lifecycle {
             let result = resolve(&[deleting.clone(), live.clone()]);
             assert_eq!(
                 result.endpoints,
-                vec![expected_endpoint("new-pod", "10.0.0.1:8000", "model-a")]
+                vec![expected_endpoint(
+                    "new-pod",
+                    "10.0.0.1:8000",
+                    "model-a",
+                    None
+                )]
             );
             assert_diagnostics(&result, &[]);
             assert_eq!(result, resolve(&[live.clone(), deleting]));
@@ -411,7 +503,7 @@ mod slice_lifecycle {
         let result = resolve(&[deleting.clone(), live.clone()]);
         assert_eq!(
             result.endpoints,
-            vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a")]
+            vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a", None)]
         );
         assert_diagnostics(&result, &[]);
         assert_eq!(result, resolve(&[live, deleting]));
@@ -570,7 +662,7 @@ mod ownership_and_pod_identity {
         let result = resolve(&[slice("a", 8000, vec![target])]);
         assert_eq!(
             result.endpoints,
-            vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a")]
+            vec![expected_endpoint("pod-1", "10.0.0.1:8000", "model-a", None)]
         );
         assert_diagnostics(&result, &[]);
     }
@@ -581,7 +673,7 @@ mod ownership_and_pod_identity {
             let result = resolve(&[slice("a", 8000, vec![endpoint(uid, "10.0.0.1")])]);
             assert_eq!(
                 result.endpoints,
-                vec![expected_endpoint(uid, "10.0.0.1:8000", "model-a")]
+                vec![expected_endpoint(uid, "10.0.0.1:8000", "model-a", None)]
             );
             assert_diagnostics(&result, &[]);
         }
@@ -601,7 +693,12 @@ mod ownership_and_pod_identity {
         let result = resolve(&[a.clone(), b.clone()]);
         assert_eq!(
             result.endpoints,
-            vec![expected_endpoint("unrelated", "10.0.0.2:8000", "model-a")]
+            vec![expected_endpoint(
+                "unrelated",
+                "10.0.0.2:8000",
+                "model-a",
+                None
+            )]
         );
         assert_diagnostics(
             &result,
@@ -630,7 +727,7 @@ mod address_families {
             let result = resolve_endpoints(&binding, &[v4.clone(), v6.clone()], family);
             assert_eq!(
                 result.endpoints,
-                vec![expected_endpoint("pod-1", address, "model-a")]
+                vec![expected_endpoint("pod-1", address, "model-a", None)]
             );
             assert_eq!(
                 format!("http://{}", result.endpoints[0].address),
@@ -654,7 +751,7 @@ mod address_families {
         let result = resolve(&[input]);
         assert_eq!(
             result.endpoints,
-            vec![expected_endpoint("pod-3", "10.0.0.3:8000", "model-a")]
+            vec![expected_endpoint("pod-3", "10.0.0.3:8000", "model-a", None)]
         );
         assert_diagnostics(
             &result,
