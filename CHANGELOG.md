@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- vLLM HTTP P/D with NIXL pull, MooncakeV2 or MoRI-IO READ now runs a `/v1/completions`
+  request with more than one prompt on Decode alone, instead of decoding every
+  prompt after the first from the first prompt's KV (#820).
 - `--session-affinity hard` now also pins P/D stages, where it used to be ignored.
   To keep the previous P/D routing, add `--prefill-session-affinity off
   --decode-session-affinity off`. See

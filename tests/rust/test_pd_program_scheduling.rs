@@ -450,8 +450,11 @@ async fn token_id_batch_uses_token_count_and_reserves_each_completion() {
     let request = serde_json::from_value(value).unwrap();
     let response = router.route_completion(None, &request, Some("test")).await;
     assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(p.calls.lock().unwrap().len(), 1);
-    assert_eq!(d.calls.lock().unwrap().len(), 1);
+    // One KV handoff cannot serve two prompts, so the batch ran on Decode alone.
+    assert!(p.calls.lock().unwrap().is_empty());
+    let decode = d.calls.lock().unwrap();
+    assert_eq!(decode.len(), 1);
+    assert_eq!(decode[0].1.get("kv_transfer_params"), None);
 }
 
 #[tokio::test]

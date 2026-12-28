@@ -14,6 +14,17 @@ async fn prepare_before_dispatch<T>(
         .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
 
+/// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
+/// as its own engine request; a string or a flat token-id list is one prompt.
+fn completion_prompt_count(request: &Value) -> usize {
+    let count = |prompts: &Value| match prompts {
+        Value::Null => 0,
+        Value::Array(items) if !items.first().is_some_and(Value::is_number) => items.len(),
+        _ => 1,
+    };
+    count(&request["prompt_embeds"]) + count(&request["prompt"])
+}
+
 impl PdRuntime {
     /// Two-stage request processing for vLLM disaggregated mode
     ///
@@ -138,6 +149,26 @@ impl PdRuntime {
                 "Request body must be a JSON object",
             )
                 .into_response());
+        }
+        // One kv_transfer_params describes one engine request's KV; vLLM answers
+        // with the first prompt's and applies it to every prompt in Decode.
+        if path == "/v1/completions"
+            && completion_prompt_count(&original_request) > 1
+            && self.decode_copies_prefill_handoff(prefill_worker.as_ref())
+        {
+            drop(program_prefill);
+            return self
+                .dispatch_decode_only(
+                    original_request,
+                    decode_worker,
+                    path,
+                    headers,
+                    &attempt,
+                    commit,
+                    request_metrics,
+                    profiling,
+                )
+                .await;
         }
 
         // The encoder rewrites the body before dispatch, but a deferred
@@ -460,6 +491,99 @@ impl PdRuntime {
         .await
     }
 
+    /// Decode copies the Prefill response's kv_transfer_params, which vLLM fills
+    /// from the first prompt. Push modes pair each prompt by transfer_id instead.
+    pub(in crate::routers::http::vllm_pd_router) fn decode_copies_prefill_handoff(
+        &self,
+        prefill_worker: &dyn Worker,
+    ) -> bool {
+        match self.kv_connector {
+            KvConnector::Nixl => self
+                .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
+                .is_none(),
+            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read),
+            KvConnector::MooncakeV2 => true,
+            KvConnector::Mooncake => false,
+        }
+    }
+
+    /// Release P and send the request to Decode without a KV handoff, as the
+    /// prefill bypass does. Decode computed every prompt, so its usage stands.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_decode_only(
+        &self,
+        mut request: Value,
+        mut decode_worker: Arc<dyn Worker>,
+        path: &str,
+        headers: Option<&HeaderMap>,
+        attempt: &PdAttempt,
+        commit: Option<&DecodeCommitInput>,
+        request_metrics: &mut RequestMetrics<'_>,
+        profiling: &mut RequestProfiling,
+    ) -> Result<Response, PdDispatchError> {
+        debug!("vLLM P/D: several completion prompts cannot share one KV handoff; Decode only");
+        attempt.finish_prefill();
+        if let Some(observation) = attempt.kv_observation() {
+            observation.record_once(Err(UnavailableReason::PdUsageNotComparable));
+        }
+        if let Some(object) = request.as_object_mut() {
+            object.remove("kv_transfer_params");
+        }
+        if let Some(commit) = commit {
+            match self
+                .select_and_commit_decode(attempt, commit, &request, headers, false)
+                .await
+            {
+                Ok(worker) => decode_worker = worker,
+                Err((status, message)) => {
+                    RouterMetrics::record_pd_error("server_selection");
+                    request_metrics.record();
+                    return Ok((status, message).into_response());
+                }
+            }
+        }
+        let base = decode_worker.base_url().to_owned();
+        let url = decode_worker.endpoint_url(path);
+        profiling.decode = self.profiler.start(&base).await;
+        attempt.begin_decode();
+        let id = Uuid::new_v4().to_string();
+        let target = (url.as_str(), decode_worker.dp_rank());
+        let response = self
+            .send_http_decode(target, &id, (&request, path, headers))
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
+            .await
+            .map_err(|error| {
+                attempt.finish_decode();
+                PdRequestError::from_reqwest(PdPhase::Decode, error)
+            })?;
+        request_metrics.record();
+        RouterMetrics::record_pd_decode_request(&base);
+        let status = response.status();
+        if !status.is_success() {
+            RouterMetrics::record_pd_decode_error(&base);
+            attempt.finish_decode();
+            return Err(PdDispatchError::http(PdPhase::Decode, response));
+        }
+        self.profiler.stop_detached(&base, profiling.decode.take());
+        let mut response_headers = header_utils::preserve_response_headers(response.headers());
+        response_headers.remove(http::header::CONTENT_LENGTH);
+        let body = if request["stream"] == true {
+            Body::from_stream(decode_stream(response.bytes_stream()))
+        } else {
+            match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
+                .await
+                .map_err(|error| PdRequestError::from_reqwest(PdPhase::Decode, error))?
+            {
+                ResponseBody::Buffered(bytes) => {
+                    attempt.finish_decode();
+                    Body::from(bytes)
+                }
+                ResponseBody::Passthrough(body) => body,
+            }
+        };
+        response_with_body(status, &response_headers, body).map_err(Into::into)
+    }
+
     /// Static Mooncake can fail either leg first. Transfer the unfinished
     /// leg and its profile to the drain so the error path releases only its own load.
     async fn overlap_mooncake<F>(
@@ -694,5 +818,24 @@ impl PdRuntime {
             request_metrics,
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[test]
+fn completion_prompt_count_follows_the_vllm_renderer() {
+    for (request, count) in [
+        (json!({"prompt": "a"}), 1),
+        (json!({"prompt": ["a"]}), 1),
+        (json!({"prompt": [1, 2]}), 1),
+        (json!({"prompt": [[1, 2]]}), 1),
+        (json!({"prompt": ["a", "b"]}), 2),
+        (json!({"prompt": [[1], [2], [3]]}), 3),
+        (json!({"prompt": "a", "prompt_embeds": null}), 1),
+        (json!({"prompt": "a", "prompt_embeds": "AAAA"}), 2),
+        (json!({"prompt": "a", "prompt_embeds": ["AAAA", "BBBB"]}), 3),
+    ] {
+        assert_eq!(completion_prompt_count(&request), count, "{request}");
     }
 }
