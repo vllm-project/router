@@ -15,6 +15,35 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+/// Registration checks and execution permits must use the same endpoint identity.
+pub(crate) fn pd_base_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if let Some(address) = base.strip_prefix("grpc://") {
+        // Tonic replaces the path and query with the RPC method. Normalize the
+        // authority as h2c to retain IPv6, host case and default-port handling.
+        return url::Url::parse(&format!("http://{address}"))
+            .map_or_else(|_| base.to_owned(), |u| format!("grpc://{}", u.authority()));
+    }
+    url::Url::parse(base).map_or_else(
+        |_| base.to_owned(),
+        |u| u.as_str().trim_end_matches('/').to_owned(),
+    )
+}
+
+/// Aggregate and explicit DP registrations cannot independently claim
+/// the same endpoint. Distinct pinned ranks are independent.
+fn overlapping_ranks<'a>(ranks: impl Iterator<Item = (&'a str, Option<usize>)>) -> HashSet<String> {
+    let mut seen = HashMap::<_, HashSet<_>>::new();
+    let mut conflicts = HashSet::new();
+    for (url, rank) in ranks {
+        let registered = seen.entry(pd_base_url(url)).or_default();
+        if !registered.insert(rank) || (registered.len() > 1 && registered.contains(&None)) {
+            conflicts.insert(pd_base_url(url));
+        }
+    }
+    conflicts
+}
+
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
 pub struct WorkerId(String);
@@ -73,11 +102,17 @@ impl WorkerLoadSlots {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum PdRegistrationError {
+    Occupied(Arc<dyn Worker>),
+    InvalidConfiguration(String),
+}
+
 #[derive(Debug, Default)]
 struct RegisteredRanks {
     ids: HashSet<WorkerId>,
     // Only a dynamic bare P/D add reserves the endpoint against new pins.
-    // Static startup uses register() per rank, so distinct pins can coexist.
+    // Static batches track individual ranks without reserving the whole endpoint.
     // Either kind blocks a bare add and is removed by a bare URL withdrawal.
     whole_endpoint: bool,
 }
@@ -228,18 +263,19 @@ impl WorkerRegistry {
         &self,
         url: &str,
         workers: &[Arc<dyn Worker>],
+        program_scheduling: bool,
         before_publish: impl FnOnce(&str),
-    ) -> Result<(), Arc<dyn Worker>> {
+    ) -> Result<(), PdRegistrationError> {
         let mut state = self.mutation_lock.lock();
         let base = strip_dp_suffix(url);
         let whole_endpoint = base == url;
         if let Some(owner) = self.get_by_url(base) {
-            return Err(owner);
+            return Err(PdRegistrationError::Occupied(owner));
         }
         // Expanded worker URLs normalize explicit pins (e.g. @03 to @3).
         if !whole_endpoint {
             if let Some(owner) = workers.iter().find_map(|w| self.get_by_url(w.url())) {
-                return Err(owner);
+                return Err(PdRegistrationError::Occupied(owner));
             }
         }
         // A sparse group may have no @0. Report one of its actual ranks.
@@ -250,14 +286,59 @@ impl WorkerRegistry {
             .and_then(|ranks| ranks.ids.iter().next())
             .and_then(|id| self.get(id))
         {
-            return Err(owner);
+            return Err(PdRegistrationError::Occupied(owner));
         }
-        before_publish(url);
-        for worker in workers {
-            self.register_locked(worker.clone(), &mut state);
-        }
+        self.register_pd_batch_locked(&mut state, workers, program_scheduling, || {
+            before_publish(url)
+        })
+        .map_err(PdRegistrationError::InvalidConfiguration)?;
         if let Some(ranks) = state.ranks.get_mut(base) {
             ranks.whole_endpoint = whole_endpoint;
+        }
+        Ok(())
+    }
+
+    /// Check the entire registration under the same lock as publication.
+    /// A Program gate must have only one URL for each physical rank.
+    pub(crate) fn register_pd_batch(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        program_scheduling: bool,
+    ) -> Result<(), String> {
+        let mut state = self.mutation_lock.lock();
+        self.register_pd_batch_locked(&mut state, workers, program_scheduling, || {})
+    }
+
+    fn register_pd_batch_locked(
+        &self,
+        state: &mut RegistryMutations,
+        workers: &[Arc<dyn Worker>],
+        program_scheduling: bool,
+        before_publish: impl FnOnce(),
+    ) -> Result<(), String> {
+        if program_scheduling && !workers.is_empty() {
+            let current = self.get_all();
+            let pool = current
+                .iter()
+                .chain(workers)
+                .filter(|w| w.worker_type() != WorkerType::Regular);
+            let transport = crate::backend::classify_worker_urls(
+                &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
+            )?;
+            if matches!(transport, Some(crate::backend::WorkerPoolKind::Grpc)) {
+                let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
+                if let Some(worker) = workers
+                    .iter()
+                    .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
+                {
+                    return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+                }
+            }
+        }
+        // Rejected batches must not change policy counts or evict the current NIXL identity.
+        before_publish();
+        for worker in workers {
+            self.register_locked(worker.clone(), state);
         }
         Ok(())
     }
@@ -600,6 +681,13 @@ impl WorkerRegistry {
             .unwrap_or_default()
     }
 
+    /// Inspect registration metadata without cloning the whole pool.
+    pub(crate) fn any_worker(&self, matches: impl Fn(&dyn Worker) -> bool) -> bool {
+        self.workers
+            .iter()
+            .any(|entry| matches(entry.value().as_ref()))
+    }
+
     /// Get all workers
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers
@@ -893,7 +981,7 @@ mod tests {
                     scope.spawn(move || {
                         start.wait();
                         registry
-                            .try_register_pd(url, workers, |_| {})
+                            .try_register_pd(url, workers, false, |_| {})
                             .is_ok()
                             .then_some(workers)
                     })
@@ -915,15 +1003,17 @@ mod tests {
         assert!(registry.get_all().is_empty());
         let (bare_url, bare_workers) = &contenders[0];
         registry
-            .try_register_pd(bare_url, bare_workers, |_| {})
+            .try_register_pd(bare_url, bare_workers, false, |_| {})
             .unwrap();
         let owner = registry
-            .try_register_pd(contenders[2].0, &contenders[2].1, |_| {})
+            .try_register_pd(contenders[2].0, &contenders[2].1, false, |_| {})
             .unwrap_err();
-        assert!(Arc::ptr_eq(&bare_workers[0], &owner));
+        assert!(
+            matches!(owner, PdRegistrationError::Occupied(w) if Arc::ptr_eq(&bare_workers[0], &w))
+        );
         registry.remove_by_url(base).unwrap();
         registry
-            .try_register_pd(base, &contenders[1].1, |url| {
+            .try_register_pd(base, &contenders[1].1, false, |url| {
                 assert!(registry.mutation_lock.is_locked());
                 assert_eq!(url, base);
                 assert!(registry.get_by_url("http://worker:8000@0").is_none());
@@ -931,11 +1021,12 @@ mod tests {
             })
             .unwrap();
         let owner = registry
-            .try_register_pd(contenders[2].0, &contenders[2].1, |_| {
+            .try_register_pd(contenders[2].0, &contenders[2].1, false, |_| {
                 panic!("rejected add ran the publish hook")
             })
             .unwrap_err();
-        assert!(contenders[1].1.iter().any(|w| Arc::ptr_eq(w, &owner)));
+        assert!(matches!(owner, PdRegistrationError::Occupied(owner)
+            if contenders[1].1.iter().any(|w| Arc::ptr_eq(w, &owner))));
     }
 
     #[test]
@@ -950,23 +1041,111 @@ mod tests {
         let id = registry.register(pin(3));
         assert_eq!(registry.register(pin(3)), id);
         let duplicate = registry
-            .try_register_pd("http://worker:8000@03", &[pin(3)], |_| {})
+            .try_register_pd("http://worker:8000@03", &[pin(3)], false, |_| {})
             .unwrap_err();
-        assert_eq!(duplicate.url(), "http://worker:8000@3");
+        assert!(
+            matches!(duplicate, PdRegistrationError::Occupied(w) if w.url() == "http://worker:8000@3")
+        );
         registry
-            .try_register_pd("http://worker:8000@5", &[pin(5)], |_| {})
+            .try_register_pd("http://worker:8000@5", &[pin(5)], false, |_| {})
             .unwrap();
         registry.remove(&id).unwrap();
         let owner = registry
-            .try_register_pd(base, &[pin(0), pin(1)], |_| {})
+            .try_register_pd(base, &[pin(0), pin(1)], false, |_| {})
             .unwrap_err();
-        assert_eq!(owner.url(), "http://worker:8000@5");
+        assert!(
+            matches!(owner, PdRegistrationError::Occupied(w) if w.url() == "http://worker:8000@5")
+        );
         assert!(registry.get_by_url("http://worker:8000@0").is_none());
         registry.remove_by_url("http://worker:8000@5").unwrap();
         registry
-            .try_register_pd(base, &[pin(0), pin(1)], |_| {})
+            .try_register_pd(base, &[pin(0), pin(1)], false, |_| {})
             .unwrap();
         assert_eq!(registry.remove_pd_endpoint(base, |_| {}).len(), 2);
+    }
+
+    #[test]
+    fn program_rank_conflict_rejects_the_entire_dynamic_batch_before_publish() {
+        use crate::core::DPAwareWorker;
+
+        let registry = WorkerRegistry::new();
+        let pinned: Arc<dyn Worker> = Arc::new(DPAwareWorker::new(
+            "grpc://worker:50051".into(),
+            1,
+            2,
+            WorkerType::Decode,
+        ));
+        registry
+            .register_pd_batch(std::slice::from_ref(&pinned), true)
+            .unwrap();
+
+        // The URL index sees a new base, but gRPC routes both aliases to the same rank.
+        let alias = "grpc://WORKER:50051/proxy";
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorker::new(
+                    alias.into(),
+                    rank,
+                    2,
+                    WorkerType::Decode,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let result = registry.try_register_pd(alias, &workers, true, |_| {
+            panic!("Program conflict ran the publish hook")
+        });
+        assert!(
+            matches!(result, Err(PdRegistrationError::InvalidConfiguration(reason))
+            if reason.contains("Duplicate Program worker rank"))
+        );
+        assert_eq!(registry.get_all().len(), 1);
+        assert!(Arc::ptr_eq(
+            &registry.get_by_url(pinned.url()).unwrap(),
+            &pinned
+        ));
+        assert!(registry.remove_pd_endpoint(alias, |_| {}).is_empty());
+    }
+
+    #[test]
+    fn overlapping_decode_rank_aliases() {
+        let conflicts = overlapping_ranks(
+            [
+                ("http://d:80/", None),
+                ("http://d", Some(0)),
+                ("grpc://D:5000", Some(1)),
+                ("grpc://d:5000", Some(1)),
+                ("grpc://[::1]:50051", None),
+                ("grpc://[0:0:0:0:0:0:0:1]:50051", Some(0)),
+                ("http://other", Some(0)),
+                ("http://other", Some(1)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            conflicts,
+            HashSet::from([
+                "http://d".into(),
+                "grpc://d:5000".into(),
+                "grpc://[::1]:50051".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn grpc_rank_identity_follows_the_transport_authority() {
+        // Tonic sets the RPC path. HTTP deployments can use distinct path prefixes.
+        for suffix in ["", "/proxy", "/PROXY", "?pool=other"] {
+            let alias = format!("grpc://WORKER:80{suffix}");
+            assert_eq!(pd_base_url(&alias), "grpc://worker");
+            assert!(overlapping_ranks(
+                [("grpc://worker", Some(0)), (alias.as_str(), Some(1))].into_iter()
+            )
+            .is_empty());
+        }
+        assert_ne!(
+            pd_base_url("http://worker/PROXY"),
+            pd_base_url("http://worker/proxy")
+        );
     }
 
     #[test]
