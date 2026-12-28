@@ -124,7 +124,7 @@ These examples use GPU workers with `NixlConnector`. Use the same checkpoint and
 
 #### Set worker ports and transfer parameters
 
-Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For hybrid attention, keep Program scheduling disabled. Apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill.
+Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For HTTP hybrid attention, keep Program scheduling disabled and apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill. For [static gRPC Program routing](../program_scheduling/pd-program-scheduling.md#static-grpc-pd), hybrid attention requires NIXL, an explicit `--pd-pair` allowlist and a KV-aware Prefill policy.
 
 ```bash
 # Prefill terminal

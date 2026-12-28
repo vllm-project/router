@@ -13,6 +13,7 @@ mod observations;
 pub(crate) mod output_length;
 pub mod pd_cost;
 mod policy;
+pub(crate) use binding::SessionRankScorer;
 pub(crate) mod prediction_profile;
 mod standalone;
 mod token_facts;
