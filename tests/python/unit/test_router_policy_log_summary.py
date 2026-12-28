@@ -1325,6 +1325,14 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     "competitor,policy,metrics",
     [
         (
+            None,
+            "program_ttl_kv_aware_capacity_first",
+            "vllm_router_agent_aware_queue_wait_seconds_count 1\n"
+            "vllm_router_agent_aware_armed_ttl_seconds_sum 2\n"
+            'vllm_router_kv_events_total{event_type="stored",status="ok"} 1\n'
+            'vllm_router_kv_placement_lookups_total{result="miss"} 1\n',
+        ),
+        (
             "smg",
             "smg_sticky_cache_aware",
             'smg_scheduler_admit_total{outcome="admitted"} 1\nsmg_kv_index_lookup_seconds_count 1\nsmg_kv_event_batches_total{disposition="applied"} 1\n',
@@ -1336,14 +1344,21 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
         ),
     ],
 )
-def test_competitor_publishes_its_own_valid_cell(
+def test_agentx_publishes_its_own_valid_cell(
     calibration_run, competitor, policy, metrics
 ):
     run = calibration_run
     run.case = SimpleNamespace(
         policy=policy,
-        router={"competitor": competitor},
-        scenario=f"pd_merge_agentx_{competitor}",
+        router={"competitor": competitor}
+        if competitor
+        else {
+            "program_scheduling": {"capacity_first_binding": True},
+            "retention_seconds": 2.0,
+        },
+        scenario=f"pd_merge_agentx_{competitor}"
+        if competitor
+        else "pd_merge_program_kv_aware",
         prefill_count=0,
         concurrency=8,
         task_num=1,
@@ -1417,7 +1432,12 @@ def test_competitor_publishes_its_own_valid_cell(
     dest = case_loader.router_policy_result_path(run.case.scenario, 8, 1, "unit_test")
     stats = json.loads(dest.read_text())
     assert stats["router_policy"] == policy
-    assert stats["competitor"] == competitor
+    if competitor:
+        assert stats["competitor"] == competitor
+    else:
+        assert "competitor" not in stats
+        assert stats["program_scheduling"]["capacity_first_binding"]
+        assert stats["retention_seconds"] == 2.0
     assert stats["trace_sha256"] == "digest"
     assert stats["topology"] == "pd_merged"
     assert stats["worker_requests"] == ([1] if competitor == "smg" else [2])
@@ -1427,9 +1447,9 @@ def test_competitor_publishes_its_own_valid_cell(
         )
         assert stats["prefill"]["new_prompt_tokens"] is None
     assert stats["throughput_tok_s"] == 3
-    assert stats["control_requests"] == (0 if competitor == "smg" else 1)
-    assert stats["replay_seconds"] == (1 if competitor == "smg" else 2)
-    assert stats["replay_throughput_tok_s"] == (3 if competitor == "smg" else 1.5)
+    assert stats["control_requests"] == (1 if competitor == "dynamo" else 0)
+    assert stats["replay_seconds"] == (2 if competitor == "dynamo" else 1)
+    assert stats["replay_throughput_tok_s"] == (1.5 if competitor == "dynamo" else 3)
 
     after.write_text("unrelated_counter 1\n")
     if competitor == "dynamo":
@@ -1485,7 +1505,7 @@ def test_dynamo_failed_attempts_are_not_worker_completions(tmp_path):
     snapshot = tmp_path / "engine0.prom"
     counter = "vllm:request_success_total"
     snapshot.write_text(f'{counter}{{finished_reason="abort"}} 2\n')
-    assert log_summary.sum_metric(snapshot, counter, competitor="dynamo") == 0
+    assert log_summary.sum_metric(snapshot, counter, exclude_failed=True) == 0
     assert log_summary.sum_metric(snapshot, counter) == 2
 
 

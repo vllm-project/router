@@ -382,7 +382,7 @@ report local compute tokens, so its `new_prompt_tokens` and skew stay null.
 
 `worker_requests` measures successful completions at each worker, including
 control traffic and retries that reached the engine. SMG counts only `stop`
-and `length` finishes. Dynamo excludes vLLM attempts with `finished_reason`
+and `length` finishes. Router Program and Dynamo exclude vLLM attempts with `finished_reason`
 set to `abort` or `error`. A missing counter yields null for that worker.
 
 Each successful cell publishes its own JSON to

@@ -158,7 +158,7 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name, *, before_replay=False, competitor=None):
+def sum_metric(path, name, *, before_replay=False, exclude_failed=False):
     total = None
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
@@ -179,7 +179,7 @@ def sum_metric(path, name, *, before_replay=False, competitor=None):
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("finish_reason") not in {"stop", "length"}:
                 continue
-        elif competitor == "dynamo" and name == "vllm:request_success_total":
+        elif exclude_failed and name == "vllm:request_success_total":
             # vLLM Rust counts failed attempts under the success counter too.
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("finished_reason") in {"abort", "error"}:
@@ -655,6 +655,8 @@ def write_calibration(
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
     makespan = _makespan_seconds(ok)
     competitor = getattr(case, "router", {}).get("competitor")
+    program = getattr(case, "router", {}).get("program_scheduling")
+    exclude_failed = competitor == "dynamo" or bool(program)
     request_counter = (
         "smg_servicer_requests_total"
         if competitor == "smg"
@@ -668,9 +670,9 @@ def write_calibration(
             run.out / "after" / f"engine{i}.prom",
         )
         start = sum_metric(
-            before, request_counter, before_replay=True, competitor=competitor
+            before, request_counter, before_replay=True, exclude_failed=exclude_failed
         )
-        end = sum_metric(after, request_counter, competitor=competitor)
+        end = sum_metric(after, request_counter, exclude_failed=exclude_failed)
         worker_requests.append(
             end - start
             if start is not None and end is not None and end >= start
@@ -763,7 +765,6 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
-    program = getattr(case, "router", {}).get("program_scheduling")
     if program:
         stats.update(
             program_scheduling=program,
