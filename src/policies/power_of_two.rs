@@ -4,8 +4,16 @@ use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
 use rand::Rng;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use tracing::info;
+
+#[derive(Debug)]
+struct CachedLoad {
+    value: isize,
+    // Regular HTTP workers can be replaced at the same URL between ticks.
+    // A weak reference preserves identity without keeping a retired worker alive.
+    registration: Option<Weak<dyn Worker>>,
+}
 
 /// Power-of-two choices policy
 ///
@@ -14,7 +22,7 @@ use tracing::info;
 #[derive(Debug)]
 pub struct PowerOfTwoPolicy {
     /// Cached load information from external monitoring
-    cached_loads: RwLock<HashMap<String, isize>>,
+    cached_loads: RwLock<HashMap<String, CachedLoad>>,
 }
 
 impl PowerOfTwoPolicy {
@@ -24,7 +32,22 @@ impl PowerOfTwoPolicy {
         }
     }
 
-    fn get_worker_load(&self, worker: &dyn Worker) -> isize {
+    pub(crate) fn update_registered_loads(&self, samples: &[(Arc<dyn Worker>, isize)]) {
+        if let Ok(mut cached) = self.cached_loads.write() {
+            cached.clear();
+            cached.extend(samples.iter().map(|(worker, value)| {
+                (
+                    worker.url().to_owned(),
+                    CachedLoad {
+                        value: *value,
+                        registration: Some(Arc::downgrade(worker)),
+                    },
+                )
+            }));
+        }
+    }
+
+    fn get_worker_load(&self, worker: &Arc<dyn Worker>) -> isize {
         let local = worker.load() as isize;
 
         // Combine cached load (external monitoring, e.g. vLLM /load endpoint)
@@ -32,8 +55,14 @@ impl PowerOfTwoPolicy {
         // This avoids thundering herd when cached loads go stale between
         // 5-second polling intervals.
         if let Ok(loads) = self.cached_loads.read() {
-            if let Some(&cached) = loads.get(worker.url()) {
-                return cached + local;
+            if let Some(sample) = loads.get(worker.url()) {
+                if sample.registration.as_ref().is_none_or(|source| {
+                    source
+                        .upgrade()
+                        .is_some_and(|current| Arc::ptr_eq(&current, worker))
+                }) {
+                    return sample.value + local;
+                }
             }
         }
 
@@ -59,8 +88,8 @@ impl PowerOfTwoPolicy {
         let worker_idx2 = healthy_indices[idx2];
 
         // Compare loads and select the less loaded one
-        let load1 = self.get_worker_load(workers[worker_idx1].as_ref());
-        let load2 = self.get_worker_load(workers[worker_idx2].as_ref());
+        let load1 = self.get_worker_load(&workers[worker_idx1]);
+        let load2 = self.get_worker_load(&workers[worker_idx2]);
 
         // Log selection for debugging
         let selected_idx = if load1 <= load2 {
@@ -117,7 +146,17 @@ impl LoadBalancingPolicy for PowerOfTwoPolicy {
 
     fn update_loads(&self, loads: &HashMap<String, isize>) {
         if let Ok(mut cached) = self.cached_loads.write() {
-            *cached = loads.clone();
+            // The P/D monitor reports URL loads without registered worker objects.
+            cached.clear();
+            cached.extend(loads.iter().map(|(url, value)| {
+                (
+                    url.clone(),
+                    CachedLoad {
+                        value: *value,
+                        registration: None,
+                    },
+                )
+            }));
         }
     }
 

@@ -16,7 +16,8 @@ use crate::backend::token_count::{
 use crate::backend::{stream_output::OutputFrameProducer, PrepareError};
 use crate::config::types::RetryConfig;
 use crate::core::worker::{
-    fetch_worker_load, flush_worker_cache, worker_get, UNLABELED_WORKER_MODEL_ID,
+    fetch_worker_load, fetch_worker_load_with_auth, flush_worker_cache, worker_get,
+    UNLABELED_WORKER_MODEL_ID,
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
@@ -465,6 +466,9 @@ impl StartupBudget {
 
 impl Drop for Router {
     fn drop(&mut self) {
+        if let Some(task) = &self._load_monitor_handle {
+            task.abort();
+        }
         if let Some(task) = &self.kv_reconcile_handle {
             task.abort();
         }
@@ -711,20 +715,18 @@ impl Router {
 
         // Check if default policy is power_of_two for load monitoring
         let load_monitor_handle = if default_policy.name() == "power_of_two" {
-            let monitor_urls = worker_urls.clone();
+            let registry = Arc::clone(&ctx.worker_registry);
             let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
             let policy_clone = default_policy.clone();
             let client_clone = ctx.client.clone();
-            let monitor_api_key = ctx.router_config.api_key.clone();
 
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
-                    monitor_urls,
+                    registry,
                     tx,
                     monitor_interval,
                     policy_clone,
                     client_clone,
-                    monitor_api_key,
                 )
                 .await;
             })))
@@ -2468,36 +2470,59 @@ impl Router {
 
     // Background task to monitor worker loads
     async fn monitor_worker_loads(
-        worker_urls: Vec<String>,
+        registry: Arc<WorkerRegistry>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
         interval_secs: u64,
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
-        api_key: Option<String>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
         loop {
             interval.tick().await;
 
-            let mut loads = HashMap::new();
-            for url in &worker_urls {
-                if let Some(load) =
-                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
-                {
-                    loads.insert(url.clone(), load);
+            // Discovery can start with no workers. Snapshot each round without
+            // holding registry locks across HTTP requests.
+            let mut samples = Vec::new();
+            for worker in registry.get_by_type(&WorkerType::Regular) {
+                // An earlier probe may have awaited I/O while this registration retired.
+                if crate::backend::is_grpc_url(worker.url()) || !registry.is_current(&worker) {
+                    continue;
+                }
+                // API registrations can share this registry without inheriting
+                // credentials from workers configured at startup.
+                let load = fetch_worker_load_with_auth(&client, worker.base_url(), |request| {
+                    worker.authorize_http_probe(request)
+                })
+                .await;
+                if let Some(load) = load {
+                    samples.push((worker, load));
                 }
             }
 
-            // An empty poll clears the last samples so selection uses local load.
-            policy.update_loads(&loads);
+            // A URL may have been reused while another probe was pending.
+            samples.retain(|(worker, _)| registry.is_current(worker));
+
+            // Publish even on total failure: rejected credentials and stale
+            // samples must fall back to current local in-flight counts.
+            let loads = samples
+                .iter()
+                .map(|(w, load)| (w.url().to_owned(), *load))
+                .collect();
+            if let Some(p2) = policy
+                .as_any()
+                .downcast_ref::<crate::policies::PowerOfTwoPolicy>()
+            {
+                p2.update_registered_loads(&samples);
+            } else {
+                policy.update_loads(&loads);
+            }
             if tx.send(loads).is_err() {
                 break;
             }
         }
     }
 
-    // Static version of get_worker_load for use in monitoring task
     async fn get_worker_load_static(
         client: &reqwest::Client,
         worker_url: &str,
