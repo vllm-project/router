@@ -102,7 +102,7 @@ impl PdRuntime {
         // Rebuild the candidates: a worker removed while Prefill ran still
         // reports its last availability on the admission-time handle, and a
         // replacement registered in the meantime is invisible from it.
-        let mut candidates = self.live_decode_candidates(input.pool);
+        let mut candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
         let pin = pin_to_provisional.then_some(&input.provisional_endpoint);
         // Price only what could actually be selected: an unavailable member of the live
         // pool made the whole pool refuse credit, because pricing requires every candidate
@@ -112,10 +112,10 @@ impl PdRuntime {
         // live candidate immediately before selecting against the current
         // loads. An unavailable or model-mismatched worker must not consume the
         // preparation budget while a healthy Decode is ready.
-        if let Some(tokens) = refresh.tokens.as_mut() {
+        if let Some(prepared) = refresh.tokens.as_mut() {
             let missing: Vec<_> = candidates
                 .iter()
-                .filter(|worker| !tokens.contains_key(worker.base_url()))
+                .filter(|worker| !prepared.tokens.contains_key(worker.base_url()))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -130,23 +130,14 @@ impl PdRuntime {
                     )
                     .await
                 {
-                    tokens.merge(new_tokens);
+                    prepared.tokens.merge(new_tokens);
                 }
                 // The pool can change while that await runs: re-read it and
                 // reapply the same health/model/pin filters used above.
-                candidates = self.live_decode_candidates(input.pool);
+                candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
                 pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
             }
         }
-        let decode_cache = refresh.tokens.as_ref().and_then(|tokens| {
-            decode_policy.prepare_cache_selection(
-                &candidates,
-                tokens,
-                input.model_id.as_deref(),
-                None,
-                input.cache_salt.as_deref(),
-            )
-        });
         // Price the marginal Decode context here, not at admission: #500 defers
         // Decode selection until Prefill completes, and the cheap placeholder
         // figure taken then is stale by the time a candidate is actually picked.
@@ -169,8 +160,19 @@ impl PdRuntime {
         };
         // Pricing can wait on a slow backend. Re-read the pool so a removed
         // worker cannot be committed and a new one has no stale price.
-        candidates = self.live_decode_candidates(input.pool);
+        candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
         pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        // A same-URL replacement during either await must not inherit a
+        // prefix score calculated for the previous registration.
+        let decode_cache = refresh.tokens.as_ref().and_then(|prepared| {
+            decode_policy.prepare_cache_selection(
+                &candidates,
+                &prepared.tokens,
+                input.model_id.as_deref(),
+                None,
+                input.cache_salt.as_deref(),
+            )
+        });
         let pricing = (&decode_policy, decode_cache, decode_prices);
         self.commit_decode(
             attempt,
