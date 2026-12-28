@@ -2,24 +2,52 @@ use super::*;
 use crate::program_core::ProgramBindingStrategy;
 
 impl ProgramSchedulingConfig {
-    // IGW may serve only regular workers. Check capacity when it actually registers P/D.
-    pub(crate) fn validate_pd_admission(&self) -> Result<(), String> {
-        if self.prediction_profile.mode == PredictionMode::Active {
+    fn uses_pd_placement(&self) -> bool {
+        self.binding_strategy == ProgramBindingStrategy::KvAware
+            || self.pd.reserve_prefill_work
+            || self.pd.prefill_recompute_weight != 1
+            || self.pd.max_decode_requests_per_target != 0
+    }
+
+    pub(crate) fn validate_pd_discovery(&self, dynamic: bool) -> Result<(), String> {
+        if dynamic && self.uses_pd_placement() {
+            return Err("KV-aware Program placement, Prefill work accounting and Decode limits require static P/D workers".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_pd_transport(
+        &self,
+        grpc: bool,
+        config: &RouterConfig,
+    ) -> Result<(), String> {
+        if !grpc
+            && (self.uses_pd_placement()
+                || self.pd.guarded_local_prefill
+                || self.pd.progress_ttl
+                || self.capacity_first_binding)
+        {
             return Err(
-                "active return-time prediction does not support vLLM PD mode; use off or shadow"
+                "Program placement, Progress-TTL and execution limits require gRPC P/D workers"
                     .into(),
             );
         }
-        if self.binding_only
-            || self.enable_batch_gain_admission
-            || self.token_capacity_per_dp_rank.is_none()
-            || !(1..=u32::MAX as usize).contains(&self.pd.max_prefill_requests_per_target)
-            || !matches!(
-                self.pd.kv_hash_mode.as_str(),
-                "sha256" | "python_hash_seed" | "xxhash_cbor"
-            )
+        if grpc && config.kv_connector != KvConnector::Nixl {
+            return Err("gRPC Program P/D requires NIXL pull".into());
+        }
+        if grpc
+            && (!self.capacity_first_binding
+                || self.binding_strategy != ProgramBindingStrategy::KvAware
+                || !matches!(
+                    config.mode.get_prefill_policy(&config.policy),
+                    PolicyConfig::KvAware { .. }
+                )
+                || !matches!(
+                    config.mode.get_decode_policy(&config.policy),
+                    PolicyConfig::KvAware { .. }
+                ))
         {
-            return Err("PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".into());
+            return Err("gRPC Program P/D requires capacity_first_binding with kv_aware binding, Prefill and Decode policies".into());
         }
         Ok(())
     }
@@ -132,11 +160,13 @@ impl ConfigValidator {
                     .into(),
             });
         }
-        if !config.capacity_first_binding
-            && config.binding_strategy == ProgramBindingStrategy::KvAware
+        if config.capacity_first_binding
+            != (config.binding_strategy == ProgramBindingStrategy::KvAware)
         {
             return Err(ConfigError::ValidationFailed {
-                reason: "kv_aware Program binding requires capacity_first_binding".into(),
+                reason:
+                    "capacity_first_binding and kv_aware Program binding must be enabled together"
+                        .into(),
             });
         }
         if config.binding_strategy == ProgramBindingStrategy::ReasoningTokenBalance
@@ -803,6 +833,18 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        // Check whether vLLM supplies the P/D worker list dynamically.
+        let has_vllm_discovery = matches!(
+            &config.mode,
+            RoutingMode::VllmPrefillDecode {
+                discovery_address: Some(_),
+                ..
+            }
+        );
+        // Either K8s or vLLM discovery can supply the worker list.
+        let has_service_discovery =
+            config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
+
         if let Some(program) = &config.program_scheduling {
             let pd_mode = matches!(config.mode, RoutingMode::VllmPrefillDecode { .. });
             if !matches!(config.mode, RoutingMode::Regular { .. }) && !pd_mode {
@@ -810,27 +852,33 @@ impl ConfigValidator {
                     reason: "Program scheduling requires regular or vLLM P/D mode".into(),
                 });
             }
-            if program.binding_strategy == ProgramBindingStrategy::KvAware {
-                // IGW builds both routers and stores its Decode override outside the mode.
-                let kv = |policy: &PolicyConfig| matches!(policy, PolicyConfig::KvAware { .. });
-                let compatible = if config.enable_igw {
-                    kv(&config.policy) && config.decode_policy.as_ref().is_none_or(kv)
-                } else {
-                    kv(config.mode.get_decode_policy(&config.policy))
-                };
-                if !compatible {
-                    return Err(ConfigError::IncompatibleConfig {
-                        reason:
-                            "kv_aware Program binding requires a kv_aware regular or Decode policy"
-                                .into(),
-                    });
-                }
+            program
+                .validate_pd_discovery(config.enable_igw || (pd_mode && has_service_discovery))
+                .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+            if program.binding_strategy == ProgramBindingStrategy::KvAware
+                && !matches!(
+                    config.mode.get_decode_policy(&config.policy),
+                    PolicyConfig::KvAware { .. }
+                )
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "kv_aware Program binding requires a kv_aware regular or Decode policy"
+                        .into(),
+                });
+            }
+            if program.binding_strategy == ProgramBindingStrategy::KvAware
+                && matches!(&config.mode, RoutingMode::Regular { worker_urls }
+                    if has_service_discovery || worker_urls.iter().any(|url| !crate::backend::is_grpc_url(url)))
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "kv_aware Program binding requires gRPC workers".into(),
+                });
             }
             if program.pd.guarded_local_prefill
                 && (!config.supports_grpc_program_pairs()
                     || config.enable_igw
                     || config.epd.is_some()
-                    || config.discovery.as_ref().is_some_and(|d| d.enabled)
+                    || has_service_discovery
                     || !matches!(
                         config.mode.get_decode_policy(&config.policy),
                         PolicyConfig::KvAware { .. }
@@ -840,15 +888,17 @@ impl ConfigValidator {
                     reason: "pd.guarded_local_prefill requires static NIXL gRPC P/D with a kv_aware Decode policy and no EPD or IGW".into(),
                 });
             }
-            if pd_mode || config.enable_igw {
-                program
-                    .pd
-                    .validate()
-                    .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
+            if pd_mode && program.prediction_profile.mode == PredictionMode::Active {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason:
+                        "active return-time prediction does not support vLLM PD mode; use off or shadow"
+                            .to_string(),
+                });
             }
             if pd_mode {
                 program
-                    .validate_pd_admission()
+                    .pd
+                    .validate()
                     .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
             } else if program.pd.warm_remote_enabled() {
                 return Err(ConfigError::IncompatibleConfig {
@@ -858,15 +908,19 @@ impl ConfigValidator {
             if let RoutingMode::VllmPrefillDecode {
                 prefill_urls,
                 decode_urls,
-                discovery_address,
                 ..
             } = &config.mode
             {
+                let grpc = prefill_urls
+                    .iter()
+                    .any(|(url, _)| crate::backend::is_grpc_url(url))
+                    || decode_urls
+                        .iter()
+                        .any(|url| crate::backend::is_grpc_url(url));
                 program
-                    .pd
-                    .validate_prefill_work_discovery(discovery_address.is_some())
+                    .validate_pd_transport(grpc, config)
                     .map_err(|reason| ConfigError::IncompatibleConfig { reason })?;
-                if config.connection_mode == ConnectionMode::Grpc
+                if (grpc || config.connection_mode == ConnectionMode::Grpc)
                     && (decode_urls.is_empty()
                         || prefill_urls.is_empty()
                         || !decode_urls
@@ -915,7 +969,7 @@ impl ConfigValidator {
                     });
                 }
             }
-            if (pd_mode || config.enable_igw)
+            if pd_mode
                 && (!(0.0..=1.0).contains(&program.pd.prefill_kv_high_watermark)
                     || program.pd.prefill_kv_window_seconds <= 0.0
                     || !program.pd.prefill_kv_window_seconds.is_finite())
@@ -929,6 +983,21 @@ impl ConfigValidator {
                     reason: "pd.prefill_recompute_weight must be positive".to_string(),
                 });
             }
+            if pd_mode
+                && (program.binding_only
+                    || program.enable_batch_gain_admission
+                    || program.token_capacity_per_dp_rank.is_none()
+                    || program.pd.max_prefill_requests_per_target == 0
+                    || program.pd.max_prefill_requests_per_target > u32::MAX as usize
+                    || !matches!(
+                        program.pd.kv_hash_mode.as_str(),
+                        "sha256" | "python_hash_seed" | "xxhash_cbor"
+                    ))
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "PD scheduling requires per-rank capacity, positive bounded P concurrency and a known KV hash mode; binding_only and uncalibrated batch gain are unsupported".to_string(),
+                });
+            }
         }
         // IGW mode is independent - skip other compatibility checks when enabled
         if config.enable_igw {
@@ -936,18 +1005,6 @@ impl ConfigValidator {
         }
 
         crate::kv_index::config::validate_regular_sources(config)?;
-
-        // Check whether vLLM supplies the P/D worker list dynamically.
-        let has_vllm_discovery = matches!(
-            &config.mode,
-            RoutingMode::VllmPrefillDecode {
-                discovery_address: Some(_),
-                ..
-            }
-        );
-        // Either K8s or vLLM discovery can supply the worker list.
-        let has_service_discovery =
-            config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
 
         // Only validate worker counts if service discovery is disabled
         if !has_service_discovery {
@@ -1204,12 +1261,12 @@ mod tests {
     fn capacity_first_requires_admission_and_explicit_kv_binding() {
         let mut program: ProgramSchedulingConfig =
             serde_json::from_str(r#"{"capacity_first_binding":true}"#).unwrap();
-        assert!(ConfigValidator::validate_program_scheduling(&program).is_ok());
         assert!(!ProgramSchedulingConfig::default().capacity_first_binding);
+        assert!(ConfigValidator::validate_program_scheduling(&program).is_err());
+        program.binding_strategy = ProgramBindingStrategy::KvAware;
         program.binding_only = true;
         assert!(ConfigValidator::validate_program_scheduling(&program).is_err());
         program.binding_only = false;
-        program.binding_strategy = ProgramBindingStrategy::KvAware;
         assert!(ConfigValidator::validate_program_scheduling(&program).is_ok());
         program.capacity_first_binding = false;
         assert!(ConfigValidator::validate_program_scheduling(&program).is_err());
@@ -1298,43 +1355,27 @@ mod tests {
         assert!(ConfigValidator::validate_program_scheduling(&config).is_ok());
     }
 
+    fn assert_invalid_program(config: &RouterConfig, reason: &str) {
+        let err = ConfigValidator::validate(config).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+
     #[test]
     fn queued_prefill_defaults_off_and_requires_a_positive_weight() {
-        let defaults = ProgramSchedulingConfig::default();
-        assert!(!defaults.pd.reserve_prefill_work);
-        assert_eq!(defaults.pd.prefill_recompute_weight, 1);
-        let mut config = RouterConfig::new(
-            RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![("http://prefill:8000".to_string(), Some(8081))],
-                decode_urls: vec!["http://decode:8000".to_string()],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: None,
-            },
-            PolicyConfig::Random,
-        );
-        let program = serde_json::from_str::<ProgramSchedulingConfig>(
-            r#"{
-            "token_capacity_per_dp_rank": 100000,
-            "enable_batch_gain_admission": false,
-            "pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}
-        }"#,
-        )
-        .unwrap();
-        assert!(program.pd.reserve_prefill_work);
-        assert_eq!(program.pd.prefill_recompute_weight, 8);
-        config.program_scheduling = Some(program);
-        ConfigValidator::validate(&config).unwrap();
-        config
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .prefill_recompute_weight = 0;
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("prefill_recompute_weight"));
+        let defaults = ProgramSchedulingConfig::default().pd;
+        assert!(!defaults.reserve_prefill_work);
+        assert_eq!(defaults.prefill_recompute_weight, 1);
+        for weight in [8, 0] {
+            let mut config = grpc_program_config();
+            let pd = &mut config.program_scheduling.as_mut().unwrap().pd;
+            pd.reserve_prefill_work = true;
+            pd.prefill_recompute_weight = weight;
+            if weight == 0 {
+                assert_invalid_program(&config, "prefill_recompute_weight");
+            } else {
+                ConfigValidator::validate(&config).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1887,49 +1928,45 @@ mod tests {
     }
 
     #[test]
-    fn program_prefill_work_reservation_requires_static_pd() {
-        let config = |discovery_address: Option<String>| {
-            let (prefill_urls, decode_urls) = if discovery_address.is_some() {
-                (vec![], vec![])
-            } else {
-                (
-                    vec![("http://prefill:8000".into(), None)],
-                    vec!["http://decode:8000".into()],
-                )
-            };
-            RouterConfig {
-                mode: RoutingMode::VllmPrefillDecode {
-                    prefill_urls,
-                    decode_urls,
-                    prefill_policy: None,
-                    decode_policy: None,
-                    discovery_address,
-                },
-                program_scheduling: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "token_capacity_per_dp_rank": 4096,
-                        "enable_batch_gain_admission": false,
-                        "pd": {"reserve_prefill_work": true}
-                    }))
-                    .unwrap(),
-                ),
-                ..RouterConfig::default()
-            }
+    fn program_pd_placement_requires_static_workers() {
+        let mut k8s = pd_config_with_static_kv_sources();
+        k8s.pd_kv_event_sources.clear();
+        let mut zmq = k8s.clone();
+        zmq.mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: Some("127.0.0.1:36367".into()),
         };
-
-        ConfigValidator::validate(&config(None)).unwrap();
-        let mut discovered = config(Some("127.0.0.1:36367".into()));
-        let error = ConfigValidator::validate(&discovered).unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("pd.reserve_prefill_work requires static P/D"));
-        discovered
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .reserve_prefill_work = false;
-        ConfigValidator::validate(&discovered).unwrap();
+        k8s.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [("role".into(), "prefill".into())].into(),
+            ..Default::default()
+        });
+        for mut dynamic in [zmq, k8s] {
+            let base: ProgramSchedulingConfig = serde_json::from_value(serde_json::json!({
+                "token_capacity_per_dp_rank": 4096,
+                "enable_batch_gain_admission": false
+            }))
+            .unwrap();
+            dynamic.program_scheduling = Some(base.clone());
+            ConfigValidator::validate(&dynamic).unwrap();
+            let mut reserve = base.clone();
+            reserve.pd.reserve_prefill_work = true;
+            let mut weight = base.clone();
+            weight.pd.prefill_recompute_weight = 8;
+            let mut limit = base.clone();
+            limit.pd.max_decode_requests_per_target = 48;
+            let mut kv = base;
+            kv.capacity_first_binding = true;
+            kv.binding_strategy = ProgramBindingStrategy::KvAware;
+            for program in [reserve, weight, limit, kv] {
+                dynamic.program_scheduling = Some(program);
+                let error = ConfigValidator::validate(&dynamic).unwrap_err();
+                assert!(error.to_string().contains("require static P/D"), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -1977,126 +2014,131 @@ mod tests {
             }))
             .unwrap(),
         );
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("kv_aware Program binding"));
+        assert_invalid_program(&config, "kv_aware Program binding");
         config.policy = pd_config_with_static_kv_sources().policy;
         ConfigValidator::validate(&config).unwrap();
+        let mut http = config.clone();
+        http.mode = RoutingMode::Regular {
+            worker_urls: vec!["http://worker:8000".into()],
+        };
+        assert_invalid_program(&http, "gRPC workers");
+
+        // K8s registers HTTP endpoints even if the initial pool is empty.
+        http.mode = RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        http.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            selector: [("role".into(), "regular".into())].into(),
+            ..Default::default()
+        });
+        assert_invalid_program(&http, "gRPC workers");
 
         config.enable_igw = true;
+        assert_invalid_program(&config, "require static P/D");
+        config.program_scheduling = Some(ProgramSchedulingConfig::default());
         ConfigValidator::validate(&config).unwrap();
-        config.decode_policy = Some(PolicyConfig::RoundRobin);
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("kv_aware Program binding"));
-        config.decode_policy = Some(config.policy.clone());
+    }
+
+    fn grpc_program_config() -> RouterConfig {
+        let mut config = pd_config_with_static_kv_sources();
+        config.pd_kv_event_sources.clear();
+        config.mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![("grpc://p:50051".into(), None)],
+            decode_urls: vec!["grpc://d:50052".into()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        config.program_scheduling = Some(serde_json::from_value(serde_json::json!({
+            "token_capacity_per_dp_rank": 100000,
+            "enable_batch_gain_admission": false,
+            "capacity_first_binding": true, "binding_strategy": "kv_aware",
+            "metrics_base_urls": {"grpc://p:50051": "http://p:8000", "grpc://d:50052": "http://d:8000"}
+        })).unwrap());
+        config
+    }
+
+    #[test]
+    fn grpc_program_requires_kv_placement_for_both_stages() {
+        let mut config = grpc_program_config();
+        ConfigValidator::validate(&config).unwrap();
+        for (p, d) in [
+            (Some(PolicyConfig::RoundRobin), None),
+            (None, Some(PolicyConfig::Random)),
+        ] {
+            let mut invalid = config.clone();
+            let RoutingMode::VllmPrefillDecode {
+                prefill_policy,
+                decode_policy,
+                ..
+            } = &mut invalid.mode
+            else {
+                unreachable!()
+            };
+            *prefill_policy = p;
+            *decode_policy = d;
+            assert_invalid_program(&invalid, "kv_aware");
+        }
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.binding_strategy = ProgramBindingStrategy::ConsistentHash;
+        program.capacity_first_binding = false;
+        assert_invalid_program(&config, "capacity_first_binding");
+        config.mode = pd_config_with_static_kv_sources().mode;
         ConfigValidator::validate(&config).unwrap();
         config
             .program_scheduling
             .as_mut()
             .unwrap()
             .pd
-            .decode_priority_max_wait_seconds = 1;
-        assert!(ConfigValidator::validate(&config)
-            .unwrap_err()
-            .to_string()
-            .contains("max_decode_requests_per_target"));
+            .reserve_prefill_work = true;
+        assert_invalid_program(&config, "gRPC P/D");
     }
 
     #[test]
     fn test_grpc_pd_program_scheduling_allows_local_kv_only() {
-        let program: ProgramSchedulingConfig = serde_json::from_value(serde_json::json!({
-            "token_capacity_per_dp_rank": 100000,
-            "enable_batch_gain_admission": false,
-        }))
-        .unwrap();
-        let config = |prefill: &str, decode: &str| RouterConfig {
-            mode: RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![(prefill.to_string(), None)],
-                decode_urls: vec![decode.to_string()],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: None,
-            },
-            program_scheduling: Some(program.clone()),
-            ..RouterConfig::default()
-        };
-        assert!(ConfigValidator::validate(&config("http://p:8000", "http://d:8000")).is_ok());
-        let mut grpc = config("grpc://p:50051", "grpc://d:50052");
-        let err = ConfigValidator::validate(&grpc).unwrap_err();
-        assert!(err.to_string().contains("metrics_base_urls"), "{err}");
-        grpc.program_scheduling.as_mut().unwrap().metrics_base_urls = [
-            ("grpc://p:50051".into(), "http://p:8000".into()),
-            ("grpc://d:50052".into(), "http://d:8000".into()),
-        ]
-        .into();
-        ConfigValidator::validate(&grpc).unwrap();
-        let mut invalid = grpc.clone();
-        invalid
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .metrics_base_urls
-            .insert("grpc://d:50052".into(), "grpc://d:50052".into());
-        let err = ConfigValidator::validate(&invalid).unwrap_err();
-        assert!(err.to_string().contains("HTTP(S)"), "{err}");
+        let mut grpc = grpc_program_config();
         grpc.connection_mode = ConnectionMode::Grpc;
         ConfigValidator::validate(&grpc).unwrap();
+        let mut invalid = grpc.clone();
+        invalid.kv_connector = KvConnector::Mooncake;
+        assert_invalid_program(&invalid, "NIXL pull");
+        for (url, reason) in [
+            (None, "metrics_base_urls"),
+            (Some("grpc://d:50052"), "HTTP(S)"),
+        ] {
+            let mut invalid = grpc.clone();
+            let urls = &mut invalid
+                .program_scheduling
+                .as_mut()
+                .unwrap()
+                .metrics_base_urls;
+            urls.remove("grpc://d:50052");
+            if let Some(url) = url {
+                urls.insert("grpc://d:50052".into(), url.into());
+            }
+            assert_invalid_program(&invalid, reason);
+        }
         grpc.program_scheduling.as_mut().unwrap().pd.warm_remote = true;
-        let err = ConfigValidator::validate(&grpc).unwrap_err();
-        assert!(err.to_string().contains("require HTTP"), "{err}");
+        assert_invalid_program(&grpc, "require HTTP");
     }
 
     #[test]
     fn guarded_grpc_program_rejects_a_manual_decode_event_source() {
-        let p = "grpc://p:50051";
-        let d = "grpc://d:50052";
-        let mut config = RouterConfig {
-            mode: RoutingMode::VllmPrefillDecode {
-                prefill_urls: vec![(p.into(), None)],
-                decode_urls: vec![d.into()],
-                prefill_policy: None,
-                decode_policy: None,
-                discovery_address: None,
-            },
-            policy: pd_config_with_static_kv_sources().policy,
-            kv_connector: crate::config::KvConnector::Nixl,
-            program_scheduling: Some(
-                serde_json::from_value(serde_json::json!({
-                    "token_capacity_per_dp_rank": 10000,
-                    "enable_batch_gain_admission": false,
-                    "metrics_base_urls": { (p): "http://p:8000", (d): "http://d:8000" },
-                    "pd": {"guarded_local_prefill": true}
-                }))
-                .unwrap(),
-            ),
-            ..RouterConfig::default()
-        };
-        ConfigValidator::validate(&config).unwrap();
-        config.pd_kv_event_sources.insert(
-            d.into(),
-            PdKvEventSources {
-                endpoints: vec!["tcp://d:5557".into()],
-                replay_endpoints: None,
-                block_size: 16,
-                model: None,
-                hybrid: None,
-            },
-        );
-        let err = ConfigValidator::validate(&config).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("worker-discovered Decode KV sources"),
-            "{err}"
-        );
+        let mut config = grpc_program_config();
+        let source = pd_config_with_static_kv_sources()
+            .pd_kv_event_sources
+            .into_values()
+            .next()
+            .unwrap();
         config
-            .program_scheduling
-            .as_mut()
-            .unwrap()
-            .pd
-            .guarded_local_prefill = false;
+            .pd_kv_event_sources
+            .insert("grpc://d:50052".into(), source);
+        ConfigValidator::validate(&config).unwrap();
+        let program = config.program_scheduling.as_mut().unwrap();
+        program.pd.guarded_local_prefill = true;
+        assert_invalid_program(&config, "worker-discovered Decode KV sources");
+        config.pd_kv_event_sources.clear();
         ConfigValidator::validate(&config).unwrap();
     }
 

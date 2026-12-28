@@ -25,13 +25,12 @@ impl Admission {
                         let decision = state.decisions.get(program)?;
                         let target_id = decision.last_target.as_ref()?;
                         let plan = self.rank_admission_plan(state, program, target_id, now)?;
-                        // Scoring runs outside the lock. A returning owner must
-                        // still respect the existing one-shot yield order.
-                        if !self.config.pd_mode
-                            && decision.last_pause_reason
-                                == Some(ProgramPauseReason::MaxSegmentYield)
-                            && queued[..i].iter().any(|&head| {
-                                state.decisions[head].last_target.is_none()
+                        // First placement is scored outside the lock. A yielded
+                        // owner must not take its seat back during that comparison.
+                        if decision.last_pause_reason == Some(ProgramPauseReason::MaxSegmentYield)
+                            && !self.config.pd_mode
+                            && queued[..i].iter().any(|head| {
+                                state.decisions[*head].last_target.is_none()
                                     && self
                                         .rank_admission_plan(state, head, target_id, now)
                                         .is_some()

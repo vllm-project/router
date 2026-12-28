@@ -236,23 +236,24 @@ impl Admission {
             .is_some_and(|runtime| runtime.in_flight_requests > 0);
         // Finishing a short overlap must not shrink either part of another
         // live turn's reservation, even after repeated smaller observations.
-        let (live_prompt, next_output_reservation) = if self.config.binding_only {
-            (0, None)
-        } else if still_executing {
-            state
-                .runtime
-                .active_budgets(
-                    dispatch.program(),
-                    self.config.progress_ttl.decode_buffer_tokens,
+        let (live_prompt, next_output_reservation) =
+            if !self.capacity_first() && !self.config.pd_mode {
+                (0, None)
+            } else if still_executing {
+                state
+                    .runtime
+                    .active_budgets(
+                        dispatch.program(),
+                        self.config.progress_ttl.decode_buffer_tokens,
+                    )
+                    .map(|(p, o)| (p, Some(o)))
+                    .unwrap_or_default()
+            } else {
+                (
+                    0,
+                    self.successor_output_reservation(&mut state, dispatch.program()),
                 )
-                .map(|(p, o)| (p, Some(o)))
-                .unwrap_or_default()
-        } else {
-            (
-                0,
-                self.successor_output_reservation(&mut state, dispatch.program()),
-            )
-        };
+            };
 
         // A retained successor continues the same reasoning placement. Match
         // the historical Router behavior by cancelling a deferred capacity
@@ -519,9 +520,7 @@ impl Admission {
             decision.overlapping_turns = still_executing;
             decision.output_token_reservation = next_output_reservation;
         }
-        if !self.capacity_first() || !still_executing {
-            self.adopt_front_context(&mut state, dispatch.program());
-        }
+        self.adopt_front_context(&mut state, dispatch.program());
         if self.config.prediction_profile.mode != PredictionMode::Off {
             if let Some((pending, actual_tokens)) = output_observation {
                 RouterMetrics::record_workflow_output_observation(
@@ -596,7 +595,8 @@ impl Admission {
                 - accounted_tokens_before;
             // Returning to the default output buffer during a TTL can itself
             // release part of a reservation that has not reached the backend.
-            if delta < 0.0
+            if self.capacity_first()
+                && delta < 0.0
                 && completion_action == Some(CompletionAction::StartActingTtl)
                 && !acting_ttl.is_zero()
             {

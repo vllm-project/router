@@ -163,15 +163,12 @@ impl RequestPool {
             .map(|request| &request.hints)
     }
 
-    pub(crate) fn contexts(
-        &self,
-        program: &ProgramRef,
-    ) -> impl Iterator<Item = ContextTokens> + '_ {
+    /// Prompt estimate belonging to the Program's front (oldest) retained turn.
+    pub(crate) fn front_context(&self, program: &ProgramRef) -> Option<ContextTokens> {
         self.requests
             .get(program)
-            .into_iter()
-            .flatten()
-            .map(|r| r.context)
+            .and_then(VecDeque::front)
+            .map(|request| request.context)
     }
 
     /// Replace retained facts atomically; report the largest changed demand per Program.

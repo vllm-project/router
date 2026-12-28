@@ -3,11 +3,28 @@ use super::*;
 use crate::program_core::{ProgramDispatch, ScheduleError};
 use crate::routers::http::program_adapter::settle_grpc_response;
 
+// Decode has not been dispatched yet. Only Prefill needs an engine Abort.
+struct PendingProgramPrefill<'a> {
+    attempt: &'a PdAttempt,
+    pending: Option<(tokio::sync::oneshot::Receiver<()>, OwnedSemaphorePermit)>,
+}
+
+impl Drop for PendingProgramPrefill<'_> {
+    fn drop(&mut self) {
+        if let Some((done, permit)) = self.pending.take() {
+            self.attempt.finish_decode();
+            self.attempt.drain_leg(Stage::Prefill, async move {
+                let _ = done.await;
+                drop(permit);
+            });
+        }
+    }
+}
+
 pub(super) struct GrpcProgram<'a> {
     completion: &'a ProgramCompletion,
     observations: &'a pd_program_adapter::PdObservations,
     dispatch: &'a ProgramDispatch,
-    guarded_retry: bool,
     prefill: OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
 }
@@ -111,7 +128,7 @@ impl PdRuntime {
         let dispatch = completion.dispatch();
         let target = dispatch.target_id.as_str();
         let unavailable = |reason| Ok(program_unavailable(&completion, reason));
-        let eligibility = super::program_decode::ProgramEligibility::new(self, &request, true);
+        let eligibility = super::program_decode::ProgramEligibility::new(self, &request);
         let Some(decode) = self
             .program_decode_worker(target)
             .filter(|worker| eligibility.allows_decode(worker.as_ref()))
@@ -135,7 +152,7 @@ impl PdRuntime {
                     self.plan_program_prefill(
                         &candidates,
                         (&request, path, headers),
-                        Some(&prompts),
+                        &prompts,
                         runtime,
                         dispatch.program(),
                     ),
@@ -214,7 +231,7 @@ impl PdRuntime {
                             prefill.clone(),
                             current_decode,
                             false,
-                            plan.trace.take(),
+                            None,
                             plan.reservation.take(),
                             plan.work,
                             |_, missing| {
@@ -255,17 +272,12 @@ impl PdRuntime {
                     completion: &completion,
                     observations: &runtime.observations,
                     dispatch,
-                    guarded_retry: replacement.is_some(),
                     prefill: permit,
                     deadline,
                 }),
             )
             .await;
-        Ok(settle_grpc_response(
-            attempt.track_response(result),
-            streaming,
-            completion,
-        ))
+        Ok(settle_grpc_response(result, streaming, completion))
     }
 
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
@@ -314,19 +326,17 @@ impl PdRuntime {
             }
         };
 
-        let guarded_retry = program.as_ref().is_some_and(|turn| turn.guarded_retry);
-        if commit.is_none() && !guarded_retry {
+        if program.is_none() && commit.is_none() {
             let concurrent_params = match self.kv_connector {
-                KvConnector::Nixl => {
-                    self.get_nixl_push_identity(prefill_worker.as_ref())
-                        .map(|identity| {
-                            Self::build_nixl_push_decode_params(
-                                &identity,
-                                &request_id,
-                                transfer_id.as_deref().unwrap_or(""),
-                            )
-                        })
-                }
+                KvConnector::Nixl => self
+                    .get_nixl_push_identity(&prefill_base_url, prefill_worker.dp_rank())
+                    .map(|identity| {
+                        Self::build_nixl_push_decode_params(
+                            &identity,
+                            &request_id,
+                            transfer_id.as_deref().unwrap_or(""),
+                        )
+                    }),
                 KvConnector::Mooncake if self.mooncake_can_overlap(path) => self
                     .build_decode_kv_transfer_params(
                         prefill_worker.as_ref(),
@@ -348,7 +358,6 @@ impl PdRuntime {
                         decode_params,
                         start_time,
                         attempt,
-                        program,
                     )
                     .await;
             }
@@ -374,15 +383,14 @@ impl PdRuntime {
             .instrument(attempt.dispatch_span(KvDecisionStage::Prefill));
         let prefill_result = if let Some(permit) = permit {
             let (prefill, done) = crate::backend::grpc::track_leg(prefill);
-            let mut cleanup = PendingGrpcLegs {
+            let mut cleanup = PendingProgramPrefill {
                 attempt,
-                prefill: Some(done),
-                prefill_permit: Some(permit),
-                decode: None,
+                pending: Some((done, permit)),
             };
             let result = prefill.await;
             if result.is_ok() {
-                cleanup.finish_prefill();
+                attempt.finish_prefill();
+                cleanup.pending = None;
             }
             result
         } else {
@@ -419,8 +427,9 @@ impl PdRuntime {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
-        // After D refused local work, a missing handoff would retry it uncapped.
-        if (guarded_retry || self.kv_connector == KvConnector::MooncakeV2)
+        // Program turns require a pull handoff. Never let Decode silently
+        // recompute a rejected local prefill, or seed the native push cache.
+        if (observer.is_some() || self.kv_connector == KvConnector::MooncakeV2)
             && !self.valid_pull_handoff(&prefill_response_json["kv_transfer_params"])
         {
             attempt.release();
@@ -469,7 +478,8 @@ impl PdRuntime {
         }
 
         attempt.begin_decode();
-        let response = self
+        let program = observer.is_some();
+        let rpc = self
             .grpc_frontend
             .dispatch_decode_observed(
                 decode_worker.url(),
@@ -478,10 +488,18 @@ impl PdRuntime {
                 decode_params,
                 observer,
             )
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
-            .await;
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode));
+        let response = if program {
+            attempt.program_decode(rpc).await
+        } else {
+            rpc.await
+        };
         let decode_outcome = grpc_decode_outcome(&response);
-        let response = own_grpc_decode(response, attempt);
+        let response = if program {
+            crate::routers::http::producer_stream::own_grpc_producer(response)
+        } else {
+            own_grpc_decode(response, attempt)
+        };
 
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
@@ -510,11 +528,7 @@ impl PdRuntime {
         decode_params: Value,
         start_time: Instant,
         attempt: &PdAttempt,
-        program: Option<GrpcProgram<'_>>,
     ) -> Response {
-        let (observer, permit) = program
-            .map(|turn| (turn.completion.engine_observer(), turn.prefill))
-            .unzip();
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
         attempt.begin_decode();
@@ -541,12 +555,11 @@ impl PdRuntime {
             RouterMetrics::record_pd_decode_request(&decode_base_url);
             let response = self
                 .grpc_frontend
-                .dispatch_decode_observed(
+                .dispatch_decode(
                     decode_worker.url(),
                     prepared.clone(),
                     request_id,
                     Some(decode_params),
-                    observer,
                 )
                 .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
                 .await;
@@ -567,15 +580,13 @@ impl PdRuntime {
         };
         let (prefill, prefill_done) = crate::backend::grpc::track_leg(prefill);
         let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
-        let drain_on_failure = self.kv_connector == KvConnector::Mooncake || permit.is_some();
         let mut cleanup = PendingGrpcLegs {
             attempt,
-            prefill: drain_on_failure.then_some(prefill_done),
-            prefill_permit: permit,
-            decode: drain_on_failure.then_some(decode_done),
+            pending: (self.kv_connector == KvConnector::Mooncake)
+                .then_some([prefill_done, decode_done]),
         };
         let fail = |response: Response, prefill_failed: bool| {
-            if !drain_on_failure {
+            if cleanup.pending.is_none() {
                 attempt.release();
             }
             if prefill_failed {
@@ -594,7 +605,7 @@ impl PdRuntime {
             prefill_result = &mut prefill => {
                 match prefill_result {
                     Ok(kv) => {
-                        cleanup.finish_prefill();
+                        attempt.finish_prefill();
                         let (response, _, decode_outcome) = decode.await;
                         if !response.status().is_success() {
                             return fail(response, false);
@@ -621,15 +632,19 @@ impl PdRuntime {
                     () = decode_failed => return fail(response, false),
                 };
                 match prefill_result {
-                    Ok(kv) => { cleanup.finish_prefill(); (kv, response, decode_outcome) },
+                    Ok(kv) => { attempt.finish_prefill(); (kv, response, decode_outcome) },
                     Err(prefill_response) => return fail(prefill_response, true),
                 }
             }
         };
         // Prefill is finished. Normal response ownership now covers Decode.
-        cleanup.decode = None;
+        cleanup.pending = None;
         if let Some(kv) = prefill_kv {
-            self.cache_nixl_push_identity(prefill_worker.as_ref(), &kv);
+            self.maybe_cache_nixl_push_identity(
+                &prefill_base_url,
+                prefill_worker.dp_rank(),
+                &json!({ "kv_transfer_params": kv }),
+            );
         }
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());

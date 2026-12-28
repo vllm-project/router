@@ -133,9 +133,10 @@ fn pooled_prefilter_matches_independent_rank_checks() {
             expected.extend(["missing", "stale"]);
         }
         assert_eq!(accepted, expected);
+        // Force-resume deadlines apply only to bound Programs.
         assert!(state.decisions[second.handle().program()]
             .force_resume_deadline
-            .is_some_and(|deadline| deadline > now));
+            .is_none());
         drop(state);
         assert!(!ledger.transaction().commit_binding(&task, "busy"));
         assert!(ledger.transaction().commit_binding(&task, "empty"));

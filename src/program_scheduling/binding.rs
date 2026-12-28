@@ -65,22 +65,6 @@ pub trait ProgramBindingPolicy: Send + Sync + Debug {
         routing_text: Option<&str>,
     ) -> Option<String>;
 
-    /// Propose without advancing a cursor. Stateful implementations override
-    /// this method and advance only on confirm. Legacy select stays unchanged.
-    fn recommend(
-        &mut self,
-        identity: &ProgramIdentity,
-        candidates: &[ProgramBindingCandidate],
-        routing_text: Option<&str>,
-    ) -> Option<String> {
-        self.select(identity, candidates, routing_text)
-    }
-
-    fn cursor(&self, _model_pool: &str) -> usize {
-        0
-    }
-    fn confirm(&mut self, _model_pool: &str) {}
-
     fn commit_placement(&self, _model_pool: &str, _text: &str, _target_id: &str) {}
 
     fn remove_target(&self, _model_pool: &str, _target_id: &str) {}

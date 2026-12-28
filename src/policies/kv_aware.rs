@@ -3026,15 +3026,6 @@ impl KvAwarePolicy {
             .iter()
             .filter_map(WorkerPrompts::input_tokens)
             .max()
-            // A bound Program re-prices only its winner. A failed render
-            // can still use the other origins' lengths, never their KV hits.
-            .or_else(|| match input.tokens {
-                KvRequestTokens::PerWorker(inputs) if workers.len() == 1 => inputs
-                    .values()
-                    .filter_map(|ids| WorkerPrompts::Batch(ids).input_tokens())
-                    .max(),
-                _ => None,
-            })
             .unwrap_or(0);
         let has_tokens = known_input_tokens > 0;
         if !has_tokens {

@@ -61,9 +61,6 @@ pub(crate) struct ProgramDecisionState {
     pub(super) dispatch_source: Option<ObservationSource>,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
-    /// Extra prompt room granted to queued legacy turns at placement. This
-    /// becomes part of the live context only when the turn is claimed.
-    pub(super) queued_prompt_tokens: usize,
     pub(crate) output_token_reservation: Option<usize>,
     /// Remains true through the last attempt of a concurrent group.
     pub(super) overlapping_turns: bool,
@@ -135,7 +132,6 @@ impl ProgramDecisionState {
             dispatch_source: None,
             home_target,
             context,
-            queued_prompt_tokens: 0,
             output_token_reservation: None,
             overlapping_turns: false,
             context_shrink_observations: 0,
@@ -176,7 +172,7 @@ impl ProgramDecisionState {
 
     pub(crate) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {
         self.private_tokens_from_context(
-            self.context.tokens().max(self.queued_prompt_tokens),
+            self.context.tokens(),
             decode_buffer_tokens,
             self.output_token_reservation,
         )

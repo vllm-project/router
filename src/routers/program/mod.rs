@@ -165,20 +165,22 @@ impl ProgramScheduler {
     pub(crate) async fn recommend(
         &self,
         task: &BindingTask,
-        text: Option<&str>,
         scorer: Option<&dyn SessionRankScorer>,
     ) -> Result<Option<Recommendation>, ScheduleError> {
-        if let Some(scorer) = scorer.filter(|_| self.uses_kv_aware_binding()) {
-            return tokio::time::timeout_at(
-                task.deadline().into(),
-                scorer.recommend(task.candidates()),
-            )
+        // A direct scheduler caller without prepared inputs can admit a
+        // sole rank, but cannot compare multiple ranks on behalf of the router.
+        let Some(scorer) = scorer else {
+            let [rank] = task.candidates() else {
+                return Err(ScheduleError::NoTargets);
+            };
+            return Ok(Some(Recommendation::external(
+                rank.target_id.clone(),
+                || true,
+            )));
+        };
+        tokio::time::timeout_at(task.deadline().into(), scorer.recommend(task.candidates()))
             .await
-            .map_err(|_| ScheduleError::QueueTimeout)?;
-        }
-        Ok(self
-            .selector
-            .recommend(task.identity(), task.candidates(), text))
+            .map_err(|_| ScheduleError::QueueTimeout)?
     }
 
     pub(crate) fn commit_binding(&self, task: &BindingTask, proposal: Recommendation) -> bool {
@@ -215,32 +217,17 @@ impl ProgramScheduler {
             }
             if capacity_first {
                 if let Some(task) = turn.binding_task()? {
-                    let proposal = self.recommend(&task, turn.text(), scorer).await?;
-                    // A stale comparison can be detected by the external scorer
-                    // before it returns a proposal, or later at commit.
-                    let retryable =
-                        proposal.is_some() || (scorer.is_some() && self.uses_kv_aware_binding());
+                    let proposal = self.recommend(&task, scorer).await?;
                     if proposal.is_some_and(|proposal| self.commit_binding(&task, proposal)) {
                         if let Some(dispatch) = self.claim_dispatch(turn.handle()) {
                             return Ok(turn.finish(dispatch));
                         }
-                    } else if retryable && !refreshed {
+                    } else if !refreshed {
                         // At most one immediate retry per wakeup.
                         refreshed = true;
                         continue;
                     }
                 }
-            // Prefill can recover without changing Decode topology, so a
-            // detached legacy head needs to retry under its original deadline.
-            } else if turn.has_target_eligibility()
-                && self
-                    .admission
-                    .transaction()
-                    .restore_legacy_binding(turn.handle(), |identity, candidates| {
-                        self.select_legacy(identity, candidates, None)
-                    })
-            {
-                continue;
             }
             refreshed = false;
             turn.wait_for_change().await?;
@@ -260,9 +247,6 @@ impl ProgramScheduler {
 
     pub(crate) fn install_test_policy(&self, policy: Box<dyn ProgramBindingPolicy>) {
         self.selector.install_test_policy(policy);
-    }
-    pub(crate) fn cursor(&self, pool: &str) -> usize {
-        self.selector.cursor(pool)
     }
     pub(crate) fn use_test_strategy(&mut self, strategy: ProgramBindingStrategy) {
         self.strategy = strategy;

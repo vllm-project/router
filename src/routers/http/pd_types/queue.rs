@@ -1,6 +1,6 @@
 //! Queued and active charges share one lock. A lease is tied to its
 //! registration and cannot withdraw work from a replacement at the same URL.
-use super::{ActiveLoads, PdEndpoint, PdLoadManager, PdReadLoad, Stage, StageLoad};
+use super::{Loads, PdEndpoint, PdLoadManager, PdReadLoad, Stage, StageLoad};
 use crate::core::{Worker, WorkerRegistry};
 use crate::policies::pd::ProgramPick;
 use parking_lot::Mutex;
@@ -26,21 +26,13 @@ impl Waiting {
     }
 }
 
-/// Subset of pending + active Decode already counted by Program admission.
 #[derive(Default, Debug)]
-pub(super) struct ProgramDecodeCharge {
-    pub tokens: u64,
-    pub unknown: usize,
-}
-
-#[derive(Default, Debug)]
-pub(in crate::routers::http) struct Loads {
-    pub(super) active: ActiveLoads,
-    pub(super) program_decode: HashMap<PdEndpoint, ProgramDecodeCharge>,
+pub(in crate::routers::http) struct ProgramLoads {
+    pub(super) active: Loads,
     queued: HashMap<PdEndpoint, Waiting>,
 }
 
-impl PdReadLoad for Loads {
+impl PdReadLoad for ProgramLoads {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.active.active_endpoints().chain(
             self.queued
@@ -71,7 +63,7 @@ impl PdReadLoad for Loads {
 /// Dropping an unconsumed lease rolls back just this charge.
 #[derive(Debug)]
 pub(in crate::routers::http) struct QueuedPrefill {
-    ledger: Arc<Mutex<Loads>>,
+    ledger: Arc<Mutex<ProgramLoads>>,
     worker: Weak<dyn Worker>,
     endpoint: PdEndpoint,
     generation: Option<Arc<()>>,
@@ -79,7 +71,7 @@ pub(in crate::routers::http) struct QueuedPrefill {
 }
 
 impl QueuedPrefill {
-    fn withdraw(&mut self, loads: &mut Loads) -> Option<()> {
+    fn withdraw(&mut self, loads: &mut ProgramLoads) -> Option<()> {
         let generation = self.generation.take()?;
         let queue = loads.queued.get_mut(&self.endpoint)?;
         if !Arc::ptr_eq(&queue.generation, &generation) {
@@ -100,8 +92,8 @@ impl QueuedPrefill {
 
     pub(super) fn activate(
         &mut self,
-        ledger: &Arc<Mutex<Loads>>,
-        loads: &mut Loads,
+        ledger: &Arc<Mutex<ProgramLoads>>,
+        loads: &mut ProgramLoads,
         worker: &Arc<dyn Worker>,
     ) -> Option<()> {
         if !Arc::ptr_eq(&self.ledger, ledger)
@@ -130,7 +122,7 @@ impl PdLoadManager {
         &self,
         workers: &[Arc<dyn Worker>],
         registry: &Arc<WorkerRegistry>,
-        select: impl FnOnce(&Loads) -> Option<ProgramPick>,
+        select: impl FnOnce(&ProgramLoads) -> Option<ProgramPick>,
     ) -> Option<(ProgramPick, QueuedPrefill)> {
         let mut loads = self.loads.lock();
         if !workers
@@ -216,13 +208,15 @@ mod tests {
         let manager = PdLoadManager::default();
         let p = worker("http://p");
         let endpoint = PdEndpoint::for_worker(p.as_ref());
-        let sample = || manager.read_loads(|loads| loads.sample(Stage::Prefill, &endpoint));
+        let sample = || manager.loads.lock().sample(Stage::Prefill, &endpoint);
         let work = ProgramWork {
             missing_tokens: Some(11),
             context_tokens: Some(32),
         };
         let attempt = manager
-            .admit_program(p, worker("http://d"), false, None, None, work)
+            .admit_program_if(p, worker("http://d"), false, None, None, work, |_, _| {
+                Some(())
+            })
             .unwrap();
         assert_eq!(sample().tokens, Some(11));
         attempt.apply_prefill_progress(4);
@@ -242,7 +236,7 @@ mod tests {
         let endpoint = PdEndpoint::for_worker(p.as_ref());
         let sample = || {
             let StageLoad { requests, tokens } =
-                manager.read_loads(|loads| loads.sample(Stage::Prefill, &endpoint));
+                manager.loads.lock().sample(Stage::Prefill, &endpoint);
             (requests, tokens)
         };
         let first = reserve(&manager, &p, &registry, Some(16));
@@ -250,7 +244,7 @@ mod tests {
         assert_eq!(p.load(), 0);
         assert_eq!(sample(), (2, Some(20)));
         let attempt = manager
-            .admit_program(
+            .admit_program_if(
                 p.clone(),
                 d.clone(),
                 false,
@@ -260,6 +254,7 @@ mod tests {
                     context_tokens: Some(32),
                     missing_tokens: Some(7),
                 },
+                |_, _| Some(()),
             )
             .unwrap();
         assert_eq!(sample(), (2, Some(4 + 7)));
@@ -275,7 +270,7 @@ mod tests {
         drop(attempt);
         assert_eq!(sample(), (0, Some(0)));
         assert!(manager.snapshot().is_empty());
-        assert!(manager.read_loads(|live| live.queued.is_empty()));
+        assert!(manager.loads.lock().queued.is_empty());
     }
 
     #[test]
@@ -287,21 +282,36 @@ mod tests {
         registry.register(old.clone());
         let stale = reserve(&manager, &old, &registry, Some(4));
         registry.register(new.clone());
-        assert_eq!(manager.prefill_loads(std::slice::from_ref(&new)), [0]);
+        assert_eq!(
+            manager
+                .loads
+                .lock()
+                .sample(Stage::Prefill, &PdEndpoint::for_worker(new.as_ref()))
+                .requests,
+            0
+        );
         let current = reserve(&manager, &new, &registry, Some(12));
         assert!(manager
-            .admit_program(
+            .admit_program_if(
                 old,
                 worker("http://d"),
                 false,
                 None,
                 Some(stale),
-                Default::default()
+                Default::default(),
+                |_, _| Some(())
             )
             .is_none());
         assert!(manager.snapshot().is_empty());
-        assert_eq!(manager.prefill_loads(std::slice::from_ref(&new)), [1]);
+        assert_eq!(
+            manager
+                .loads
+                .lock()
+                .sample(Stage::Prefill, &PdEndpoint::for_worker(new.as_ref()))
+                .requests,
+            1
+        );
         drop(current);
-        assert!(manager.read_loads(|live| live.queued.is_empty()));
+        assert!(manager.loads.lock().queued.is_empty());
     }
 }

@@ -19,10 +19,9 @@ pub(super) struct AuthorizedTurn<'a> {
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.
-pub(super) struct ProgramPrefill<'a> {
+pub(super) struct ProgramPrefill {
     permit: OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
-    current: &'a (dyn Fn() -> bool + Sync),
 }
 
 pub(super) enum PdStart<'a> {

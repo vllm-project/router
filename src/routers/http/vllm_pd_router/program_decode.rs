@@ -1,8 +1,9 @@
 //! Bridge the scheduler's capacity-filtered targets to Decode pricing.
 //! Preparation can await worker evidence, so it runs outside admission.
 use super::*;
+use crate::backend::control::PD_PROGRAM_MODEL_LABEL;
 use crate::core::WorkerRegistry;
-use crate::kv_index::discovery::{worker_base_model_names, worker_serves_base_model};
+use crate::kv_index::discovery::worker_base_model_names;
 use crate::program_core::binding::ProgramTargetEligibility;
 use crate::program_core::binding::Recommendation;
 use crate::program_scheduling::{ProgramBindingCandidate, ScheduleError, SessionRankScorer};
@@ -15,13 +16,20 @@ pub(super) struct ProgramEligibility {
     registry: Arc<WorkerRegistry>,
     kv_state: Option<Arc<PdKvState>>,
     model: Option<String>,
-    grpc: bool,
-    discovery: bool,
-    unlabeled: parking_lot::Mutex<Option<(u64, bool)>>,
+}
+
+fn program_model_names(worker: &dyn Worker) -> impl Iterator<Item = &str> {
+    worker
+        .metadata()
+        .labels
+        .get(PD_PROGRAM_MODEL_LABEL)
+        .map(String::as_str)
+        .into_iter()
+        .chain(worker_base_model_names(worker))
 }
 
 impl ProgramEligibility {
-    pub(super) fn new(runtime: &PdRuntime, request: &Value, grpc: bool) -> Self {
+    pub(super) fn new(runtime: &PdRuntime, request: &Value) -> Self {
         Self {
             registry: runtime.pd_router.worker_registry.clone(),
             kv_state: runtime.pd_router.kv_state.clone(),
@@ -29,47 +37,19 @@ impl ProgramEligibility {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            grpc,
-            discovery: runtime.use_discovery,
-            unlabeled: Default::default(),
         }
-    }
-
-    // One scan per registry revision, even when admission revisits every D.
-    fn unlabeled_pool(&self) -> bool {
-        let mut cached = self.unlabeled.lock();
-        let revision = self.registry.revision();
-        if let Some((_, result)) = cached.filter(|(rev, _)| *rev == revision) {
-            return result;
-        }
-        let result = !self.registry.any_worker(|w| {
-            matches!(
-                w.worker_type(),
-                WorkerType::Prefill { .. } | WorkerType::Decode
-            ) && worker_base_model_names(w).next().is_some()
-        });
-        *cached = Some((revision, result));
-        result
     }
 
     fn compatible(&self, worker: &dyn Worker, decode: Option<&dyn Worker>) -> bool {
-        if !worker.is_available() || crate::backend::is_grpc_url(worker.url()) != self.grpc {
+        if !worker.is_available() || !crate::backend::is_grpc_url(worker.url()) {
             return false;
         }
-        let mut names = worker_base_model_names(worker).peekable();
-        if names.peek().is_none() {
-            // Legacy HTTP may lack /v1/models. Recheck the live pool on D
-            // after waits. P is visited inside any_worker, so use the checked D.
-            return !self.grpc
-                && (self.discovery
-                    || match decode {
-                        Some(d) => worker_base_model_names(d).next().is_none(),
-                        None => self.unlabeled_pool(),
-                    });
-        }
+        let mut names = program_model_names(worker);
         match self.model.as_deref() {
             Some(model) => names.any(|name| name == model),
-            None => decode.is_none_or(|d| names.any(|name| worker_serves_base_model(d, name))),
+            None => decode.is_none_or(|d| {
+                names.any(|name| program_model_names(d).any(|decode_name| decode_name == name))
+            }),
         }
     }
 
@@ -112,14 +92,7 @@ impl SessionRankScorer for ProgramDecode<'_> {
         &self,
         candidates: &[ProgramBindingCandidate],
     ) -> Result<Option<Recommendation>, ScheduleError> {
-        let eligibility =
-            ProgramEligibility::new(self.runtime, self.request, self.prompts.is_some());
-        let discovered = self.runtime.use_discovery.then(|| {
-            pd_program_adapter::decode_registration_owners(
-                &self.runtime.service_registry,
-                self.runtime.intra_node_data_parallel_size,
-            )
-        });
+        let eligibility = ProgramEligibility::new(self.runtime, self.request);
         let eligible: Vec<_> = candidates
             .iter()
             .filter_map(|rank| {
@@ -137,13 +110,6 @@ impl SessionRankScorer for ProgramDecode<'_> {
         let workers: Vec<_> = eligible.iter().map(|(_, w)| w.clone()).collect();
         let prepared = match &self.runtime.pd_router.kv_state {
             _ if workers.len() == 1 => None,
-            Some(state)
-                if discovered
-                    .as_ref()
-                    .is_some_and(|owners| !state.matches_discovered_decodes(&workers, owners)) =>
-            {
-                None
-            }
             Some(state) => {
                 state
                     .prepare_decode_prices(
@@ -158,36 +124,25 @@ impl SessionRankScorer for ProgramDecode<'_> {
             }
             None => None,
         };
-        let prices = prepared.as_ref().map(|prices| prices.validate(&workers));
-        let proposal =
-            pd::recommend_program_decode(&eligible, prices.as_ref().map(|p| p.tokens()), || {
-                self.runtime
-                    .pd_router
-                    .pd_load
-                    .program_decode_loads(&workers)
-            });
+        let proposal = {
+            let prices = prepared.as_ref().map(|prices| prices.validate(&workers));
+            pd::recommend_program_decode(&eligible, prices.as_ref().map(|p| p.tokens()))
+        };
         let registry = self.runtime.pd_router.worker_registry.clone();
-        // Discovery holds the only strong reference until replacement. Check
-        // the whole comparison now and the winning registration again at commit.
-        let current = eligible.iter().all(|(rank, worker)| match &discovered {
-            Some(owners) => owners
-                .get(&rank.target_id)
-                .is_some_and(|owner| owner.strong_count() > 0),
-            None => worker.is_available() && registry.is_current(worker),
-        });
-        if !current {
+        // Recheck every candidate after async pricing and the winner at commit.
+        if workers
+            .iter()
+            .any(|w| !w.is_available() || !registry.is_current(w))
+        {
             return Ok(None);
         }
         Ok(Recommendation::decode(
             proposal,
             workers.len() > 1,
-            move |target| match &discovered {
-                Some(owners) => owners
-                    .get(target)
-                    .is_some_and(|owner| owner.strong_count() > 0),
-                None => workers.iter().any(|worker| {
+            move |target| {
+                workers.iter().any(|worker| {
                     worker.url() == target && worker.is_available() && registry.is_current(worker)
-                }),
+                })
             },
         ))
     }

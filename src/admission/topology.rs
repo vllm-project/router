@@ -3,8 +3,7 @@
 use super::{
     scheduler_state::{ProgramDecisionState, ProgramPauseReason, RankObservationState},
     transaction::AdmissionTransaction,
-    Admission, ProgramBindingCandidate, ProgramIdentity, ProgramRef, ProgramRequestHandle,
-    ProgramTarget,
+    Admission, ProgramIdentity, ProgramRef, ProgramTarget,
 };
 use crate::metrics::RouterMetrics;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,7 +70,7 @@ impl AdmissionTransaction<'_> {
                 .ledger
                 .pause_idle(state, program, ProgramPauseReason::CapacityRepair, now)
             {
-                self.ledger.queue_head(state, program);
+                self.ledger.queue_head(state, program, now);
                 self.ledger.reschedule_waiters(state, now);
             }
             return;
@@ -87,39 +86,6 @@ impl AdmissionTransaction<'_> {
         self.detach(&item, &[target]);
         self.requeue(item, None);
         self.ledger.reschedule_waiters(&mut self.state, now);
-    }
-
-    pub(crate) fn restore_legacy_binding(
-        &mut self,
-        handle: &ProgramRequestHandle,
-        select: impl FnOnce(&ProgramIdentity, &[ProgramBindingCandidate]) -> Option<String>,
-    ) -> bool {
-        let program = handle.program();
-        let now = Instant::now();
-        if !self.state.runtime.is_front(handle)
-            || !self.ledger.head_within_timeout(&self.state, program, now)
-        {
-            return false;
-        }
-        let Some(decision) = self.state.decisions.get(program).filter(|decision| {
-            decision.last_target.is_none() && decision.target_eligibility.is_some()
-        }) else {
-            return false;
-        };
-        let Some(view) = self.state.runtime.view(program) else {
-            return false;
-        };
-        if view.in_flight_requests != 0 {
-            return false;
-        }
-        let item = Rebinding::idle(program, decision, view.waiting_requests);
-        let Some(target) = select(&item.identity, &self.legacy_candidates(&item.identity)) else {
-            return false;
-        };
-        self.requeue(item, Some(target));
-        self.ledger
-            .run_request_arrival_decisions(&mut self.state, now);
-        true
     }
 
     pub(crate) fn update_targets(
@@ -262,10 +228,12 @@ impl AdmissionTransaction<'_> {
         if placement_invalidated || item.target_disappeared {
             if let Some(decision) = state.decisions.get_mut(program) {
                 // Invalidated attempts will never settle their output budget.
-                decision.output_token_reservation = state
-                    .runtime
-                    .front_request_hints(program)
-                    .and_then(|hints| hints.expected_output_tokens);
+                if self.ledger.capacity_first() {
+                    decision.output_token_reservation = state
+                        .runtime
+                        .front_request_hints(program)
+                        .and_then(|hints| hints.expected_output_tokens);
+                }
                 let now = Instant::now();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
@@ -287,7 +255,11 @@ impl AdmissionTransaction<'_> {
             decision.last_target = replacement.clone();
         }
         if item.waiting_requests > 0 {
-            self.ledger.queue_head(state, &program);
+            if self.ledger.capacity_first() {
+                self.ledger.queue_head(state, &program, Instant::now());
+            } else {
+                self.ledger.enqueue(state, &program, replacement.as_deref());
+            }
             state.runtime.notify_front(&program);
         }
     }

@@ -106,7 +106,7 @@ impl PdPrefillBypassConfig {
     }
 }
 
-fn eligible_request(path: &str, request: &Value, prepared_program: bool) -> bool {
+fn eligible_request(path: &str, request: &Value) -> bool {
     fn supported(body: &Value) -> bool {
         let Some(fields) = body.as_object() else {
             return false;
@@ -124,25 +124,16 @@ fn eligible_request(path: &str, request: &Value, prepared_program: bool) -> bool
     if http_cache_read_fallback(request).is_some() || !supported(request) {
         return false;
     }
-    fn nonempty(items: &Value, valid: impl Fn(&Value) -> bool) -> bool {
+    fn nonempty(items: &Value, valid: fn(&Value) -> bool) -> bool {
         matches!(items.as_array(), Some(xs) if !xs.is_empty() && xs.iter().all(valid))
     }
     let prompt = &request["prompt"];
     match path {
         "/v1/chat/completions" => nonempty(&request["messages"], |m| {
             let content = &m["content"];
-            // Program gRPC already rendered the assistant's calls into the same
-            // token IDs used for prefix verification and Decode.
-            let calls = prepared_program
-                && m["role"] == "assistant"
-                && m["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty());
-            (m["tool_calls"].is_null() || calls)
+            m["tool_calls"].is_null()
                 && m["function_call"].is_null()
-                && ((calls && content.is_null())
-                    || content.is_string()
-                    || nonempty(content, |part| part["type"] == "text"))
+                && (content.is_string() || nonempty(content, |part| part["type"] == "text"))
         }),
         "/v1/completions" => prompt.is_string() || nonempty(prompt, Value::is_u64),
         _ => false,
@@ -193,8 +184,18 @@ impl PrefillBypass {
         if load_aware && tokio::runtime::Handle::try_current().is_err() {
             return Err("Prefill capacity probing requires a Tokio runtime".into());
         }
-        pd.track_discovered_decodes()?;
+        let state = pd.pd_router.kv_state.as_ref().ok_or("missing KV state")?;
         let services = pd.use_discovery.then(|| pd.service_registry.clone());
+        if let Some(registry) = services.clone() {
+            use ServiceType::Decode;
+            let dp = pd.intra_node_data_parallel_size;
+            state.track_zmq_decodes(Box::new(move |registrations| {
+                let instances = registry.registrations(Decode);
+                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                    registrations.insert(url.to_owned(), owner.clone());
+                })
+            }));
+        }
         let feature = Arc::new(self);
         pd.prefill_bypass
             .set(feature.clone())
@@ -269,8 +270,10 @@ impl PdRuntime {
         if !runtime.guarded_local_prefill
             || self.use_discovery
             || self.kv_connector != KvConnector::Nixl
-            || !eligible_request(path, request, true)
-            || self.get_nixl_push_identity(plan.worker.as_ref()).is_some()
+            || !eligible_request(path, request)
+            || self
+                .get_nixl_push_identity(plan.worker.base_url(), plan.worker.dp_rank())
+                .is_some()
         {
             return None;
         }
@@ -385,20 +388,18 @@ impl PdRuntime {
         attempt.begin_decode();
         let start = Instant::now();
         RouterMetrics::record_pd_decode_request(decode.base_url());
-        let response = self
-            .grpc_frontend
-            .dispatch_decode_observed(
-                decode.url(),
-                prepared.clone(),
-                uuid::Uuid::new_v4().to_string(),
-                Some(serde_json::json!({
-                    "do_remote_prefill": false,
-                    "do_remote_decode": false,
-                    "max_local_prefill_tokens": worker_limit,
-                })),
-                Some(turn.engine_observer()),
-            )
-            .await;
+        let rpc = self.grpc_frontend.dispatch_decode_observed(
+            decode.url(),
+            prepared.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            Some(serde_json::json!({
+                "do_remote_prefill": false,
+                "do_remote_decode": false,
+                "max_local_prefill_tokens": worker_limit,
+            })),
+            Some(turn.engine_observer()),
+        );
+        let response = attempt.program_decode(rpc).await;
         let outcome = if response.extensions().get::<LocalPrefillRefused>().is_some() {
             "refused"
         } else {
@@ -411,11 +412,7 @@ impl PdRuntime {
             "dispatched"
         };
         metrics::counter!("vllm_router_pd_program_bypass_total", "outcome" => outcome).increment(1);
-        Some(
-            attempt
-                .clone()
-                .track_response(own_grpc_decode(response, &attempt)),
-        )
+        Some(super::super::producer_stream::own_grpc_producer(response))
     }
 
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
@@ -454,7 +451,7 @@ impl PdRuntime {
         let feature = self.prefill_bypass.get()?;
         let state = self.pd_router.kv_state.as_deref()?;
         let pinned = self.prefill_pinned_to_provisional(prefill.as_ref(), None);
-        if pinned || !eligible_request(path, request, false) {
+        if pinned || !eligible_request(path, request) {
             return skip_bypass("ineligible");
         }
         let config = feature.config;
@@ -496,9 +493,7 @@ impl PdRuntime {
         }
         let auth = (None, self.pd_router.probe_key(base));
         let tokens = grpc.map(|(_, prompts)| prompts);
-        let inputs = state
-            .tokenize(std::slice::from_ref(decode), request, path, auth, tokens)
-            .await;
+        let inputs = state.tokenize(bases, request, path, auth, tokens).await;
         let prompts = &inputs.get(base)?.as_ref().ok()?.prompts;
         let [prompt] = prompts.as_ref() else {
             return skip_bypass("ineligible");
@@ -701,21 +696,6 @@ impl RouterMetrics {
 fn skip_bypass(reason: &'static str) -> Option<Response> {
     metrics::counter!(SKIPPED, "reason" => reason).increment(1);
     None
-}
-
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[test]
-fn only_prepared_programs_can_bypass_with_tool_calls() {
-    let path = "/v1/chat/completions";
-    let mut request = serde_json::json!({"messages":[
-        {"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},
-        {"role":"tool","tool_call_id":"a","content":"result"}
-    ]});
-    assert!(eligible_request(path, &request, true));
-    assert!(!eligible_request(path, &request, false));
-    request["messages"][0]["content"] = serde_json::json!([{"type":"image_url"}]);
-    assert!(!eligible_request(path, &request, true));
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

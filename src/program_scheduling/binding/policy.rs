@@ -13,7 +13,6 @@ pub(crate) fn initial_policy(
     hash_virtual_nodes: u32,
 ) -> Box<dyn ProgramBindingPolicy> {
     match strategy {
-        // With no prepared KV input use the stable, model-scoped fallback.
         ProgramBindingStrategy::ConsistentHash | ProgramBindingStrategy::KvAware => {
             Box::new(ConsistentHashBinding::new(hash_virtual_nodes))
         }
@@ -86,7 +85,7 @@ impl ProgramBindingPolicy for ConsistentHashBinding {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct RoundRobinBinding {
+struct RoundRobinBinding {
     next_by_model: HashMap<String, usize>,
 }
 
@@ -97,33 +96,16 @@ impl ProgramBindingPolicy for RoundRobinBinding {
         candidates: &[ProgramBindingCandidate],
         _routing_text: Option<&str>,
     ) -> Option<String> {
-        let target = self.recommend(identity, candidates, None)?;
-        self.confirm(identity.model_pool());
-        Some(target)
-    }
-
-    fn recommend(
-        &mut self,
-        identity: &ProgramIdentity,
-        candidates: &[ProgramBindingCandidate],
-        _routing_text: Option<&str>,
-    ) -> Option<String> {
-        let index = self
-            .cursor(identity.model_pool())
-            .checked_rem(candidates.len())?;
-        Some(candidates[index].target_id.clone())
-    }
-
-    fn cursor(&self, model_pool: &str) -> usize {
-        self.next_by_model
-            .get(model_pool)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    fn confirm(&mut self, model_pool: &str) {
-        let next = self.next_by_model.entry(model_pool.to_owned()).or_default();
+        if candidates.is_empty() {
+            return None;
+        }
+        let next = self
+            .next_by_model
+            .entry(identity.model_pool().to_string())
+            .or_default();
+        let target_id = candidates[*next % candidates.len()].target_id.clone();
         *next = next.wrapping_add(1);
+        Some(target_id)
     }
 }
 

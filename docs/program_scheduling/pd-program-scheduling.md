@@ -16,9 +16,8 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 
 A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
 
-Static HTTP pools use the base model names and aliases reported at registration.
-Once any P or D reports a name, only verified workers can serve Program turns.
-Pools where no worker reports model names retain legacy routing.
+Static gRPC Program placement checks the model and aliases reported by both workers.
+The reported model is stored for Program placement. Native requests use the existing worker registry model.
 
 What this feature does **not** claim:
 
@@ -65,20 +64,16 @@ To enable warm remote KV reuse and the automatic TTL, add to the same JSON:
 
 Set `decoder_kv_blocks_ttl` above the p95 tool gap so the D source can still serve the retained blocks when the next turn arrives.
 
-HTTP P/D registration retries transient `/v1/models` failures once. An empty
-or malformed model list requires usable aliases from worker metadata.
-Legacy engines without the endpoint can participate only in an unlabeled pool.
-Static model probes use `--api-key` or, when unset, `OPENAI_API_KEY`.
-Kubernetes pods matching the configured selectors use the same `--api-key`
-as health checks. Restrict the namespace and selectors to trusted workers.
-
 Register each P/D rank once. An unpinned endpoint and a pinned URL for
 the same rank cannot share separate Program concurrency limits.
 
 ## Static gRPC P/D
 
-Use `grpc://` URLs for every Prefill and Decode worker. The Router checks that
-the workers accept token IDs and uses vLLM 0.30.0 or later for KV transfer.
+Use static `grpc://` URLs and NIXL pull for every Prefill and Decode worker.
+A remote Program turn waits for Prefill and requires a valid pull handoff
+before dispatching Decode. Native requests keep the existing connector behavior.
+The Router checks that workers accept token IDs and use vLLM 0.30.0 or later
+for KV transfer.
 The same checks apply when adding workers at runtime. The Router records
 the served model name and aliases from the Control service on each rank.
 Both P and D must serve the requested model. If `model` is omitted, they must
@@ -92,10 +87,13 @@ determines whether a separate `transfer_id` is needed.
 Map every D base URL to the corresponding HTTP metrics base. The P pressure
 guard also needs a mapping for each P unless `pd.prefill_kv_high_watermark`
 is zero. Omit `@rank` and `/metrics` in these mappings. The following
-configuration keeps binding before admission and queue reservations disabled.
+configuration enables capacity-first KV placement. Set both worker policies to
+`kv_aware` (for example with `--policy kv_aware`). Queued work reservations are optional.
 
 ```json
 {
+  "capacity_first_binding": true,
+  "binding_strategy": "kv_aware",
   "token_capacity_per_dp_rank": 32768,
   "enable_batch_gain_admission": false,
   "metrics_base_urls": {
@@ -105,47 +103,40 @@ configuration keeps binding before admission and queue reservations disabled.
 }
 ```
 
-For capacity-first KV placement set `capacity_first_binding` to `true`,
-`binding_strategy` to `kv_aware`, and the effective Decode policy to
-`kv_aware`. Admission supplies the eligible ranks. The policy compares
-projected token counts using logical Program reservations, native pending and
-active Decode context, and the new request's uncached tokens. Each Program
-counts once. The whole pool falls back to request counts when any price or
-native context length is missing. Tied Decode ranks
-rotate within the model pool on successful multi-rank bindings. The Router
+Admission supplies the eligible ranks. The policy compares
+Program reservations plus the uncached prompt. If any price is missing,
+all ranks use the larger of the Program count and the worker's in-flight
+request count. Tied Decode ranks rotate within the model pool on successful multi-rank bindings. The Router
 selects Prefill independently on each turn. A hybrid layout also requires static NIXL workers,
 a KV-aware Prefill policy and an explicit `--pd-pair` allowlist covering
 every P. The allowlist applies to first placement and subsequent turns.
 
 Service discovery, warm remote reads, LocalAppend and warm automatic TTL
 require HTTP P/D workers. The Router rejects incompatible configurations.
-With HTTP service discovery, KV-aware Program binding watches Decode KV events
-even when Prefill bypass is disabled. If a new registration reuses a URL,
-the Router falls back to request counts until it has current prices.
+KV-aware Program binding, queued Prefill reservations, recompute weighting
+and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
+The gRPC Program path requires the KV settings above and supports cold Progress-TTL.
 
 ### Queue accounting and local prefill
 
-Static HTTP and gRPC pools use verified Prefill KV prices even at the default
-recompute weight with queue reservations disabled.
-With static P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
+With static gRPC P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
 work waiting for D or P permits. vLLM service discovery requires this option
 to be disabled. Before gRPC dispatch, the Router rechecks the selected P's
 KV index using the prepared token IDs and charges the updated estimate.
 Worker progress messages then correct the remaining work. When using KV-aware P
 routing on static workers, `pd.prefill_recompute_weight` scales the estimated
 uncached tokens for ranking even when queue reservations are disabled.
-The active ledger tracks the unweighted work, including remote fallback
-after a LocalAppend refusal.
+The active ledger tracks unweighted work.
 
 Each Prefill rank grants execution permits in FIFO order. A cancelled gRPC
 Prefill keeps its permit until abort cleanup finishes. Cancelling sequential
 Prefill immediately releases the unused Decode permit. Once Decode starts,
-dropping a response stream can release its permit while the worker's abort
-is still in progress. Set
+the Program holds its Decode permit through stream cancellation and the
+bounded gRPC Abort attempts, including a D-local prefill. Set
 `pd.max_decode_requests_per_target` to cap execution requests on each D
 rank before they reach P. Set `pd.decode_priority_max_wait_seconds` to enable
-Decode cost ordering. Age starts at the original Router arrival, including
-time spent waiting for Program admission. At the threshold, the gate
+Decode cost ordering. Age starts when a request queues for a Decode permit.
+Once an eligible request reaches that age, the gate
 gives precedence to the oldest eligible request. Decode and Prefill waits
 share the deadline measured from the request's original arrival, including
 any guarded retry. `pd.progress_ttl` separately enables the existing
@@ -157,8 +148,7 @@ Use static NIXL pull workers with KV-aware Decode and a Decode worker build
 that advertises `nixl_pull_local_prefill` for its live KV layout. Decode must
 report its KV publishers through gRPC discovery. A manual Decode
 `pd_kv_event_sources` override is rejected when guarded local prefill is enabled.
-A gRPC Program chat can include assistant tool calls and text tool results
-when the frontend has already rendered them into the verified token IDs.
+Chat histories with tool or function calls use remote Prefill.
 After normal Program admission, the Router checks its P/D ledger for other
 pending or active requests on the selected D rank. Worker running and waiting
 counts can lag behind this ledger. The Router rechecks occupancy, the publisher,
@@ -217,8 +207,7 @@ Rules enforced by the Router:
    after the previous attempt settles.
 3. Select P for the turn. Remote work waits for a P permit and releases
    it after the P body ends. A local D-only attempt skips the P permit.
-   HTTP fallback reuses the selected P. After a guarded local refusal,
-   gRPC selects P again. Once both permits are held, gRPC rechecks the
+   After a guarded local refusal, gRPC selects P again. Once both permits are held, gRPC rechecks the
    selected P's KV cache to account for work saved during the wait.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before
@@ -257,7 +246,7 @@ remain Router 503s.
 | `token_capacity_per_dp_rank` | required in PD | KV tokens of one D rank; capacity and low-watermark checks use it |
 | `max_active_programs_per_target` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; set explicitly to reproduce a run |
 | `admission_waiting_request_threshold` | `0` (auto) | auto = `2 × pd.max_prefill_requests_per_target`, clamped to `[4, 64]`; `1` makes the active-Program bound ineffective |
-| `capacity_first_binding` | `false` | Set to `true` to rank only targets that can admit the front turn. Incompatible with `binding_only`. |
+| `capacity_first_binding` | `false` | Enable only with `kv_aware` binding to rank targets that can admit the front turn. Incompatible with `binding_only`. |
 | `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, `kv_aware` (requires `capacity_first_binding`) |
 | `global_queue` | `false` | one Router-wide Program queue instead of per-rank queues |
 | `resume_order` | `mru` | `mru` or `fcfs` |
@@ -282,7 +271,7 @@ remain Router 503s.
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |
 | `progress_ttl` | `false` | Fit the existing Progress-TTL for cold P/D turns. |
 | `guarded_local_prefill` | `false` | Allow guarded D-local prefill in static NIXL pull gRPC P/D. |
-| `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Native and Program requests in the pool both see the queued work. With KV-aware routing at zero temperature and warm remote disabled, equal work and request counts are resolved by hashing the Program key with each endpoint. |
+| `reserve_prefill_work` | `false` | Static P/D only. Atomically choose P and reserve its queued work. Only Program placement sees the queued work. With KV-aware routing at zero temperature and warm remote disabled, equal work and request counts are resolved by hashing the Program key with each endpoint. |
 | `prefill_recompute_weight` | `1` | Positive integer multiplying new tokens when ranking KV-aware P candidates. Accounting uses unweighted work. |
 | `explicit_ttl` | `false` | honor request-supplied `kv_retention_ttl` (bounded by `max_acting_ttl_seconds`) |
 | `exclusive_capacity_accounting` | `true` | treat native D occupancy and Program reservations as the same KV instead of adding them |
@@ -291,7 +280,7 @@ remain Router 503s.
 | `kv_events` | `false` | subscribe to KV events for advisory residency; never authorizes a transfer |
 | `kv_hash_mode` | `sha256` | `sha256`, `python_hash_seed`, `xxhash_cbor` |
 
-For example, set `"pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}` in the Program scheduling JSON to count work while waiting for a P permit. With `kv_aware`, the score is outstanding tokens plus the weighted estimate of new tokens. If any eligible P has unknown work, all candidates use request counts for that decision. Other policies keep their own selection rules. In particular, Native `least_load` can choose a different P while a Program waits. Cancelling rolls back the pending charge. Dispatch transfers it to the active ledger in the same operation. Set `reserve_prefill_work` to `false` or omit it to restore in-flight-only accounting.
+For example, set `"pd": {"reserve_prefill_work": true, "prefill_recompute_weight": 8}` in the Program scheduling JSON to count work while waiting for a P permit. With `kv_aware`, the score is outstanding tokens plus the weighted estimate of new tokens. If any eligible P has unknown work, all candidates use request counts for that decision. Native policies see only dispatched work. Cancelling rolls back the pending charge. Dispatch transfers it to the active ledger in the same operation. Set `reserve_prefill_work` to `false` or omit it to restore in-flight-only accounting.
 
 ### `pd` — warm remote KV reuse
 

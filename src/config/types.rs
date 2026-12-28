@@ -295,11 +295,11 @@ pub struct PdProgramSchedulingConfig {
     /// Apply the configured prefill bypass policy to static gRPC Program turns
     /// when the Decode worker advertises the local-prefill guard.
     pub guarded_local_prefill: bool,
-    /// Make queued Program P work visible to both Native and Program selection.
+    /// Include queued work only when ranking Prefill for a Program.
     pub reserve_prefill_work: bool,
     /// Ranking multiplier only. The ledger always charges actual token estimates.
     pub prefill_recompute_weight: u32,
-    /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
+    /// Enable a bounded, explicit Acting TTL.
     pub explicit_ttl: bool,
     /// Continue to fit the existing Acting TTL for cold P/D turns.
     pub progress_ttl: bool,
@@ -412,16 +412,6 @@ impl Default for PdProgramSchedulingConfig {
 }
 
 impl PdProgramSchedulingConfig {
-    pub(crate) fn validate_prefill_work_discovery(
-        &self,
-        vllm_discovery: bool,
-    ) -> Result<(), String> {
-        if self.reserve_prefill_work && vllm_discovery {
-            return Err("pd.reserve_prefill_work requires static P/D worker URLs. Disable it for vLLM service discovery.".into());
-        }
-        Ok(())
-    }
-
     /// True when a warm-read or automatic-TTL *master* switch is on.
     ///
     /// `feedback` and `ttl_online` are sub-knobs: on their own they must not

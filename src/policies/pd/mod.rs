@@ -225,7 +225,7 @@ pub(crate) fn select_decode(
 pub(crate) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> bool {
     model_id.is_none_or(|model| {
         worker.model_id() == crate::core::worker::UNLABELED_WORKER_MODEL_ID
-            || crate::kv_index::discovery::worker_serves_base_model(worker, model)
+            || worker.model_id() == model
     })
 }
 

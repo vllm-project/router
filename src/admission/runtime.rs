@@ -431,23 +431,11 @@ impl ProgramRuntime {
 
     /// Prompt estimate belonging to the Program's front retained turn.
     pub(crate) fn front_request_context(&self, program_ref: &ProgramRef) -> Option<usize> {
-        self.request_pool
-            .contexts(program_ref)
-            .next()
-            .map(|c| c.tokens())
+        self.front_context(program_ref).map(|c| c.tokens())
     }
 
-    pub(super) fn queued_context(
-        &self,
-        program: &ProgramRef,
-        include_tail: bool,
-    ) -> Option<ContextTokens> {
-        let mut contexts = self.request_pool.contexts(program);
-        if include_tail {
-            contexts.reduce(ContextTokens::max_with)
-        } else {
-            contexts.next()
-        }
+    pub(super) fn front_context(&self, program: &ProgramRef) -> Option<ContextTokens> {
+        self.request_pool.front_context(program)
     }
 
     pub(crate) fn update_retained_contexts(

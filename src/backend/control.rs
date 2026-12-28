@@ -23,6 +23,9 @@ use super::pb::{
 };
 use super::set_bearer_auth;
 
+/// A Control-reported identity used by static P/D Program placement.
+pub(crate) const PD_PROGRAM_MODEL_LABEL: &str = "pd_program_model_id";
+
 pub(crate) async fn control_channel<'a>(
     worker_url: &str,
     api_key: Option<&'a str>,
@@ -111,8 +114,21 @@ fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
     Some(release > (0, 30, 0) || (release == (0, 30, 0) && parts.get(4).is_none()))
 }
 
+/// True when `version` is a dotted release older than 0.30.0.
+/// Values that are not a release, such as the test mock's `"mock"`, are false.
 pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
-    supports_grpc_kv_transfer(version) == Some(false)
+    let raw = version.trim().trim_start_matches(['v', 'V']);
+    if !raw.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut numbers = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    let major = numbers.next().unwrap_or(0);
+    let minor = numbers.next().unwrap_or(0);
+    let patch = numbers.next().unwrap_or(0);
+    (major, minor, patch) < (0, 30, 0)
 }
 
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
@@ -125,7 +141,6 @@ pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str
 pub(crate) async fn validate_grpc_program_worker(
     url: &str,
     api_key: Option<&str>,
-    requested: Option<&str>,
     dp_size: usize,
 ) -> Result<HashMap<String, String>, String> {
     let timeout = Duration::from_secs(2);
@@ -161,25 +176,14 @@ pub(crate) async fn validate_grpc_program_worker(
             "gRPC Program worker {url} requires vLLM 0.30.0 or newer for KV transfer"
         ));
     }
-    let mut primary = served_model_name(&model).to_owned();
-    let mut aliases = model.served_model_aliases;
-    let usable = |name: &str| {
-        !name.trim().is_empty() && name != crate::core::worker::UNLABELED_WORKER_MODEL_ID
-    };
-    if !usable(&primary) {
+    let primary = served_model_name(&model).to_owned();
+    let aliases = model.served_model_aliases;
+    if primary.trim().is_empty() || primary == crate::core::worker::UNLABELED_WORKER_MODEL_ID {
         return Err(format!(
             "gRPC Program worker {url} has no usable model name"
         ));
     }
-    // IGW indexes the requested name. Keep the primary name as an alias if swapped.
-    if let Some(name) = requested.filter(|n| *n != primary) {
-        let alias = aliases
-            .iter_mut()
-            .find(|a| a.as_str() == name && usable(name) && !name.contains(','))
-            .ok_or_else(|| format!("gRPC Program worker {url} does not serve {name}"))?;
-        std::mem::swap(&mut primary, alias);
-    }
-    let mut labels = HashMap::from([("model_id".to_string(), primary)]);
+    let mut labels = HashMap::from([(PD_PROGRAM_MODEL_LABEL.to_owned(), primary)]);
     if !aliases.is_empty() {
         // The shared worker label stores aliases as a comma-separated list.
         // Never turn a single reported name into two eligible models.
@@ -366,8 +370,8 @@ mod tests {
         assert!(grpc_engine_version_older_than_0_30("0.29.0"));
         assert!(grpc_engine_version_older_than_0_30("v0.29.1"));
         assert!(grpc_engine_version_older_than_0_30("0.29.0+cu129"));
-        assert!(grpc_engine_version_older_than_0_30("0.30.0rc1"));
-        assert!(grpc_engine_version_older_than_0_30("0.30.0.dev1"));
+        assert_eq!(supports_grpc_kv_transfer("0.30.0rc1"), Some(false));
+        assert_eq!(supports_grpc_kv_transfer("0.30.0.dev1"), Some(false));
         assert_eq!(supports_grpc_kv_transfer("v0.30.0+cu129"), Some(true));
         assert_eq!(
             supports_grpc_kv_transfer("0.30.0.post1.dev2+gabc"),

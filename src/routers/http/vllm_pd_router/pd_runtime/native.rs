@@ -182,11 +182,13 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
     ) -> Result<AdmittedPair, String> {
         let prefill_workers = self.discovery_candidates(
-            self.service_registry.registrations(ServiceType::Prefill),
+            self.service_registry
+                .get_instance_snapshots(ServiceType::Prefill),
             ServiceType::Prefill,
         )?;
         let decode_workers = self.discovery_candidates(
-            self.service_registry.registrations(ServiceType::Decode),
+            self.service_registry
+                .get_instance_snapshots(ServiceType::Decode),
             ServiceType::Decode,
         )?;
         let admission = self

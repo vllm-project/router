@@ -31,9 +31,7 @@ pub(crate) fn pd_base_url(base: &str) -> String {
 
 /// Aggregate and explicit DP registrations cannot independently claim
 /// the same endpoint. Distinct pinned ranks are independent.
-pub(crate) fn overlapping_ranks<'a>(
-    ranks: impl Iterator<Item = (&'a str, Option<usize>)>,
-) -> HashSet<String> {
+fn overlapping_ranks<'a>(ranks: impl Iterator<Item = (&'a str, Option<usize>)>) -> HashSet<String> {
     let mut seen = HashMap::<_, HashSet<_>>::new();
     let mut conflicts = HashSet::new();
     for (url, rank) in ranks {
@@ -179,50 +177,30 @@ impl WorkerRegistry {
     pub(crate) fn register_pd_batch(
         &self,
         workers: &[Arc<dyn Worker>],
-        check_rank_overlap: bool,
+        program_scheduling: bool,
     ) -> Result<(), String> {
         let mut slots = self.mutation_lock.lock();
-        if check_rank_overlap && !workers.is_empty() {
-            self.check_program_pool(workers, None)?;
+        if program_scheduling && !workers.is_empty() {
+            let current = self.get_all();
+            let pool = current
+                .iter()
+                .chain(workers)
+                .filter(|w| w.worker_type() != WorkerType::Regular);
+            let transport = crate::backend::classify_worker_urls(
+                &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
+            )?;
+            if matches!(transport, Some(crate::backend::WorkerPoolKind::Grpc)) {
+                let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
+                if let Some(worker) = workers
+                    .iter()
+                    .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
+                {
+                    return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+                }
+            }
         }
         for worker in workers {
             self.register_locked(worker.clone(), &mut slots);
-        }
-        Ok(())
-    }
-
-    /// IGW permits an in-place update of the same URL.
-    pub(crate) fn register_igw_pd(&self, worker: Arc<dyn Worker>) -> Result<WorkerId, String> {
-        let mut slots = self.mutation_lock.lock();
-        self.check_program_pool(std::slice::from_ref(&worker), Some(worker.url()))?;
-        Ok(self.register_locked(worker, &mut slots))
-    }
-
-    fn check_program_pool(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        replace: Option<&str>,
-    ) -> Result<(), String> {
-        let current = self.get_all();
-        let pool = current
-            .iter()
-            .filter(|w| Some(w.url()) != replace)
-            .chain(workers)
-            .filter(|w| w.worker_type() != WorkerType::Regular);
-        crate::backend::classify_worker_urls(
-            &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
-        )?;
-        // IGW BasicWorker keeps @rank in its URL. DPAwareWorker stores it separately.
-        fn target(w: &Arc<dyn Worker>) -> (&str, Option<usize>) {
-            let (base, rank) = crate::kv_index::discovery::split_worker_rank(w.base_url());
-            (base, w.dp_rank().or(rank.map(|r| r as usize)))
-        }
-        let conflicts = overlapping_ranks(pool.map(target));
-        if let Some(worker) = workers
-            .iter()
-            .find(|w| conflicts.contains(&pd_base_url(target(w).0)))
-        {
-            return Err(format!("Duplicate Program worker rank at {}", worker.url()));
         }
         Ok(())
     }
@@ -1164,7 +1142,7 @@ mod tests {
         worker.record_outcome(false);
         worker.record_policy_decision("kv_aware");
         let discovered = BasicWorker::new("http://discovered".into(), WorkerType::Decode)
-            .with_discovery(std::sync::Weak::<[u8; 0]>::new());
+            .with_discovery_metrics();
         discovered.record_policy_decision("kv_aware");
         discovered.record_outcome(true);
         assert!(handle

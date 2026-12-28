@@ -3,7 +3,7 @@
 //! the same decode path.
 use super::*;
 use crate::routers::http::pd_program_adapter::within_queue_deadline;
-use crate::routers::http::pd_types::{PdAttempt, PdLoadManager, ProgramWork, QueuedPrefill};
+use crate::routers::http::pd_types::{PdAttempt, PdLoadManager};
 
 /// Borrowed request and already selected workers. Only the caller owns
 /// completion, the execution permit and publication of the final response.
@@ -16,7 +16,6 @@ pub(in crate::routers::http) struct WarmRequest<'a> {
     pub decode_worker: &'a Arc<dyn Worker>,
     pub targets: &'a [ProgramTarget],
     pub prefill_trace: Option<&'a KvDecisionTrace>,
-    pub missing_tokens: Option<u64>,
 }
 
 struct VerifiedPair<'a> {
@@ -287,32 +286,10 @@ impl VerifiedPair<'_> {
         &self,
         dispatch: &ProgramDispatch,
         attempt: &PdAttempt,
-        pd_load: &PdLoadManager,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
-        // Local execution released its P lease. Requeue the already selected
-        // worker before waiting, without invoking the placement policy twice.
-        let missing_tokens = self.input.missing_tokens;
-        let reservation = if self.runtime.reserve_prefill_work {
-            let (_, lease) = pd_load
-                .reserve_prefill(
-                    std::slice::from_ref(self.input.prefill_worker),
-                    &self.runtime.worker_registry,
-                    |_| {
-                        Some(crate::policies::pd::ProgramPick {
-                            index: 0,
-                            missing_tokens,
-                            context_tokens: None,
-                        })
-                    },
-                )
-                .ok_or(ScheduleError::NoTargets)?;
-            Some(lease)
-        } else {
-            None
-        };
         let permit = self.runtime.reserve_prefill(&self.p.id, dispatch).await?;
         self.check_start(dispatch, false).await?;
-        let activated = attempt.activate_local_fallback(missing_tokens, reservation);
+        let activated = attempt.activate_local_fallback();
         if !activated {
             return Err(ScheduleError::NoTargets);
         }
@@ -458,8 +435,6 @@ impl WarmRequest<'_> {
         warm_remote: Arc<PdWarmRemoteRuntime>,
         turn: &mut RunningTurn<'_>,
         pd_load: &Arc<PdLoadManager>,
-        reservation: &mut Option<QueuedPrefill>,
-        decode_permit: Option<Arc<crate::routers::http::pd_request_gate::Permit>>,
     ) -> WarmOutcome {
         if runtime.discovery {
             warm_remote.count("unverified_discovery_fallback");
@@ -531,20 +506,12 @@ impl WarmRequest<'_> {
         if let Err(error) = pair.check_start(&dispatch, local).await {
             return WarmOutcome::Rejected(error);
         }
-        let Some(attempt) = pd_load.admit_program(
+        let attempt = pd_load.admit_program(
             self.prefill_worker.clone(),
             self.decode_worker.clone(),
             local,
             None,
-            reservation.take(),
-            ProgramWork {
-                missing_tokens: self.missing_tokens,
-                context_tokens: Some(prompt.len() as u64),
-            },
-        ) else {
-            return WarmOutcome::Rejected(ScheduleError::NoTargets);
-        };
-        attempt.hold_program_decode_permit(decode_permit);
+        );
         let original_attempt = dispatch.attempt_id();
         let trace_attempt = |current: &ProgramDispatch| {
             self.prefill_trace
@@ -587,7 +554,7 @@ impl WarmRequest<'_> {
                     dispatch = next;
                     attempt_span = trace_attempt(&dispatch);
                     warm_remote.count("local_guard_cold_retry");
-                    permit = match pair.activate_fallback(&dispatch, &attempt, pd_load).await {
+                    permit = match pair.activate_fallback(&dispatch, &attempt).await {
                         Ok(slot) => Some(slot),
                         Err(error) => return WarmOutcome::Rejected(error),
                     };

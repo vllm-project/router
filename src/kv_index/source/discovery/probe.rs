@@ -951,56 +951,6 @@ pub(super) async fn query_model_list(
         .ok()
 }
 
-async fn probe_base_models(
-    client: &reqwest::Client,
-    worker_url: &str,
-    api_key: Option<&str>,
-    dp_rank: Option<usize>,
-) -> Result<Option<Vec<String>>, reqwest::Error> {
-    let url = format!("{}/v1/models", worker_url.trim_end_matches('/'));
-    let mut probe = worker_get(client, &url, api_key).timeout(Duration::from_secs(2));
-    if let Some(rank) = dp_rank {
-        probe = probe.header("X-data-parallel-rank", rank.to_string());
-    }
-    let response = send_request(probe).await?;
-    // Some legacy HTTP engines don't implement model listing.
-    if matches!(response.status().as_u16(), 404 | 405 | 501) {
-        return Ok(None);
-    }
-    // Preserve server order for IGW, which indexes the first base name.
-    let body = response.error_for_status()?.json().await?;
-    let models = served_base_model_ids(&body).map(str::to_owned).collect();
-    Ok(Some(models))
-}
-
-/// A Program registration retains its labels until removal. Retry a transient
-/// failure once, keeping unsupported endpoints distinct from failed probes.
-pub(crate) async fn probe_program_models(
-    client: &reqwest::Client,
-    worker_url: &str,
-    api_key: Option<&str>,
-    dp_rank: Option<usize>,
-    index_primary: bool,
-) -> Result<Option<Vec<String>>, String> {
-    let probe = || probe_base_models(client, worker_url, api_key, dp_rank);
-    let mut result = probe().await;
-    let retry = match &result {
-        // IGW can index a primary name verbatim. Static workers encode
-        // every name in the comma-delimited alias label.
-        Ok(models) => models.as_ref().is_some_and(|names| {
-            names.is_empty() || (!index_primary && names.iter().all(|name| name.contains(',')))
-        }),
-        Err(e) => e
-            .status()
-            .is_none_or(|s| s.is_server_error() || matches!(s.as_u16(), 408 | 429)),
-    };
-    if retry {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        result = probe().await;
-    }
-    result.map_err(|e| format!("Cannot determine Program models for {worker_url}: {e}"))
-}
-
 /// Base-model names used to distinguish served aliases from LoRA names.
 /// Probe `/v1/models` only when no model-list snapshot was supplied.
 pub(crate) async fn served_model_labels(
@@ -1015,13 +965,26 @@ pub(crate) async fn served_model_labels(
         return labels;
     }
     let timeout = Duration::from_secs(2);
-    let mut aliases = match base_models {
-        Some(models) => models.into_iter().collect(),
-        None => probe_base_models(client, worker_url, api_key, dp_rank)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
+    let mut aliases: Vec<String> = if let Some(models) = base_models {
+        models.into_iter().collect()
+    } else {
+        let url = format!("{}/v1/models", worker_url.trim_end_matches('/'));
+        let mut probe = worker_get(client, &url, api_key).timeout(timeout);
+        if let Some(rank) = dp_rank {
+            probe = probe.header("X-data-parallel-rank", rank.to_string());
+        }
+        let served = match send_request(probe).await {
+            Ok(response) if response.status().is_success() => {
+                response.json::<serde_json::Value>().await.ok()
+            }
+            _ => None,
+        };
+        served
+            .as_ref()
+            .into_iter()
+            .flat_map(served_base_model_ids)
+            .map(str::to_owned)
+            .collect()
     };
     if let Ok(Ok((info, _))) = tokio::time::timeout(
         timeout,
@@ -1031,8 +994,6 @@ pub(crate) async fn served_model_labels(
     {
         aliases.extend(info.served_model_aliases);
     }
-    // A comma in a served name must not create two eligible models.
-    aliases.retain(|name| !name.contains(',') && !name.trim().is_empty());
     if !aliases.is_empty() {
         aliases.sort_unstable();
         aliases.dedup();
@@ -1082,12 +1043,17 @@ pub(crate) fn inferred_lora_name<'a>(
     // aliases leaves the identity unclassified.
     (!workers.is_empty()
         && workers.iter().all(|worker| {
+            // Preserve HTTP inference when the requested model matches the
+            // registry ID, including the unlabeled marker.
+            if worker.model_id() == requested {
+                return false;
+            }
             let mut known_base = false;
             for name in worker_base_model_names(worker.as_ref()) {
                 if name == requested {
                     return false;
                 }
-                known_base = true;
+                known_base |= name != UNLABELED_WORKER_MODEL_ID;
             }
             known_base
         }))

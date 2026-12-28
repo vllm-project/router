@@ -184,16 +184,10 @@ impl PdLoadSample {
 }
 
 mod queue;
-pub(super) use queue::{Loads, QueuedPrefill};
-pub(super) type ActiveLoads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+pub(super) use queue::{ProgramLoads, QueuedPrefill};
+pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
 
-impl Loads {
-    pub(super) fn get(&self, key: &(Stage, PdEndpoint)) -> Option<&PdLoadSample> {
-        self.active.get(key)
-    }
-}
-
-impl PdReadLoad for ActiveLoads {
+impl PdReadLoad for Loads {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.keys().map(|(stage, endpoint)| (*stage, endpoint))
     }
@@ -231,55 +225,26 @@ pub(super) struct ProgramWork {
 
 #[derive(Debug, Default)]
 pub struct PdLoadManager {
-    loads: Arc<Mutex<Loads>>,
+    loads: Arc<Mutex<ProgramLoads>>,
 }
 
 impl PdLoadManager {
-    pub(super) fn read_loads<T>(&self, read: impl FnOnce(&Loads) -> T) -> T {
+    pub(super) fn read_program_loads<T>(&self, read: impl FnOnce(&ProgramLoads) -> T) -> T {
         read(&self.loads.lock())
     }
 
-    /// Program placement already has logical Program charges. Add only
-    /// native pending/active context, retaining total counts for fallback.
-    pub(super) fn program_decode_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<StageLoad> {
-        let loads = self.loads.lock();
-        workers
-            .iter()
-            .map(|worker| {
-                let endpoint = PdEndpoint::for_worker(worker.as_ref());
-                let sample = loads
-                    .get(&(Stage::Decode, endpoint.clone()))
-                    .copied()
-                    .unwrap_or_default();
-                let program = loads.program_decode.get(&endpoint);
-                let unknown = program.map_or(0, |p| p.unknown);
-                let known = program.map_or(0, |p| p.tokens);
-                StageLoad {
-                    requests: sample.occupancy(Stage::Decode),
-                    tokens: (sample.unknown_decode_requests == unknown).then(|| {
-                        sample
-                            .pending_decode_tokens
-                            .saturating_add(sample.active_decode_tokens)
-                            .saturating_sub(known)
-                    }),
-                }
-            })
-            .collect()
+    pub(super) fn read_loads<T>(&self, read: impl FnOnce(&Loads) -> T) -> T {
+        read(&self.loads.lock().active)
     }
 
     pub(super) fn prefill_loads(&self, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
-        self.request_counts(Stage::Prefill, workers)
-    }
-
-    /// Discovery rebuilds workers on every turn. Sample their shared
-    /// endpoint counts under one lock before Program policy selection.
-    pub(super) fn request_counts(&self, stage: Stage, workers: &[Arc<dyn Worker>]) -> Vec<usize> {
         let loads = self.loads.lock();
         workers
             .iter()
             .map(|worker| {
                 loads
-                    .sample(stage, &PdEndpoint::for_worker(worker.as_ref()))
+                    .active
+                    .sample(Stage::Prefill, &PdEndpoint::for_worker(worker.as_ref()))
                     .requests
             })
             .collect()
@@ -287,7 +252,7 @@ impl PdLoadManager {
 
     #[cfg(test)]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    pub(super) fn snapshot(&self) -> ActiveLoads {
+    pub(super) fn snapshot(&self) -> Loads {
         self.loads.lock().active.clone()
     }
 
@@ -318,7 +283,7 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let (selection, prediction) = select(&loads)?;
+        let (selection, prediction) = select(&loads.active)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -357,7 +322,6 @@ impl PdLoadManager {
             prefill_trace: selection.prefill_trace.clone(),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             decode_prompt_tokens: prompt,
-            program: false,
             state: Mutex::new(AttemptState {
                 program_decode_permit: None,
                 draining_prefill: false,
@@ -406,7 +370,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
-        let (decision, receipt) = select(&loads)?;
+        let (decision, receipt) = select(&loads.active)?;
         let d = loads
             .active
             .entry((Stage::Decode, decision.endpoint.clone()))
@@ -438,9 +402,7 @@ impl PdLoadManager {
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
     ) -> PdAttempt {
-        let work = ProgramWork::default();
-        self.admit_program(prefill_worker, decode_worker, false, None, None, work)
-            .expect("unreserved Program admission cannot lose a lease")
+        self.admit_program(prefill_worker, decode_worker, false, None)
     }
 
     /// Charge a P/D pair the caller already bound.
@@ -458,18 +420,17 @@ impl PdLoadManager {
         decode_worker: Arc<dyn Worker>,
         local_append: bool,
         prefill_trace: Option<KvDecisionTrace>,
-        reservation: Option<QueuedPrefill>,
-        work: ProgramWork,
-    ) -> Option<PdAttempt> {
+    ) -> PdAttempt {
         self.admit_program_if(
             prefill_worker,
             decode_worker,
             local_append,
             prefill_trace,
-            reservation,
-            work,
+            None,
+            ProgramWork::default(),
             |_, _| Some(()),
         )
+        .expect("unreserved admission")
     }
 
     /// Hold the validator's evidence through the ledger commit. Release it
@@ -494,7 +455,7 @@ impl PdLoadManager {
         let guard;
         let prefill_tokens = {
             let mut loads = self.loads.lock();
-            guard = validate(&loads, &mut work.missing_tokens)?;
+            guard = validate(&loads.active, &mut work.missing_tokens)?;
             let prefill_tokens = if local_append {
                 None
             } else {
@@ -520,11 +481,6 @@ impl PdLoadManager {
                 None => d.unknown_decode_requests += 1,
             }
             d.publish(Stage::Decode, &decode);
-            let program = loads.program_decode.entry(decode.clone()).or_default();
-            match decode_prompt_tokens {
-                Some(tokens) => program.tokens += tokens,
-                None => program.unknown += 1,
-            }
             prefill_tokens
         };
         drop(guard);
@@ -535,7 +491,6 @@ impl PdLoadManager {
             prefill_trace,
             observation: None,
             decode_prompt_tokens,
-            program: true,
             state: Mutex::new(AttemptState {
                 program_decode_permit: None,
                 draining_prefill: false,
@@ -590,14 +545,13 @@ struct AttemptState {
 struct AttemptInner {
     observation: Option<Arc<KvRouteAttempt>>,
     admitted_at: std::time::Instant,
-    loads: Arc<Mutex<Loads>>,
+    loads: Arc<Mutex<ProgramLoads>>,
     prefill: PdEndpoint,
     prefill_trace: Option<KvDecisionTrace>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
     /// never measured.
     decode_prompt_tokens: Option<u64>,
-    program: bool,
 
     /// Guards every stage transition and the decode fields below, so a commit
     /// and a release cannot interleave halfway through.
@@ -710,17 +664,6 @@ impl AttemptInner {
                 loads.active.remove(&key);
             }
         }
-        if self.program {
-            if let Some(program) = loads.program_decode.get_mut(&endpoint) {
-                match self.decode_prompt_tokens {
-                    Some(tokens) => program.tokens -= tokens,
-                    None => program.unknown -= 1,
-                }
-                if program.tokens == 0 && program.unknown == 0 {
-                    loads.program_decode.remove(&endpoint);
-                }
-            }
-        }
         if let Some(worker) = state.decode_worker.as_ref() {
             worker.decrement_load();
         }
@@ -778,11 +721,25 @@ impl std::fmt::Debug for PdAttempt {
 
 /// Body ownership releases D even when a producer still holds another clone
 /// of the attempt handle. The last attempt clone separately cleans up P.
-struct DecodeBodyGuard(PdAttempt);
+struct DecodeBodyGuard {
+    attempt: PdAttempt,
+    cleanup: Option<(tokio::runtime::Handle, tokio::sync::oneshot::Receiver<()>)>,
+}
 
 impl Drop for DecodeBodyGuard {
     fn drop(&mut self) {
-        self.0.finish_decode();
+        if let Some((runtime, mut done)) = self.cleanup.take() {
+            if matches!(
+                done.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                // The client may drop its response on a non-runtime thread.
+                let _context = runtime.enter();
+                self.attempt.drain_leg(Stage::Decode, done);
+                return;
+            }
+        }
+        self.attempt.finish_decode();
     }
 }
 
@@ -888,14 +845,10 @@ impl PdAttempt {
         state.prefill
             && matches!(state.decode, DecodeState::Pending | DecodeState::Unbound)
             && state.decode_endpoint.as_ref() == reserved
-            && check(&self.0.loads.lock())
+            && check(&self.0.loads.lock().active)
     }
 
-    pub(super) fn activate_local_fallback(
-        &self,
-        missing_tokens: Option<u64>,
-        mut reservation: Option<QueuedPrefill>,
-    ) -> bool {
+    pub(super) fn activate_local_fallback(&self) -> bool {
         let mut state = self.0.state.lock();
         if state.prefill || !matches!(state.decode, DecodeState::Pending | DecodeState::Active) {
             return false;
@@ -904,21 +857,15 @@ impl PdAttempt {
             return false;
         };
         let mut loads = self.0.loads.lock();
-        if let Some(lease) = reservation.as_mut() {
-            if lease.activate(&self.0.loads, &mut loads, worker).is_none() {
-                return false;
-            }
-        }
         let key = &self.0.prefill;
         let load = loads
             .active
             .entry((Stage::Prefill, key.clone()))
             .or_default();
-        let tokens = load.charge_prefill(missing_tokens);
+        load.charge_prefill(None);
         load.publish(Stage::Prefill, key);
         worker.increment_load();
         worker.increment_processed();
-        state.prefill_tokens = tokens;
         state.prefill = true;
         true
     }
@@ -991,20 +938,47 @@ impl PdAttempt {
     /// Own occupancy through EOF, stream failure, or early client body drop.
     /// Capturing the guard in unfold's state also covers an unpolled body.
     pub fn track_body(self, body: Body) -> Body {
+        DecodeBodyGuard {
+            attempt: self,
+            cleanup: None,
+        }
+        .track(body)
+    }
+
+    /// Own D before the first poll, then transfer ownership to the stream.
+    /// A collected response still releases immediately on a clean finish.
+    pub(super) async fn program_decode(
+        &self,
+        rpc: impl std::future::Future<Output = axum::response::Response>,
+    ) -> axum::response::Response {
+        let (rpc, done) = crate::backend::grpc::track_leg(rpc);
+        let guard = DecodeBodyGuard {
+            attempt: self.clone(),
+            cleanup: Some((tokio::runtime::Handle::current(), done)),
+        };
+        let response = rpc.await;
+        if response
+            .extensions()
+            .get::<crate::backend::grpc::GrpcStreamTask>()
+            .is_some()
+        {
+            response.map(|body| guard.track(body))
+        } else {
+            response
+        }
+    }
+}
+
+impl DecodeBodyGuard {
+    fn track(self, body: Body) -> Body {
         let stream = futures_util::stream::unfold(
-            (body.into_data_stream(), DecodeBodyGuard(self)),
-            |(mut stream, attempt)| async move {
-                match stream.next().await {
-                    Some(Ok(bytes)) => Some((Ok(bytes), (stream, attempt))),
-                    Some(Err(error)) => {
-                        attempt.0.finish_decode();
-                        Some((Err(error), (stream, attempt)))
-                    }
-                    None => {
-                        attempt.0.finish_decode();
-                        None
-                    }
+            (body.into_data_stream(), Some(self)),
+            |(mut stream, mut guard)| async move {
+                let chunk = stream.next().await?;
+                if chunk.is_err() {
+                    guard.take();
                 }
+                Some((chunk, (stream, guard)))
             },
         );
         Body::from_stream(stream)
@@ -1152,20 +1126,16 @@ mod tests {
         ));
         let d: Arc<dyn Worker> = Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode));
         let manager = PdLoadManager::default();
-        let work = ProgramWork::default();
-        let attempt = manager
-            .admit_program(p.clone(), d.clone(), true, None, None, work)
-            .unwrap();
+        let attempt = manager.admit_program(p.clone(), d.clone(), true, None);
         attempt.begin_decode();
         assert_eq!((p.load(), p.processed_requests(), d.load()), (0, 0, 1));
-        assert!(attempt.activate_local_fallback(Some(11), None));
-        assert!(!attempt.activate_local_fallback(Some(12), None));
-        assert_eq!(attempt.prefill_token_charge(), Some(11));
+        assert!(attempt.activate_local_fallback());
+        assert!(!attempt.activate_local_fallback());
         assert_eq!((p.load(), p.processed_requests(), d.load()), (1, 1, 1));
         attempt.finish_prefill();
         assert_eq!((p.load(), d.load()), (0, 1));
         attempt.release();
-        assert!(!attempt.activate_local_fallback(Some(11), None));
+        assert!(!attempt.activate_local_fallback());
         assert_eq!((p.load(), d.load()), (0, 0));
     }
 

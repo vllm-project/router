@@ -6,7 +6,7 @@ use super::pd_types::{
     Loads, ObservedPdSelection, PDRouterError, PdAttempt, PdLoadManager, PdPrefillInput,
     PdRequestContext,
 };
-use crate::backend::preprocess::{prepare_worker_token_inputs, HttpTokenInput};
+use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
 use crate::core::worker::{fetch_worker_load, flush_worker_cache};
 use crate::core::{
@@ -60,13 +60,11 @@ impl PdAdminAuth {
         }
     }
 
-    fn configured(&self, url: &str) -> bool {
-        self.configured_urls
-            .contains(crate::backend::strip_dp_suffix(url).trim_end_matches('/'))
-    }
-
     fn key_for(&self, url: &str) -> Option<&str> {
-        self.api_key.as_deref().filter(|_| self.configured(url))
+        self.api_key.as_deref().filter(|_| {
+            self.configured_urls
+                .contains(crate::backend::strip_dp_suffix(url).trim_end_matches('/'))
+        })
     }
 }
 
@@ -138,10 +136,8 @@ fn build_dp_workers(
 }
 
 async fn program_worker_labels(
-    client: &Client,
     url: &str,
     api_key: Option<&str>,
-    admin: &PdAdminAuth,
     role: &WorkerType,
     program: Option<&ProgramSchedulingConfig>,
     dp_size: usize,
@@ -151,44 +147,11 @@ async fn program_worker_labels(
     };
     if crate::backend::is_grpc_url(url) {
         let labels =
-            crate::backend::control::validate_grpc_program_worker(url, api_key, None, dp_size)
-                .await?;
+            crate::backend::control::validate_grpc_program_worker(url, api_key, dp_size).await?;
         program.validate_pd_metrics_url(url, matches!(role, WorkerType::Prefill { .. }))?;
         return Ok(labels);
     }
-    // Keep the native HTTP model pool unchanged. Program admission checks
-    // the served names, including the primary name, in the alias label.
-    let (base, rank) = dp_utils::parse_worker_url(url);
-    if base != crate::backend::strip_dp_suffix(url) {
-        return Err("Ambiguous rank suffix on HTTP Program worker URL".into());
-    }
-    use crate::kv_index::discovery::{probe_program_models, served_model_labels};
-    // Only configured HTTP inference endpoints may use the inference key.
-    let inference_key = admin
-        .configured(url)
-        .then(|| std::env::var("OPENAI_API_KEY").ok())
-        .flatten();
-    let models = probe_program_models(
-        client,
-        &base,
-        api_key.or(inference_key.as_deref()),
-        rank,
-        false,
-    )
-    .await?;
-    let has_endpoint = models.is_some();
-    let labels = served_model_labels(
-        client,
-        &base,
-        admin.key_for(url),
-        rank,
-        Some(models.into_iter().flatten().collect()),
-    )
-    .await;
-    if has_endpoint && labels.is_empty() {
-        return Err(format!("No usable Program models for {url}"));
-    }
-    Ok(labels)
+    Ok(HashMap::new())
 }
 
 impl PdRouterBase {
@@ -275,19 +238,26 @@ impl PdRouterBase {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> HashMap<String, Result<HttpTokenInput, &'static str>> {
-        prepare_worker_token_inputs(
-            &self.client,
-            Some(&self.worker_registry),
-            workers,
-            request,
-            route,
-            headers,
-            self.api_key.as_deref(),
-            self.prefix_preparation_timeout,
-            false,
-            router_prompts,
-        )
-        .await
+        let bases = workers
+            .iter()
+            .map(|worker| worker.base_url().to_owned())
+            .collect::<Vec<_>>();
+        match router_prompts {
+            Some(prompts) => router_token_inputs(bases, request, prompts),
+            None => {
+                prepare_http_token_inputs(
+                    &self.client,
+                    bases,
+                    request,
+                    route,
+                    headers,
+                    self.api_key.as_deref(),
+                    self.prefix_preparation_timeout,
+                    false,
+                )
+                .await
+            }
+        }
     }
 
     /// Whether the shared KV state is needed at all: it exists for whichever
@@ -591,19 +561,18 @@ impl PdRouterBase {
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
-        self.add_server(url, WorkerType::Prefill { bootstrap_port }, false)
+        self.add_server(url, WorkerType::Prefill { bootstrap_port })
             .await
     }
 
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
-        self.add_server(url, WorkerType::Decode, false).await
+        self.add_server(url, WorkerType::Decode).await
     }
 
-    pub(super) async fn add_server(
+    async fn add_server(
         &self,
         url: String,
         worker_type: WorkerType,
-        kubernetes: bool,
     ) -> Result<String, PDRouterError> {
         let role = if worker_type == WorkerType::Decode {
             "decode"
@@ -616,14 +585,8 @@ impl PdRouterBase {
             .await?;
 
         let labels = program_worker_labels(
-            &self.client,
             &url,
-            if kubernetes {
-                api_key.as_deref()
-            } else {
-                self.probe_key(&url)
-            },
-            &self.admin_auth,
+            self.probe_key(&url),
             &worker_type,
             self.program_scheduling.as_deref(),
             self.dp_size,
@@ -953,17 +916,14 @@ impl PdRouterBase {
         // Honor the startup grace period and validate the entire pool before
         // publishing any rank. Dynamic registration uses the same probe.
         let program_scheduling = ctx.router_config.program_scheduling.as_ref();
-        let admin = &admin_auth;
         let probes = prefill_workers
             .chain(decode_workers)
             .map(|(url, worker_type)| {
                 let key = worker_auth.key_for(url);
                 async move {
                     let labels = program_worker_labels(
-                        &ctx.client,
                         url,
                         key.as_deref(),
-                        admin,
                         &worker_type,
                         program_scheduling,
                         fallback_dp_size,
@@ -1076,9 +1036,7 @@ impl PdRouterBase {
                     kv_aware_ops(decode_policy.as_ref())
                         .is_some()
                         .then(|| decode_policy.clone()),
-                    ctx.router_config.kv_event_strict_recovery,
-                    ctx.router_config.allows_hybrid_pd_sources(),
-                    ctx.router_config.epd.is_none(),
+                    &ctx.router_config,
                 )
                 .await,
             )
@@ -1705,28 +1663,6 @@ mod tests {
             "{error}"
         );
         assert!(router.worker_registry.get_prefill_workers().is_empty());
-    }
-
-    #[tokio::test]
-    async fn kubernetes_program_model_probe_keeps_admin_probes_untrusted() {
-        let (url, server, requests) = start_admin_auth_mock_server(Some("worker-key")).await;
-        let mut router = create_test_pd_router();
-        router.program_scheduling = Some(Arc::default());
-        router.worker_auth =
-            crate::backend::WorkerAuth::new(Some("worker-key"), std::iter::empty(), false).unwrap();
-        assert!(router.add_decode_server(url.clone()).await.is_err());
-        router
-            .add_server(url.clone(), WorkerType::Decode, true)
-            .await
-            .unwrap();
-        let models: Vec<_> = requests
-            .borrow()
-            .iter()
-            .filter_map(|(path, status)| (path == "/v1/models").then_some(*status))
-            .collect();
-        assert_eq!(models, [StatusCode::UNAUTHORIZED, StatusCode::OK]);
-        assert!(router.probe_key(&url).is_none());
-        server.abort();
     }
 
     #[tokio::test]
@@ -3650,9 +3586,7 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
-    use super::super::pd_types::{
-        ActiveLoads as Loads, PdEndpoint, PdLoadSample, Stage, StagePricing,
-    };
+    use super::super::pd_types::{PdEndpoint, PdLoadSample, Stage, StagePricing};
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use crate::kv_decision::{KvDecisionOutcome, KvDecisionStage};
@@ -4266,8 +4200,9 @@ mod admission_tests {
         assert_eq!(selection.worker_index, 1);
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
-    fn queued_prefill_changes_native_least_load_only_until_cancelled() {
+    fn queued_prefill_preserves_native_least_load() {
         use crate::policies::pd::ProgramPick;
         let manager = PdLoadManager::default();
         let p = pool("p", 2);
@@ -4275,12 +4210,12 @@ mod admission_tests {
         let policy = crate::policies::LeastLoadPolicy::new();
         let _active = [0, 1, 1].map(|i| manager.admit_bound(p[i].clone(), d[0].clone()));
         let native_pick = || {
-            manager.read_loads(|loads| {
-                select_pair(loads, &p, &d, &policy, &policy, &context(), true)
-                    .unwrap()
-                    .prefill
-                    .worker_index
-            })
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &context(), true))
+                .unwrap()
+                .0
+                .prefill
+                .worker_index
         };
         assert_eq!(manager.prefill_loads(&p), [1, 2]);
         assert_eq!(native_pick(), 0);
@@ -4307,8 +4242,8 @@ mod admission_tests {
                 .unwrap()
                 .1
         });
-        assert_eq!(manager.prefill_loads(&p), [3, 2]);
-        assert_eq!(native_pick(), 1);
+        assert_eq!(native_pick(), 0);
+        assert_eq!(manager.prefill_loads(&p), [1, 2]);
         drop(waiting);
         assert_eq!(manager.prefill_loads(&p), [1, 2]);
         assert_eq!(native_pick(), 0);
@@ -4327,28 +4262,10 @@ mod admission_tests {
         let mut input = ProgramPrefillInput {
             workers: &p,
             key: Some(("model", "program")),
-            request_text: None,
-            headers: None,
-            cache: None,
-            prompt_lengths: &[Some(33), Some(33)],
+            prompt_tokens: 33,
             recompute_weight: 8,
-            priced_only: false,
         };
         let mut loads = Loads::new();
-        // Default HTTP uses verified prices even without a queue reservation.
-        let http = ProgramPrefillInput {
-            key: None,
-            recompute_weight: 1,
-            priced_only: true,
-            ..input
-        };
-        assert_eq!(
-            http.select(&policy, &loads, Some(&validated))
-                .unwrap()
-                .index,
-            1
-        );
-        assert!(http.select(&policy, &loads, None).is_none());
         let key = (Stage::Prefill, PdEndpoint::for_worker(p[1].as_ref()));
         loads.insert(
             key.clone(),
@@ -4598,7 +4515,6 @@ mod admission_tests {
         assert_eq!(attempt.decode_endpoint(), Some(decision.endpoint.clone()));
         let pending = sample(&manager, Stage::Decode, &decision.endpoint);
         // The placeholder had no known prompt length.
-        assert_eq!(manager.program_decode_loads(&d)[1].tokens, None);
         assert_eq!(
             (
                 pending.pending_decode_requests,
@@ -4673,31 +4589,6 @@ mod admission_tests {
             assert_eq!(pending.pending_decode_requests, 1);
             assert_eq!(pending.decode_tokens(), Some(33));
             assert_eq!(pending.unknown_decode_requests, 0);
-            // Keep native context through both stages, without counting
-            // a co-located Program's logical context twice.
-            let i = decision.worker_index;
-            for context_tokens in [Some(100), None] {
-                let program = manager
-                    .admit_program(
-                        p[0].clone(),
-                        d[i].clone(),
-                        false,
-                        None,
-                        None,
-                        super::super::pd_types::ProgramWork {
-                            context_tokens,
-                            ..Default::default()
-                        },
-                    )
-                    .unwrap();
-                assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(33));
-                program.begin_decode();
-                let mixed = manager.program_decode_loads(&d)[i];
-                assert_eq!(mixed.requests, 2);
-                assert_eq!(mixed.tokens, Some(33));
-                drop(program);
-            }
-
             assert!(manager
                 .commit_decode(&attempt, |loads| {
                     select_decode(loads, &d, &policy, &context)
@@ -4707,7 +4598,6 @@ mod admission_tests {
             let active = sample(&manager, Stage::Decode, &decision.endpoint);
             assert_eq!(active.pending_decode_tokens, 0);
             assert_eq!(active.active_decode_tokens, 33);
-            assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(33));
             assert!(Arc::ptr_eq(&observation, attempt.kv_observation().unwrap()));
             observation.record_once(Ok(32));
             attempt.finish_decode();
@@ -4715,7 +4605,6 @@ mod admission_tests {
             drop(attempt);
             drop(observation);
             assert!(manager.snapshot().is_empty());
-            assert_eq!(manager.program_decode_loads(&d)[i].tokens, Some(0));
         });
         assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
         assert!(
@@ -5551,6 +5440,28 @@ mod admission_tests {
                 )
             })
             .is_none());
+        let aliased = |url: &str, role| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), role).with_labels(HashMap::from([
+                    ("model_id".into(), "model-a".into()),
+                    ("served_model_aliases".into(), "alias-a".into()),
+                ])),
+            )
+        };
+        let p = [aliased(
+            "grpc://p:50051",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )];
+        let d = [aliased("grpc://d:50051", WorkerType::Decode)];
+        assert!(manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("alias-a"), true))
+            .is_none());
+        let (_, attempt) = manager
+            .admit(|loads| select_pair(loads, &p, &d, &policy, &policy, &ctx("model-a"), true))
+            .unwrap();
+        drop(attempt);
         assert!(manager.snapshot().is_empty());
     }
 

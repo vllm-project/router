@@ -33,11 +33,15 @@ fn target(rank: usize) -> ProgramTarget {
     }
 }
 
-fn queue_named<'a>(ledger: &'a Admission, name: &str, output: Option<usize>) -> WaitingTurn<'a> {
+fn enqueue(ledger: &Admission, id: ProgramIdentity, tokens: usize) -> WaitingTurn<'_> {
     ledger
-        .arrive(named_identity(name, output), 100.into(), None)
+        .arrive(id, tokens.into(), None)
         .register(None)
         .unwrap()
+}
+
+fn queue_named<'a>(ledger: &'a Admission, name: &str, output: Option<usize>) -> WaitingTurn<'a> {
+    enqueue(ledger, named_identity(name, output), 100)
 }
 
 fn claim(ledger: &Admission, turn: &WaitingTurn<'_>) -> Option<ProgramDispatch> {
@@ -73,10 +77,7 @@ fn retained_identity(name: &str, output: Option<usize>) -> ProgramIdentity {
 }
 
 fn run_owner(ledger: &Admission, tokens: usize) -> ProgramDispatch {
-    let turn = ledger
-        .arrive(owner(), tokens.into(), None)
-        .register(None)
-        .unwrap();
+    let turn = enqueue(ledger, owner(), tokens);
     dispatch_new(ledger, turn, "rank-0")
 }
 
@@ -171,34 +172,20 @@ fn binding_and_dispatch_recheck_live_target_eligibility() {
 }
 
 #[tokio::test]
-async fn detached_legacy_heads_rebind_when_only_prefill_recovers() {
+async fn bound_heads_recover_when_prefill_or_its_pair_disappears() {
     for global_queue in [false, true] {
-        for tail in [false, true] {
-            check_prefill_recovery(global_queue, false, true, tail).await;
+        for (remove_decode, tail) in [(false, false), (true, false), (true, true)] {
+            check_prefill_recovery(global_queue, remove_decode, tail).await;
         }
     }
 }
 
-#[tokio::test]
-async fn bound_heads_switch_pairs_when_only_prefill_disappears() {
-    for global_queue in [false, true] {
-        for capacity_first in [true, false] {
-            check_prefill_recovery(global_queue, capacity_first, false, false).await;
-        }
-    }
-}
-
-async fn check_prefill_recovery(
-    global_queue: bool,
-    capacity_first: bool,
-    remove_decode: bool,
-    tail: bool,
-) {
+async fn check_prefill_recovery(global_queue: bool, remove_decode: bool, tail: bool) {
     use crate::admission::BackendObservation;
 
     let mut config = ProgramSchedulerConfig {
         global_queue,
-        capacity_first_binding: capacity_first,
+        capacity_first_binding: true,
         pd_mode: true,
         max_active_programs_per_target: 1,
         metrics_interval: Duration::from_millis(100),
@@ -393,10 +380,7 @@ fn removing_a_shared_rank_from_one_pool_wakes_the_other_pool() {
     let ledger = ledger();
     install(&ledger, "other");
     let _owner = run_owner(&ledger, 100);
-    let turn = ledger
-        .arrive(identity_in_pool("other", None, "other"), 100.into(), None)
-        .register(None)
-        .unwrap();
+    let turn = enqueue(&ledger, identity_in_pool("other", None, "other"), 100);
     assert!(turn.binding_task().unwrap().is_none());
     assert!(turn.handle().notified().now_or_never().is_none());
     replace_targets(&ledger, []);
@@ -430,10 +414,7 @@ fn independent_pool_snapshots_compete_only_at_physical_rank_commit() {
         let ledger = ledger();
         install(&ledger, "other");
         let first = retain(&ledger, None);
-        let other = ledger
-            .arrive(identity_in_pool("p", None, "other"), 100.into(), None)
-            .register(None)
-            .unwrap();
+        let other = enqueue(&ledger, identity_in_pool("p", None, "other"), 100);
         let a = first.binding_task().unwrap().unwrap();
         let b = other.binding_task().unwrap().unwrap();
         let (winner, loser) = if other_wins { (&b, &a) } else { (&a, &b) };
@@ -465,14 +446,7 @@ fn a_cold_head_in_a_disjoint_pool_preserves_mru_resume_order() {
     let holder = run("holder");
     let older = queue("older");
     let recent = queue("recent");
-    let _cold = ledger
-        .arrive(
-            identity_in_pool("cold", None, "other"),
-            ContextTokens::estimated(20_000),
-            None,
-        )
-        .register(None)
-        .unwrap();
+    let _cold = enqueue(&ledger, identity_in_pool("cold", None, "other"), 20_000);
 
     ledger.complete(&holder, true, true, Some(100), None);
     assert!(claim(&ledger, &older).is_none());
@@ -513,13 +487,14 @@ fn rejected_target_and_cancelled_head_do_not_change_the_ledger() {
 }
 
 #[test]
-fn only_global_waiters_needing_the_seat_trigger_segment_yield() {
+fn global_queue_yields_one_segment_only_when_a_new_head_can_use_the_seat() {
     for (global, spare, output, priority, yields) in [
         (false, false, 100, 0, false),
         (true, true, 100, 0, false),
         (true, false, 20_000, 0, false),
         (true, false, 100, -1, false),
         (true, false, 100, 0, true),
+        (true, false, 100, 1, true),
     ] {
         let mut ledger = ledger();
         ledger.config.global_queue = global;
@@ -528,16 +503,16 @@ fn only_global_waiters_needing_the_seat_trigger_segment_yield() {
         if spare {
             add_second_rank(&ledger);
         }
-        let id = ProgramIdentity::from_request(
+        let request = ProgramIdentity::from_request(
             None,
             Some(&json!({"vllm_xargs":{"agentic_context":{
-                "program_id":"cold","priority":priority,"expected_output_length":output
+                "program_id":"cold", "priority":priority, "expected_output_length":output
             }}})),
             Some("model"),
         )
         .unwrap()
         .unwrap();
-        let cold = ledger.arrive(id, 100.into(), None).register(None).unwrap();
+        let cold = enqueue(&ledger, request, 100);
         ledger.complete(&dispatch, true, false, Some(100), None);
         assert_eq!(
             ledger.state.lock().decisions[dispatch.program()].last_pause_reason,
@@ -546,8 +521,6 @@ fn only_global_waiters_needing_the_seat_trigger_segment_yield() {
         );
         if yields {
             let task = cold.binding_task().unwrap().unwrap();
-            // Even if the owner returns while first placement is being scored,
-            // the existing one-shot yield order still applies.
             let returning = queue_named(&ledger, "owner", None);
             assert!(claim(&ledger, &returning).is_none());
             assert!(ledger.transaction().commit_binding(&task, "rank-0"));
@@ -563,7 +536,7 @@ fn only_global_waiters_needing_the_seat_trigger_segment_yield() {
 }
 
 #[test]
-fn placement_uses_only_fresh_running_counts_in_worker_order() {
+fn running_counts_follow_worker_order_and_expire_with_the_sample() {
     let ledger = ledger();
     add_second_rank(&ledger);
     let mut stale = observation(0., 21);
@@ -580,77 +553,90 @@ fn placement_uses_only_fresh_running_counts_in_worker_order() {
     );
 }
 
+fn reserve_two_rounds(ledger: &Admission) {
+    let window = ledger.config.progress_ttl.stats_window_size;
+    let mut state = ledger.state.lock();
+    let factors = state.rank_factors.get_mut("rank-0").unwrap();
+    for _ in 0..window {
+        factors.push_request(
+            crate::admission::RequestSample {
+                prompt_tokens: 100,
+                completion_tokens: 10,
+                cached_prompt_tokens: 0,
+                context_growth_tokens: Some(64),
+                e2e_seconds: 1.,
+                decode_seconds: Some(1.),
+                queue_seconds: 0.,
+                rounds_since_ttl_pause: 1,
+                finished_at: Instant::now(),
+            },
+            window,
+        );
+    }
+}
+
 #[test]
-fn unbound_heads_use_the_existing_force_deadline_for_growth_only() {
-    for pd_mode in [false, true] {
-        for global in [false, true] {
-            let mut config = ProgramSchedulerConfig {
-                capacity_first_binding: true,
-                global_queue: global,
-                pd_mode,
-                admission_waiting_request_threshold: 2,
-                ..Default::default()
-            };
-            config.progress_ttl.token_capacity = Some(10_000);
-            config.progress_ttl.stats_window_size = 1;
-            let ledger = Admission::new(config);
-            install(&ledger, "model");
-            let observe = |waiting| {
-                let mut raw = observation(0., 0);
-                raw.waiting_requests = Some(waiting);
-                ledger.apply_observations(ledger.begin_observation(&[target(0)]), [raw]);
-            };
-            observe(0);
-            ledger
-                .state
-                .lock()
-                .rank_factors
-                .get_mut("rank-0")
-                .unwrap()
-                .push_request(
-                    crate::admission::RequestSample {
-                        prompt_tokens: 8_100,
-                        completion_tokens: 10,
-                        cached_prompt_tokens: 4_100,
-                        context_growth_tokens: Some(4_000),
-                        e2e_seconds: 1.,
-                        decode_seconds: Some(1.),
-                        queue_seconds: 0.,
-                        rounds_since_ttl_pause: 2,
-                        finished_at: Instant::now(),
-                    },
-                    1,
+fn retained_decode_growth_checks_native_usage_and_reserve_before_replacing_the_seat() {
+    // One occupied seat holds 924 + 100 tokens. At an 8,192-token watermark,
+    // exclusive accounting allows 7,040 native + 1,024 growth + 2 * 64 reserve.
+    for queued in [false, true] {
+        for (exclusive, native, prompt, output, allowed) in [
+            (true, 7_040, 1_948, 100, true),
+            (true, 7_041, 1_948, 100, false),
+            (true, 7_041, 924, 1_124, false),
+            (true, 8_000, 1_948, 100, false),
+            (true, 1_024, 8_092, 100, false),
+            (true, 8_000, 924, 100, true),
+            (true, 8_000, 100, 100, true),
+            (true, 8_193, 100, 100, false),
+            (false, 6_016, 1_948, 100, true),
+            (false, 6_017, 1_948, 100, false),
+        ] {
+            let mut ledger = ledger();
+            ledger.config.pd_mode = true;
+            ledger.config.pd_explicit_ttl = true;
+            ledger.config.pd_exclusive_capacity_accounting = exclusive;
+            ledger.config.progress_ttl.token_capacity = Some(16_384);
+            ledger.config.progress_ttl.low_watermark_ratio = 0.5;
+            ledger.config.progress_ttl.decode_buffer_tokens = 100;
+            let observe = |tokens| {
+                ledger.apply_observations(
+                    ledger.begin_observation(&[target(0)]),
+                    [observation(tokens as f64 / 16_384., 0)],
                 );
-            let ordinary = retain(&ledger, Some(10));
-            assert!(ordinary.binding_task().unwrap().is_none());
-            let expired = |name, output| {
-                let id = ProgramIdentity::from_request(
-                    None,
-                    Some(&json!({"vllm_xargs":{"agentic_context":{
-                        "program_id":name,"deadline_seconds":0,"expected_output_length":output
-                    }}})),
-                    Some("model"),
-                )
-                .unwrap()
-                .unwrap();
-                ledger.arrive(id, 100.into(), None).register(None).unwrap()
             };
-            let cold = expired("cold", 10);
-            let oversized = expired("oversized", 20_000);
-            assert!(oversized.binding_task().unwrap().is_none());
-            let task = cold.binding_task().unwrap().unwrap();
-            observe(2);
-            assert!(!ledger.transaction().commit_binding(&task, "rank-0"));
             observe(0);
-            assert!(ledger.transaction().commit_binding(&task, "rank-0"));
-            assert!(claim(&ledger, &cold).is_some());
+            let first = run_owner(&ledger, 924);
+            let register = || enqueue(&ledger, owner_with_budget(Some(output)), prompt);
+            let turn = queued.then(register);
+            ledger.complete(&first, true, false, Some(924), None);
+            let turn = turn.unwrap_or_else(register);
+            reserve_two_rounds(&ledger);
+            observe(native);
+            let next = claim(&ledger, &turn);
+            assert_eq!(
+                next.is_some(),
+                allowed,
+                "{queued} {exclusive} {native} {prompt} {output}"
+            );
+            let state = ledger.state.lock();
+            if let Some(next) = next {
+                assert_eq!(next.placement_epoch(), first.placement_epoch());
+                assert_eq!(
+                    state.decisions[first.program()].private_tokens(100),
+                    (prompt + output) as f64
+                );
+            } else {
+                assert!(state.runtime.placement(first.program()).is_none());
+                assert_eq!(state.bindings.binding(&owner()), Some("rank-0"));
+            }
         }
     }
 }
 
 #[test]
 fn retained_growth_replays_ordinary_admission_without_rebinding() {
-    // Blog d6d2811e: only a larger reservation must pass ordinary admission.
+    // Only a larger reservation must pass ordinary admission.
     // A full rank still has room for its owner. Two rounds reserve 2 * 64.
     for (live, queued) in [(false, false), (false, true), (true, true)] {
         for (waiting, prompt, output, allowed) in [
@@ -669,12 +655,7 @@ fn retained_growth_replays_ordinary_admission_without_rebinding() {
             } else {
                 run_owner(&ledger, 100)
             };
-            let register = || {
-                ledger
-                    .arrive(owner_with_budget(Some(output)), prompt.into(), None)
-                    .register(None)
-                    .unwrap()
-            };
+            let register = || enqueue(&ledger, owner_with_budget(Some(output)), prompt);
             let turn = queued.then(register);
             if !live {
                 ledger.complete(&first, true, false, Some(100), None);
@@ -686,27 +667,7 @@ fn retained_growth_replays_ordinary_admission_without_rebinding() {
                 ledger.apply_observations(ledger.begin_observation(&[target(0)]), [metrics]);
             };
             sample(waiting);
-            let window = ledger.config.progress_ttl.stats_window_size;
-            {
-                let mut state = ledger.state.lock();
-                let factors = state.rank_factors.get_mut("rank-0").unwrap();
-                for _ in 0..window {
-                    factors.push_request(
-                        crate::admission::RequestSample {
-                            prompt_tokens: 100,
-                            completion_tokens: 10,
-                            cached_prompt_tokens: 0,
-                            context_growth_tokens: Some(64),
-                            e2e_seconds: 1.,
-                            decode_seconds: Some(1.),
-                            queue_seconds: 0.,
-                            rounds_since_ttl_pause: 1,
-                            finished_at: Instant::now(),
-                        },
-                        window,
-                    );
-                }
-            }
+            reserve_two_rounds(&ledger);
             let mut next = claim(&ledger, &turn);
             assert_eq!(
                 next.is_some(),
@@ -755,12 +716,7 @@ fn retained_growth_does_not_hold_the_last_seat_needed_by_a_peer() {
     let mut ledger = ledger();
     ledger.config.max_active_programs_per_target = 2;
     ledger.config.progress_ttl.low_watermark_ratio = 0.9;
-    let turn = |name: &str, prompt: usize| {
-        ledger
-            .arrive(retained_identity(name, None), prompt.into(), None)
-            .register(None)
-            .unwrap()
-    };
+    let turn = |name, prompt| enqueue(&ledger, retained_identity(name, None), prompt);
     for name in ["a", "b"] {
         let first = dispatch_new(&ledger, turn(name, 3_990), "rank-0");
         ledger.complete(&first, true, false, Some(3_990), None);
@@ -793,10 +749,7 @@ fn cancelling_a_prepaid_head_reclaims_only_its_own_reservation() {
         let first = dispatch_new(&ledger, queue_named(&ledger, "owner", None), "rank-0");
         ledger.complete(&first, true, false, Some(100), None);
         let peer = dispatch_new(&ledger, retain(&ledger, None), "rank-0");
-        let head = ledger
-            .arrive(owner_with_budget(Some(300)), 7000.into(), None)
-            .register(None)
-            .unwrap();
+        let head = enqueue(&ledger, owner_with_budget(Some(300)), 7000);
         let tail = queue_named(&ledger, "owner", None);
         ledger.complete(&peer, true, true, None, None);
         let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
@@ -888,19 +841,6 @@ fn shorter_return_preserves_the_new_budget_across_a_partial_prefill_sample() {
     }
 }
 
-fn budget_scheduler(capacity_first_binding: bool, low: f64) -> ProgramScheduler {
-    let mut config = ProgramSchedulerConfig {
-        capacity_first_binding,
-        max_active_programs_per_target: 2,
-        ..Default::default()
-    };
-    config.progress_ttl.token_capacity = Some(1_000);
-    config.progress_ttl.low_watermark_ratio = low;
-    config.progress_ttl.high_watermark_ratio = 1.0;
-    config.progress_ttl.decode_buffer_tokens = 100;
-    ProgramScheduler::new(config)
-}
-
 fn observation(usage: f64, running: usize) -> crate::admission::BackendObservation {
     crate::admission::BackendObservation {
         target_id: "rank-0".into(),
@@ -914,108 +854,29 @@ fn observation(usage: f64, running: usize) -> crate::admission::BackendObservati
 }
 
 #[tokio::test]
-async fn legacy_output_shrink_cannot_spend_an_unmeasured_reservation() {
-    // A successor can take over at settlement, at claim or on cancellation.
-    for (queued, cancel, late_sample) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, false),
-    ] {
-        let scheduler = budget_scheduler(false, 1.0);
-        let ledger = scheduler.test_ledger();
-        let targets = [target(0)];
-        // Also exercise an explicit budget shrinking to the default during TTL.
-        let initial = owner_with_budget(cancel.then_some(500));
-        let first = scheduler
-            .acquire(initial, 100, &targets, None)
-            .await
-            .unwrap();
-        let mut epoch = Some(ledger.begin_observation(&targets));
-        let mut sample = || ledger.apply_observations(epoch.take().unwrap(), [observation(0.1, 1)]);
-        if !late_sample {
-            sample();
-        }
-        let register = || queue_named(ledger, "owner", Some(20));
-        let waiting = queued.then(register);
-        scheduler.complete(&first, true, false, Some(100), None);
-        let mut peer = Box::pin(scheduler.acquire(identity(Some(850)), 100, &targets, None));
-        assert!(futures::poll!(&mut peer).is_pending());
-        let cancelled = cancel.then(|| queue_named(ledger, "owner", None));
-        let turn = waiting.unwrap_or_else(register);
-        drop(cancelled);
-        let dispatch = claim(ledger, &turn).unwrap();
-        if late_sample {
-            sample();
-        }
-        // The successor needs 120. A 950-token peer must still wait.
-        assert!(futures::poll!(&mut peer).is_pending());
-        assert_eq!(
-            ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
-            120.0
-        );
-        scheduler.complete(&turn.finish(dispatch), true, true, Some(100), None);
-        let peer = peer.now_or_never().unwrap().unwrap();
-        scheduler.complete(&peer, true, true, Some(100), None);
-    }
-}
-
-#[tokio::test]
-async fn legacy_readmission_releases_only_the_shorter_heads_charge() {
-    for cancel in [false, true] {
-        let scheduler = budget_scheduler(false, 1.0);
-        let ledger = scheduler.test_ledger();
-        let targets = [target(0)];
-        scheduler.sync_targets("model", &targets);
-        ledger.apply_observations(ledger.begin_observation(&targets), [observation(0.0, 0)]);
-        let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
-        let peer = scheduler
-            .acquire(identity(None), 200, &targets, None)
-            .await
-            .unwrap();
-        let first = scheduler
-            .acquire(owner(), 600, &targets, None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(600), None);
-        let next = queue_named(ledger, "owner", Some(200));
-        assert!(claim(ledger, &next).is_none());
-        assert_eq!(usage(), 600.0);
-        if cancel {
-            drop(next);
-        } else {
-            let dispatch = claim(ledger, &next).unwrap();
-            scheduler.complete(&next.finish(dispatch), true, true, Some(100), None);
-        }
-        assert_eq!(usage(), 300.0);
-        scheduler.complete(&peer, true, true, Some(200), None);
-        assert_eq!(usage(), 0.0);
-    }
-}
-
-#[tokio::test]
 async fn claim_releases_capacity_to_waiters_before_the_next_tick() {
-    for capacity_first_binding in [false, true] {
-        let scheduler = budget_scheduler(capacity_first_binding, 0.9);
-        let targets = [target(0)];
-        let first = scheduler
-            .acquire(owner(), 100, &targets, None)
-            .await
-            .unwrap();
-        scheduler.complete(&first, true, false, Some(100), None);
-        // A 750-token peer cannot share the retained 200 tokens under a 900-token cap.
-        let mut peer = Box::pin(scheduler.acquire(identity(Some(650)), 100, &targets, None));
-        assert!(futures::poll!(&mut peer).is_pending());
-        // Either pause a 950-token return or shrink its legacy reservation to 120.
-        let output = if capacity_first_binding { 850 } else { 20 };
-        let next = queue_named(scheduler.test_ledger(), "owner", Some(output));
-        let claimed = scheduler.claim_dispatch(next.handle());
-        assert_eq!(claimed.is_none(), capacity_first_binding);
-        let peer = peer.now_or_never().expect("peer notified").unwrap();
-        scheduler.complete(&peer, true, true, Some(100), None);
-        if let Some(dispatch) = claimed {
-            scheduler.complete(&next.finish(dispatch), true, true, Some(100), None);
-        }
-    }
+    let mut config = ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        max_active_programs_per_target: 2,
+        ..Default::default()
+    };
+    config.progress_ttl.token_capacity = Some(1_000);
+    config.progress_ttl.low_watermark_ratio = 0.9;
+    config.progress_ttl.high_watermark_ratio = 1.0;
+    config.progress_ttl.decode_buffer_tokens = 100;
+    let scheduler = ProgramScheduler::new(config);
+    let targets = [target(0)];
+    let first = scheduler
+        .acquire(owner(), 100, &targets, None)
+        .await
+        .unwrap();
+    scheduler.complete(&first, true, false, Some(100), None);
+    let mut peer = Box::pin(scheduler.acquire(identity(Some(650)), 100, &targets, None));
+    assert!(futures::poll!(&mut peer).is_pending());
+    let next = queue_named(scheduler.test_ledger(), "owner", Some(850));
+    assert!(scheduler.claim_dispatch(next.handle()).is_none());
+    let peer = peer.now_or_never().expect("peer notified").unwrap();
+    scheduler.complete(&peer, true, true, Some(100), None);
 }
 
 #[tokio::test]
@@ -1056,36 +917,27 @@ async fn shorter_return_wakes_cold_waiters_before_the_next_tick() {
 }
 
 #[test]
-fn a_later_budget_cannot_replace_the_head_or_bypass_the_next_capacity_check() {
-    for output in [None, Some(20)] {
+fn oversized_successor_keeps_its_own_budget_until_cancelled() {
+    for (output, queued) in [(None, true), (Some(20), true), (Some(12), false)] {
         let ledger = ledger();
         let head = retain(&ledger, output);
-        let tail = retain(&ledger, Some(20_000));
-        let dispatch = dispatch_new(&ledger, head, "rank-0");
-        assert!(claim(&ledger, &tail).is_none());
-        ledger.complete(&dispatch, true, false, Some(100), None);
-        assert!(claim(&ledger, &tail).is_none());
-        drop(tail);
+        let oversized = || retain(&ledger, Some(20_000));
+        let blocked = queued.then(oversized);
+        let first = dispatch_new(&ledger, head, "rank-0");
+        let blocked = blocked.unwrap_or_else(oversized);
+        assert!(claim(&ledger, &blocked).is_none());
+        let small = (!queued).then(|| retain(&ledger, Some(15)));
+        ledger.complete(&first, true, false, Some(100), None);
+        assert!(claim(&ledger, &blocked).is_none());
+        drop(blocked);
+        if let Some(small) = small {
+            ledger.tick();
+            let next = claim(&ledger, &small).unwrap();
+            assert_eq!(next.target_id, first.target_id);
+            ledger.complete(&small.finish(next), true, true, None, None);
+        }
         assert!(ledger.state.lock().runtime.request_pool_is_empty());
     }
-}
-
-#[test]
-fn completing_an_overlapping_turn_does_not_erase_the_waiters_output_budget() {
-    let ledger = ledger();
-    let first = retain(&ledger, Some(12));
-    let dispatch = dispatch_new(&ledger, first, "rank-0");
-    let blocked = retain(&ledger, Some(20_000));
-    assert!(claim(&ledger, &blocked).is_none());
-    let small = retain(&ledger, Some(15));
-    ledger.complete(&dispatch, true, false, Some(100), None);
-    assert!(claim(&ledger, &blocked).is_none());
-    drop(blocked);
-    ledger.tick();
-    let next = claim(&ledger, &small).unwrap();
-    let next = small.finish(next);
-    assert_eq!(next.target_id, dispatch.target_id);
-    ledger.complete(&next, true, true, None, None);
 }
 
 #[test]
