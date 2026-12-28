@@ -1,4 +1,4 @@
-"""Adapt AgentInfer token-ID replay to SMG and Dynamo."""
+"""Adapt AgentInfer token-ID replay to Router Program scheduling, SMG and Dynamo."""
 
 from __future__ import annotations
 
@@ -35,12 +35,33 @@ class DynamoReplayClient:
         await self.client.aclose()
 
 
+def program_body(values, task, node, retention):
+    """Keep AgentInfer's identities and release the actor on its last turn."""
+    context = values["vllm_xargs"]["agentic_context"]
+    if isinstance(context, str):
+        context = json.loads(context)
+    last = next(
+        call
+        for call in reversed(task.requests)
+        if call.node_type == "request" and call.actor_id == node.actor_id
+    )
+    more = last.runtime_request_id != node.runtime_request_id
+    context.update(
+        expected_resume=more,
+        expected_output_tokens=node.planned_output_tokens,
+        kv_retention_ttl_seconds=retention if more else 0.0,
+    )
+    values["vllm_xargs"]["agentic_context"] = json.dumps(context)
+    return values
+
+
 def install() -> None:
     from agentinfer.agentbench.replay.prompt import TokenizerClient
     from agentinfer.agentbench.replay.transport import ReplayTransport
     from transformers import AutoTokenizer
 
-    competitor = os.environ["ROUTER_REPLAY_COMPETITOR"]
+    target = os.environ["ROUTER_AGENTX_TARGET"]
+    retention = float(os.environ["ROUTER_PROGRAM_RETENTION"])
     context_limit = int(os.environ["ROUTER_REPLAY_CONTEXT_LIMIT"])
     out = Path(os.environ["ROUTER_REPLAY_OUT"])
     tokenizer = AutoTokenizer.from_pretrained(
@@ -73,7 +94,9 @@ def install() -> None:
     def headers(self, task, node):
         values = original_headers(self, task, node)
         program_id = f"{task.runtime_session_id}:{node.actor_id}"
-        if competitor == "smg":
+        if target == "router":
+            return values
+        if target == "smg":
             values["x-smg-routing-key"] = program_id
             return values
         values["x-dynamo-session-id"] = program_id
@@ -85,19 +108,21 @@ def install() -> None:
 
     def body(self, task, node, prompt):
         values = original_body(self, task, node, prompt)
-        if competitor == "dynamo":
+        if target == "router":
+            return program_body(values, task, node, retention)
+        if target == "dynamo":
             values["nvext"] = {"agent_hints": {"osl": node.planned_output_tokens}}
         return values
 
     async def send(self, task, node, prompt):
         if prompt.token_ids is None:
-            raise ValueError("competitor replay requires token-ID prompts")
+            raise ValueError("AgentX replay requires token-ID prompts")
         result = await original_send(self, task, node, prompt)
         await release_dynamo_program(self, task, node, prompt, result)
         return result
 
     async def release_dynamo_program(self, task, node, prompt, result):
-        if competitor != "dynamo" or not result.success:
+        if target != "dynamo" or not result.success:
             return
         key = (task.runtime_session_id, node.actor_id)
         completed = completed_program_turns.setdefault(key, set())
@@ -146,13 +171,13 @@ def install() -> None:
 
     def initialize(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        if competitor == "smg":
+        if target == "smg":
             from tests.python.e2e.perf.router_policy.competitors.smg_transport import (
                 SMGReplayClient,
             )
 
             self.client = SMGReplayClient(self.client)
-        elif competitor == "dynamo":
+        elif target == "dynamo":
             self.client = DynamoReplayClient(self.client)
 
     ReplayTransport.__init__ = initialize

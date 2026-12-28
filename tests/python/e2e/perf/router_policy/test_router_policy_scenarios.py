@@ -283,7 +283,8 @@ def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) 
     run_suffix = cell_run_suffix()
     out = cell_output_dir(config, run_suffix=run_suffix)
     # Keep discovery state and replay files isolated when a run suffix is reused.
-    if competitor or baseline_config.metrics:
+    program = "program_scheduling" in case.router
+    if competitor or program or baseline_config.metrics:
         out.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix="execution-", dir=out))
     case = replace(
@@ -300,7 +301,7 @@ def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) 
         validate_replay,
         expected_inventory=expected_inventory,
         expected_waves=expected_waves,
-        validate_usage=competitor is not None,
+        validate_usage=competitor is not None or program,
     )
 
     def run(attempt: BaselineAttempt) -> Path:

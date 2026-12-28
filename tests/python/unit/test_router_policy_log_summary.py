@@ -1499,3 +1499,29 @@ def test_session_final_timing_uses_latest_response():
     controls.append({"finished_at": "2026-01-01T00:00:08"})
     assert log_summary._makespan_seconds(rows, controls=controls) == 8
     assert log_summary._makespan_seconds(rows, controls=[{}]) is None
+
+
+@pytest.mark.parametrize("prefill", [0, 2])
+def test_program_requires_dispatch_and_kv_activity(tmp_path, prefill):
+    case = SimpleNamespace(
+        router={"program_scheduling": {"capacity_first_binding": True}},
+        policy="program_ttl_kv_aware_capacity_first",
+        task_num=2,
+        prefill_count=prefill,
+    )
+    run = SimpleNamespace(case=case, out=tmp_path)
+    snapshot = tmp_path / "after/router.prom"
+    snapshot.parent.mkdir()
+    metrics = [
+        "vllm_router_agent_aware_queue_wait_seconds_count 4",
+        "vllm_router_agent_aware_armed_ttl_seconds_sum 2",
+        'vllm_router_kv_events_total{event_type="stored",status="ok"} 1',
+        'vllm_router_kv_placement_lookups_total{result="hit"} '
+        + str(4 if prefill else 2),
+    ]
+    snapshot.write_text("\n".join(metrics))
+    assert not log_summary._router_policy_checks(run, 4)["errors"]
+    assert log_summary._router_policy_checks(run, 5)["errors"]
+    for missing in metrics:
+        snapshot.write_text("\n".join(line for line in metrics if line != missing))
+        assert log_summary._router_policy_checks(run, 4)["errors"]

@@ -16,7 +16,8 @@ from tests.python.e2e.perf.router_policy.competitors.launch import (
     dynamo_workers_ready,
     smg_router_command,
 )
-from tests.python.e2e.perf.router_policy.competitors.replay import (
+from tests.python.e2e.perf.router_policy.agentx_replay import (
+    program_body,
     DynamoReplayClient,
 )
 from tests.python.e2e.perf.router_policy.conftest import (
@@ -26,6 +27,7 @@ from tests.python.e2e.perf.router_policy.conftest import (
     _scenario_cells,
 )
 from tests.python.e2e.perf.router_policy.stack_launcher import (
+    router_command,
     allocate_ports,
     cleanup,
     engine_command,
@@ -96,13 +98,18 @@ def test_competitors_use_shared_deployment(tmp_path, monkeypatch, layout, prefil
         yaml.safe_dump({"experiment": {}, "backend": {}, "replay": {}})
     )
     workloads = []
-    for competitor in ("smg", "dynamo"):
+    for competitor in ("smg", "dynamo", None):
+        manifest = "competitors" if competitor else "program_kv_aware"
         arm = case_loader.load_router_policy_case(
-            CASES / f"{layout}_competitors.json", competitor=competitor
+            CASES / f"{layout}_{manifest}.json", competitor=competitor
         )
         assert arm.per_worker == case.per_worker
-        assert arm.scenario == f"{layout}_agentx_{competitor}"
-        run = open_cell(arm, out_dir=tmp_path / competitor)
+        assert arm.scenario == (
+            f"{layout}_agentx_{competitor}"
+            if competitor
+            else f"{layout}_program_kv_aware"
+        )
+        run = open_cell(arm, out_dir=tmp_path / (competitor or "program"))
         run.ports = ports
         try:
             bench = yaml.safe_load(runtime_config(run).read_text())
@@ -116,11 +123,27 @@ def test_competitors_use_shared_deployment(tmp_path, monkeypatch, layout, prefil
                 ("--tensor-parallel-size", "1"),
             ):
                 assert cmd[cmd.index(flag) + 1] == expected
-            assert ("--enforce-eager" in cmd) == (not prefill)
+            assert "--enforce-eager" in cmd
             events = json.loads(cmd[cmd.index("--kv-events-config") + 1])
-            assert events["endpoint"] == f"tcp://*:{ports['kv_pub'][0]}"
+            host = "*" if competitor else "127.0.0.1"
+            assert events["endpoint"] == f"tcp://{host}:{ports['kv_pub'][0]}"
             assert ("--kv-transfer-config" in cmd) == bool(prefill)
-            if competitor == "smg":
+            if competitor is None:
+                argv = router_command(run)
+                assert "--enable-program-scheduling" in argv
+                assert argv[argv.index("--policy") + 1] == "kv_aware"
+                config = json.loads(
+                    argv[argv.index("--program-scheduling-config-json") + 1]
+                )
+                assert config["capacity_first_binding"]
+                assert config["binding_strategy"] == "kv_aware"
+                assert config["max_active_programs_per_target"] == (4 if prefill else 2)
+                assert config["metrics_base_urls"] == {
+                    f"grpc://127.0.0.1:{g}": f"http://127.0.0.1:{h}"
+                    for g, h in zip(ports["grpc"], ports["http"], strict=True)
+                }
+                assert ("pd" in config) == bool(prefill)
+            elif competitor == "smg":
                 argv = smg_router_command(run)
                 assert "--priority-scheduler-enabled" in argv
                 assert "--routing-key-override" in argv
@@ -134,7 +157,7 @@ def test_competitors_use_shared_deployment(tmp_path, monkeypatch, layout, prefil
                 ] == ("thunderagent" if prefill else "default")
         finally:
             run.clients.close()
-    assert workloads[0] == workloads[1]
+    assert workloads[0] == workloads[1] == workloads[2]
 
 
 @pytest.mark.parametrize("layout,prefill", [("pd_merge", 0), ("pd_disagg", 2)])
@@ -279,6 +302,13 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
 
 def test_competitor_selection_is_opt_in():
     ordinary = set(_scenario_cells())
+    assert len(ordinary) == 6
+    assert set(_scenario_cells(program=True)) == {
+        (CASES / f"pd_{layout}_program_kv_aware.json", 8)
+        for layout in ("merge", "disagg")
+    }
+    with pytest.raises(pytest.UsageError):
+        _scenario_cells("smg", program=True)
     for competitor in ("smg", "dynamo"):
         selected = set(_scenario_cells(competitor))
         assert selected == {
@@ -297,6 +327,7 @@ def test_competitor_cases_share_workload_and_run_independently(
     reference = case_loader.load_case(CASES / f"{layout}_cache_aware.json")
     assert "baseline_metrics" not in config and "retry" not in config
     if layout == "pd_disagg":
+        reference["workers"]["per_worker"].update(block_size=16, enforce_eager=True)
         for section in ("workers", "runtime", "benchmark_params"):
             assert config[section] == reference[section]
     monkeypatch.setattr(case_loader, "PERF_RUN_DIR", tmp_path)
@@ -341,3 +372,36 @@ def test_competitor_cases_share_workload_and_run_independently(
     first = outputs["dynamo"]
     second = scenarios._run_cell(path, 8, "dynamo")
     assert first.parent == second.parent and first != second
+
+
+def test_program_replay_releases_each_actor_on_its_last_request():
+    from types import SimpleNamespace
+
+    def request(actor, rid):
+        return SimpleNamespace(
+            actor_id=actor,
+            runtime_request_id=rid,
+            node_type="request",
+            planned_output_tokens=8,
+        )
+
+    first, other, last = request("a", 1), request("b", 2), request("a", 3)
+    task = SimpleNamespace(requests=[first, other, last])
+    for node in task.requests:
+        values = {"vllm_xargs": {"agentic_context": '{"program_id":"original"}'}}
+        context = json.loads(
+            program_body(values, task, node, 2.0)["vllm_xargs"]["agentic_context"]
+        )
+        assert context == {
+            "program_id": "original",
+            "expected_output_tokens": 8,
+            "expected_resume": node is first,
+            "kv_retention_ttl_seconds": 2.0 if node is first else 0.0,
+        }
+
+
+def test_workload_cycle_is_rejected(tmp_path):
+    for source, dest in (("a", "b"), ("b", "a")):
+        (tmp_path / source).write_text(json.dumps({"workload_from": dest}))
+    with pytest.raises(ValueError, match="Circular workload_from"):
+        case_loader.load_case(tmp_path / "a")

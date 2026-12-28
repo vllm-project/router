@@ -3,11 +3,11 @@
 Flow:
   1. Prepare the local model snapshot.
   2. Start vLLM workers (engines).
-  3. Check worker readiness and start the selected competitor.
-  4. Run AgentInfer replay against the competitor.
+  3. Check worker readiness and start Router or the selected competitor.
+  4. Run AgentInfer replay.
 
 Merged Router cases use TraceLab. Disaggregated Router cases and both
-competitor workloads replay 16 AgentX sessions in two eight-session waves.
+Program and competitor workloads replay 16 AgentX sessions in two eight-session waves.
 Replay executes the selected plan and writes
 ``result/requests.jsonl`` (per-request TTFT/latency — analysis output, not the bench input).
 
@@ -469,6 +469,16 @@ def router_command(run: RouterPolicyStack):
     url_key = "grpc" if scheme == "grpc" else "http"
     ttl = rp.get("kv_aware_session_affinity_ttl_secs")
     urls = [f"{scheme}://127.0.0.1:{port}" for port in ports[url_key]]
+    program = rp.get("program_scheduling")
+    if program is not None:
+        router_policy = "kv_aware"
+        program = {
+            **program,
+            "metrics_base_urls": {
+                url: f"http://127.0.0.1:{port}"
+                for url, port in zip(urls, ports["http"], strict=True)
+            },
+        }
     prefill_count = run.case.prefill_count
     cmd = router_cmd(
         run.case.router_bin,
@@ -481,6 +491,8 @@ def router_command(run: RouterPolicyStack):
         prometheus_host="127.0.0.1",
         prometheus_port=ports["metrics"],
         policy=router_policy,
+        enable_program_scheduling=program is not None,
+        program_scheduling_config_json=program,
         pd_bypass_policy=rp.get("pd_bypass_policy"),
         pd_bypass_d_max_tokens=rp.get("pd_bypass_d_max_tokens"),
         worker_startup_check_interval=1,
@@ -741,7 +753,9 @@ def run_router_policy_cell(
         case,
         model=model,
         served_model_name=model
-        if case.prefill_count or case.router.get("competitor")
+        if case.prefill_count
+        or case.router.get("competitor")
+        or case.router.get("program_scheduling")
         else case.served_model_name,
     )
     run = open_cell(case, out_dir=out_dir)
@@ -770,7 +784,7 @@ def _run_cell(
         time.sleep(settle)
     allocate_ports(run)
     ports = run.ports
-    if case.router.get("competitor"):
+    if case.router.get("competitor") or case.router.get("program_scheduling"):
         run.env["PYTHONPATH"] = os.pathsep.join(
             filter(
                 None,
@@ -781,7 +795,8 @@ def _run_cell(
             )
         )
         run.env.update(
-            ROUTER_REPLAY_COMPETITOR=case.router["competitor"],
+            ROUTER_AGENTX_TARGET=case.router.get("competitor", "router"),
+            ROUTER_PROGRAM_RETENTION=str(case.router.get("retention_seconds", 0)),
             ROUTER_REPLAY_MODEL=case.model,
             ROUTER_REPLAY_CONTEXT_LIMIT=str(case.per_worker["max_model_len"]),
             ROUTER_REPLAY_OUT=str(run.out.resolve()),
@@ -810,8 +825,8 @@ async def _validate_against_worker_http(self, plan, warmup_tokens):
 
 ReplayTransport.validate_tracelab_context = _validate_against_worker_http
 
-if os.environ.get("ROUTER_REPLAY_COMPETITOR"):
-    from tests.python.e2e.perf.router_policy.competitors.replay import install
+if os.environ.get("ROUTER_AGENTX_TARGET"):
+    from tests.python.e2e.perf.router_policy.agentx_replay import install
     install()
 
 _delay = float(os.environ.get("AGENTX_TASK_STAGGER", "0") or 0)

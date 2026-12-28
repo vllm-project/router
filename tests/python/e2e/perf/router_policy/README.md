@@ -322,12 +322,22 @@ existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.
 
-## Independent AgentX competitor runs
+## Independent AgentX runs
 
-Nightly runs `router-smg-perf-e2e` and `router-dynamo-perf-e2e` in separate
-four-L4 jobs. Each job installs its competitor, then runs both layouts with
+Nightly runs `router-program-perf-e2e`, `router-smg-perf-e2e` and
+`router-dynamo-perf-e2e` in separate four-L4 jobs. Filtered PR builds select
+all three for changes to their shared inputs and admission code. Each runs both layouts with
 Qwen3-4B-Instruct-2507, vLLM 0.30.0 and 12 GiB of GPU KV per worker.
-The default pytest selection still runs only vLLM Router.
+The default pytest selection keeps the six existing Router cases.
+
+Run Router with Program admission and KV-aware binding using
+`python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --program`.
+The [merged](cases/pd_merge_program_kv_aware.json) and
+[disaggregated](cases/pd_disagg_program_kv_aware.json) cases reuse the
+competitor workloads. Capacity-first binding limits each target to two active
+programs in merged mode and four in split mode. Each returning actor requests
+two seconds of KV retention between turns and releases its seat on its last turn.
+Calibration checks dispatch counts, retention, stored KV events and placement lookups.
 
 Run from the repository root in a fresh NVIDIA CI container with four GPUs.
 Set `competitor` to `smg` or `dynamo` before installing the corresponding packages.
@@ -338,7 +348,7 @@ bash tests/python/e2e/perf/router_policy/competitors/install.sh "$competitor"
 python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor "$competitor"
 ```
 
-Each layout has one workload for both competitors. The manifest inherits the
+Each layout has one workload for all three implementations. The manifest inherits the
 runtime, benchmark and workers from `workload_from`. The `competitors` map sets
 the dashboard policy label for the selected competitor.
 
@@ -346,8 +356,9 @@ the dashboard policy label for the selected competitor.
   with a 65,536-token context. The existing merged Router series uses
   TraceLab and is a different workload.
 - [Disaggregated](cases/pd_disagg_competitors.json) uses the existing Router
-  AgentX workload and worker settings, with 34 requests on two prefill
-  and two decode workers using NIXL.
+  AgentX trace with 34 requests on two prefill and two decode workers using NIXL.
+  All three implementations use eager execution and 16-token blocks in both
+  layouts. The original Router cases keep their own worker settings.
 
 Both run two waves of eight sessions. SMG uses its vLLM gRPC servicer and
 native generation API. Dynamo attaches sidecars to the usual vLLM Rust workers.
@@ -356,7 +367,7 @@ The result reports two rates with the same numerator, generated trace tokens.
 last generation response. This includes time spent waiting between waves.
 `replay_throughput_tok_s` uses `replay_seconds`, extending the window through
 the last Dynamo session-final response. `control_requests` counts those extra
-calls. SMG sends none, so its two rates match. Dynamo requires one successful
+calls. Router and SMG send none, so its two rates match. Dynamo requires one successful
 session-final per distinct session and actor pair. Missing, duplicate, failed
 or unexpected controls leave the control count and full replay rate null.
 Incomplete timing also leaves the full rate null. The generation rate remains

@@ -138,11 +138,15 @@ def _read_case(case_file: Path) -> dict[str, Any]:
     return case
 
 
-def load_case(case_file: Path) -> dict[str, Any]:
+def load_case(case_file: Path, *, parents: tuple[Path, ...] = ()) -> dict[str, Any]:
     """Share the workload with a sibling case without inheriting policy or gates."""
+    if case_file in parents:
+        raise ValueError(f"Circular workload_from reference at {case_file}")
     case = _read_case(case_file)
     if "workload_from" in case:
-        source = _read_case(case_file.with_name(case["workload_from"]))
+        source = load_case(
+            case_file.with_name(case["workload_from"]), parents=(*parents, case_file)
+        )
         for section in ("runtime", "benchmark_params"):
             case[section] = {**source[section], **case.get(section, {})}
         workers = case.get("workers", {})

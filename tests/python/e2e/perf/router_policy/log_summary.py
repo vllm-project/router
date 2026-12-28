@@ -283,16 +283,24 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
     }
 
 
-def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
+def _router_policy_checks(
+    run: RouterPolicyStack, expected_requests=0
+) -> dict[str, Any]:
     """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
     competitor = getattr(run.case, "router", {}).get("competitor")
-    if not competitor and run.case.policy not in {
-        "kv_aware",
-        "kv_aware_aff",
-        "kv_aware_bypass",
-    }:
+    program = getattr(run.case, "router", {}).get("program_scheduling")
+    if (
+        not competitor
+        and not program
+        and run.case.policy
+        not in {
+            "kv_aware",
+            "kv_aware_aff",
+            "kv_aware_bypass",
+        }
+    ):
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
@@ -316,6 +324,15 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             }
         )
 
+    if program:
+        selectors.update(
+            dispatches=("vllm_router_agent_aware_queue_wait_seconds_count", {}),
+            kv_events=(
+                "vllm_router_kv_events_total",
+                {"event_type": "stored", "status": "ok"},
+            ),
+            retention=("vllm_router_agent_aware_armed_ttl_seconds_sum", {}),
+        )
     if competitor == "smg":
         selectors = {
             "admitted": ("smg_scheduler_admit_total", {"outcome": "admitted"}),
@@ -375,6 +392,20 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
                 )
         return checks
 
+    if program:
+        checks["program_activity"] = counters
+        for field in ("dispatches", "kv_events", "retention"):
+            if not active((field,)):
+                checks["errors"].append(
+                    f"Missing or invalid Program {field} in {snapshot}"
+                )
+        if counters["dispatches"] != expected_requests:
+            checks["errors"].append(
+                f"Expected {expected_requests} Program dispatches, got {counters['dispatches']}"
+            )
+        minimum = expected_requests if run.case.prefill_count else run.case.task_num
+        if (counters["hit"] or 0) + (counters["miss"] or 0) < minimum:
+            checks["errors"].append(f"Expected at least {minimum} KV placement lookups")
     checks["placement_lookups"] = {field: counters[field] for field in ("hit", "miss")}
     if not active(("hit", "miss")):
         checks["errors"].append(
@@ -691,7 +722,7 @@ def write_calibration(
         "cache_hit_rate": cache_hit_rate,
         "snapshot_errors": list(snapshot_errors or []),
         "prefill": prefill,
-        "router_policy_checks": _router_policy_checks(run),
+        "router_policy_checks": _router_policy_checks(run, len(rows)),
         "replay_validation": replay_validator(result_dir, rows, task_num=case.task_num),
     }
     missing_metrics = [
@@ -732,7 +763,15 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
+    program = getattr(case, "router", {}).get("program_scheduling")
+    if program:
+        stats.update(
+            program_scheduling=program,
+            retention_seconds=case.router["retention_seconds"],
+        )
     if competitor:
+        stats["competitor"] = competitor
+    if competitor or program:
         control_count, replay_seconds = 0, makespan
         if competitor == "dynamo":
             control_count, replay_seconds = _dynamo_replay_metrics(
@@ -744,7 +783,6 @@ def write_calibration(
             replay_throughput_tok_s=output_tokens / replay_seconds
             if replay_seconds
             else None,
-            competitor=competitor,
             model=case.model,
             trace_sha256=case.trace_sha256,
             sample_seed=case.sample_seed,
