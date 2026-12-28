@@ -8237,6 +8237,7 @@ async fn load_monitor_publishes_server_load_and_clears_it_when_probes_fail() {
         policy.clone(),
         client,
         None,
+        Arc::new(crate::core::WorkerRegistry::new()),
     ));
 
     tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -8297,6 +8298,7 @@ async fn load_monitor_omits_a_negative_server_load_beside_a_positive_one() {
         policy.clone(),
         client,
         None,
+        Arc::new(crate::core::WorkerRegistry::new()),
     ));
 
     tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -8314,6 +8316,57 @@ async fn load_monitor_omits_a_negative_server_load_beside_a_positive_one() {
     // Cached -3 would make the first worker look idle. Omitting it keeps
     // the local counter, so the loaded positive reporter loses.
     assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn load_monitor_does_not_double_count_router_in_flight() {
+    use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let a_url = serve(r#"{"server_load":10}"#).await;
+    let b_url = serve(r#"{"server_load":0}"#).await;
+    let a = Arc::new(BasicWorker::new(a_url.clone(), WorkerType::Regular));
+    for _ in 0..10 {
+        a.increment_load();
+    }
+    let b = Arc::new(BasicWorker::new(b_url.clone(), WorkerType::Regular));
+    for _ in 0..12 {
+        b.increment_load();
+    }
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(a.clone());
+    registry.register(b.clone());
+    let workers: Vec<Arc<dyn Worker>> = vec![a, b];
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![a_url, b_url],
+        tx,
+        1,
+        policy.clone(),
+        reqwest::Client::new(),
+        None,
+        registry,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    // A=10 already in server_load. Cached+local would score 20 vs 12 and pick B.
+    for _ in 0..20 {
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
     monitor.abort();
 }
 
@@ -8355,6 +8408,7 @@ async fn test_load_poll_clears_stale_samples_after_rejected_key() {
         policy.clone(),
         Client::new(),
         Some("worker-key".into()),
+        Arc::new(crate::core::WorkerRegistry::new()),
     ));
 
     tokio::time::timeout(Duration::from_secs(3), monitored.changed())

@@ -128,7 +128,9 @@ is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 consistent-hash virtual-node count, which is `160`. In the regular router,
 `power_of_two` load polling uses `--worker-startup-check-interval` (default
 `30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
+`load_check_interval_secs` value is not used by this polling loop. The poll
+is vLLM `GET /load`. Enable `--enable-server-load-tracking` on each HTTP
+worker; the default all-zero body is discarded. See
 [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A

@@ -65,8 +65,7 @@ pub(crate) async fn fetch_worker_load(
 ) -> Option<isize> {
     // Normalize like the cache flush path so a configured trailing slash
     // does not produce `//load`. vLLM serves GET /load as {"server_load": N}.
-    let base_url = base_url.trim_end_matches('/');
-    let url = format!("{base_url}/load");
+    let url = worker_load_endpoint(base_url);
     let request = worker_get(client, &url, api_key);
     let response = match crate::otel_http::send_request(request).await {
         Ok(response) if response.status().is_success() => response,
@@ -92,6 +91,11 @@ pub(crate) async fn fetch_worker_load(
             None
         }
     }
+}
+
+/// vLLM `GET /load` URL after the caller has stripped a DP `@rank` suffix.
+pub(crate) fn worker_load_endpoint(base_url: &str) -> String {
+    format!("{}/load", base_url.trim_end_matches('/'))
 }
 
 /// vLLM `GET /load` body. A negative count is not a sample; keep the local counter.

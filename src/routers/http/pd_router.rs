@@ -993,6 +993,7 @@ impl PdRouterBase {
                 let prefill_policy_clone = Arc::clone(&prefill_policy);
                 let decode_policy_clone = Arc::clone(&decode_policy);
 
+                let monitor_workers = ctx.worker_registry.clone();
                 Some(Arc::new(tokio::spawn(async move {
                     Self::monitor_worker_loads_with_client(
                         monitor_urls,
@@ -1002,6 +1003,7 @@ impl PdRouterBase {
                         monitor_auth,
                         prefill_policy_clone,
                         decode_policy_clone,
+                        monitor_workers,
                     )
                     .await;
                 })))
@@ -1067,6 +1069,7 @@ impl PdRouterBase {
     }
 
     // Background task to monitor worker loads with shared client
+    #[allow(clippy::too_many_arguments)]
     async fn monitor_worker_loads_with_client(
         worker_urls: Vec<String>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
@@ -1075,6 +1078,7 @@ impl PdRouterBase {
         admin_auth: PdAdminAuth,
         prefill_policy: Arc<dyn LoadBalancingPolicy>,
         decode_policy: Arc<dyn LoadBalancingPolicy>,
+        workers: Arc<WorkerRegistry>,
     ) {
         loop {
             let mut loads = HashMap::new();
@@ -1101,10 +1105,12 @@ impl PdRouterBase {
             debug!("Worker loads updated: {:?}", loads);
 
             // An all-zero poll is tracking disabled, not a real sample.
-            // Publish an empty map so selection keeps the local counter.
+            // Publish an empty map so watchers do not keep a tracking-off
+            // ranking. Selection already uses local as a floor for a cached 0.
             let loads = super::worker_load::loads_for_policy(loads);
-            prefill_policy.update_loads(&loads);
-            decode_policy.update_loads(&loads);
+            let locals = super::worker_load::local_loads(&workers);
+            prefill_policy.on_sampled_loads(&loads, &locals);
+            decode_policy.on_sampled_loads(&loads, &locals);
 
             // Check if receiver is still active
             if tx.send(loads).is_err() {
@@ -1635,6 +1641,7 @@ mod tests {
             PdAdminAuth::new(None, [up.as_str(), down.as_str()].into_iter()),
             policy.clone(),
             policy.clone(),
+            Arc::new(WorkerRegistry::new()),
         ));
 
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -1693,6 +1700,7 @@ mod tests {
             PdAdminAuth::new(None, [ranked0.as_str(), ranked1.as_str()].into_iter()),
             policy.clone(),
             policy,
+            Arc::new(WorkerRegistry::new()),
         ));
 
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -1993,6 +2001,7 @@ mod tests {
             router.admin_auth.clone(),
             Arc::clone(&policy),
             policy,
+            Arc::new(WorkerRegistry::new()),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await
@@ -2097,6 +2106,7 @@ mod tests {
             ),
             prefill_policy.clone(),
             decode_policy.clone(),
+            Arc::new(WorkerRegistry::new()),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await

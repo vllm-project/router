@@ -197,8 +197,17 @@ vllm-router --policy power_of_two --worker-urls http://worker1:8000,http://worke
 ### Behavior
 
 1. Randomly pick two healthy workers
-2. Query their current load (pending requests)
+2. Score each by worker-reported load plus requests admitted since that sample
 3. Route to the worker with lower load
+
+Worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
+`{"server_load": 0}` unless each HTTP worker is started with
+`--enable-server-load-tracking`. The router discards an all-zero poll and
+uses its local in-flight counts. With tracking enabled, `server_load`
+already includes this router's in-flight requests, so the score adds only
+the later local delta (not the full local counter). Ranked DP URLs still
+add the per-rank local counter to the node-wide sample. `grpc://` workers
+have no `/load`; they use local counts only.
 
 ### Best For
 

@@ -231,7 +231,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
-    fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    fn update_loads(&self, loads: &std::collections::HashMap<String, isize>) {
+        self.on_sampled_loads(loads, &std::collections::HashMap::new());
+    }
+
+    /// Same as [`update_loads`], with each worker's local in-flight count at
+    /// sample time. `power_of_two` uses that baseline so `server_load` is not
+    /// added to the same requests a second time.
+    fn on_sampled_loads(
+        &self,
+        _loads: &std::collections::HashMap<String, isize>,
+        _locals: &std::collections::HashMap<String, isize>,
+    ) {
         // Default: no-op for policies that don't use load information
     }
 
