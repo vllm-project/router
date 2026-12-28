@@ -416,7 +416,15 @@ impl SessionAffinity {
                     base
                 };
                 match counts {
-                    Some(counts) => pick_by_session_counts(policy, &request, excluded, counts),
+                    Some(counts) => pick_by_session_counts(policy, &request, excluded, counts)
+                        .or_else(|| {
+                            // The alternative that justified skipping the pin
+                            // can leave the pool before this rank. Retry
+                            // failures stay excluded; the pin can still serve.
+                            avoid.and_then(|_| {
+                                pick_by_session_counts(policy, &request, base, counts)
+                            })
+                        }),
                     None => first_pick(excluded),
                 }
             },
@@ -841,7 +849,8 @@ fn decrement(counts: &mut HashMap<usize, usize>, worker: usize) {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorker, WorkerType};
+    use crate::core::worker::WorkerMetadata;
+    use crate::core::{BasicWorker, CircuitBreaker, WorkerResult, WorkerType};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn pool(urls: &[&str]) -> Vec<Arc<dyn Worker>> {
@@ -1106,6 +1115,109 @@ mod tests {
             .unwrap();
         assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
+
+    #[test]
+    fn soft_count_pick_keeps_the_pin_when_avoidance_empties_the_pool() {
+        let affinity = SessionAffinity::soft(7200);
+        let pinned = BasicWorker::new("http://w0:8000".into(), WorkerType::Regular);
+        for _ in 0..5 {
+            pinned.increment_load();
+        }
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(pinned),
+            Arc::new(DropAfterAvailable::new(
+                BasicWorker::new("http://w1:8000".into(), WorkerType::Regular),
+                2,
+            )),
+        ];
+        let round_robin = crate::policies::RoundRobinPolicy::new();
+        affinity
+            .select(
+                &round_robin,
+                pin_request("chat", &workers, &[]),
+                |_| Some(0),
+                |_| None,
+            )
+            .unwrap();
+        let (again, outcome) = affinity
+            .select(
+                &crate::policies::LeastLoadPolicy::new(),
+                pin_request("chat", &workers, &[]),
+                |_| panic!("least_load ranks by session counts, not this callback"),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 1);
+    }
+
+    #[derive(Debug)]
+    struct DropAfterAvailable {
+        inner: BasicWorker,
+        remaining: AtomicUsize,
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl DropAfterAvailable {
+        fn new(inner: BasicWorker, remaining: usize) -> Self {
+            Self {
+                inner,
+                remaining: AtomicUsize::new(remaining),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Worker for DropAfterAvailable {
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn worker_type(&self) -> WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> crate::core::ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn is_healthy(&self) -> bool {
+            self.inner.is_healthy()
+        }
+        fn set_healthy(&self, healthy: bool) {
+            self.inner.set_healthy(healthy)
+        }
+        fn is_available(&self) -> bool {
+            self.remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    Some(n.saturating_sub(1))
+                })
+                .map(|n| n > 0)
+                .unwrap_or(false)
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load()
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load()
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed()
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker(&self) -> &CircuitBreaker {
+            self.inner.circuit_breaker()
+        }
     }
 
     #[test]
