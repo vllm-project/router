@@ -1,6 +1,7 @@
 mod dispatch;
 mod membership;
 mod placement;
+mod program_placement;
 mod runtime;
 mod typed_placement;
 
@@ -57,6 +58,7 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
 use placement::Destination;
+use program_placement::ProgramPlacement;
 use reqwest::Client;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use runtime::hold_load_until_body_done;
@@ -392,7 +394,22 @@ const PROGRAM_MODEL_POOL_NAMED_PREFIX: &str = "program:model:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ResolvedProgramModelPool {
     scheduler_key: String,
-    registry_model: Option<String>,
+}
+
+impl ResolvedProgramModelPool {
+    /// Native routing only selects a named policy on an exact registry match.
+    fn routing_model(&self) -> Option<&str> {
+        self.scheduler_key
+            .strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX)
+    }
+
+    fn registry_model(&self) -> Option<&str> {
+        if self.scheduler_key == PROGRAM_MODEL_POOL_FALLBACK {
+            Some(UNLABELED_WORKER_MODEL_ID)
+        } else {
+            self.routing_model()
+        }
+    }
 }
 
 enum ProgramIdentityLookup<'a> {
@@ -407,6 +424,8 @@ struct ProgramTokenEvidence {
 }
 
 struct ProgramArrival<'a> {
+    model_pool: &'a ResolvedProgramModelPool,
+    grpc_tokens: Option<&'a [u32]>,
     identity: ProgramIdentityLookup<'a>,
     tokens: ProgramTokenEvidence,
 }
@@ -759,7 +778,14 @@ impl Router {
                     if targets.is_empty() {
                         continue;
                     }
-                    let epoch = scheduler.begin_observation(&targets);
+                    let mut epoch = scheduler.begin_observation(&targets);
+                    if scheduler.capacity_first() {
+                        super::program_adapter::guard_registered_samples(
+                            &mut epoch,
+                            &worker_registry,
+                            WorkerType::Regular,
+                        );
+                    }
                     let (observations, failures) = provider.observe(&targets).await;
                     let failed_now = failures
                         .iter()
@@ -989,7 +1015,11 @@ impl Router {
             let snapshots = model_pools
                 .iter()
                 .map(|model_pool| {
-                    let workers = Self::workers_for_program_model_pool(worker_registry, model_pool);
+                    let workers = Self::workers_for_program_model_pool(
+                        worker_registry,
+                        model_pool,
+                        scheduler.uses_kv_aware_binding(),
+                    );
                     let targets: Arc<[ProgramTarget]> = Self::program_targets(&workers).into();
                     (model_pool.clone(), targets)
                 })
@@ -1007,35 +1037,36 @@ impl Router {
     }
 
     fn resolved_program_model_pool(&self, model_id: Option<&str>) -> ResolvedProgramModelPool {
-        match model_id {
-            Some(model) if self.worker_registry.has_model(model) => ResolvedProgramModelPool {
-                scheduler_key: format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}{model}"),
-                registry_model: Some(model.to_string()),
-            },
-            Some(_) => ResolvedProgramModelPool {
-                scheduler_key: PROGRAM_MODEL_POOL_FALLBACK.to_string(),
-                registry_model: Some(UNLABELED_WORKER_MODEL_ID.to_string()),
-            },
-            None => ResolvedProgramModelPool {
-                scheduler_key: PROGRAM_MODEL_POOL_ALL.to_string(),
-                registry_model: None,
-            },
-        }
+        let scheduler_key = match model_id {
+            None => PROGRAM_MODEL_POOL_ALL.into(),
+            Some(model) if self.worker_registry.has_model(model) => {
+                format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}{model}")
+            }
+            Some(_) => PROGRAM_MODEL_POOL_FALLBACK.into(),
+        };
+        ResolvedProgramModelPool { scheduler_key }
     }
 
     fn workers_for_program_model_pool(
         worker_registry: &WorkerRegistry,
         model_pool: &str,
+        kv_program: bool,
     ) -> Vec<Arc<dyn Worker>> {
-        if model_pool == PROGRAM_MODEL_POOL_ALL {
+        let named = model_pool.strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX);
+        let mut workers = if let Some(model) = named {
+            worker_registry.get_by_model_fast(model)
+        } else if model_pool == PROGRAM_MODEL_POOL_ALL {
             worker_registry.get_all()
         } else if model_pool == PROGRAM_MODEL_POOL_FALLBACK {
             worker_registry.get_by_model_fast(UNLABELED_WORKER_MODEL_ID)
-        } else if let Some(model) = model_pool.strip_prefix(PROGRAM_MODEL_POOL_NAMED_PREFIX) {
-            worker_registry.get_by_model_fast(model)
         } else {
-            Vec::new()
+            return Vec::new();
+        };
+        // IGW shares this registry with PD. A PD rank cannot serve a whole turn.
+        if kv_program {
+            workers.retain(|worker| worker.worker_type() == WorkerType::Regular);
         }
+        workers
     }
 
     fn program_targets_for_model(
@@ -1050,10 +1081,13 @@ impl Router {
                     return entry.targets.clone();
                 }
             }
-            let workers = match model_pool.registry_model.as_deref() {
-                Some(model) => self.worker_registry.get_by_model_fast(model),
-                None => self.worker_registry.get_all(),
-            };
+            let workers = Self::workers_for_program_model_pool(
+                &self.worker_registry,
+                &cache_key,
+                self.program_scheduler
+                    .as_ref()
+                    .is_some_and(|s| s.uses_kv_aware_binding()),
+            );
             let targets: Arc<[ProgramTarget]> = Self::program_targets(&workers).into();
             if self.worker_registry.revision() != registry_revision {
                 continue;
@@ -1115,7 +1149,7 @@ impl Router {
         )
     }
 
-    async fn acquire_program_completion<T: GenerationRequest>(
+    async fn acquire_program_completion<T: GenerationRequest + serde::Serialize>(
         &self,
         headers: Option<&HeaderMap>,
         typed_req: &T,
@@ -1126,10 +1160,14 @@ impl Router {
         let Some(scheduler) = &self.program_scheduler else {
             return Ok(None);
         };
-        let model_pool = self.resolved_program_model_pool(model_id);
+        let kv_binding = scheduler.uses_kv_aware_binding();
+        // Keep KV retries in the original pool. Legacy retries resolve the
+        // current pool again so a removed model can use the existing fallback.
+        let legacy_pool = (!kv_binding).then(|| self.resolved_program_model_pool(model_id));
+        let model_pool = legacy_pool.as_ref().unwrap_or(arrival.model_pool);
         let identity = match arrival.identity {
             ProgramIdentityLookup::ResolveOnAdmission => {
-                self.resolved_program_identity(headers, typed_req, &model_pool)?
+                self.resolved_program_identity(headers, typed_req, model_pool)?
             }
             ProgramIdentityLookup::Resolved(identity) => identity.cloned(),
         };
@@ -1137,13 +1175,26 @@ impl Router {
             return Ok(None);
         };
         let input_text = typed_req.extract_text_for_program_scheduling();
+        let scorer = if kv_binding {
+            let (lora_name, cache_salt) = typed_req.cache_identity();
+            Some(ProgramPlacement {
+                router: self,
+                model_pool,
+                lora_name,
+                cache_salt,
+                ids: arrival.grpc_tokens.ok_or(ScheduleError::NoTargets)?,
+            })
+        } else {
+            None
+        };
         self.acquire_program_completion_for_identity(
             scheduler,
             identity,
-            &model_pool,
+            model_pool,
             endpoint,
             &input_text,
             arrival.tokens,
+            scorer.as_ref(),
         )
         .await
     }
@@ -1196,6 +1247,7 @@ impl Router {
                 prepared: prepared_facts,
                 observable,
             },
+            None,
         )
         .await
     }
@@ -1239,6 +1291,7 @@ impl Router {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn acquire_program_completion_for_identity(
         &self,
         scheduler: &Arc<ProgramScheduler>,
@@ -1247,7 +1300,11 @@ impl Router {
         endpoint: &str,
         input_text: &str,
         tokens: ProgramTokenEvidence,
+        scorer: Option<&ProgramPlacement<'_>>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
+        if scheduler.uses_kv_aware_binding() && scorer.is_none() {
+            return Err(ScheduleError::NoTargets);
+        }
         let (estimated_context_tokens, calibration) = self.program_token_estimator.estimate(
             TokenEstimateScope::new(&model_pool.scheduler_key, endpoint),
             input_text,
@@ -1266,8 +1323,22 @@ impl Router {
         let routing_text = scheduler
             .uses_cache_aware_binding()
             .then(|| input_text.to_string());
+        scheduler.sync_target_snapshot(identity.model_pool(), targets.clone());
         let dispatch = scheduler
-            .acquire_from_snapshot(identity, context, targets, routing_text)
+            .acquire_with_scorer(
+                identity,
+                context,
+                &targets,
+                routing_text,
+                scorer.map(|s| s as &dyn crate::program_scheduling::SessionRankScorer),
+                scheduler.capacity_first().then(|| {
+                    Arc::new(placement::RegularEligibility {
+                        registry: self.worker_registry.clone(),
+                        model: model_pool.registry_model().map(str::to_owned),
+                    })
+                        as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
+                }),
+            )
             .await?;
         Ok(Some(ProgramCompletion::new(
             scheduler.clone(),
@@ -1671,9 +1742,18 @@ impl Router {
         }
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
-        let model_id = model_id
-            .or_else(|| typed_req.get_model())
-            .filter(|model| self.worker_registry.has_model(model));
+        let requested_model = model_id.or_else(|| typed_req.get_model());
+        let kv_program = self
+            .program_scheduler
+            .as_ref()
+            .is_some_and(|s| s.uses_kv_aware_binding());
+        let model_id = requested_model.filter(|model| self.worker_registry.has_model(model));
+        let program_model = if kv_program {
+            requested_model
+        } else {
+            model_id
+        };
+        let model_pool = self.resolved_program_model_pool(program_model);
 
         // Re-check live URLs. Mix is rejected at init / add_worker; this
         // catches a registry that somehow became mixed.
@@ -1717,7 +1797,6 @@ impl Router {
         // resolve identity once and gate the extra tokenization by mode, pool
         // and endpoint. Inject upstream usage only for eligible Program streams;
         // the response adapter hides it again if the client did not request it.
-        let model_pool = self.resolved_program_model_pool(model_id);
         let resolve_identity_early = is_http
             && self.program_scheduler.as_ref().is_some_and(|scheduler| {
                 scheduler.prepared_token_pool_enabled(&model_pool.scheduler_key)
@@ -1821,7 +1900,7 @@ impl Router {
         let prepared_facts = self.prepared_token_facts(
             typed_req.exact_input_token_count(),
             prepared.as_ref(),
-            model_id,
+            program_model,
             &model_pool.scheduler_key,
             route,
         );
@@ -1836,6 +1915,11 @@ impl Router {
             None
         };
         let arrival = ProgramArrival {
+            model_pool: &model_pool,
+            grpc_tokens: prepared
+                .as_ref()
+                .filter(|_| !is_http)
+                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
             identity,
             tokens: ProgramTokenEvidence {
                 prepared: prepared_facts,
@@ -1863,13 +1947,15 @@ impl Router {
             headers,
             route,
             model_id,
-            prepared
-                .as_ref()
-                .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+            arrival.grpc_tokens,
             completion,
         );
         let placement = &placement;
+        let expected_model = if kv_program {
+            model_pool.registry_model()
+        } else {
+            model_id
+        };
         let history = history.as_ref();
         // KV-aware retries may bypass a target without rewriting its binding.
         let failed_workers = Mutex::new(Vec::new());
@@ -1887,19 +1973,31 @@ impl Router {
                     .await
                 {
                     Ok(completion) => completion,
+                    Err(ScheduleError::QueueTimeout) if kv_program => {
+                        let mut response =
+                            Self::schedule_error_response(ScheduleError::QueueTimeout);
+                        response
+                            .extensions_mut()
+                            .insert(ScheduleError::QueueTimeout);
+                        return response;
+                    }
                     Err(error) => return Self::schedule_error_response(error),
                 };
                 let forced_worker_url = program_completion
                     .as_ref()
                     .map(|completion| completion.dispatch().target_id.as_str());
-                let policy = self.policy_for_model(model_id);
+                let policy = if program_completion.is_some() && kv_program {
+                    self.kv_program_policy(model_id)
+                } else {
+                    self.policy_for_model(model_id)
+                };
                 let pin = self.session_pin(policy.as_ref());
                 let excluded = failed_workers.lock().clone();
                 let selected_worker = placement
                     .select(
                         policy.as_ref(),
                         pin.as_deref(),
-                        forced_worker_url,
+                        forced_worker_url.map(|target| (target, expected_model)),
                         &excluded,
                         attempt,
                         history.map(|capture| &capture.request),
@@ -1967,8 +2065,11 @@ impl Router {
 
                 response
             },
-            // should_retry predicate
-            |res, _attempt| is_retryable_status(res.status()),
+            // Do not restart the KV admission deadline after a local timeout.
+            |res, _| {
+                is_retryable_status(res.status())
+                    && res.extensions().get::<ScheduleError>().is_none()
+            },
             // on_backoff hook
             |delay, attempt| {
                 RouterMetrics::record_retry(route);
@@ -2117,6 +2218,14 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if self
+            .program_scheduler
+            .as_ref()
+            .is_some_and(|s| s.uses_kv_aware_binding())
+            && !crate::backend::is_grpc_url(worker_url)
+        {
+            return Err("kv_aware Program binding requires gRPC workers".into());
+        }
         let base = self.worker_base_url(worker_url);
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
