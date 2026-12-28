@@ -1,7 +1,7 @@
 //! Observational inference probe.
 //!
 //! Periodically sends a real one-token generation (`POST /v1/completions` with
-//! `max_tokens: 1`) to every registered worker and reports the outcome. This is
+//! `max_tokens: 1`) to HTTP workers without recent generation evidence. This is
 //! the detection half of the failure class described in
 //! [#158](https://github.com/vllm-project/router/issues/158): a worker whose
 //! process is up — and whose `/health` therefore answers 200 — but which cannot
@@ -11,19 +11,25 @@
 //!
 //! This module must never call [`Worker::set_healthy`], must never record a
 //! circuit-breaker outcome, and must never change policy-visible availability.
-//! Worker health stays the exclusive responsibility of the health checker
-//! ([`crate::core::worker`]'s `http_health_probe` and the `HealthConfig`
-//! thresholds). Detection and enforcement are deliberately separated, so a
-//! defect here can produce a wrong *report* but never an outage.
+//! Worker health remains the responsibility of the health checker and
+//! the optional worker canary.
 //!
 //! Probe requests also never touch worker load counters, so the sweep cannot
 //! perturb load-based routing (see PR #216).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use crate::core::worker::{Worker, WORKER_CLIENT};
+use crate::core::worker::{Worker, UNLABELED_WORKER_MODEL_ID};
+
+// A redirect could credit another endpoint's generation to the probed worker.
+static PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("Failed to create inference probe HTTP client")
+});
 
 /// Result of a single observational inference probe.
 #[derive(Debug, Clone)]
@@ -54,43 +60,32 @@ impl InferenceProbeOutcome {
 
 /// Probe one worker with a real one-token generation.
 ///
-/// `api_key` is the router's worker credential (`RouterConfig::api_key`, "the
-/// api key used for the authorization with the worker"). When set it is sent as
-/// `Authorization: Bearer <key>`, the same way the proxy authenticates user
-/// requests, so that protected workers are not reported as broken merely
-/// because the probe was unauthenticated.
+/// Uses the credentials bound to this worker, as for the HTTP health check.
 ///
 /// Success requires more than a 2xx status: the worker is only reported as
 /// serving when it returns a well-formed completion choice, i.e. the inference
 /// actually produced a token. A bare status check would report success for a
 /// worker whose engine answered but produced nothing.
-pub async fn probe_inference(
-    worker: &dyn Worker,
-    timeout_secs: u64,
-    api_key: Option<&str>,
-) -> InferenceProbeOutcome {
+pub async fn probe_inference(worker: &dyn Worker, timeout_secs: u64) -> InferenceProbeOutcome {
     use crate::core::dp_headers::add_dp_rank_header;
 
-    let url = format!("{}/v1/completions", worker.base_url());
-    let body = serde_json::json!({
+    let url = worker.endpoint_url("/v1/completions");
+    let mut body = serde_json::json!({
         "prompt": "hi",
         "max_tokens": 1,
     });
+    if worker.model_id() != UNLABELED_WORKER_MODEL_ID {
+        body["model"] = serde_json::json!(worker.model_id());
+    }
 
-    let mut request = WORKER_CLIENT
+    let request = PROBE_CLIENT
         .post(&url)
         .timeout(Duration::from_secs(timeout_secs))
         .json(&body);
-    if worker.is_dp_aware() {
-        // Pin the logical rank, exactly as a proxied user request would be.
-        request = add_dp_rank_header(request, worker.dp_rank());
-    }
-    if let Some(key) = api_key {
-        request = request.header("Authorization", format!("Bearer {key}"));
-    }
+    let request = add_dp_rank_header(request, worker.dp_rank());
 
     let started = Instant::now();
-    let response = match request.send().await {
+    let mut response = match worker.authorize_http_probe(request).send().await {
         Ok(response) => response,
         Err(error) => {
             return InferenceProbeOutcome::failed(
@@ -110,7 +105,25 @@ pub async fn probe_inference(
         );
     }
 
-    let payload: serde_json::Value = match response.json().await {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk))
+                if chunk.len() <= super::generation_evidence::MAX_SCAN_BYTES - bytes.len() =>
+            {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => {
+                return InferenceProbeOutcome::failed(
+                    "unreadable_body",
+                    "incomplete or oversized probe response".to_string(),
+                    started.elapsed(),
+                )
+            }
+        }
+    }
+    let payload: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(payload) => payload,
         Err(error) => {
             return InferenceProbeOutcome::failed(
@@ -227,7 +240,8 @@ pub(crate) fn should_stop(shutdown: &AtomicBool) -> bool {
     shutdown.load(Ordering::Acquire)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker, WorkerType};
@@ -291,7 +305,7 @@ mod tests {
             match obs.reply {
                 Reply::Completion => Json(serde_json::json!({
                     "id": "cmpl-probe",
-                    "choices": [{"text": ".", "index": 0, "finish_reason": "length"}],
+                    "choices": [{"text": "", "index": 0, "finish_reason": "length"}],
                     "usage": {"completion_tokens": 1}
                 }))
                 .into_response(),
@@ -358,7 +372,7 @@ mod tests {
         let worker = BasicWorker::new(url, WorkerType::Regular);
         assert!(worker.is_healthy(), "worker starts healthy");
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(!outcome.ok, "a failing inference must be reported as such");
         assert_eq!(outcome.reason, "http_error");
@@ -381,10 +395,11 @@ mod tests {
     #[tokio::test]
     async fn probe_reports_success_without_mutating_health_or_load() {
         let (url, obs) = spawn_mock(Reply::Completion).await;
-        let worker = BasicWorker::new(url, WorkerType::Regular).with_initial_health(false);
+        let worker = BasicWorker::new(url, WorkerType::Regular);
+        worker.set_healthy(false);
         assert_eq!(worker.load(), 0);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(outcome.ok, "unexpected failure: {}", outcome.detail);
         assert_eq!(outcome.reason, "ok");
@@ -403,7 +418,7 @@ mod tests {
         let (url, _obs) = spawn_mock(Reply::EmptyChoices).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(!outcome.ok);
         assert_eq!(outcome.reason, "no_choice");
@@ -416,7 +431,7 @@ mod tests {
         let (url, _obs) = spawn_mock(Reply::AbnormalFinish).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(
             !outcome.ok,
@@ -432,7 +447,7 @@ mod tests {
         let (url, _obs) = spawn_mock(Reply::NullFinishReason).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(!outcome.ok, "null finish_reason must not count as success");
         assert_eq!(outcome.reason, "abnormal_finish");
@@ -446,7 +461,7 @@ mod tests {
         let (url, _obs) = spawn_mock(Reply::ZeroTokens).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(
             !outcome.ok,
@@ -462,7 +477,7 @@ mod tests {
         let (url, obs) = spawn_mock(Reply::Completion).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(outcome.ok, "unexpected failure: {}", outcome.detail);
         assert_eq!(outcome.reason, "ok");
@@ -484,7 +499,7 @@ mod tests {
             },
         );
 
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(outcome.ok, "unexpected failure: {}", outcome.detail);
         assert!(
@@ -503,9 +518,10 @@ mod tests {
     #[tokio::test]
     async fn probe_carries_the_worker_credential_when_configured() {
         let (url, obs) = spawn_mock(Reply::Completion).await;
-        let worker = BasicWorker::new(url, WorkerType::Regular);
+        let worker = BasicWorker::new(url, WorkerType::Regular)
+            .with_worker_api_key(Some(StdArc::from("secret-key")));
 
-        let outcome = probe_inference(&worker, 5, Some("secret-key")).await;
+        let outcome = probe_inference(&worker, 5).await;
 
         assert!(outcome.ok, "unexpected failure: {}", outcome.detail);
         assert_eq!(
@@ -517,7 +533,7 @@ mod tests {
         // With no credential configured, no Authorization header is sent.
         let (url, obs) = spawn_mock(Reply::Completion).await;
         let worker = BasicWorker::new(url, WorkerType::Regular);
-        let outcome = probe_inference(&worker, 5, None).await;
+        let outcome = probe_inference(&worker, 5).await;
         assert!(outcome.ok, "unexpected failure: {}", outcome.detail);
         assert_eq!(*obs.auth_header.lock().unwrap(), None);
     }

@@ -1,5 +1,8 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{
+        HistoryBackend, PinSetting, RouterConfig, SessionAffinityMode, StageSessionAffinity,
+        TraceConfig,
+    },
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -7,6 +10,7 @@ use crate::{
     middleware::{self, QueuedRequest, TokenBucket},
     policies::PolicyRegistry,
     protocols::{
+        anthropic::{anthropic_error_body, MessagesRequest},
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
             InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
@@ -15,12 +19,13 @@ use crate::{
     },
     routers::{
         router_manager::{RouterId, RouterManager},
-        RouterFactory, RouterTrait,
+        RouterFactory, RouterTrait, WorkerResponse,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    session_affinity::{SessionAffinity, StagePins},
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -39,7 +44,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     signal, spawn,
     sync::RwLock,
 };
@@ -66,11 +71,41 @@ impl AppContext {
         rate_limit_tokens_per_second: Option<usize>,
         api_key_validation_urls: Vec<String>,
     ) -> Result<Self, String> {
+        if let crate::config::PolicyConfig::KvAware {
+            static_kv_event_sources,
+            ..
+        } = &router_config.policy
+        {
+            for (worker, source) in static_kv_event_sources.iter() {
+                source.validate(worker).map_err(|error| error.to_string())?;
+            }
+        }
+        if router_config.kv_aware_completion_history {
+            if let Err(reason) = router_config.regular_history_support() {
+                warn!(reason, "Completion history disabled");
+            }
+        }
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(router_config.policy.clone()));
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
+        let policy_registry = PolicyRegistry::new_with_affinity_ttl(
+            router_config.policy.clone(),
+            router_config
+                .kv_aware_session_affinity_ttl_secs
+                .map(std::time::Duration::from_secs),
+        );
+        let policy_registry = Arc::new(
+            policy_registry
+                .with_session_affinity(regular_session_pin(&router_config))
+                .with_stage_pins(stage_session_pins(&router_config)),
+        );
 
         let router_manager = None;
 
@@ -92,6 +127,77 @@ impl AppContext {
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
     }
+}
+
+fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
+    Arc::new(match setting.mode {
+        SessionAffinityMode::Off => SessionAffinity::off(),
+        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+    })
+}
+
+/// The pin of the regular router. P/D pins each stage on its own instead.
+fn regular_session_pin(config: &RouterConfig) -> Arc<SessionAffinity> {
+    let requested = config.session_affinity != SessionAffinityMode::Off;
+    let openai = matches!(config.mode, crate::config::RoutingMode::OpenAI { .. });
+    if requested && openai {
+        warn!("session affinity is not used by the OpenAI router");
+    }
+    if openai || config.mode.is_pd_mode() {
+        return Arc::new(SessionAffinity::off());
+    }
+    let pin = session_pin(PinSetting {
+        mode: config.session_affinity,
+        ttl_secs: config.session_affinity_ttl_secs,
+    });
+    // Each request asks for its own model's policy, so other models can still
+    // be pinned under a default policy that is not.
+    if requested && pin.for_policy(config.policy.name()).is_none() {
+        warn!(
+            policy = config.policy.name(),
+            "session affinity skips models on this policy; it keeps its own placement"
+        );
+    }
+    pin
+}
+
+fn stage_session_pins(config: &RouterConfig) -> StagePins {
+    let stages = StageSessionAffinity::resolve(config);
+    for warning in &stages.warnings {
+        warn!("{warning}");
+    }
+    let pins = StagePins {
+        prefill: session_pin(stages.prefill),
+        decode: session_pin(stages.decode),
+    };
+    let (prefill_policy, decode_policy) = config.stage_policies();
+    for (stage, setting, pin, policy) in [
+        (
+            "prefill",
+            stages.prefill,
+            &pins.prefill,
+            prefill_policy.name(),
+        ),
+        ("decode", stages.decode, &pins.decode, decode_policy.name()),
+    ] {
+        if setting.mode == SessionAffinityMode::Off {
+            continue;
+        }
+        if pin.for_policy(policy).is_some() {
+            info!(
+                stage,
+                policy,
+                ttl_secs = setting.ttl_secs,
+                "hard session affinity is on for this P/D stage"
+            );
+        } else {
+            warn!(
+                stage,
+                policy, "session affinity is off for this stage policy; it keeps its own placement"
+            );
+        }
+    }
+    pins
 }
 
 #[derive(Clone)]
@@ -122,15 +228,9 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
     let method = req.method().clone();
 
     // Read body
-    let body_bytes = match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+    let body_bytes = match axum::body::Bytes::from_request(req, &()).await {
         Ok(bytes) => bytes,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to read request body: {}", e),
-            )
-                .into_response()
-        }
+        Err(rejection) => return rejection.into_response(),
     };
 
     // Parse body as JSON
@@ -283,7 +383,7 @@ async fn epd_chat_completions(
 async fn v1_completions(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
-    Json(body): Json<CompletionRequest>,
+    JsonWithRaw { value: body, raw }: JsonWithRaw<CompletionRequest>,
 ) -> Response {
     if let Err(response) = authorize_request(&state, &headers).await {
         return response;
@@ -291,8 +391,44 @@ async fn v1_completions(
 
     state
         .router
-        .route_completion(Some(&headers), &body, None)
+        .route_completion_raw(Some(&headers), Arc::new(body), raw, None)
         .await
+}
+
+struct JsonWithRaw<T> {
+    value: T,
+    raw: axum::body::Bytes,
+}
+
+impl<T, S> FromRequest<S> for JsonWithRaw<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // Axum's MIME predicate is private. Keep this compatibility check at
+        // the same boundary and compare it against the locked Json extractor.
+        let json_content_type = request
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<mime::Mime>().ok())
+            .is_some_and(|value| {
+                value.type_() == "application"
+                    && (value.subtype() == "json"
+                        || value.suffix().is_some_and(|suffix| suffix == "json"))
+            });
+        if !json_content_type {
+            return Err(axum::extract::rejection::MissingJsonContentType::default().into_response());
+        }
+        let raw = axum::body::Bytes::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Json(value) = Json::<T>::from_bytes(&raw).map_err(IntoResponse::into_response)?;
+        Ok(Self { value, raw })
+    }
 }
 
 async fn rerank(
@@ -350,6 +486,98 @@ async fn v1_embeddings(
         .router
         .route_embeddings(Some(&headers), &body, None)
         .await
+}
+
+/// Max size of a router generated error body rewritten for `/v1/messages`.
+/// Router errors are short; worker responses never reach the rewrite.
+const MESSAGES_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Message text of a router generated error body. Some router errors are
+/// already json (`{"error": {"message": ...}}` or `{"message": ...}`); use
+/// their message instead of nesting the json text. Plain text is used as is.
+fn router_error_message(bytes: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let message = value
+            .pointer("/error/message")
+            .or_else(|| value.get("message"))
+            .or_else(|| value.get("error"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(message) = message {
+            return message.to_string();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Rewrite router generated errors on `/v1/messages` into the anthropic
+/// error shape. Worker responses carry [`WorkerResponse`] and pass through
+/// unchanged whatever their content type, as do successful responses.
+async fn anthropic_error_response(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success() || response.extensions().get::<WorkerResponse>().is_some() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let message = match axum::body::to_bytes(body, MESSAGES_ERROR_BODY_LIMIT).await {
+        Ok(bytes) if !bytes.is_empty() => router_error_message(&bytes),
+        _ => status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string(),
+    };
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    let mut out = Json(anthropic_error_body(status.as_u16(), &message)).into_response();
+    *out.status_mut() = status;
+    for (name, value) in parts.headers.iter() {
+        if name != http::header::CONTENT_TYPE {
+            out.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    body: Result<Json<MessagesRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => {
+            // Size limits keep their own status; every other body problem
+            // is an invalid request. `anthropic_error_middleware` shapes it.
+            let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, rejection.body_text()).into_response();
+        }
+    };
+    state
+        .router
+        .route_messages(Some(&headers), &body, None)
+        .await
+}
+
+/// Sits outside the body limit layer: rewrites router generated errors on
+/// `/v1/messages` (including invalid bodies, body limit, concurrency limit
+/// and wasm rejects) into the Anthropic error shape. A trailing slash counts
+/// as the same path. Other routes pass through untouched.
+async fn anthropic_error_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_messages = req.uri().path().trim_end_matches('/') == "/v1/messages";
+    let response = next.run(req).await;
+    if is_messages {
+        anthropic_error_response(response).await
+    } else {
+        response
+    }
 }
 
 async fn v1_responses_get(
@@ -424,6 +652,7 @@ struct UrlQuery {
     url: String,
 }
 
+#[allow(clippy::result_large_err)]
 async fn authorize_request(
     state: &Arc<AppState>,
     headers: &http::HeaderMap,
@@ -453,14 +682,12 @@ async fn authorize_request(
 
     let mut validated = false;
     for url in validation_urls {
-        match state
+        let request = state
             .context
             .client
             .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        match crate::otel_http::send_request(request).await {
             Ok(response) if response.status() == StatusCode::OK => {
                 validated = true;
                 break;
@@ -508,8 +735,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -563,6 +791,31 @@ async fn scheduling_diagnostics(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct FinishSessionQuery {
+    session_id: String,
+}
+
+/// POST /finish_session?session_id=<id>
+///
+/// Marks a session (e.g. an RL trajectory) as finished so that session-aware
+/// routing policies (e.g. `sticky_least_loaded`) can release the
+/// replica capacity held by the session. For policies that don't track
+/// sessions, this is a no-op. Unknown session ids are ignored.
+async fn finish_session(
+    State(state): State<Arc<AppState>>,
+    Query(FinishSessionQuery { session_id }): Query<FinishSessionQuery>,
+    headers: http::HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+
+    state.context.policy_registry.finish_session(&session_id);
+
+    Json(json!({ "status": "ok", "session_id": session_id })).into_response()
 }
 
 // ---------- Worker management endpoints (RESTful) ----------
@@ -728,6 +981,37 @@ async fn delete_worker(
 /// backend already closed races and surfaces as sporadic transport-error 502s.
 pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 
+/// Default `listen(2)` backlog of the client-facing listener. The kernel caps it
+/// at `net.core.somaxconn`.
+pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -744,6 +1028,10 @@ pub struct ServerConfig {
     /// Idle timeout in seconds for pooled backend connections. A value of 0
     /// disables connection reuse entirely.
     pub pool_idle_timeout_secs: u64,
+    /// `listen(2)` backlog of the client-facing listener: how many completed
+    /// connections may wait to be accepted. The kernel caps it at
+    /// `net.core.somaxconn`.
+    pub listen_backlog: u32,
     pub request_id_headers: Option<Vec<String>>,
     pub trace_config: Option<TraceConfig>,
 }
@@ -816,6 +1104,7 @@ pub fn build_app_with_wasm_middleware(
         .route("/v1/rerank", post(v1_rerank))
         .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
+        .route("/v1/messages", post(v1_messages))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
             "/v1/responses/{response_id}/cancel",
@@ -857,7 +1146,8 @@ pub fn build_app_with_wasm_middleware(
         .route("/list_workers", get(list_workers))
         .route("/flush_cache", post(flush_cache))
         .route("/get_loads", get(get_loads))
-        .route("/scheduling/diagnostics", get(scheduling_diagnostics));
+        .route("/scheduling/diagnostics", get(scheduling_diagnostics))
+        .route("/finish_session", post(finish_session));
 
     // Worker management routes
     let worker_routes = Router::new()
@@ -866,17 +1156,28 @@ pub fn build_app_with_wasm_middleware(
         .route("/workers/{url}", get(get_worker))
         .route("/workers/{url}", delete(delete_worker));
 
-    // Build base app with all routes and middleware
+    // Build base app with all routes
     let base_app = Router::new()
         .merge(protected_routes)
         .merge(public_routes)
         .merge(admin_routes)
-        .merge(worker_routes)
-        // Request body size limiting
+        .merge(worker_routes);
+
+    // Choose fallback based on transparent proxy mode
+    let base_app = if enable_transparent_proxy {
+        base_app.fallback(transparent_proxy_handler)
+    } else {
+        base_app.fallback(sink_handler)
+    };
+
+    let base_app = base_app
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
-        ));
+        ))
+        // Wraps the body limit so oversized `/v1/messages` requests still get
+        // the Anthropic error shape. Other paths pass through untouched.
+        .layer(axum::middleware::from_fn(anthropic_error_middleware));
 
     let base_app = if enable_request_tracing {
         base_app.layer(middleware::create_logging_layer())
@@ -884,21 +1185,34 @@ pub fn build_app_with_wasm_middleware(
         base_app
     };
 
-    let base_app = base_app
+    base_app
         .layer(middleware::RequestIdLayer::new(request_id_headers))
-        .layer(create_cors_layer(cors_allowed_origins));
-
-    // Choose fallback based on transparent proxy mode
-    if enable_transparent_proxy {
-        base_app
-            .fallback(transparent_proxy_handler)
-            .with_state(app_state)
-    } else {
-        base_app.fallback(sink_handler).with_state(app_state)
-    }
+        .layer(create_cors_layer(cors_allowed_origins))
+        .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_prefill_bypass(config, canary_interval, Default::default()).await
+}
+
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -937,6 +1251,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1019,17 +1334,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager
@@ -1056,6 +1361,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 None,
             )
         };
+    if let Some(feature) = prefill_bypass {
+        feature.install(router.as_ref())?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context
@@ -1066,22 +1374,16 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         config.router_config.health_check.check_interval_secs
     );
 
-    // Start the observational inference probe when enabled. This probe reports
-    // only: it never marks workers unhealthy, never touches the circuit breaker,
-    // and never changes routing.
-    let _inference_probe = if config.router_config.inference_probe.enabled {
-        let inference_cfg = config.router_config.inference_probe.clone();
-        info!(
-            "Started observational inference probe ({}s interval, {}s timeout); \
-             it reports only and does not affect routing health",
-            inference_cfg.interval_secs, inference_cfg.timeout_secs
-        );
-        Some(app_context.worker_registry.start_inference_probe(
-            inference_cfg.interval_secs,
-            inference_cfg.timeout_secs,
-            inference_cfg.concurrency,
-            config.router_config.api_key.clone(),
-        ))
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
     } else {
         None
     };
@@ -1209,14 +1511,30 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     let addr = format!("{}:{}", config.host, config.port);
-    let listener = bind_listener(&addr).await?;
+    let listener = bind_listener(&addr, config.listen_backlog).await?;
+    let probe = &config.router_config.inference_probe;
+    let inference_probe = probe.enabled.then(|| {
+        info!(
+            "Starting observational inference probe ({}s interval, {}s timeout)",
+            probe.interval_secs, probe.timeout_secs
+        );
+        app_context.worker_registry.start_inference_probe(
+            probe.interval_secs,
+            probe.timeout_secs,
+            probe.concurrency,
+        )
+    });
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(probe) = inference_probe {
+        probe.stop();
+    }
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
@@ -1226,12 +1544,50 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
 /// connections.
 async fn bind_listener(
     addr: &str,
+    backlog: u32,
 ) -> std::io::Result<impl Listener<Io = TcpStream, Addr = SocketAddr>> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = bind_tcp_listener(addr, backlog).await?;
     Ok(listener.tap_io(|tcp| {
         if let Err(err) = tcp.set_nodelay(true) {
             warn!("Failed to set TCP_NODELAY on incoming connection: {err}");
         }
+    }))
+}
+
+/// Create, bind and listen on one address. Every step is a per-address failure,
+/// so the caller can fall through to the next resolved address.
+fn bind_socket(sock_addr: SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    let socket = if sock_addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(sock_addr)?;
+    socket.listen(backlog)
+}
+
+/// Like `TcpListener::bind`, but with an explicit `listen(2)` backlog.
+///
+/// A client that opens many connections at once (for example a benchmark
+/// phase that starts every session together) can overflow a small accept
+/// queue while the router is busy; the kernel then drops or resets the
+/// excess connections. Each resolved address is tried in turn, as
+/// `TcpListener::bind` does.
+async fn bind_tcp_listener(addr: &str, backlog: u32) -> std::io::Result<TcpListener> {
+    let mut last_err = None;
+    for sock_addr in tokio::net::lookup_host(addr).await? {
+        match bind_socket(sock_addr, backlog) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any socket address",
+        )
     }))
 }
 
@@ -1292,18 +1648,318 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
     cors.max_age(Duration::from_secs(3600))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn completion_extractor_matches_locked_axum_json() {
+        use axum::body::{to_bytes, Body, Bytes};
+
+        async fn assert_parity(content_type: Option<http::HeaderValue>, raw: &'static str) {
+            let request = || {
+                let mut request = Request::new(Body::from(raw));
+                if let Some(value) = &content_type {
+                    request
+                        .headers_mut()
+                        .insert(http::header::CONTENT_TYPE, value.clone());
+                }
+                request
+            };
+            match (
+                JsonWithRaw::<CompletionRequest>::from_request(request(), &()).await,
+                Json::<CompletionRequest>::from_request(request(), &()).await,
+            ) {
+                (Ok(actual), Ok(Json(expected))) => {
+                    assert_eq!(
+                        serde_json::to_value(actual.value).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                    assert_eq!(actual.raw, Bytes::copy_from_slice(raw.as_bytes()));
+                }
+                (Err(actual), Err(expected)) => {
+                    let expected = expected.into_response();
+                    assert_eq!(
+                        actual.status(),
+                        expected.status(),
+                        "{content_type:?}: {raw}"
+                    );
+                    assert_eq!(actual.headers(), expected.headers());
+                    assert_eq!(
+                        to_bytes(actual.into_body(), 4096).await.unwrap(),
+                        to_bytes(expected.into_body(), 4096).await.unwrap()
+                    );
+                }
+                _ => panic!("extractors disagreed for {content_type:?}: {raw}"),
+            }
+        }
+
+        for content_type in [
+            None,
+            Some(http::HeaderValue::from_static("application/json")),
+            Some(http::HeaderValue::from_static(
+                "application/json; charset=utf-8",
+            )),
+            Some(http::HeaderValue::from_static(
+                "application/problem+json; charset=utf-8",
+            )),
+            Some(http::HeaderValue::from_static("text/json")),
+            Some(http::HeaderValue::from_static("application/json; broken")),
+            Some(http::HeaderValue::from_bytes(b"\xff").unwrap()),
+        ] {
+            assert_parity(
+                content_type,
+                r#" { "max_tokens":1, "prompt":"\u4f60好\n\"" } "#,
+            )
+            .await;
+        }
+        for raw in [
+            r#"{"prompt":[1,2]}"#,
+            r#"{"prompt":[1],"prompt":[2]}"#,
+            r#"{"prompt":{}}"#,
+            r#"{"prompt":"#,
+            "",
+        ] {
+            assert_parity(
+                Some(http::HeaderValue::from_static("application/json")),
+                raw,
+            )
+            .await;
+        }
+        // Invalid MIME takes precedence even when the body is also malformed.
+        assert_parity(
+            Some(http::HeaderValue::from_static("text/json")),
+            r#"{"prompt":"#,
+        )
+        .await;
+
+        let failed_body = || {
+            Request::builder()
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from_stream(futures_util::stream::once(async {
+                    Err::<Bytes, _>(std::io::Error::other("injected body read failure"))
+                })))
+                .unwrap()
+        };
+        let actual = JsonWithRaw::<CompletionRequest>::from_request(failed_body(), &())
+            .await
+            .err()
+            .unwrap();
+        let expected = Json::<CompletionRequest>::from_request(failed_body(), &())
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(actual.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(actual.status(), expected.status());
+        assert_eq!(actual.headers(), expected.headers());
+        assert_eq!(
+            to_bytes(actual.into_body(), 4096).await.unwrap(),
+            to_bytes(expected.into_body(), 4096).await.unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_handler_preserves_extraction_auth_limits_and_raw_body() {
+        use axum::body::{to_bytes, Body, Bytes};
+        use std::sync::atomic::AtomicUsize;
+        use tower::ServiceExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_url = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/v1/completions", post(|raw: Bytes| async { raw })),
+            )
+            .await
+            .unwrap();
+        });
+        let config = RouterConfig {
+            policy: crate::config::PolicyConfig::KvAware {
+                router_temperature: 0.0,
+                kv_penalty_host: 0.3,
+                kv_penalty_external: 0.05,
+                kv_penalty_disk: 0.01,
+                static_kv_event_sources: Default::default(),
+            },
+            ..Default::default()
+        };
+        let context = Arc::new(
+            AppContext::new(
+                config,
+                Client::new(),
+                32,
+                None,
+                vec!["http://unused.invalid".into()],
+            )
+            .unwrap(),
+        );
+        context
+            .api_key_cache
+            .write()
+            .await
+            .insert("valid".into(), true);
+        let router = crate::routers::http::router::Router::new(Vec::new(), &context)
+            .await
+            .unwrap();
+        context
+            .worker_registry
+            .register(Arc::new(crate::core::BasicWorker::new(
+                worker_url,
+                WorkerType::Regular,
+            )));
+        let app = build_app_with_request_tracing(
+            Arc::new(AppState {
+                router: Arc::new(router),
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            128,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        );
+        let raw = r#" { "max_tokens":1, "prompt":"\u4f60好\n\"" } "#;
+        for (body, status, authorized) in [
+            (raw, StatusCode::OK, true),
+            (raw, StatusCode::UNAUTHORIZED, false),
+            (r#"{"prompt":"#, StatusCode::BAD_REQUEST, false),
+            (
+                r#"{"prompt":[1],"prompt":[2]}"#,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                false,
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/v1/completions")
+                .header(http::header::CONTENT_TYPE, "application/json");
+            if authorized {
+                request = request.header(http::header::AUTHORIZATION, "Bearer valid");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                assert_eq!(
+                    to_bytes(response.into_body(), 4096).await.unwrap(),
+                    raw.as_bytes()
+                );
+            }
+        }
+        // MIME boundaries live in the extractor parity table; keep one real
+        // handler request proving rejection does not poll an unfinished body.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let observed = polls.clone();
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            std::task::Poll::Pending::<Option<Result<Bytes, std::io::Error>>>
+        }));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header(http::header::CONTENT_TYPE, "text/plain")
+            .body(body)
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(1), app.clone().oneshot(request))
+            .await
+            .expect("invalid header must not wait for an unfinished body")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(polls.load(Ordering::Relaxed), 0);
+        for (body, status) in [
+            (Body::from(" ".repeat(129)), StatusCode::PAYLOAD_TOO_LARGE),
+            (
+                Body::from_stream(futures_util::stream::once(async {
+                    Err::<Bytes, _>(std::io::Error::other("injected body read failure"))
+                })),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/completions")
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+        backend.abort();
+        let _ = backend.await;
+    }
+
+    #[tokio::test]
     async fn test_bind_listener_sets_tcp_nodelay_on_accepted_connections() {
-        let mut listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let mut listener = bind_listener("127.0.0.1:0", DEFAULT_LISTEN_BACKLOG)
+            .await
+            .unwrap();
         let addr = listener.local_addr().unwrap();
 
         let _client = TcpStream::connect(addr).await.unwrap();
         let (accepted, _) = listener.accept().await;
 
         assert!(accepted.nodelay().unwrap());
+    }
+
+    /// Number of connections out of `attempts` that complete the handshake while
+    /// nobody calls `accept`.
+    async fn connections_queued(backlog: u32, attempts: usize) -> usize {
+        let listener = bind_tcp_listener("127.0.0.1:0", backlog).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tasks: Vec<_> = (0..attempts)
+            .map(|_| {
+                spawn(async move {
+                    tokio::time::timeout(Duration::from_millis(400), TcpStream::connect(addr))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                })
+            })
+            .collect();
+        let mut queued = 0;
+        let mut keep = Vec::new();
+        for task in tasks {
+            if let Some(stream) = task.await.unwrap() {
+                queued += 1;
+                keep.push(stream);
+            }
+        }
+        drop(listener);
+        queued
+    }
+
+    #[tokio::test]
+    async fn test_listen_backlog_bounds_unaccepted_connections() {
+        // The kernel counts one extra connection beyond the backlog, and the
+        // first SYN retransmit comes after 1 s, so an overflowing client stays
+        // short of `attempts` within the 400 ms window.
+        #[cfg(target_os = "linux")]
+        if std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|max| max < 256)
+        {
+            eprintln!("skipping: net.core.somaxconn is below 256");
+            return;
+        }
+        let small = connections_queued(8, 64).await;
+        assert!(
+            (8..64).contains(&small),
+            "backlog 8 queued {small} of 64 connections"
+        );
+        let large = connections_queued(256, 64).await;
+        assert_eq!(large, 64, "backlog 256 queued {large} of 64 connections");
     }
 }

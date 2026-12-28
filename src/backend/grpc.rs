@@ -3,6 +3,7 @@
 //! Tokenize on the router, send `token_ids`, detok the returned ids.
 //! Channel cache is per connect URI.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,41 +13,196 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use dashmap::DashMap;
-use futures_util::StreamExt;
-use tokio::sync::mpsc;
+use futures_util::{Stream, TryStreamExt};
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::transport::Channel;
-use tracing::{error, info, warn};
+use tonic::{metadata::AsciiMetadataValue, transport::Channel};
+use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
 use uuid::Uuid;
 
-use super::convert::{chat_to_generate_request, requires_worker_output_text};
-use super::detect::{grpc_connect_uri, parse_dp_rank};
-use super::frontend::PreparedChat;
-use super::openai::{
-    final_response, finish_reason_name, format_sse, now_secs, stream_chunk, stream_usage_chunk,
-    SSE_DONE,
+use super::auth::set_bearer_metadata;
+use super::convert::{
+    chat_to_generate_request, limit_to_prefill, proto_struct_to_json, requires_worker_output_text,
+    set_kv_transfer_params,
 };
+use super::detect::{grpc_connect_uri, parse_dp_rank};
+use super::frontend::{PreparedRequest, ResponseShape};
+use super::openai::{
+    completion_final_response, final_response, finish_reason_name, now_secs, sse_chunk,
+    sse_usage_chunk, SSE_DONE,
+};
+use super::outcome::{EngineOutcomeObserver, EngineUsage};
+use super::pb::control_client::ControlClient;
+use super::pb::finish_info::FinishReason;
 use super::pb::inference_client::InferenceClient;
+use super::pb::{AbortRequest, FinishInfo, GenerateResponse};
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
+const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-pub(crate) type FirstOutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+#[derive(Clone, Copy)]
+pub(super) struct ChannelTaskExecutor {
+    otel_enabled: fn() -> bool,
+}
+
+impl Default for ChannelTaskExecutor {
+    fn default() -> Self {
+        Self {
+            otel_enabled: crate::otel_trace::is_otel_enabled,
+        }
+    }
+}
+
+impl<F> hyper::rt::Executor<F> for ChannelTaskExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, future: F) {
+        if (self.otel_enabled)() {
+            // Connections and their buffer workers outlive individual RPCs.
+            // Inheriting the current span would keep a request's dispatch and
+            // decision alive until the cached channel closes, also on reconnect.
+            // Keep ordinary connection logs on the caller's dispatcher.
+            tokio::spawn(future.with_current_subscriber());
+        } else {
+            // kube-client enables hyper-util/tracing in the unified dependency
+            // graph. Its TokioExecutor inherits the span even when Router OTel
+            // is off, so preserve that behavior for ordinary logs.
+            tokio::spawn(future.in_current_span());
+        }
+    }
+}
+
+pub(crate) type FirstOutputCallback = Box<dyn FnOnce() + Send + Sync + 'static>;
+pub(crate) type PrefillProgressCallback = Box<dyn Fn(u64) + Send + Sync>;
+
+/// P/D fields layered on a prepared chat. Default is a colocated request.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KvHandoff {
+    /// Engine `GenerateRequest.request_id`; the OpenAI response id is separate.
+    pub engine_request_id: Option<String>,
+    pub kv_transfer_params: Option<serde_json::Value>,
+}
+
+tokio::task_local! {
+    static LEG_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Follow one RPC through its stream task and any bounded Control.Abort retries.
+/// The sender closes on every exit, including cancellation before dispatch.
+pub(crate) fn track_leg<F: std::future::Future>(
+    rpc: F,
+) -> (
+    impl std::future::Future<Output = F::Output>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    (LEG_DONE.scope(std::cell::Cell::new(Some(tx)), rpc), rx)
+}
+
+/// Sends `Control.Abort` for a P/D engine request if dropped before
+/// [`disarm`](Self::disarm). A vLLM worker notices a cancelled RPC only at its
+/// next send, so one waiting on KV would otherwise keep the request running.
+///
+/// vLLM registers a request before it answers the RPC, and an Abort for an
+/// unregistered id is a no-op. A leg dropped before its answer may race its
+/// own registration, so it gets a second Abort after a short delay.
+struct EngineAbortGuard {
+    target: Option<(Channel, String)>,
+    timeout: Duration,
+    authorization: Option<AsciiMetadataValue>,
+    answered: bool,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl EngineAbortGuard {
+    fn new(
+        channel: &Channel,
+        engine_request_id: Option<&str>,
+        timeout: Duration,
+        authorization: Option<AsciiMetadataValue>,
+    ) -> Self {
+        Self {
+            target: engine_request_id.map(|id| (channel.clone(), id.to_string())),
+            timeout,
+            authorization,
+            answered: false,
+            done: LEG_DONE.try_with(std::cell::Cell::take).ok().flatten(),
+        }
+    }
+
+    fn answered(&mut self) {
+        self.answered = true;
+    }
+
+    fn disarm(mut self) {
+        self.target = None;
+    }
+}
+
+impl Drop for EngineAbortGuard {
+    fn drop(&mut self) {
+        let Some((channel, request_id)) = self.target.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let timeout = self.timeout;
+        let authorization = self.authorization.take();
+        let retry = !self.answered;
+        let done = self.done.take();
+        runtime.spawn(async move {
+            let _done = done;
+            send_engine_abort(&channel, authorization.clone(), &request_id, timeout).await;
+            if retry {
+                tokio::time::sleep(ENGINE_ABORT_RETRY_DELAY).await;
+                send_engine_abort(&channel, authorization, &request_id, timeout).await;
+            }
+        });
+    }
+}
+
+async fn send_engine_abort(
+    channel: &Channel,
+    authorization: Option<AsciiMetadataValue>,
+    request_id: &str,
+    timeout: Duration,
+) {
+    let mut request = tonic::Request::new(AbortRequest {
+        request_ids: vec![request_id.to_string()],
+    });
+    set_bearer_metadata(&mut request, authorization);
+    let result =
+        tokio::time::timeout(timeout, ControlClient::new(channel.clone()).abort(request)).await;
+    match result {
+        Ok(Ok(_)) => debug!(%request_id, "grpc Control.Abort sent"),
+        Ok(Err(status)) => {
+            debug!(%request_id, code = ?status.code(), msg = %status.message(), "grpc Control.Abort failed")
+        }
+        Err(_) => debug!(%request_id, "grpc Control.Abort timed out"),
+    }
+}
 
 #[derive(Clone)]
 pub struct GrpcStreamTask {
     handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     output_frame: Option<OutputFrameConsumer>,
+    failed: Option<watch::Receiver<bool>>,
 }
 
 impl GrpcStreamTask {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
         Self {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: None,
+            failed: None,
         }
     }
 
@@ -57,6 +213,35 @@ impl GrpcStreamTask {
         Self {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: Some(output_frame),
+            failed: None,
+        }
+    }
+
+    fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
+        self.failed = Some(failed);
+        self
+    }
+
+    /// Resolves once the producer has queued an error frame and stopped.
+    /// Stays pending for a stream that finishes cleanly.
+    pub(crate) fn failure(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let outcome = self.outcome();
+        async move {
+            if !outcome.await {
+                std::future::pending::<()>().await
+            }
+        }
+    }
+
+    /// Resolves once the producer stops: `true` if it queued an error frame,
+    /// `false` if it finished cleanly or was dropped.
+    pub(crate) fn outcome(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
+        let failed = self.failed.clone();
+        async move {
+            match failed {
+                Some(mut failed) => failed.wait_for(|failed| *failed).await.is_ok(),
+                None => false,
+            }
         }
     }
 
@@ -78,6 +263,39 @@ fn send_stream_chunk(
     output.send(tx, chunk, has_generated_output)
 }
 
+// tonic enforces grpc-timeout too. Its timer can win the race with Tokio's
+// timeout and report Cancelled. Neither expiry confirms engine completion.
+fn generation_timed_out(status: &tonic::Status, deadline: tokio::time::Instant) -> bool {
+    status.code() == tonic::Code::DeadlineExceeded
+        || (status.code() == tonic::Code::Cancelled && tokio::time::Instant::now() >= deadline)
+}
+
+async fn collect_prefill<S>(
+    open: impl std::future::Future<Output = Result<S, tonic::Status>>,
+    mut on_progress: impl FnMut(u64),
+    deadline: tokio::time::Instant,
+) -> Result<FinishInfo, tonic::Status>
+where
+    S: Stream<Item = Result<GenerateResponse, tonic::Status>> + Unpin,
+{
+    // Opening the RPC and reading every frame share one deadline.
+    tokio::time::timeout_at(deadline, async {
+        let mut stream = open.await?;
+        let mut finish = None;
+        while let Some(message) = stream.try_next().await? {
+            if let Some(progress) = message.prefill_progress {
+                on_progress(progress.remaining_prefill_tokens);
+            }
+            if let Some(info) = message.outputs.and_then(|output| output.finish_info) {
+                finish = Some(info);
+            }
+        }
+        finish.ok_or_else(|| tonic::Status::internal("prefill stream ended without a finish frame"))
+    })
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("prefill timeout"))?
+}
+
 fn grpc_status_code(status: &tonic::Status) -> StatusCode {
     match status.code() {
         tonic::Code::InvalidArgument
@@ -94,9 +312,11 @@ fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
-    clients: Arc<DashMap<String, InferenceClient<Channel>>>,
+    clients: Arc<DashMap<String, Channel>>,
+    channel_executor: ChannelTaskExecutor,
     connect_timeout: Duration,
     request_timeout: Duration,
+    pub(super) auth: super::WorkerAuth,
 }
 
 impl std::fmt::Debug for GrpcEngineBackend {
@@ -125,12 +345,14 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            channel_executor: ChannelTaskExecutor::default(),
             connect_timeout,
             request_timeout,
+            auth: Default::default(),
         }
     }
 
-    async fn client_for(&self, worker_url: &str) -> Result<InferenceClient<Channel>, String> {
+    async fn channel_for(&self, worker_url: &str) -> Result<Channel, String> {
         let uri = grpc_connect_uri(worker_url)?;
         if let Some(hit) = self.clients.get(&uri) {
             return Ok(hit.clone());
@@ -138,12 +360,12 @@ impl GrpcEngineBackend {
         let channel = Channel::from_shared(uri.clone())
             .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
             .connect_timeout(self.connect_timeout)
+            .executor(self.channel_executor)
             .connect()
             .await
             .map_err(|e| format!("grpc connect {uri}: {e}"))?;
-        let client = InferenceClient::new(channel);
-        self.clients.insert(uri, client.clone());
-        Ok(client)
+        self.clients.insert(uri, channel.clone());
+        Ok(channel)
     }
 
     pub fn remove_client(&self, worker_url: &str) {
@@ -152,18 +374,116 @@ impl GrpcEngineBackend {
         }
     }
 
+    /// Use `GenerateStream` for progress reports, otherwise unary `Generate`.
+    /// Both return the KV transfer parameters for the decode leg.
+    pub(crate) async fn prefill_prepared(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: Option<impl FnMut(u64)>,
+    ) -> Result<Option<serde_json::Value>, Response> {
+        let mut proto = chat_to_generate_request(
+            prepared.request.as_ref(),
+            prepared.tokenized.token_ids.as_ref().to_vec(),
+            engine_request_id.clone(),
+        )
+        .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+        limit_to_prefill(&mut proto);
+        set_kv_transfer_params(&mut proto, kv_transfer_params)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
+
+        let channel = self.channel_for(worker_url).await.map_err(|error| {
+            error!(error = %error, "grpc prefill connect failed");
+            (StatusCode::BAD_GATEWAY, error).into_response()
+        })?;
+        let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
+        let mut abort = EngineAbortGuard::new(
+            &channel,
+            Some(&engine_request_id),
+            self.connect_timeout,
+            authorization.clone(),
+        );
+        let mut client = InferenceClient::new(channel);
+        let mut tonic_req = tonic::Request::new(proto);
+        tonic_req.set_timeout(self.request_timeout);
+        if let Some(rank) = parse_dp_rank(worker_url) {
+            tonic_req
+                .metadata_mut()
+                .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
+        }
+        set_bearer_metadata(&mut tonic_req, authorization);
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let result = if let Some(report) = on_progress {
+            let open = async {
+                let stream = client.generate_stream(tonic_req).await?.into_inner();
+                abort.answered();
+                Ok(stream)
+            };
+            collect_prefill(open, report, deadline).await.map(Some)
+        } else {
+            match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
+                Ok(response) => {
+                    response.map(|r| r.into_inner().outputs.and_then(|o| o.finish_info))
+                }
+                Err(_) => Err(tonic::Status::deadline_exceeded("prefill timeout")),
+            }
+        };
+        let finish = match result {
+            Ok(finish) => {
+                abort.disarm();
+                finish
+            }
+            Err(status) if !generation_timed_out(&status, deadline) => {
+                // A rejected RPC has no live stream to abort. A read error can leave one.
+                if !abort.answered {
+                    abort.disarm();
+                }
+                warn!(code = ?status.code(), msg = %status.message(), "prefill Generate failed");
+                return Err((
+                    grpc_status_code(&status),
+                    format!("grpc Generate: {}", status.message()),
+                )
+                    .into_response());
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "grpc Generate exceeded request timeout",
+                )
+                    .into_response());
+            }
+        };
+        if finish
+            .as_ref()
+            .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32)
+        {
+            warn!(%engine_request_id, "prefill Generate finished aborted");
+            return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
+        }
+        Ok(finish
+            .and_then(|finish| finish.kv_transfer_params)
+            .map(|params| proto_struct_to_json(&params)))
+    }
+
     pub(crate) async fn dispatch_prepared(
         &self,
         worker_url: &str,
-        prepared: PreparedChat,
+        prepared: PreparedRequest,
         on_first_output: Option<FirstOutputCallback>,
+        on_progress: Option<PrefillProgressCallback>,
+        handoff: KvHandoff,
+        observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
-        let PreparedChat {
+        let PreparedRequest {
             request,
             tokenized,
             handle,
             resolve_ms,
             t_req,
+            shape,
+            emit_token_ids,
         } = prepared;
         let request = request.as_ref();
         let n_prompt_tokens = tokenized.token_ids.len();
@@ -172,30 +492,54 @@ impl GrpcEngineBackend {
         let encode_ms = tokenized.encode_ms;
         let frontend_ms = tokenized.frontend_ms();
         let encode_backend = tokenized.encode_backend;
+        let cached_tokens = tokenized.cached_tokens;
 
-        let request_id = format!("chatcmpl-{}", Uuid::new_v4());
+        let request_id = match shape {
+            ResponseShape::Chat => format!("chatcmpl-{}", Uuid::new_v4()),
+            ResponseShape::Completion => format!("cmpl-{}", Uuid::new_v4()),
+        };
         let model = request.model.clone().unwrap_or_else(|| "unknown".into());
         let created = now_secs();
         let skip_special = request.skip_special_tokens;
         let detok_tokenizer = handle.tokenizer();
         let detok_prompt_ids = tokenized.token_ids.clone();
-        let proto = match chat_to_generate_request(
+        let abort_request_id = handoff.engine_request_id.clone();
+        let guarded_local_prefill = handoff
+            .kv_transfer_params
+            .as_ref()
+            .is_some_and(|params| params.get("max_local_prefill_tokens").is_some());
+        let mut proto = match chat_to_generate_request(
             request,
             tokenized.token_ids.as_ref().to_vec(),
-            request_id.clone(),
+            handoff
+                .engine_request_id
+                .unwrap_or_else(|| request_id.clone()),
         ) {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
+        if let Some(params) = &handoff.kv_transfer_params {
+            if let Err(error) = set_kv_transfer_params(&mut proto, params) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            }
+        }
 
         let t_connect = Instant::now();
-        let mut client = match self.client_for(worker_url).await {
+        let channel = match self.channel_for(worker_url).await {
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, "grpc backend connect failed");
                 return (StatusCode::BAD_GATEWAY, e).into_response();
             }
         };
+        let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
+        let mut abort = EngineAbortGuard::new(
+            &channel,
+            abort_request_id.as_deref(),
+            self.connect_timeout,
+            authorization.clone(),
+        );
+        let mut client = InferenceClient::new(channel);
         let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
 
         let mut tonic_req = tonic::Request::new(proto);
@@ -205,22 +549,22 @@ impl GrpcEngineBackend {
                 .metadata_mut()
                 .insert(DP_RANK_METADATA, rank.to_string().parse().unwrap());
         }
+        set_bearer_metadata(&mut tonic_req, authorization);
 
         let t_invoke = Instant::now();
-        let stream =
-            match tokio::time::timeout(self.request_timeout, client.generate_stream(tonic_req))
-                .await
-            {
-                Ok(Ok(s)) => s.into_inner(),
-                Ok(Err(status)) => {
-                    warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    return (
-                        grpc_status_code(&status),
-                        format!("grpc GenerateStream: {}", status.message()),
-                    )
-                        .into_response();
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let mut stream =
+            match tokio::time::timeout_at(deadline, client.generate_stream(tonic_req)).await {
+                Ok(Ok(s)) => {
+                    abort.answered();
+                    s.into_inner()
                 }
-                Err(_) => {
+                Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
+                    abort.disarm();
+                    warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
+                    return opening_error(status, guarded_local_prefill);
+                }
+                Ok(Err(_)) | Err(_) => {
                     return (
                         StatusCode::GATEWAY_TIMEOUT,
                         "grpc GenerateStream exceeded request timeout",
@@ -228,6 +572,21 @@ impl GrpcEngineBackend {
                         .into_response();
                 }
             };
+        let opening = if guarded_local_prefill {
+            // Give the scheduler the worker's explicit refusal before publishing
+            // a response body. Once any frame arrives, the attempt owns the stream.
+            match read_generation(&mut stream, self.request_timeout, deadline).await {
+                Ok(frame) => frame,
+                Err(status) => {
+                    if local_prefill_refused(&status) {
+                        abort.disarm();
+                    }
+                    return opening_error(status, true);
+                }
+            }
+        } else {
+            None
+        };
         let grpc_invoke_ms = t_invoke.elapsed().as_secs_f64() * 1000.0;
 
         let xfer_ms = grpc_connect_ms + grpc_invoke_ms;
@@ -239,6 +598,7 @@ impl GrpcEngineBackend {
             "adapt_ms": adapt_ms,
             "template_ms": template_ms,
             "encode_ms": encode_ms,
+            "encode_cached_tokens": cached_tokens,
             "frontend_ms": frontend_ms,
             "xfer_ms": xfer_ms,
             "grpc_connect_ms": grpc_connect_ms,
@@ -258,17 +618,46 @@ impl GrpcEngineBackend {
                 .as_ref()
                 .and_then(|options| options.include_usage)
                 .unwrap_or(false),
+            shape,
+            emit_token_ids,
             request_timeout: self.request_timeout,
             stages,
             t_req,
             on_first_output,
+            on_progress,
+            fail_on_abort: abort_request_id.is_some(),
+            abort,
+            observer,
         };
         if request.stream {
-            stream_openai(stream, reply, n_prompt_tokens).await
+            stream_openai(stream, opening, reply, n_prompt_tokens, deadline).await
         } else {
-            collect_openai(stream, reply).await
+            collect_openai(stream, opening, reply, deadline).await
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalPrefillRefused;
+
+fn local_prefill_refused(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get("x-vllm-error-code")
+            .is_some_and(|value| value == "local_prefill_limit_exceeded")
+}
+
+fn opening_error(status: tonic::Status, guarded: bool) -> Response {
+    let mut response = (
+        grpc_status_code(&status),
+        format!("grpc GenerateStream: {}", status.message()),
+    )
+        .into_response();
+    if guarded && local_prefill_refused(&status) {
+        response.extensions_mut().insert(LocalPrefillRefused);
+    }
+    response
 }
 
 fn stages_header(stages: &serde_json::Value) -> HeaderValue {
@@ -284,10 +673,18 @@ struct ChatReply {
     skip_special: bool,
     prefer_worker_text: bool,
     include_usage: bool,
+    shape: ResponseShape,
+    emit_token_ids: bool,
     request_timeout: Duration,
     stages: serde_json::Value,
     t_req: Instant,
     on_first_output: Option<FirstOutputCallback>,
+    on_progress: Option<PrefillProgressCallback>,
+    /// A P/D decode leg reports an `abort` finish as an error, so the push
+    /// path can cancel P instead of returning an aborted reply as success.
+    fail_on_abort: bool,
+    abort: EngineAbortGuard,
+    observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
 }
 
 fn fill_engine_ms(stages: &mut serde_json::Value) {
@@ -311,10 +708,58 @@ fn fill_engine_ms(stages: &mut serde_json::Value) {
     }
 }
 
+/// Settle the producer's terminal `finish_reason` for a streaming attempt.
+///
+/// The body ends normally after `finish_reason="abort"`, so the attempt must
+/// record an error (and therefore settle as failed) rather than succeeding on
+/// EOF.
+fn record_finish_outcome(observer: Option<&EngineOutcomeObserver>, finish: Option<&str>) -> bool {
+    let aborted = finish == Some("abort");
+    if aborted {
+        if let Some(observer) = observer {
+            observer.record_error();
+        }
+    }
+    !aborted
+}
+
+// Each read has an idle timeout. For worker cancellations use the original
+// grpc-timeout deadline, even when earlier frames have reset the idle timer.
+async fn read_generation(
+    stream: &mut tonic::Streaming<super::pb::GenerateResponse>,
+    idle_timeout: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<Option<super::pb::GenerateResponse>, tonic::Status> {
+    match tokio::time::timeout(idle_timeout, stream.message()).await {
+        Ok(Ok(msg)) => Ok(msg),
+        Ok(Err(status)) if !generation_timed_out(&status, deadline) => Err(status),
+        Ok(Err(_)) | Err(_) => Err(tonic::Status::deadline_exceeded(
+            "gRPC stream exceeded request timeout",
+        )),
+    }
+}
+
+/// Progress can precede prompt info. It must not emit a chat role chunk or
+/// hide an output if a worker includes both fields in the same message.
+fn progress_only(
+    msg: &super::pb::GenerateResponse,
+    callback: Option<&PrefillProgressCallback>,
+) -> bool {
+    let Some(progress) = &msg.prefill_progress else {
+        return false;
+    };
+    if let Some(report) = callback {
+        report(progress.remaining_prefill_tokens);
+    }
+    msg.prompt_info.is_none() && msg.outputs.is_none()
+}
+
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
+    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -325,148 +770,193 @@ async fn stream_openai(
         skip_special,
         prefer_worker_text,
         include_usage,
+        shape,
+        emit_token_ids,
         request_timeout,
         mut stages,
         t_req,
-        on_first_output: _,
+        mut on_first_output,
+        on_progress,
+        fail_on_abort: _,
+        abort,
+        observer,
     } = reply;
     let header_stages = stages.clone();
     let stages_on = crate::backend::stages_enabled();
     let (tx, rx) = mpsc::unbounded_channel::<Result<String, std::io::Error>>();
     let (mut producer_output_frame, output_frame) = output_frame_tracking();
+    let (failed_tx, failed_rx) = watch::channel(false);
     let producer = tokio::spawn(async move {
-        let mut detok = tok
-            .as_ref()
-            .map(|t| decode_stream(&**t, prompt_ids.as_ref(), skip_special));
-        let mut first = true;
-        let mut first_token_logged = false;
-        let mut prompt_tokens = n_prompt_tokens as u32;
-        let mut completion_tokens = 0u32;
-        loop {
-            let item = match tokio::time::timeout(request_timeout, stream.next()).await {
-                Ok(Some(item)) => item,
-                Ok(None) => break,
-                Err(_) => {
-                    let _ = send_stream_chunk(
-                        &tx,
-                        &mut producer_output_frame,
-                        "data: {\"error\":\"gRPC stream exceeded request timeout\"}\n\n"
-                            .to_string(),
-                        false,
-                    );
-                    return;
-                }
-            };
-            match item {
-                Ok(msg) => {
-                    if stages.get("first_grpc_msg_ms").is_none() {
-                        stages["first_grpc_msg_ms"] =
-                            serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    if let Some(info) = &msg.prompt_info {
-                        prompt_tokens = info.num_prompt_tokens;
-                    }
-                    if let Some(outputs) = &msg.outputs {
-                        completion_tokens = completion_tokens.saturating_add(outputs.num_tokens);
-                    }
-                    let (text, finish) =
-                        match output_text_and_finish(&msg, &mut detok, prefer_worker_text) {
-                            Ok(output) => output,
-                            Err(error) => {
+        let finished = async {
+            let mut detok = tok
+                .as_ref()
+                .map(|t| decode_stream(&**t, prompt_ids.as_ref(), skip_special));
+            let mut first = true;
+            let mut first_token_logged = false;
+            let mut prompt_tokens = n_prompt_tokens as u32;
+            let mut engine_prompt_tokens: Option<u32> = None;
+            let mut completion_tokens = 0u32;
+            loop {
+                let frame = match opening.take() {
+                    Some(frame) => Ok(Some(frame)),
+                    None => read_generation(&mut stream, request_timeout, deadline).await,
+                };
+                match frame {
+                    Ok(None) => break,
+                    Ok(Some(msg)) => {
+                        if progress_only(&msg, on_progress.as_ref()) {
+                            continue;
+                        }
+                        if stages.get("first_grpc_msg_ms").is_none() {
+                            stages["first_grpc_msg_ms"] =
+                                serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        if let Some(info) = &msg.prompt_info {
+                            prompt_tokens = info.num_prompt_tokens;
+                            engine_prompt_tokens = Some(info.num_prompt_tokens);
+                        }
+                        if let Some(outputs) = &msg.outputs {
+                            completion_tokens =
+                                completion_tokens.saturating_add(outputs.num_tokens);
+                        }
+                        let (text, finish) =
+                            match output_text_and_finish(&msg, &mut detok, prefer_worker_text) {
+                                Ok(output) => output,
+                                Err(error) => {
+                                    if let Some(observer) = &observer {
+                                        observer.record_error();
+                                    }
+                                    let _ = send_stream_chunk(
+                                        &tx,
+                                        &mut producer_output_frame,
+                                        format!(
+                                            "data: {{\"error\":{}}}\n\n",
+                                            serde_json::to_string(&error).unwrap_or_default()
+                                        ),
+                                        false,
+                                    );
+                                    return false;
+                                }
+                            };
+                        let generated_output = has_generated_output(&msg, &text);
+                        if !first_token_logged && !text.is_empty() {
+                            stages["first_token_ms"] =
+                                serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
+                            stages["first_detok_ms"] = stages["first_token_ms"].clone();
+                            fill_engine_ms(&mut stages);
+                            if stages_on {
+                                info!(%stages, "grpc generate stages");
                                 let _ = send_stream_chunk(
                                     &tx,
                                     &mut producer_output_frame,
-                                    format!(
-                                        "data: {{\"error\":{}}}\n\n",
-                                        serde_json::to_string(&error).unwrap_or_default()
-                                    ),
+                                    format!(": router-stages {stages}\n\n"),
                                     false,
                                 );
-                                return;
                             }
+                            first_token_logged = true;
+                        }
+                        // Ids alone qualify: the decoder buffers byte-fallback
+                        // fragments, so text can be empty while the frame holds
+                        // tokens a token-exact client still needs.
+                        let output_token_ids = if emit_token_ids {
+                            msg.outputs
+                                .as_ref()
+                                .map(|outputs| outputs.token_ids.clone())
+                                .filter(|ids| !ids.is_empty())
+                        } else {
+                            None
                         };
-                    let generated_output = has_generated_output(&msg, &text);
-                    if !first_token_logged && !text.is_empty() {
-                        stages["first_token_ms"] =
-                            serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
-                        stages["first_detok_ms"] = stages["first_token_ms"].clone();
-                        fill_engine_ms(&mut stages);
-                        if stages_on {
-                            info!(%stages, "grpc generate stages");
+                        if !text.is_empty()
+                            || output_token_ids.is_some()
+                            || finish.is_some()
+                            || (first && shape == ResponseShape::Chat)
+                        {
+                            let line = sse_chunk(
+                                shape,
+                                &request_id,
+                                &model,
+                                created,
+                                &text,
+                                first,
+                                finish.clone(),
+                                output_token_ids,
+                            );
+                            if !send_stream_chunk(
+                                &tx,
+                                &mut producer_output_frame,
+                                line,
+                                generated_output,
+                            ) {
+                                break;
+                            }
+                            first = false;
+                        }
+                        if on_first_output.is_some() && !tx.is_closed() {
+                            notify_first_output(&msg, generated_output, &mut on_first_output);
+                        }
+                        if finish.is_some() {
+                            if let Some(observer) = &observer {
+                                observer.record_usage(EngineUsage {
+                                    prompt_tokens: engine_prompt_tokens
+                                        .map(|tokens| tokens as usize),
+                                    completion_tokens: completion_tokens as usize,
+                                });
+                            }
+                            if include_usage {
+                                let usage = Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    total_tokens: prompt_tokens + completion_tokens,
+                                    completion_tokens_details: None,
+                                };
+                                let line =
+                                    sse_usage_chunk(shape, &request_id, &model, created, usage);
+                                let _ =
+                                    send_stream_chunk(&tx, &mut producer_output_frame, line, false);
+                            }
                             let _ = send_stream_chunk(
                                 &tx,
                                 &mut producer_output_frame,
-                                format!(": router-stages {stages}\n\n"),
+                                SSE_DONE.to_string(),
                                 false,
                             );
+                            return record_finish_outcome(observer.as_deref(), finish.as_deref());
                         }
-                        first_token_logged = true;
                     }
-                    if !text.is_empty() || finish.is_some() || first {
-                        let chunk = stream_chunk(
-                            &request_id,
-                            &model,
-                            created,
-                            &text,
-                            first,
-                            finish.clone(),
-                            None,
-                        );
-                        if !send_stream_chunk(
-                            &tx,
-                            &mut producer_output_frame,
-                            format_sse(&chunk),
-                            generated_output,
-                        ) {
-                            break;
-                        }
-                        first = false;
-                    }
-                    if finish.is_some() {
-                        if include_usage {
-                            let usage = Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                total_tokens: prompt_tokens + completion_tokens,
-                                completion_tokens_details: None,
-                            };
-                            let chunk = stream_usage_chunk(&request_id, &model, created, usage);
-                            let _ = send_stream_chunk(
-                                &tx,
-                                &mut producer_output_frame,
-                                format_sse(&chunk),
-                                false,
-                            );
+                    Err(status) => {
+                        if let Some(observer) = &observer {
+                            observer.record_error();
                         }
                         let _ = send_stream_chunk(
                             &tx,
                             &mut producer_output_frame,
-                            SSE_DONE.to_string(),
+                            format!(
+                                "data: {{\"error\":{}}}\n\n",
+                                serde_json::to_string(status.message()).unwrap_or_default()
+                            ),
                             false,
                         );
-                        return;
+                        return false;
                     }
                 }
-                Err(status) => {
-                    let _ = send_stream_chunk(
-                        &tx,
-                        &mut producer_output_frame,
-                        format!(
-                            "data: {{\"error\":{}}}\n\n",
-                            serde_json::to_string(status.message()).unwrap_or_default()
-                        ),
-                        false,
-                    );
-                    return;
-                }
             }
+            if let Some(observer) = &observer {
+                observer.record_error();
+            }
+            let _ = send_stream_chunk(
+                &tx,
+                &mut producer_output_frame,
+                "data: {\"error\":\"gRPC stream closed before finish_info\"}\n\n".to_string(),
+                false,
+            );
+            false
         }
-        let _ = send_stream_chunk(
-            &tx,
-            &mut producer_output_frame,
-            "data: {\"error\":\"gRPC stream closed before finish_info\"}\n\n".to_string(),
-            false,
-        );
+        .await;
+        if finished {
+            abort.disarm();
+        } else {
+            failed_tx.send_replace(true);
+        }
     });
 
     let body = Body::from_stream(UnboundedReceiverStream::new(rx));
@@ -482,13 +972,15 @@ async fn stream_openai(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     response
         .extensions_mut()
-        .insert(GrpcStreamTask::with_output_frame(producer, output_frame));
+        .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
     response
 }
 
 async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
+    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -499,53 +991,62 @@ async fn collect_openai(
         skip_special,
         prefer_worker_text,
         include_usage: _,
+        shape,
+        emit_token_ids,
         request_timeout,
         mut stages,
         t_req,
-        on_first_output,
+        mut on_first_output,
+        on_progress,
+        fail_on_abort,
+        abort,
+        observer,
     } = reply;
     let mut detok = tok
         .as_ref()
         .map(|t| decode_stream(&**t, prompt_ids.as_ref(), skip_special));
     let mut text = String::new();
+    let mut token_ids: Vec<u32> = Vec::new();
     let mut finish = None;
     let mut prompt_tokens = prompt_ids.len() as u32;
+    let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
-    let mut first_output_seen = false;
     loop {
-        let item = match tokio::time::timeout(request_timeout, stream.next()).await {
-            Ok(Some(item)) => item,
-            Ok(None) => break,
-            Err(_) => {
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gRPC stream exceeded request timeout",
-                )
-                    .into_response();
-            }
+        let frame = match opening.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => read_generation(&mut stream, request_timeout, deadline).await,
         };
-        match item {
-            Ok(msg) => {
+        match frame {
+            Ok(None) => break,
+            Ok(Some(msg)) => {
+                if progress_only(&msg, on_progress.as_ref()) {
+                    continue;
+                }
                 if stages.get("first_grpc_msg_ms").is_none() {
                     stages["first_grpc_msg_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
                 }
                 if let Some(info) = &msg.prompt_info {
                     prompt_tokens = info.num_prompt_tokens;
+                    engine_prompt_tokens = Some(info.num_prompt_tokens);
                 }
                 let (delta, reason) =
                     match output_text_and_finish(&msg, &mut detok, prefer_worker_text) {
                         Ok(output) => output,
                         Err(error) => {
+                            if let Some(observer) = &observer {
+                                observer.record_error();
+                            }
                             return (StatusCode::BAD_GATEWAY, error).into_response();
                         }
                     };
-                notify_first_output(
-                    &msg,
-                    &delta,
-                    &mut first_output_seen,
-                    on_first_output.as_ref(),
-                );
+                if on_first_output.is_some() {
+                    notify_first_output(
+                        &msg,
+                        has_generated_output(&msg, &delta),
+                        &mut on_first_output,
+                    );
+                }
                 if stages.get("first_token_ms").is_none() && !delta.is_empty() {
                     stages["first_token_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -555,12 +1056,22 @@ async fn collect_openai(
                 text.push_str(&delta);
                 if let Some(outputs) = &msg.outputs {
                     completion_tokens = completion_tokens.saturating_add(outputs.num_tokens);
+                    if emit_token_ids {
+                        token_ids.extend_from_slice(&outputs.token_ids);
+                    }
                 }
                 if reason.is_some() {
                     finish = reason;
                 }
             }
             Err(status) => {
+                if let Some(observer) = &observer {
+                    observer.record_error();
+                }
+                if status.code() == tonic::Code::DeadlineExceeded {
+                    return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
+                        .into_response();
+                }
                 return (
                     StatusCode::BAD_GATEWAY,
                     format!("grpc stream: {}", status.message()),
@@ -570,22 +1081,53 @@ async fn collect_openai(
         }
     }
     if finish.is_none() {
+        if let Some(observer) = &observer {
+            observer.record_error();
+        }
         return (
             StatusCode::BAD_GATEWAY,
             "gRPC stream closed before finish_info",
         )
             .into_response();
     }
-    let body = final_response(
-        &request_id,
-        &model,
-        created,
-        text,
-        finish,
-        prompt_tokens,
-        completion_tokens,
-    );
-    let mut resp = (StatusCode::OK, axum::Json(body)).into_response();
+    if let Some(observer) = &observer {
+        observer.record_usage(EngineUsage {
+            prompt_tokens: engine_prompt_tokens.map(|tokens| tokens as usize),
+            completion_tokens: completion_tokens as usize,
+        });
+    }
+    abort.disarm();
+    // Program settlement must see aborts even when this adapter preserves the
+    // regular (non-PD) HTTP response status for compatibility.
+    let succeeded = record_finish_outcome(observer.as_deref(), finish.as_deref());
+    if fail_on_abort && !succeeded {
+        warn!(%request_id, "gRPC decode finished aborted");
+        return (StatusCode::BAD_GATEWAY, "gRPC decode finished aborted").into_response();
+    }
+    let mut resp = match shape {
+        ResponseShape::Chat => axum::Json(final_response(
+            &request_id,
+            &model,
+            created,
+            text,
+            finish,
+            prompt_tokens,
+            completion_tokens,
+        ))
+        .into_response(),
+        ResponseShape::Completion => axum::Json(completion_final_response(
+            &request_id,
+            &model,
+            created,
+            text,
+            finish,
+            prompt_tokens,
+            completion_tokens,
+            emit_token_ids.then_some(token_ids),
+            emit_token_ids.then(|| prompt_ids.to_vec()),
+        ))
+        .into_response(),
+    };
     if crate::backend::stages_enabled() {
         resp.headers_mut()
             .insert("x-router-stages", stages_header(&stages));
@@ -596,15 +1138,20 @@ async fn collect_openai(
 
 fn notify_first_output(
     msg: &super::pb::GenerateResponse,
-    text: &str,
-    first_output_seen: &mut bool,
-    callback: Option<&FirstOutputCallback>,
+    generated_output: bool,
+    callback: &mut Option<FirstOutputCallback>,
 ) {
-    if !*first_output_seen && has_generated_output(msg, text) {
-        *first_output_seen = true;
-        if let Some(callback) = callback {
-            callback();
-        }
+    let aborted = msg
+        .outputs
+        .as_ref()
+        .and_then(|output| output.finish_info.as_ref())
+        .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
+    if aborted {
+        // Non-streaming collection drains the RPC. Late messages cannot
+        // establish first output after an abort, even a tokenless one.
+        *callback = None;
+    } else if let Some(callback) = callback.take_if(|_| generated_output) {
+        callback();
     }
 }
 
@@ -640,7 +1187,7 @@ fn output_text_and_finish(
                 .flush(None)
                 .map_err(|error| format!("detokenization flush failed: {error}"))?;
             if let Some(last) = last {
-                decoded.push_str(&last);
+                decoded.push_str(&last.text);
             }
         }
     }
@@ -658,15 +1205,211 @@ fn has_generated_output(msg: &super::pb::GenerateResponse, text: &str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::backend::pb::{GenerateResponse, PromptInfo, SequenceOutput};
     use std::sync::atomic::Ordering;
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn enabled_channel_task_keeps_local_subscriber_without_retaining_span() {
+        use tracing_subscriber::{layer::SubscriberExt, Layer};
+
+        struct CountEvents(Arc<std::sync::atomic::AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for CountEvents {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "grpc_executor_subscriber" {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(CountEvents(events.clone()));
+        let subscriber_guard = tracing::subscriber::set_default(subscriber);
+        let request = tracing::info_span!("local_grpc_request");
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        {
+            let _entered = request.enter();
+            hyper::rt::Executor::execute(
+                &ChannelTaskExecutor {
+                    otel_enabled: || true,
+                },
+                async move {
+                    tracing::info!(target: "grpc_executor_subscriber", "connection task still logs");
+                    let _ = finished_tx.send(tracing::Span::current().is_none());
+                },
+            );
+        }
+        drop(request);
+        // A current-thread runtime cannot poll the spawned task before this
+        // scope ends. Its dispatcher must survive independently of the caller.
+        drop(subscriber_guard);
+        assert!(tokio::time::timeout(Duration::from_secs(5), finished_rx)
+            .await
+            .unwrap()
+            .unwrap());
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            1,
+            "detached tasks retain the dispatcher for ordinary connection logs"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn channel_executor_detaches_enabled_tasks_and_preserves_disabled_context() {
+        use tracing_subscriber::{
+            layer::{Context, SubscriberExt},
+            registry::LookupSpan,
+            Layer,
+        };
+
+        struct CloseRequest(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+
+        impl<S> Layer<S> for CloseRequest
+        where
+            S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
+        {
+            fn on_close(&self, id: tracing::span::Id, context: Context<'_, S>) {
+                if context
+                    .span(&id)
+                    .is_none_or(|span| span.name() != "grpc_channel_request")
+                {
+                    return;
+                }
+                if let Some(closed) = self.0.lock().unwrap().take() {
+                    let _ = closed.send(());
+                }
+            }
+        }
+
+        for enabled in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("grpc://{}", listener.local_addr().unwrap());
+            let (_, health) = tonic_health::server::health_reporter();
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(health)
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            // Avoid changing process-global OTel state in parallel library tests.
+            let backend = GrpcEngineBackend {
+                channel_executor: ChannelTaskExecutor {
+                    otel_enabled: if enabled { || true } else { || false },
+                },
+                ..Default::default()
+            };
+            let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
+            let close = CloseRequest(Arc::new(std::sync::Mutex::new(Some(closed_tx))));
+            let _subscriber =
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(close));
+            let request = tracing::info_span!(target: "otel_trace", "grpc_channel_request");
+            let channel = backend.channel_for(&url).instrument(request).await.unwrap();
+            let mut client = tonic_health::pb::health_client::HealthClient::new(channel);
+            client
+                .check(tonic_health::pb::HealthCheckRequest::default())
+                .await
+                .unwrap();
+            drop(client);
+            assert_eq!(backend.clients.len(), 1);
+            if !enabled {
+                assert!(matches!(
+                    closed_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                backend.remove_client(&url);
+            }
+            tokio::time::timeout(Duration::from_secs(5), closed_rx)
+                .await
+                .expect("only disabled tracing may retain the request until eviction")
+                .unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_progress_does_not_restart_the_deadline() {
+        use crate::backend::pb::PrefillProgress;
+        use tokio_stream::StreamExt;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let open = async {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let frames = [8, 4].map(|remaining| {
+                Ok(GenerateResponse {
+                    prefill_progress: Some(PrefillProgress {
+                        remaining_prefill_tokens: remaining,
+                    }),
+                    ..Default::default()
+                })
+            });
+            Ok(Box::pin(
+                tokio_stream::iter(frames).throttle(Duration::from_secs(6)),
+            ))
+        };
+        let mut reports = Vec::new();
+        let err = collect_prefill(open, |n| reports.push(n), deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(reports, [8]);
+    }
+
+    #[tokio::test]
+    async fn prefill_keeps_the_last_finish_and_requires_one() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let collect = |counts: Vec<u32>| {
+            let frames = counts.into_iter().map(|num_output_tokens| {
+                Ok(GenerateResponse {
+                    outputs: Some(SequenceOutput {
+                        finish_info: Some(FinishInfo {
+                            num_output_tokens,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            });
+            collect_prefill(
+                async move { Ok(tokio_stream::iter(frames)) },
+                |_| {},
+                deadline,
+            )
+        };
+        assert_eq!(collect(vec![1, 2]).await.unwrap().num_output_tokens, 2);
+        assert!(collect(vec![]).await.is_err());
+    }
+
+    #[test]
+    fn generation_deadline_distinguishes_tonic_expiry_from_early_cancellation() {
+        let now = tokio::time::Instant::now();
+        let later = now + Duration::from_secs(60);
+        let cancelled = tonic::Status::from_error(Box::new(tonic::TimeoutExpired(())));
+        assert_eq!(cancelled.code(), tonic::Code::Cancelled);
+        assert!(generation_timed_out(&cancelled, now));
+        assert!(!generation_timed_out(
+            &tonic::Status::cancelled("worker cancelled"),
+            later
+        ));
+        assert!(generation_timed_out(
+            &tonic::Status::deadline_exceeded("worker deadline"),
+            later
+        ));
+        assert!(!generation_timed_out(
+            &tonic::Status::unavailable("worker down"),
+            now
+        ));
+    }
+
     #[test]
     fn prompt_info_does_not_count_as_generated_output() {
         let prompt_info = GenerateResponse {
+            prefill_progress: None,
             prompt_info: Some(PromptInfo {
                 num_prompt_tokens: 32,
                 ..Default::default()
@@ -677,14 +1420,19 @@ mod tests {
 
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Arc::new(move || {
+        let callback: FirstOutputCallback = Box::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
-        let mut first_output_seen = false;
-        notify_first_output(&prompt_info, "", &mut first_output_seen, Some(&callback));
+        let mut pending = Some(callback);
+        notify_first_output(
+            &prompt_info,
+            has_generated_output(&prompt_info, ""),
+            &mut pending,
+        );
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
 
         let output = GenerateResponse {
+            prefill_progress: None,
             prompt_info: None,
             outputs: Some(SequenceOutput {
                 num_tokens: 1,
@@ -693,9 +1441,31 @@ mod tests {
             }),
         };
         assert!(has_generated_output(&output, ""));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
         assert_eq!(decode_started.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn aborted_response_does_not_notify_first_output() {
+        for token_ids in [vec![], vec![42]] {
+            let aborted = GenerateResponse {
+                outputs: Some(SequenceOutput {
+                    num_tokens: token_ids.len() as u32,
+                    token_ids,
+                    finish_info: Some(super::super::pb::FinishInfo {
+                        finish_reason: FinishReason::Aborted as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let callback: FirstOutputCallback = Box::new(|| panic!("output after abort"));
+            let mut pending = Some(callback);
+            notify_first_output(&aborted, has_generated_output(&aborted, ""), &mut pending);
+            assert!(pending.is_none());
+        }
     }
 
     #[test]
@@ -726,5 +1496,19 @@ mod tests {
             true,
         ));
         assert!(consumer.on_frame());
+    }
+
+    #[test]
+    fn abort_finish_records_an_error_and_fails_the_round() {
+        let observer = EngineOutcomeObserver::default();
+        assert!(!record_finish_outcome(Some(&observer), Some("abort")));
+        assert!(observer.failed());
+
+        let observer = EngineOutcomeObserver::default();
+        assert!(record_finish_outcome(Some(&observer), Some("stop")));
+        assert!(!observer.failed());
+
+        // No observer still reports the aborted round as failed.
+        assert!(!record_finish_outcome(None, Some("abort")));
     }
 }

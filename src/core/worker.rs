@@ -1,4 +1,6 @@
+use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
+use crate::config::WorkerMetricLabel;
 use crate::metrics::RouterMetrics;
 use async_trait::async_trait;
 use futures;
@@ -8,12 +10,100 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
-pub(crate) static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30)) // Default timeout, overridden per request
         .build()
         .expect("Failed to create worker HTTP client")
 });
+
+pub(crate) const UNLABELED_WORKER_MODEL_ID: &str = "unknown";
+
+/// GET request to a worker, with the router's API key as a bearer token when
+/// one is configured.
+pub(crate) fn worker_get(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    worker_http_auth(client.get(url), api_key)
+}
+
+fn worker_http_auth(
+    request: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match api_key {
+        Some(key) => request.bearer_auth(key),
+        None => request,
+    }
+}
+
+/// Flush the cache at one HTTP worker endpoint.
+pub(crate) async fn flush_worker_cache(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let request = client.post(format!("{base_url}/flush_cache"));
+    let response = crate::otel_http::send_request(worker_http_auth(request, api_key))
+        .await
+        .map_err(|error| format!("error: {error}"))?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("returned status: {status}"))
+    }
+}
+
+/// Read the load reported by an HTTP worker after the caller resolves its DP URL.
+pub(crate) async fn fetch_worker_load(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<isize> {
+    // Normalize like the cache flush path so a configured trailing slash
+    // does not produce `//load`. vLLM serves GET /load as {"server_load": N}.
+    let url = worker_load_endpoint(base_url);
+    let request = worker_get(client, &url, api_key);
+    let response = match crate::otel_http::send_request(request).await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => {
+            tracing::debug!(%base_url, status = %response.status(), "Worker load request failed");
+            return None;
+        }
+        Err(error) => {
+            tracing::debug!(%base_url, %error, "Failed to request worker load");
+            return None;
+        }
+    };
+    match response.bytes().await {
+        Ok(bytes) => match parse_reported_server_load(&bytes) {
+            Some(load) => Some(load),
+            None => {
+                tracing::debug!(%base_url, "no integer server_load in load response");
+                None
+            }
+        },
+        Err(error) => {
+            tracing::debug!(%base_url, %error, "Failed to read worker load");
+            None
+        }
+    }
+}
+
+/// vLLM `GET /load` URL after the caller has stripped a DP `@rank` suffix.
+pub(crate) fn worker_load_endpoint(base_url: &str) -> String {
+    format!("{}/load", base_url.trim_end_matches('/'))
+}
+
+/// vLLM `GET /load` body. A negative count is not a sample; keep the local counter.
+pub(crate) fn parse_reported_server_load(bytes: &[u8]) -> Option<isize> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let load = data.get("server_load").and_then(|v| v.as_i64())?;
+    (load >= 0).then_some(load as isize)
+}
 
 /// Core worker abstraction that represents a backend service
 #[async_trait]
@@ -32,6 +122,18 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Set the worker's health status
     fn set_healthy(&self, healthy: bool);
+
+    #[doc(hidden)]
+    fn canary_state(&self) -> Option<&CanaryState> {
+        None
+    }
+
+    /// Attach credentials bound to this registration. The caller constructs
+    /// an unauthenticated request to this worker's HTTP endpoint.
+    #[doc(hidden)]
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request
+    }
 
     /// Perform an async health check on the worker
     async fn check_health_async(&self) -> WorkerResult<()>;
@@ -58,10 +160,39 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Decrement the load counter
     fn decrement_load(&self);
 
-    /// Reset the load counter to 0 (for sync/recovery)
+    /// Reset the load counter to 0 for explicit recovery after active requests drain.
+    /// Health checks must not call this: active guards still own their reservations.
     fn reset_load(&self) {
         // Default implementation - does nothing
         // Workers that track load should override this
+    }
+
+    /// Return the load state used for registry metrics in both slot and URL mode.
+    /// Wrappers around a [`BasicWorker`] should forward this method and the load
+    /// operations to the same inner worker.
+    ///
+    /// The default `None` allows routing but provides no slot or per-worker gauges.
+    /// The default decision and outcome methods then record counters under
+    /// `worker="unregistered"` and increment `vllm_router_unbound_worker_events_total`.
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        None
+    }
+
+    /// Attribute the choice to the worker's metric label.
+    fn record_policy_decision(&self, policy: &'static str) {
+        with_metric_label(self, |label| {
+            RouterMetrics::record_policy_decision(policy, label.counter_label());
+        });
+    }
+
+    /// For policies that count a processed request as well as a decision,
+    /// attribute both increments to the same live registration.
+    fn record_processed_policy_decision(&self, policy: &'static str) {
+        with_metric_label(self, |label| {
+            let label = label.counter_label();
+            RouterMetrics::record_processed_request(label);
+            RouterMetrics::record_policy_decision(policy, label);
+        });
     }
 
     /// Get the number of processed requests
@@ -108,35 +239,28 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
-        // Record outcome-level metric with worker label
-        let outcome_str = if success { "success" } else { "failure" };
-        RouterMetrics::record_cb_outcome(self.url(), outcome_str);
-
-        // Record into circuit breaker and infer state change for metrics
-        let before = self.circuit_breaker().state();
-        self.circuit_breaker().record_outcome(success);
-        let after = self.circuit_breaker().state();
-
-        if before != after {
-            let from = match before {
-                crate::core::CircuitState::Closed => "closed",
-                crate::core::CircuitState::Open => "open",
-                crate::core::CircuitState::HalfOpen => "half_open",
+        with_metric_label(self, |label| {
+            let worker = label.counter_label();
+            let (before, after) = {
+                let _status = self.load_state().map(|load| load.status.lock());
+                let breaker = self.circuit_breaker();
+                let before = breaker.state();
+                breaker.record_outcome(success);
+                let after = breaker.state();
+                if matches!(label, MetricTarget::Active(_)) {
+                    RouterMetrics::set_cb_state(worker, after.metric_code());
+                }
+                (before, after)
             };
-            let to = match after {
-                crate::core::CircuitState::Closed => "closed",
-                crate::core::CircuitState::Open => "open",
-                crate::core::CircuitState::HalfOpen => "half_open",
-            };
-            RouterMetrics::record_cb_state_transition(self.url(), from, to);
-        }
-
-        let state_code = match self.circuit_breaker().state() {
-            crate::core::CircuitState::Closed => 0u8,
-            crate::core::CircuitState::Open => 1u8,
-            crate::core::CircuitState::HalfOpen => 2u8,
-        };
-        RouterMetrics::set_cb_state(self.url(), state_code);
+            RouterMetrics::record_cb_outcome(worker, if success { "success" } else { "failure" });
+            if before != after {
+                RouterMetrics::record_cb_state_transition(
+                    worker,
+                    before.metric_label(),
+                    after.metric_label(),
+                );
+            }
+        });
     }
 
     // === DP-aware methods ===
@@ -199,7 +323,7 @@ pub trait Worker: Send + Sync + fmt::Debug {
             .labels
             .get("model_id")
             .map(|s| s.as_str())
-            .unwrap_or("unknown")
+            .unwrap_or(UNLABELED_WORKER_MODEL_ID)
     }
 
     /// Get the priority of this worker (higher value = higher priority)
@@ -308,13 +432,212 @@ pub struct WorkerMetadata {
     pub health_config: HealthConfig,
 }
 
+enum MetricTarget<'a> {
+    Active(&'a str),
+    Retired,
+    Unbound,
+}
+
+impl<'a> MetricTarget<'a> {
+    // Only count decisions and outcomes. Health can be set before registration.
+    fn counter_label(&self) -> &'a str {
+        match self {
+            Self::Active(label) => label,
+            Self::Retired => "unregistered",
+            Self::Unbound => {
+                RouterMetrics::record_unbound_worker_event();
+                "unregistered"
+            }
+        }
+    }
+}
+
+fn with_metric_label(worker: &(impl Worker + ?Sized), record: impl FnOnce(MetricTarget<'_>)) {
+    with_load_label(worker, Some(worker.circuit_breaker()), record);
+}
+
+fn with_load_label(
+    worker: &(impl Worker + ?Sized),
+    breaker: Option<&CircuitBreaker>,
+    record: impl FnOnce(MetricTarget<'_>),
+) {
+    if let Some(load) = worker.load_state() {
+        // Pin this generation for the duration of the write. Independent
+        // counters can run concurrently without blocking load transitions.
+        let attached = load.gauge.lock().clone();
+        if let Some(binding) = attached {
+            let generation = binding.gauge.generation.read();
+            if *generation == binding.generation
+                && breaker.is_none_or(|cb| cb.shares_state_with(&binding.breaker))
+            {
+                return record(MetricTarget::Active(&binding.gauge.label));
+            }
+            drop(generation);
+            return record(MetricTarget::Retired);
+        }
+        if load.discovery_load_key.is_some() {
+            record(MetricTarget::Active(worker.url()));
+            return;
+        }
+    }
+    record(MetricTarget::Unbound);
+}
+
+// A clone with an independent breaker can still share the health flag.
+pub(super) fn publish_worker_health(worker: &dyn Worker) {
+    with_load_label(worker, None, |label| {
+        if let MetricTarget::Active(label) = label {
+            let _status = worker.load_state().map(|load| load.status.lock());
+            RouterMetrics::set_worker_health(label, worker.is_healthy());
+        }
+    });
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    total: usize,
+    reports_running: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkerMetricBinding {
+    gauge: Arc<WorkerLoadGauge>,
+    generation: u64,
+    breaker: CircuitBreaker,
+}
+
+/// One registration's metric slot. Replacing a worker at the same URL keeps
+/// this gauge alive; removing the URL fences all its outstanding writers.
+#[derive(Debug)]
+pub(super) struct WorkerLoadGauge {
+    pub(super) slot: usize,
+    pub(super) label: String,
+    key: metrics::Key,
+    // Registration takes instance gauge -> generation -> load state.
+    // Event readers never reacquire the instance gauge while holding generation.
+    // Zero before the first registration and after removal.
+    generation: parking_lot::RwLock<u64>,
+    state: parking_lot::Mutex<Option<SlotState>>,
+}
+
+impl WorkerLoadGauge {
+    pub(super) fn new(slot: usize, label: String) -> Self {
+        Self {
+            slot,
+            key: RouterMetrics::worker_load_key(&label),
+            label,
+            generation: parking_lot::RwLock::new(0),
+            state: parking_lot::Mutex::new(Some(SlotState::default())),
+        }
+    }
+
+    fn publish_load(&self, state: &SlotState) {
+        RouterMetrics::set_worker_load_by_key(&self.key, state.total);
+        if state.reports_running {
+            RouterMetrics::set_running_requests(&self.label, state.total);
+        }
+    }
+
+    pub(super) fn retire(&self, label_mode: WorkerMetricLabel) {
+        *self.generation.write() = 0;
+        let mut active = self.state.lock();
+        if active.take().is_some_and(|s| s.reports_running) {
+            RouterMetrics::set_running_requests(&self.label, 0);
+        }
+        RouterMetrics::set_worker_load_by_key(&self.key, 0);
+        // Only reusable slots need a vacancy marker. URL series keep their last status.
+        if label_mode == WorkerMetricLabel::Slot {
+            RouterMetrics::clear_worker_status(&self.label);
+        }
+    }
+}
+
+/// Per-instance load state exposed by [`Worker::load_state`].
+/// The registry attaches the worker's metric binding at registration.
+#[derive(Default)]
+pub struct WorkerLoad {
+    counter: AtomicUsize,
+    gauge: parking_lot::Mutex<Option<Arc<WorkerMetricBinding>>>,
+    // Keep concurrent status publishers ordered without serializing counters.
+    status: parking_lot::Mutex<()>,
+    discovery_load_key: Option<metrics::Key>,
+}
+
+impl WorkerLoad {
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::Relaxed)
+    }
+
+    fn update(&self, change: impl FnOnce(usize) -> Option<usize>) {
+        let gauge = self.gauge.lock();
+        let previous = self.current();
+        if let Some(load) = change(previous) {
+            self.counter.store(load, Ordering::Relaxed);
+            if let Some(binding) = gauge.as_ref() {
+                if let Some(active) = binding.gauge.state.lock().as_mut() {
+                    // A replaced instance still owns its outstanding load.
+                    active.total = active.total - previous + load;
+                    binding.gauge.publish_load(active);
+                }
+            } else if let Some(key) = &self.discovery_load_key {
+                RouterMetrics::set_worker_load_by_key(key, load);
+            }
+        }
+    }
+
+    pub(super) fn register(&self, gauge: &Arc<WorkerLoadGauge>, breaker: &CircuitBreaker) {
+        let mut attached = self.gauge.lock();
+        let mut generation = gauge.generation.write();
+        let mut state = gauge.state.lock();
+        let active = state.as_mut().expect("registry owns an active slot");
+        if !attached
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.gauge, gauge))
+        {
+            active.total += self.current();
+            gauge.publish_load(active);
+        }
+        // Publish before this generation can receive its first outcome.
+        RouterMetrics::set_cb_state(&gauge.label, breaker.observed_state().metric_code());
+        *generation += 1;
+        // A clone can share load and health but have a separately configured breaker.
+        *attached = Some(Arc::new(WorkerMetricBinding {
+            gauge: gauge.clone(),
+            generation: *generation,
+            breaker: breaker.clone(),
+        }));
+    }
+
+    pub(crate) fn track_running_requests(&self) {
+        let attached = self.gauge.lock();
+        let Some(binding) = attached.as_ref() else {
+            return;
+        };
+        let gauge = &binding.gauge;
+        let generation = gauge.generation.read();
+        // A reservation can outlive a same-URL handoff.
+        if *generation != binding.generation && self.current() == 0 {
+            return;
+        }
+        let mut state = gauge.state.lock();
+        if let Some(active) = state.as_mut().filter(|s| !s.reports_running) {
+            active.reports_running = true;
+            RouterMetrics::set_running_requests(&gauge.label, active.total);
+        }
+    }
+}
+
 /// Basic worker implementation
 #[derive(Clone)]
 pub struct BasicWorker {
     metadata: WorkerMetadata,
-    load_counter: Arc<AtomicUsize>,
+    dp_size: Option<usize>,
+    http_api_key: Option<Arc<str>>,
+    grpc_health_api_key: Option<Arc<str>>,
+    load: Arc<WorkerLoad>,
     processed_counter: Arc<AtomicUsize>,
     healthy: Arc<AtomicBool>,
+    canary: CanaryState,
     consecutive_failures: Arc<AtomicUsize>,
     consecutive_successes: Arc<AtomicUsize>,
     circuit_breaker: CircuitBreaker,
@@ -328,6 +651,7 @@ impl fmt::Debug for BasicWorker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BasicWorker")
             .field("metadata", &self.metadata)
+            .field("dp_size", &self.dp_size)
             .field("healthy", &self.healthy.load(Ordering::Relaxed))
             .field("circuit_breaker", &self.circuit_breaker)
             .finish()
@@ -355,9 +679,13 @@ impl BasicWorker {
 
         Self {
             metadata,
-            load_counter: Arc::new(AtomicUsize::new(0)),
+            dp_size: None,
+            http_api_key: None,
+            grpc_health_api_key: None,
+            load: Arc::default(),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(true)),
+            canary: CanaryState::default(),
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             consecutive_successes: Arc::new(AtomicUsize::new(0)),
             circuit_breaker: CircuitBreaker::new(),
@@ -370,20 +698,43 @@ impl BasicWorker {
         self
     }
 
+    /// Attach a known DP group size when this worker represents a single-rank endpoint.
+    pub fn with_dp_size(mut self, dp_size: usize) -> Self {
+        self.dp_size = Some(dp_size.max(1));
+        self
+    }
+
+    /// Engine-discovered P/D workers are built outside WorkerRegistry.
+    pub(crate) fn with_discovery_metrics(mut self) -> Self {
+        self.load = Arc::new(WorkerLoad {
+            discovery_load_key: Some(RouterMetrics::worker_load_key(self.url())),
+            ..WorkerLoad::default()
+        });
+        self
+    }
+
     pub fn with_health_config(mut self, config: HealthConfig) -> Self {
         self.metadata.health_config = config;
         self
     }
 
-    pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
-        self.circuit_breaker = CircuitBreaker::with_config(config);
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
+    pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.http_api_key = api_key;
         self
     }
 
-    /// Test helper: start a worker in the given initial health state.
-    #[cfg(test)]
-    pub fn with_initial_health(self, healthy: bool) -> Self {
-        self.healthy.store(healthy, Ordering::Release);
+    /// Use only the key selected by WorkerAuth for this worker's transport.
+    pub(crate) fn with_selected_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        match self.metadata.connection_mode {
+            ConnectionMode::Http => self.http_api_key = api_key,
+            ConnectionMode::Grpc => self.grpc_health_api_key = api_key,
+        }
+        self
+    }
+
+    pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = CircuitBreaker::with_config(config);
         self
     }
 
@@ -407,73 +758,77 @@ impl BasicWorker {
             Ok(self.url())
         }
     }
-}
 
-/// Run one HTTP liveness probe against a worker URL.
-///
-/// Shared by [`BasicWorker`] (no DP rank) and [`DPAwareWorker`] (pinned rank),
-/// so a DP-rank probe pins `X-data-parallel-rank` the same way a proxied user
-/// request does; otherwise every logical rank worker would probe the same
-/// unpinned base server.
-///
-/// Probe requests never touch worker load counters (see PR #216).
-///
-/// This is the *health* path: its result drives `is_healthy` and therefore
-/// routing. The real-inference check that only reports lives in
-/// [`crate::core::inference_probe`] and must not be wired in here.
-async fn http_health_probe(url: &str, cfg: &HealthConfig, dp_rank: Option<usize>) -> bool {
-    use crate::core::dp_headers::add_dp_rank_header;
+    async fn check_health_with_rank(&self, rank: Option<usize>) -> WorkerResult<()> {
+        use std::time::Duration;
 
-    let health_url = format!("{}{}", url, cfg.endpoint);
-    let mut req = WORKER_CLIENT
-        .get(&health_url)
-        .timeout(std::time::Duration::from_secs(cfg.timeout_secs));
-    if let Some(rank) = dp_rank {
-        req = add_dp_rank_header(req, Some(rank));
-    }
-    match req.send().await {
-        Ok(response) => response.status().is_success(),
-        Err(_) => false,
-    }
-}
+        let health_result: Result<(), String> = match &self.metadata.connection_mode {
+            ConnectionMode::Http => {
+                // Perform HTTP health check
+                let url = self.normalised_url()?;
+                let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
+                let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-/// Apply a probe outcome to a worker's consecutive-failure / -success
-/// counters and flip health status at the configured thresholds.
-///
-/// Used by both [`BasicWorker`] and [`DPAwareWorker`] (which shares the
-/// underlying `Arc` counters with its `BasicWorker`) so the threshold
-/// logic is defined in one place.
-async fn apply_health_result(worker: &BasicWorker, ok: bool) -> WorkerResult<()> {
-    if ok {
-        // Health check succeeded
-        worker.consecutive_failures.store(0, Ordering::Release);
-        let successes = worker.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
+                let request =
+                    super::dp_headers::add_dp_rank_header(WORKER_CLIENT.get(&health_url), rank);
+                match self
+                    .authorize_http_probe(request)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                {
+                    Ok(response) if response.status().is_success() => Ok(()),
+                    Ok(response) => Err(format!("HTTP health status {}", response.status())),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            ConnectionMode::Grpc => {
+                let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
+                crate::backend::health::check_grpc_health_with_auth(
+                    self.url(),
+                    self.grpc_health_api_key.as_deref(),
+                    timeout,
+                )
+                .await
+            }
+        };
 
-        // Mark healthy if we've reached the success threshold
-        if !worker.is_healthy()
-            && successes >= worker.metadata().health_config.success_threshold as usize
-        {
-            worker.set_healthy(true);
-            worker.consecutive_successes.store(0, Ordering::Release);
+        match health_result {
+            Ok(()) => {
+                // Health check succeeded
+                self.consecutive_failures.store(0, Ordering::Release);
+                let successes = self.consecutive_successes.fetch_add(1, Ordering::AcqRel) + 1;
+
+                // Mark healthy if we've reached the success threshold
+                if !self.healthy.load(Ordering::Acquire)
+                    && successes >= self.metadata.health_config.success_threshold as usize
+                {
+                    self.set_healthy(true);
+                    self.consecutive_successes.store(0, Ordering::Release);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                // Health check failed
+                self.consecutive_successes.store(0, Ordering::Release);
+                let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+
+                // Mark unhealthy if we've reached the failure threshold
+                if self.healthy.load(Ordering::Acquire)
+                    && failures >= self.metadata.health_config.failure_threshold as usize
+                {
+                    // Logged once per transition; a rejected key shows as 401.
+                    tracing::warn!("Worker {} marked unhealthy: {}", self.metadata.url, reason);
+                    self.set_healthy(false);
+                    self.consecutive_failures.store(0, Ordering::Release);
+                }
+
+                Err(WorkerError::HealthCheckFailed {
+                    url: self.metadata.url.clone(),
+                    reason: format!("{} (consecutive failures: {})", reason, failures),
+                })
+            }
         }
-        Ok(())
-    } else {
-        // Health check failed
-        worker.consecutive_successes.store(0, Ordering::Release);
-        let failures = worker.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-
-        // Mark unhealthy if we've reached the failure threshold
-        if worker.is_healthy()
-            && failures >= worker.metadata().health_config.failure_threshold as usize
-        {
-            worker.set_healthy(false);
-            worker.consecutive_failures.store(0, Ordering::Release);
-        }
-
-        Err(WorkerError::HealthCheckFailed {
-            url: worker.url().to_string(),
-            reason: format!("Health check failed (consecutive failures: {})", failures),
-        })
     }
 }
 
@@ -492,12 +847,22 @@ impl Worker for BasicWorker {
     }
 
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        self.healthy.load(Ordering::Acquire) && self.canary.healthy()
     }
 
     fn set_healthy(&self, healthy: bool) {
-        self.healthy.store(healthy, Ordering::Release);
-        RouterMetrics::set_worker_health(self.url(), healthy);
+        self.canary.update_passive_health(|| {
+            self.healthy.store(healthy, Ordering::Release);
+            publish_worker_health(self);
+        });
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        Some(&self.canary)
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        worker_http_auth(request, self.http_api_key.as_deref())
     }
 
     fn last_generation_ts(&self) -> u64 {
@@ -512,43 +877,27 @@ impl Worker for BasicWorker {
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
-        use std::time::Duration;
-
-        let health_result = match &self.metadata.connection_mode {
-            ConnectionMode::Http => {
-                // Perform HTTP health check
-                let url = self.normalised_url()?;
-                http_health_probe(url, &self.metadata.health_config, None).await
-            }
-            ConnectionMode::Grpc => {
-                let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
-                crate::backend::check_grpc_health(self.url(), timeout)
-                    .await
-                    .is_ok()
-            }
-        };
-
-        apply_health_result(self, health_result).await
+        self.check_health_with_rank(None).await
     }
 
     fn load(&self) -> usize {
-        self.load_counter.load(Ordering::Relaxed)
+        self.load.current()
     }
 
     fn increment_load(&self) {
-        self.load_counter.fetch_add(1, Ordering::Relaxed);
+        self.load.update(|load| Some(load + 1));
     }
 
     fn decrement_load(&self) {
-        self.load_counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_sub(1)
-            })
-            .ok();
+        self.load.update(|load| load.checked_sub(1));
     }
 
     fn reset_load(&self) {
-        self.load_counter.store(0, Ordering::Relaxed);
+        self.load.update(|_| Some(0));
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        Some(&self.load)
     }
 
     fn processed_requests(&self) -> usize {
@@ -565,6 +914,10 @@ impl Worker for BasicWorker {
 
     fn circuit_breaker(&self) -> &CircuitBreaker {
         &self.circuit_breaker
+    }
+
+    fn dp_size(&self) -> Option<usize> {
+        self.dp_size
     }
 }
 
@@ -596,6 +949,11 @@ impl DPAwareWorker {
         }
     }
 
+    pub(crate) fn with_discovery_metrics(mut self) -> Self {
+        self.base_worker = self.base_worker.with_discovery_metrics();
+        self
+    }
+
     /// Configure the circuit breaker for this worker
     pub fn with_circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
         self.base_worker = self.base_worker.with_circuit_breaker_config(config);
@@ -608,13 +966,22 @@ impl DPAwareWorker {
         self
     }
 
-    /// Test helper: start a worker in the given initial health state.
-    #[cfg(test)]
-    pub fn with_initial_health(self, healthy: bool) -> Self {
-        Self {
-            base_worker: self.base_worker.with_initial_health(healthy),
-            ..self
-        }
+    /// Bind a bearer credential to this worker's HTTP health and generation probes.
+    pub fn with_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.base_worker = self.base_worker.with_worker_api_key(api_key);
+        self
+    }
+
+    pub(crate) fn with_selected_worker_api_key(mut self, api_key: Option<Arc<str>>) -> Self {
+        self.base_worker = self.base_worker.with_selected_worker_api_key(api_key);
+        self
+    }
+
+    /// Copy the served-model labels of the base URL onto every DP rank: the
+    /// ranks share one engine, so they serve the same names.
+    pub fn with_labels(mut self, labels: std::collections::HashMap<String, String>) -> Self {
+        self.base_worker.metadata.labels.extend(labels);
+        self
     }
 }
 
@@ -648,31 +1015,18 @@ impl Worker for DPAwareWorker {
         self.base_worker.note_generation_evidence();
     }
 
+    fn canary_state(&self) -> Option<&CanaryState> {
+        self.base_worker.canary_state()
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.base_worker.authorize_http_probe(request)
+    }
+
     async fn check_health_async(&self) -> WorkerResult<()> {
-        use std::time::Duration;
-
-        let health_result = match &self.base_worker.metadata().connection_mode {
-            ConnectionMode::Http => {
-                let url = self.base_worker.normalised_url()?;
-                http_health_probe(
-                    url,
-                    &self.base_worker.metadata().health_config,
-                    Some(self.dp_rank),
-                )
-                .await
-            }
-            ConnectionMode::Grpc => {
-                let timeout =
-                    Duration::from_secs(self.base_worker.metadata().health_config.timeout_secs);
-                crate::backend::check_grpc_health(self.url(), timeout)
-                    .await
-                    .is_ok()
-            }
-        };
-
-        // Share the threshold logic with BasicWorker; both drive the same
-        // underlying Arc counters on base_worker.
-        apply_health_result(&self.base_worker, health_result).await
+        self.base_worker
+            .check_health_with_rank(self.dp_rank())
+            .await
     }
 
     fn load(&self) -> usize {
@@ -689,6 +1043,10 @@ impl Worker for DPAwareWorker {
 
     fn reset_load(&self) {
         self.base_worker.reset_load();
+    }
+
+    fn load_state(&self) -> Option<&WorkerLoad> {
+        self.base_worker.load_state()
     }
 
     fn processed_requests(&self) -> usize {
@@ -824,12 +1182,21 @@ impl WorkerFactory {
         labels: std::collections::HashMap<String, String>,
         circuit_breaker_config: CircuitBreakerConfig,
     ) -> Box<dyn Worker> {
-        let mut worker = BasicWorker::new(url.clone(), WorkerType::Regular)
+        Self::create_regular_with_labels_and_dp_size(url, labels, circuit_breaker_config, 1)
+    }
+
+    pub(crate) fn create_regular_with_labels_and_dp_size(
+        url: String,
+        labels: std::collections::HashMap<String, String>,
+        circuit_breaker_config: CircuitBreakerConfig,
+        dp_size: usize,
+    ) -> Box<dyn Worker> {
+        let mut worker = BasicWorker::new(url, WorkerType::Regular)
+            .with_labels(labels)
             .with_circuit_breaker_config(circuit_breaker_config);
-
-        // Add labels to metadata
-        worker.metadata.labels = labels;
-
+        if dp_size > 1 {
+            worker = worker.with_dp_size(dp_size);
+        }
         Box::new(worker)
     }
 
@@ -1012,10 +1379,6 @@ pub fn start_health_checker(
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_secs(check_interval_secs));
 
-        // Counter for periodic load reset (every 10 health check cycles)
-        let mut check_count = 0u64;
-        const LOAD_RESET_INTERVAL: u64 = 10;
-
         loop {
             interval.tick().await;
 
@@ -1025,8 +1388,6 @@ pub fn start_health_checker(
                 break;
             }
 
-            check_count += 1;
-
             // Check health of all workers
             let workers_to_check = match workers.read() {
                 Ok(guard) => guard.clone(),
@@ -1035,22 +1396,6 @@ pub fn start_health_checker(
                     continue;
                 }
             };
-
-            // Periodically reset load counters to prevent drift
-            // Only do this when we believe all workers should be idle
-            if check_count.is_multiple_of(LOAD_RESET_INTERVAL) {
-                let max_load = workers_to_check.iter().map(|w| w.load()).max().unwrap_or(0);
-                // Only reset if load appears to be very low (likely drift)
-                if max_load <= 2 {
-                    tracing::debug!(
-                        "Resetting load counters to prevent drift (max_load: {})",
-                        max_load
-                    );
-                    for worker in &workers_to_check {
-                        worker.reset_load();
-                    }
-                }
-            }
 
             // Perform health checks concurrently
             let health_checks = workers_to_check.iter().map(|worker| {
@@ -1084,11 +1429,410 @@ pub fn start_health_checker(
     HealthChecker { handle, shutdown }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    struct BlockingGauge {
+        value: AtomicUsize,
+        blocked_once: AtomicBool,
+        first_entered: std::sync::mpsc::SyncSender<()>,
+        second_entered: std::sync::mpsc::SyncSender<()>,
+        release_first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl metrics::GaugeFn for BlockingGauge {
+        fn increment(&self, _: f64) {
+            unreachable!()
+        }
+        fn decrement(&self, _: f64) {
+            unreachable!()
+        }
+        fn set(&self, value: f64) {
+            if value == 1.0 && !self.blocked_once.swap(true, Ordering::SeqCst) {
+                self.first_entered.send(()).unwrap();
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            } else if value == 2.0 {
+                self.second_entered.send(()).unwrap();
+            }
+            self.value.store(value as usize, Ordering::SeqCst);
+        }
+    }
+    struct Recorder(Arc<BlockingGauge>);
+    impl metrics::Recorder for Recorder {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            metrics::Counter::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            if key.name() == "vllm_router_worker_load" {
+                metrics::Gauge::from_arc(self.0.clone())
+            } else {
+                metrics::Gauge::noop()
+            }
+        }
+    }
+
+    /// The load gauge is the only externally visible signal for load-accounting
+    /// drift; it must follow every transition of the counter.
+    #[test]
+    fn worker_load_gauge_tracks_every_transition() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://gauge-worker:8000".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let rendered_load = |handle: &metrics_exporter_prometheus::PrometheusHandle| {
+            handle
+                .render()
+                .lines()
+                .find(|line| line.starts_with("vllm_router_worker_load{"))
+                .map(str::to_string)
+        };
+
+        assert!(
+            rendered_load(&handle).is_none(),
+            "an untouched worker must not publish a load sample"
+        );
+
+        worker.decrement_load();
+        assert!(
+            rendered_load(&handle).is_none(),
+            "decrement at zero must not publish"
+        );
+        worker.increment_load();
+        assert!(rendered_load(&handle).is_none());
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(worker.clone());
+        worker.increment_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"0\"} 2")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"0\"} 1")
+        );
+
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
+        );
+
+        // A saturating decrement at zero releases nothing and must keep the
+        // published load at zero rather than going negative.
+        worker.decrement_load();
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
+        );
+        assert_eq!(worker.load(), 0);
+        worker.increment_load();
+        worker.reset_load();
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            rendered_load(&handle).as_deref(),
+            Some("vllm_router_worker_load{worker=\"0\"} 0")
+        );
+    }
+
+    #[test]
+    fn worker_load_gauge_stays_current_when_clones_publish_concurrently() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let worker = BasicWorker::new("http://concurrent-gauge:8000".into(), WorkerType::Regular);
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(Arc::new(worker.clone()));
+        let worker_clone = worker.clone();
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || worker.increment_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let second = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || worker_clone.increment_load())
+            });
+            // Without publication ordering the second sample overtakes the blocked
+            // first one. With ordering, it waits until the first is released.
+            let _ = second_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        assert_eq!(worker.load(), 2);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), worker.load());
+    }
+
+    #[test]
+    fn worker_replacement_waits_for_in_progress_load_publication() {
+        let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: first_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let old = Arc::new(BasicWorker::new(
+            "http://replacement-gauge:8000".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(old.clone());
+        // The next release publishes 1 and blocks inside the recorder.
+        old.increment_load();
+        old.increment_load();
+        let current = Arc::new(BasicWorker::new(old.url().into(), WorkerType::Regular));
+        let (registered_tx, registered_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::scope(|scope| {
+            let release =
+                scope.spawn(|| metrics::with_local_recorder(&recorder, || old.decrement_load()));
+            first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    registry.register(current.clone());
+                    registered_tx.send(()).unwrap();
+                })
+            });
+            let completed_while_old_write_blocked =
+                registered_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            release.join().unwrap();
+            replace.join().unwrap();
+            assert!(completed_while_old_write_blocked.is_err());
+        });
+        assert_eq!(old.load(), 1);
+        assert_eq!(current.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        // A later old release subtracts only its own reservation.
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(old.load(), 0);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn slow_policy_recorder_does_not_block_load_updates() {
+        let registry = super::super::WorkerRegistry::new();
+        let worker = Arc::new(BasicWorker::new("http://busy".into(), WorkerType::Regular));
+        registry.register(worker.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            with_metric_label(worker.as_ref(), |target| {
+                assert_eq!(target.counter_label(), "0");
+                scope.spawn(|| {
+                    worker.increment_load();
+                    worker.decrement_load();
+                    tx.send(()).unwrap();
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+        });
+        assert_eq!(worker.load(), 0);
+    }
+
+    #[test]
+    fn same_worker_metadata_replacement_keeps_indexes_visible() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (unused_tx, _) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let recorder = Recorder(Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: unused_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        }));
+        let registry = super::super::WorkerRegistry::new();
+        let decode_worker = |url: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), "model-a".into())]),
+                ),
+            )
+        };
+        let old = decode_worker("http://replacement:8000");
+        let current = decode_worker(old.url());
+        let id = registry.register(old.clone());
+        registry.register(Arc::new(
+            BasicWorker::with_connection_mode(
+                "grpc://other:8000".into(),
+                WorkerType::Regular,
+                ConnectionMode::Grpc,
+            )
+            .with_labels(std::collections::HashMap::from([(
+                "model_id".into(),
+                "model-b".into(),
+            )])),
+        ));
+        current.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(current.clone()))
+            });
+            // Inspect the routing pools while initial load publication is blocked.
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_model = registry.has_model("model-a");
+            let model_workers = registry.get_by_model_fast("model-a");
+            let decode_workers = registry.get_decode_workers();
+            let http_workers = registry.get_by_connection(&ConnectionMode::Http);
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            assert!(has_model, "routing must not fall back to the global pool");
+            assert_eq!(model_workers.len(), 1);
+            assert!(Arc::ptr_eq(&model_workers[0], &old));
+            assert_eq!(
+                decode_workers.len(),
+                1,
+                "readiness must see a Decode worker"
+            );
+            assert!(Arc::ptr_eq(&decode_workers[0], &old));
+            assert_eq!(http_workers.len(), 1, "the HTTP pool must stay visible");
+            assert!(Arc::ptr_eq(&http_workers[0], &old));
+        });
+
+        for indexed in [
+            registry.get_by_model_fast("model-a"),
+            registry.get_decode_workers(),
+            registry.get_by_connection(&ConnectionMode::Http),
+        ] {
+            assert_eq!(indexed.len(), 1);
+            assert!(Arc::ptr_eq(&indexed[0], &current));
+        }
+    }
+
+    #[test]
+    fn model_change_keeps_old_worker_routable_and_counts_admission_during_replacement() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (second_tx, _second_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let gauge = Arc::new(BlockingGauge {
+            value: AtomicUsize::new(0),
+            blocked_once: AtomicBool::new(false),
+            first_entered: entered_tx,
+            second_entered: second_tx,
+            release_first: std::sync::Mutex::new(release_rx),
+        });
+        let recorder = Recorder(gauge.clone());
+        let registry = super::super::WorkerRegistry::new();
+        let worker = |url: &str, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorker::new(url.into(), WorkerType::Decode).with_labels(
+                    std::collections::HashMap::from([("model_id".into(), model.into())]),
+                ),
+            )
+        };
+        let old = worker("http://model-handoff:8000", "a");
+        let replacement = worker(old.url(), "b");
+        let id = registry.register(old.clone());
+        registry.register(worker("http://other:8000", "unrelated"));
+        replacement.increment_load();
+
+        std::thread::scope(|scope| {
+            let replace = scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || registry.register(replacement.clone()))
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let has_old_model = registry.has_model("a");
+            let explicit = registry.get_by_model_fast("a");
+            let indexed_by_model = registry.get_by_model("a");
+            let active = registry.get(&id).unwrap();
+            let has_new_model = registry.has_model("b");
+            // Admit on the worker selected during the pause. A publication
+            // can wait on the recorder, but the reservation must survive cutover.
+            let selected = explicit.first().unwrap_or(&active).clone();
+            let recorder = &recorder;
+            let admit = scope.spawn(move || {
+                metrics::with_local_recorder(recorder, || selected.increment_load());
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while old.load() == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let admitted_before_cutover = old.load();
+            release_tx.send(()).unwrap();
+            assert_eq!(replace.join().unwrap(), id);
+            admit.join().unwrap();
+            assert!(
+                has_old_model,
+                "model A must not fall back to the global pool"
+            );
+            assert!(!has_new_model, "model B must not route before cutover");
+            assert!(Arc::ptr_eq(&active, &old));
+            for workers in [explicit, indexed_by_model] {
+                assert_eq!(workers.len(), 1);
+                assert!(Arc::ptr_eq(&workers[0], &old));
+            }
+            assert_eq!(admitted_before_cutover, 1);
+        });
+        assert!(!registry.has_model("a"));
+        let workers = registry.get_by_model_fast("b");
+        assert_eq!(workers.len(), 1);
+        assert!(Arc::ptr_eq(&workers[0], &replacement));
+        assert_eq!(old.load(), 1);
+        assert_eq!(replacement.load(), 1);
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 2);
+        metrics::with_local_recorder(&recorder, || old.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 1);
+        metrics::with_local_recorder(&recorder, || replacement.decrement_load());
+        assert_eq!(gauge.value.load(Ordering::SeqCst), 0);
+    }
 
     // Test WorkerType
     #[test]
@@ -1208,6 +1952,19 @@ mod tests {
         assert_eq!(worker.metadata().health_config.timeout_secs, 15);
         assert_eq!(worker.metadata().health_config.check_interval_secs, 45);
         assert_eq!(worker.metadata().health_config.endpoint, "/custom-health");
+    }
+
+    #[test]
+    fn test_worker_api_key_is_redacted_from_debug_output() {
+        let api_key = "worker-secret";
+        let worker = BasicWorker::new("http://test:8080".to_string(), WorkerType::Regular)
+            .with_worker_api_key(Some(Arc::from(api_key)));
+        let dp_worker =
+            DPAwareWorker::new("http://test:8080".to_string(), 0, 2, WorkerType::Regular)
+                .with_worker_api_key(Some(Arc::from(api_key)));
+
+        assert!(!format!("{:?}", worker).contains(api_key));
+        assert!(!format!("{:?}", dp_worker).contains(api_key));
     }
 
     // Test Worker trait implementation
@@ -1885,8 +2642,9 @@ mod tests {
             headers: HeaderMap,
         ) -> axum::response::Response {
             mock.hits.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(headers["authorization"], "Bearer test-key");
             let rank = headers
-                .get("X-data-parallel-rank")
+                .get(crate::core::dp_headers::DP_RANK_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(NO_RANK);
@@ -1921,6 +2679,7 @@ mod tests {
             4,
             WorkerType::Regular,
         )
+        .with_worker_api_key(Some(StdArc::from("test-key")))
         .with_health_config(HealthConfig {
             timeout_secs: 5,
             check_interval_secs: 1,
@@ -2233,5 +2992,26 @@ mod tests {
             }
         );
         assert_eq!(workers[5].worker_type(), WorkerType::Decode);
+    }
+
+    #[test]
+    fn dp_aware_workers_keep_their_served_model_labels() {
+        // Every rank of a DP endpoint answers for the same engine, so the
+        // served-model labels probed from the base URL must survive onto each
+        // rank. Without them model_id stays "unknown" and an adapter name in
+        // `model` is mistaken for the base model.
+        let mut labels = std::collections::HashMap::new();
+        labels.insert("model_id".to_string(), "Qwen3.5-4B".to_string());
+        labels.insert("served_model_aliases".to_string(), "qwen".to_string());
+        let worker = DPAwareWorker::new("http://host:8000".to_string(), 1, 2, WorkerType::Regular)
+            .with_labels(std::collections::HashMap::from([(
+                "pool".into(),
+                "test".into(),
+            )]))
+            .with_labels(labels);
+        assert_eq!(worker.metadata().labels["pool"], "test");
+
+        assert_eq!(worker.model_id(), "Qwen3.5-4B");
+        assert_eq!(worker.metadata().labels["served_model_aliases"], "qwen");
     }
 }

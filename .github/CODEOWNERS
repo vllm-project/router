@@ -7,3 +7,17 @@
 
 # Default owners (fallback reviewers for all files)
 * @hsliuustc0106 @wuhang2014
+
+# KV indexing and KV-aware routing
+/src/kv_index/ @KaisennHu
+/src/policies/kv_aware.rs @KaisennHu
+
+# Rust gRPC backend
+/src/backend/ @herotai214
+
+# Kubernetes production deployments and service discovery
+/scripts/k8s/ @xuxiongchen
+/src/k8s/ @xuxiongchen
+/src/service_discovery.rs @xuxiongchen
+/src/service_discovery/ @xuxiongchen
+/docs/kubernetes/ @xuxiongchen

@@ -1,8 +1,6 @@
 # Worker health checks and inference probes
 
-The router runs two independent, optional mechanisms against workers. They look
-similar and answer different questions, so they are documented together but
-kept strictly separate:
+Use the inference probe to monitor HTTP workers independently of routing health.
 
 | | Worker health check | Inference probe |
 |---|---|---|
@@ -12,9 +10,9 @@ kept strictly separate:
 | Flag | `--health-check-endpoint` (+ thresholds) | `--inference-probe` |
 | Default | enabled | disabled |
 
-The distinction is deliberate. Worker health drives node selection and is
-therefore conservative, threshold-based, and operator-tuned. The inference probe
-is a diagnostic: it produces metrics and log lines, and nothing else.
+The separate [idle worker canary](worker_canary.md) can block routing to
+idle regular HTTP workers after repeated failures. It excludes P/D workers.
+Enabling both checks can send two one-token requests to an idle regular worker.
 
 ## Worker health check (drives routing)
 
@@ -44,8 +42,8 @@ OpenTelemetry server spans.
 
 ## Inference probe (reports only)
 
-The inference probe asks the question `/health` cannot: it sends a real
-one-token generation to every registered worker on each sweep.
+Each sweep requests a one-token completion from every registered HTTP worker
+without recent evidence of generation.
 
 ```bash
 vllm-router \
@@ -92,18 +90,12 @@ The probe is a diagnostic, and this is enforced by construction:
 - it never changes routing, pair selection, or drain state;
 - it never touches worker load counters.
 
-Worker health remains exclusively the business of the health check above. A
-defect in the probe can therefore produce a wrong *report*, never an outage,
-which is what makes it safe to enable on a running cluster. Acting on a report
-— draining a node, filing a ticket — is a decision for an operator or an
-external controller consuming the metrics.
+Operators or external controllers decide when to act on these metrics.
 
 ### Authentication
 
-When `--api-key` (the worker authorization key) is set, probes carry it as
-`Authorization: Bearer <key>`, the same credential the proxy sends. Without it,
-workers behind an API key would reject every probe and be reported as failing
-for the wrong reason.
+Probes use the credential selected for each registered worker, just like
+HTTP health checks. When configured, it is sent as `Authorization: Bearer <key>`.
 
 ### Coverage
 
@@ -116,7 +108,7 @@ probed (see *Continuous traffic* below), and gRPC workers are excluded (see
 
 ### Cost and tuning
 
-Each sweep costs one real generation per worker per interval. Size the interval
+Each sweep costs at most one real generation per HTTP worker. Size the interval
 and timeout for inference latency, not for a socket round trip: the default
 30s timeout reflects that, and a timeout tuned for a liveness probe will report
 false failures on a busy or still-loading worker.
@@ -148,11 +140,14 @@ The `fresh_traffic` label is what keeps "skipped because it is serving" apart
 from "probed and passed" (`result="ok"`), so a dashboard can show how much of
 the fleet is being verified by real traffic rather than by the probe.
 
-Skipping is self-healing. Evidence is only credited for a response that
-actually carries generated tokens (the same bar a passing probe uses: a non-empty
-choice or a positive `completion_tokens`, never a bare 2xx). A worker that stops
-generating — a hung stream, a stalled engine — stops being credited, its
-evidence ages out within one interval, and the next sweep probes it again.
+The router checks complete JSON responses and individual SSE events from
+successful HTTP requests. A positive `usage.completion_tokens` counts as
+evidence unless `choices` is empty. Choice text counts only when the token
+count is absent. An explicit zero vetoes the text fallback. The router skips
+inspection of JSON documents larger than 64 KiB and encoded responses.
+In P/D mode the decode response can qualify the decode worker only.
+Evidence expires after one interval, so a stalled stream cannot suppress
+probes indefinitely.
 
 ### Prefill-role workers
 
@@ -193,20 +188,25 @@ Verifying a full paired P/D path is separate work.
 
 ### Metrics
 
+The `worker` label follows [`--worker-metric-label`](load_balancing/README.md#worker-metric-labels)
+and defaults to a reusable slot. When a registration is removed or replaced,
+the router resets its freshness timestamp and discards late results.
+
 | Metric | Meaning |
 |---|---|
 | `vllm_router_worker_inference_probe_total{worker,result}` | probe outcomes; `result` is `ok`, `fresh_traffic`, `request_failed`, `http_error`, `unreadable_body`, `no_choice`, `abnormal_finish`, or `zero_tokens` |
 | `vllm_router_worker_inference_ok{worker}` | last sweep's result (`1` served or was skipped as `fresh_traffic`, `0` failed) |
 | `vllm_router_worker_inference_probe_latency_ms{worker}` | latency of successful probes |
-| `vllm_router_worker_inference_last_probe_ts{worker}` | Unix seconds of the last probe — or, for a skipped sweep, of the real generation that qualified it. `0` once the worker is removed from the registry |
+| `vllm_router_worker_inference_last_probe_ts{worker}` | Unix seconds when the last probe or `fresh_traffic` result was reported, or `0` after removal or replacement |
 
-`vllm_router_worker_inference_ok` is the metric to alert on, qualified by the
-recency of `vllm_router_worker_inference_last_probe_ts` so a series orphaned by
-worker removal cannot keep firing: it is `0` exactly for the workers that are
-up, that the health checker considers healthy, and that cannot serve. Failures
-also log a warning naming the worker, the classifier, the error detail, and
-whether the health checker currently considers the worker healthy — which makes
-"healthy but cannot infer" immediately greppable.
+Alert on `vllm_router_worker_inference_ok == 0` only when the corresponding
+timestamp is recent. Failures log the worker, failure reason, and current
+health status. For the default 60-second interval, an example alert is
+
+```promql
+(vllm_router_worker_inference_ok == 0)
+and (vllm_router_worker_inference_last_probe_ts > time() - 300)
+```
 
 ### Other modes
 

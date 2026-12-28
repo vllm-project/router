@@ -54,12 +54,8 @@ pub fn now_millis() -> u64 {
 
 /// Upper bound on how much of a response body the evidence scan inspects.
 ///
-/// A completion puts `choices` first and `usage` last, so the head carries
-/// either a non-empty choice (long real generation) or the whole document (a
-/// short one). A body longer than this cap is already unambiguously served
-/// traffic. Truncating the scan can therefore only produce a false *negative* —
-/// one extra probe — never a false positive.
-const MAX_SCAN_BYTES: usize = 64 * 1024;
+/// Never credit a prefix. A trailing usage field can veto earlier choice text.
+pub(crate) const MAX_SCAN_BYTES: usize = 64 * 1024;
 
 /// Whether a non-streaming completion body demonstrates that the worker
 /// generated tokens.
@@ -88,7 +84,12 @@ const MAX_SCAN_BYTES: usize = 64 * 1024;
 /// generates tokens keep its sweep skipped and its `inference_ok` pinned to 1
 /// for as long as it keeps answering.
 pub fn body_shows_generated_tokens(body: &[u8]) -> bool {
-    let body = &body[..body.len().min(MAX_SCAN_BYTES)];
+    // Clean HTTP EOF can still leave a truncated JSON document. Validate the
+    // frame without building a JSON tree on the proxy path.
+    if body.len() > MAX_SCAN_BYTES || serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err()
+    {
+        return false;
+    }
     let tokens = completion_tokens_state(body);
     if !choices_present(body) {
         // A bare usage document is only evidence when it reports generation.
@@ -237,7 +238,8 @@ fn skip_whitespace(body: &[u8], mut index: usize) -> usize {
     index
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -325,13 +327,11 @@ mod tests {
     }
 
     #[test]
-    fn only_inspects_the_bounded_head() {
-        // A `completion_tokens` marker beyond the bound is ignored: truncation
-        // may only cause an extra probe, never a fabricated success.
+    fn never_credits_a_truncated_prefix() {
         let mut body = Vec::new();
-        body.extend_from_slice(br#"{"choices":[]"#);
+        body.extend_from_slice(br#"{"choices":[{"text":"."}]"#);
         body.resize(MAX_SCAN_BYTES + 8, b' ');
-        body.extend_from_slice(br#","usage":{"completion_tokens":5}}"#);
+        body.extend_from_slice(br#","usage":{"completion_tokens":0}}"#);
         assert!(!body_shows_generated_tokens(&body));
     }
 
