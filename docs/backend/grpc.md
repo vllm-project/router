@@ -282,7 +282,9 @@ consumer is older, or when the engine version is empty or unreadable. On
 v0.36 the Rust frontend still parses a whole `data:` URI to read the scheme;
 that extra cost is merged upstream and expected in v0.37, with no interface
 change. HTTP EPD workers are a separate path and do not use this handoff.
-See [EPD routing](../epd.md).
+gRPC E→P→D cannot be combined with Program scheduling, because Program P/D
+dispatch does not run the encoder stage; gRPC E+PD can.
+See [EPD routing](../epd.md#program-scheduling).
 Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
 is that same Inference server: Python starts `vllm-rs` for you.
 `vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different

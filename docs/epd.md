@@ -16,18 +16,17 @@ Dropping those fields would send the raw pixels to PD, PD would preprocess
 again, and that is the extra latency this handoff exists to remove.
 
 v0.36.0 still pays a separate frontend cost on every raw `data:` image:
-`validate_media_uri` runs `Url::parse` over the whole data URI only to read
-the scheme ([vllm#76671](https://github.com/vllm-project/vllm/issues/76671)).
-That parse is about 20 ms on a ~3 MB PNG and is paid once per request. It
-can make current gRPC EPD look the same as, or a few milliseconds slower
-than, Python HTTP, especially at c=1. The gRPC path is still the cheaper
-transport; the extra time is this URI parse on the Rust frontend, not the
+`validate_media_uri` runs `Url::parse` over the whole data URI only to read the
+scheme ([vllm#76671](https://github.com/vllm-project/vllm/issues/76671)). That
+parse is about 20 ms on a ~3 MB PNG and is paid once per request. It can make
+current gRPC EPD look the same as, or a few milliseconds slower than, Python
+HTTP, especially at c=1. The parse is in the worker's Rust frontend, not in the
 router handoff. The cost is per request, not a one-shot startup fee: more
-requests add more parse work, and concurrent requests can queue on the
-worker CPU. The header-only check is merged
+requests add more parse work, and concurrent requests can queue on the worker
+CPU. The header-only check is merged
 ([vllm#76673](https://github.com/vllm-project/vllm/pull/76673)) with no
-interface or design change, and is expected in v0.37. On v0.37 the same
-gRPC EPD path should be greatly faster, including at c=1.
+interface or design change, and is expected in v0.37. On v0.37 the same gRPC
+EPD path should be faster, including at c=1, by at least that parse.
 
 A v0.36 frontend talking to a v0.30 worker cannot complete multimodal EPD.
 The encoder has no `PromptInfo.media` to send, the router treats the encode as
@@ -120,14 +119,15 @@ output over gRPC.
 
 - Native binary CLI and Python launcher both accept `--epd-config`.
 - Regular E+PD or static vLLM E/P/D mode, including consumer DP>1, no IGW.
-- gRPC E/P/D `--epd-config` cannot be combined with Program scheduling. HTTP EPD still can.
+- gRPC E/P/D `--epd-config` cannot be combined with Program scheduling. Startup
+  refuses it. gRPC E+PD and HTTP E/P/D still can. See
+  [Program scheduling](#program-scheduling).
 - Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. `--epd-config`
   refuses startup, and later worker adds, when a gRPC encoder or consumer is
   older than that, or when the engine version is empty or unreadable.
   v0.36.0 is where this function and `PromptInfo.media` design landed.
   v0.37 is expected to include the data-URI header check, which removes the
-  extra gRPC frontend parse without changing this interface and should
-  greatly improve latency.
+  extra gRPC frontend parse without changing this interface.
 - `grpc://` encoder, prefill, decode, and combined PD workers, or the HTTP
   workers in [HTTP workers](#http-workers). The client still speaks HTTP to
   the router.
@@ -141,8 +141,8 @@ output over gRPC.
   `mm_processor_kwargs`, `video.num_frames`, and `media_io_kwargs` other than
   `video.fps`. `.npy` and `image_embeds` inputs stay rejected.
 - No early metadata publication, encoder batching changes, or engine/scheduler changes.
-- Image E2E validation is performed separately; do not infer audio/video coverage
-  or production readiness from the metadata rewrite code alone.
+- Image is the validated path. Video and audio have code paths and CPU tests on
+  both transports. Validate them with your own model before relying on them.
 - HTTP and gRPC share one encoder stage in `routers::http::epd` (assignment,
   request id, Mooncake consumer lookup, fan-out, EC transfer entries,
   `EpdHandoff`). Transport-specific work is in `epd/http.rs` and `epd/grpc.rs`.
@@ -172,10 +172,53 @@ target/release/vllm-router \
   }'
 ```
 
+The Python launcher takes the same JSON, for `http://` and `grpc://` workers:
+
+```bash
+python -m vllm_router.launch_router \
+  --host 0.0.0.0 --port 8000 \
+  --worker-urls http://pd0:8000 --policy random \
+  --epd-config '{"encoder_urls": ["http://e0:8000"]}'
+```
+
+`image_url`, `video_url`, and `audio_url` parts go to an encoder. `input_audio`
+is not encoded on this path: the part is forwarded unchanged and the consumer
+preprocesses it. The gRPC path does encode `input_audio`. A video whose audio
+track is loaded is reported as two features, which this path does not match, so
+the consumer preprocesses that video too. With Mooncake, do not mix either one
+with other media in a request: the consumer can wait for a transfer that never
+arrives and time out.
+
 `consumer_zmq_addrs` maps each configured PD HTTP URL to that worker's EC
 control address. The PD worker is selected before encoding so the producer and
 the HTTP request use the same destination. PD responses, including SSE streams,
 use the existing transparent forwarding path.
+
+## Program scheduling
+
+| Topology | With Program scheduling |
+| --- | --- |
+| HTTP E+PD, HTTP E→P→D | Supported |
+| gRPC E+PD | Supported. Media is encoded before dispatch. With Mooncake that is after Program admission, which then uses the token estimate, and KV-aware placement sees the marker prompt |
+| gRPC E→P→D | Refused at startup |
+
+A gRPC Program P/D turn has its own dispatch path. It scores and admits the
+turn on the marker prompt, holds its Program permits, and sends P and D without
+running the encoder stage. A media request would then fail with 500 after it
+was admitted. The router refuses the combination at startup so that this
+cannot happen per request.
+
+Supporting it needs more than calling the encoder on that path:
+
+- Program permits and KV-aware placement should use the expanded prompt length.
+  Mooncake encodes only after P is chosen, so the turn has to be repriced then.
+- An encoder failure must release the Program permits, turn, and reservation.
+- Local prefill and P re-planning must keep the encoded features and the
+  Mooncake target consistent.
+- D must never receive raw media, including after a raw fallback.
+
+Until then, run gRPC E→P→D without Program scheduling, or use gRPC E+PD or
+HTTP E→P→D with it.
 
 ## Separate prefill and decode
 

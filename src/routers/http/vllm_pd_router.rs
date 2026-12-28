@@ -1825,8 +1825,8 @@ impl VllmPDRouter {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
     ) -> Response {
-        let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
         if let Some(runtime) = &self.program_runtime {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
             match self
                 .acquire_program_turn(runtime, headers, &request, path, Some(&prompts))
                 .await
@@ -1842,11 +1842,7 @@ impl VllmPDRouter {
                 Err(error) => return pd_program_adapter::error_response(error),
             }
         }
-        let start = PdStart::Grpc {
-            prepared,
-            workers,
-            prompts,
-        };
+        let start = PdStart::Grpc { prepared, workers };
         self.runtime.execute(request, path, headers, start).await
     }
 }

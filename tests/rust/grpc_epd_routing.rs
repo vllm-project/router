@@ -264,7 +264,7 @@ async fn decode_never_receives_raw_media() {
     let encoder = spawn_epd().await;
     let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
         finish_kv_transfer_params: Some(push_identity.clone()),
-        server_info: mock_reporting("mock").server_info,
+        server_info: mock_reporting("0.36.0").server_info,
         ..Default::default()
     })
     .await;
@@ -390,7 +390,7 @@ async fn streaming_ec_push_is_cancelled_unless_the_worker_generates() {
     // A progress frame comes before the failure and proves nothing consumed.
     let pd = MockVllmRsServer::spawn_with_state(MockVllmRs {
         progress: vec![4],
-        server_info: mock_reporting("mock").server_info,
+        server_info: mock_reporting("0.36.0").server_info,
         ..Default::default()
     })
     .await;
@@ -487,16 +487,15 @@ fn mock_reporting(version: &str) -> MockVllmRs {
     }
 }
 
-/// Default mock reports 0.30.0 so Program P/D can start. The EPD 0.36 gate
-/// already accepts the unrecognized `"mock"` version.
+/// The default mock reports 0.30.0, which the EPD version gate refuses.
 async fn spawn_epd() -> MockVllmRsServer {
-    MockVllmRsServer::spawn_with_state(mock_reporting("mock")).await
+    MockVllmRsServer::spawn_with_state(mock_reporting("0.36.0")).await
 }
 
 fn mock_requiring_key(key: &str) -> MockVllmRs {
     MockVllmRs {
         authorization: common::mock_vllm_rs::AuthorizationCheck::Bearer(key.into()),
-        server_info: mock_reporting("mock").server_info,
+        server_info: mock_reporting("0.36.0").server_info,
         ..Default::default()
     }
 }
@@ -639,7 +638,7 @@ async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
     let hold = HoldGate::new(1);
     let marker_decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
         hold: Some(hold.clone()),
-        server_info: mock_reporting("mock").server_info,
+        server_info: mock_reporting("0.36.0").server_info,
         ..Default::default()
     })
     .await;

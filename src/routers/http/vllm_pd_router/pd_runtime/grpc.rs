@@ -71,7 +71,6 @@ impl PdRuntime {
         path: &str,
         mut prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
-        _router_prompts: Arc<[Vec<u32>]>,
     ) -> Response {
         let GrpcPdWorkers {
             prefill: prefill_workers,

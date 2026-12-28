@@ -417,15 +417,17 @@ impl ConfigValidator {
                 reason: "EPD currently requires proxy mode".into(),
             });
         }
-        // gRPC Program P/D takes `program_grpc`, which does not run the
-        // encoder stage. A pending media request then fails at dispatch
-        // with 500. HTTP Program P/D still encodes in the two-stage path.
+        // gRPC Program P/D takes `program_grpc`. It admits and places the turn
+        // on the marker prompt and does not run the encoder stage, so a media
+        // request would hold Program permits and then fail at dispatch with
+        // 500. HTTP Program P/D encodes in the shared two-stage path, and gRPC
+        // E+PD encodes in the regular router, before dispatch.
         if config.program_scheduling.is_some()
             && epd.is_grpc()
             && matches!(config.mode, RoutingMode::VllmPrefillDecode { .. })
         {
             return Err(ConfigError::ValidationFailed {
-                reason: "gRPC E/P/D cannot be combined with Program scheduling".into(),
+                reason: "gRPC E/P/D cannot be combined with Program scheduling: Program P/D dispatch does not run the encoder stage, so media requests would fail. Disable Program scheduling, or use gRPC E+PD or HTTP E/P/D".into(),
             });
         }
         if epd.encoder_urls.is_empty() {

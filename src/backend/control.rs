@@ -266,7 +266,6 @@ pub(crate) async fn refuse_grpc_epd_without_prompt_media<'a>(
         )
         .await
         {
-            Ok(info) if info.engine_version == "mock" => {}
             Ok(info)
                 if grpc_engine_release(&info.engine_version)
                     .is_some_and(|release| release >= (0, 36, 0)) => {}
