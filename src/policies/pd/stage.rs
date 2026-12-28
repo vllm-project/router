@@ -4,10 +4,12 @@ use super::types::{
 use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
-use crate::policies::{kv_aware_ops, LoadBalancingPolicy};
+use crate::policies::kv_aware::kv_aware_policy;
+use crate::policies::{KvAwareOps, LoadBalancingPolicy};
 use std::sync::Arc;
 use tracing::debug;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
     stage: Stage,
@@ -16,9 +18,11 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+    can_commit: impl FnOnce() -> bool,
 ) -> Option<ObservedStageDecision> {
     let policy_input = context.legacy_policy_input;
-    let kv_aware = kv_aware_ops(policy).is_some();
+    let kv = kv_aware_policy(policy);
+    let kv_aware = kv.is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
     // order, which is the --prefill / --decode order. Sorting by endpoint URL
@@ -45,7 +49,7 @@ pub(super) fn select_stage(
         .collect();
     let unknown_backlog = stage == Stage::Prefill && unknown_work;
     let mut prefill_fallback = "pool_estimate_unavailable";
-    if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
+    if let (Stage::Prefill, Some(kv), false) = (stage, kv, unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
             .iter()
             .map(|worker| {
@@ -140,12 +144,11 @@ pub(super) fn select_stage(
         }
     }
     let mut decode_prices_used = false;
-    let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
+    let (picked, decode_plan) = if let (Stage::Decode, Some(kv)) = (stage, kv) {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
-        let kv = kv_aware_ops(policy)?;
-        // `select_decode` itself discards a table that misses any eligible
+        // The planner discards a table that misses any eligible
         // candidate; this mirror exists so `decode_prices_used` reports what the
         // selector actually acted on.
         //
@@ -162,7 +165,7 @@ pub(super) fn select_stage(
             })
         };
         decode_prices_used = decode_prices.is_some();
-        let pick = kv.select_decode_with_pool(
+        let plan = kv.plan_decode_with_pool(
             &projected,
             context.affinity_key.as_ref(),
             context.lora_name,
@@ -170,11 +173,7 @@ pub(super) fn select_stage(
             decode_prices.map(|prices| prices.tokens()),
             decode_prices.and_then(|prices| prices.decode_pool_credits()),
         )?;
-        (
-            pick.index,
-            context.affinity_key.is_some().then_some(pick.outcome),
-            pick.binding,
-        )
+        (plan.index, Some(plan))
     } else if stage == Stage::Prefill && kv_aware {
         // Unknown token work or refused costs use projected occupancy,
         // without session binding or a request-count affinity limit on P.
@@ -186,7 +185,7 @@ pub(super) fn select_stage(
             .enumerate()
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
-        (picked, None, None)
+        (picked, None)
     } else if let Some(cache) = policy
         .as_any()
         .downcast_ref::<crate::policies::CacheAwarePolicy>()
@@ -206,13 +205,13 @@ pub(super) fn select_stage(
             },
             context.probe,
         )?;
-        (picked, None, None)
+        (picked, None)
     } else {
         let picked =
             policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
-        (picked, None, None)
+        (picked, None)
     };
-    let decision_outcome = if affinity_outcome == Some("sticky_hit") {
+    let decision_outcome = if decode_plan.as_ref().is_some_and(|plan| plan.is_sticky()) {
         "sticky_hit"
     } else if stage == Stage::Prefill {
         "load_fallback"
@@ -240,14 +239,7 @@ pub(super) fn select_stage(
             );
         }
     }
-    // A held binding reference must never leak on a late selection failure:
-    // release it before any bail-out below.
-    let Some((&worker_index, worker)) = indices.get(picked).zip(projected.get(picked)) else {
-        if let Some(record) = &affinity_binding {
-            record.release_ref();
-        }
-        return None;
-    };
+    let (&worker_index, worker) = indices.get(picked).zip(projected.get(picked))?;
     if kv_aware {
         worker.record_policy_decision(policy.name());
     }
@@ -289,7 +281,7 @@ pub(super) fn select_stage(
     } else {
         None
     };
-    Some((
+    let (mut decision, receipt) = (
         StageDecision {
             fallback_reason,
             credited_prefix_tokens: selected_tokens.map(|_| 0),
@@ -313,8 +305,8 @@ pub(super) fn select_stage(
                 }
             }),
             new_prefill_tokens: selected_tokens,
-            affinity_outcome,
-            affinity: affinity_binding,
+            affinity_outcome: None,
+            affinity: None,
         },
         decision_started.map(|started| {
             KvDecisionReceipt::new(
@@ -330,5 +322,16 @@ pub(super) fn select_stage(
                 started,
             )
         }),
-    ))
+    );
+    // The caller holds the load ledger lock. Check the deadline after scoring,
+    // before publishing affinity and returning the decision for reservation.
+    if !can_commit() {
+        return None;
+    }
+    if let Some(plan) = decode_plan {
+        let pick = plan.commit();
+        decision.affinity_outcome = context.affinity_key.is_some().then_some(pick.outcome);
+        decision.affinity = pick.binding;
+    }
+    Some((decision, receipt))
 }

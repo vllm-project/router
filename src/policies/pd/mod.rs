@@ -126,6 +126,7 @@ pub(crate) fn select_pair(
         &prefill_indices,
         prefill_policy,
         context,
+        || true,
     )?;
     // Prefill scoring runs after the pair filter and can race a Decode
     // breaker opening. Keep the same pool order, including for provisional D.
@@ -146,6 +147,7 @@ pub(crate) fn select_pair(
             &decode_indices,
             decode_policy,
             context,
+            || true,
         )?
     } else {
         // The deferred pickup is provisional: it only seeds the request identity
@@ -191,16 +193,28 @@ fn provisional_decode(
     })
 }
 
-/// Re-select the decode stage against a live load snapshot.
-///
-/// Used by the deferred commitment: the request has already been admitted for
-/// Prefill, and the decode target is chosen when the decode request is about to
-/// be sent.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn select_decode(
     loads: &impl PdReadLoad,
     decode_workers: &[Arc<dyn Worker>],
     decode_policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+) -> Option<ObservedStageDecision> {
+    select_decode_if(loads, decode_workers, decode_policy, context, || true)
+}
+
+/// Re-select the decode stage against a live load snapshot.
+///
+/// Used by the deferred commitment: the request has already been admitted for
+/// Prefill, and the decode target is chosen when the decode request is about to
+/// be sent.
+pub(crate) fn select_decode_if(
+    loads: &impl PdReadLoad,
+    decode_workers: &[Arc<dyn Worker>],
+    decode_policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    can_commit: impl FnOnce() -> bool,
 ) -> Option<ObservedStageDecision> {
     let (endpoints, indices) = Eligibility::new(loads, context).pool(Stage::Decode, decode_workers);
     if indices.is_empty() {
@@ -214,6 +228,7 @@ pub(crate) fn select_decode(
         &indices,
         decode_policy,
         context,
+        can_commit,
     )
 }
 
