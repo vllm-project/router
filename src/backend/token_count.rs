@@ -4,7 +4,7 @@
 //! inputs that can change the rendered token IDs, so a prepared count and the
 //! Engine's own count are only comparable when they match.
 
-use crate::program_scheduling::TokenizerFingerprint;
+use crate::program_core::TokenizerFingerprint;
 use crate::protocols::spec::ChatCompletionRequest;
 
 /// Canonical JSON for a fingerprint: object keys sorted at every level.

@@ -16,6 +16,10 @@
 //! `VLLM_ROUTER_STAGES=1` emits stage clocks. gRPC always tokenizes; HTTP
 //! remains a transparent proxy and reports worker header/first-byte timings.
 
+mod auth;
+use auth::set_bearer_auth;
+pub(crate) use auth::WorkerAuth;
+
 pub mod completion;
 pub mod control;
 pub mod convert;
@@ -155,6 +159,12 @@ pub(crate) mod stream_output {
             self.emitted = next;
             true
         }
+
+        #[cfg(all(test, feature = "cpu", feature = "ready"))]
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        pub(crate) fn first_output_frame_index(&self) -> usize {
+            self.first_output.load(Ordering::Acquire)
+        }
     }
 
     impl OutputFrameConsumer {
@@ -216,7 +226,9 @@ pub(crate) mod stream_output {
             assert!(!producer.send(&tx, "cancelled", true));
         }
 
-        /// The marker stays unpublished while the send is waiting for a slot.
+        /// A bounded hand-off must not publish the first-output marker while it
+        /// is still waiting for capacity: the marker is an ordered position, and
+        /// the frame it points at has not been enqueued yet.
         #[tokio::test]
         async fn bounded_send_keeps_the_marker_unpublished_until_a_slot_frees() {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(2);
@@ -225,6 +237,8 @@ pub(crate) mod stream_output {
             assert!(producer.send_bounded(&tx, "first token", true).await);
             assert_eq!(producer.first_output.load(Ordering::Acquire), 2);
 
+            // Queue is full: the third frame cannot be reserved, and the marker
+            // must stay where it is while the send waits.
             let blocked = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
                 producer.send_bounded(&tx, "second token", true),
@@ -280,9 +294,14 @@ pub(crate) mod stream_output {
             let (sent, emitted, first_output) = pending.await.unwrap();
             assert!(sent);
             assert_eq!(emitted, 2);
-            assert_eq!(first_output, 2);
+            assert_eq!(
+                first_output, 2,
+                "capacity arrived but the marker was not published"
+            );
         }
 
+        /// Closing the receiver while a reservation is pending must fail the
+        /// hand-off without publishing a marker for a frame nobody will see.
         #[tokio::test]
         async fn bounded_send_reports_closed_receiver_without_publishing() {
             let (tx, rx) = tokio::sync::mpsc::channel::<&str>(1);

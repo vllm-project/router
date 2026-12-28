@@ -75,24 +75,27 @@ mod consumer_2xx_with_stalled_or_invalid_body {
     /// is never called.
     #[tokio::test]
     async fn sequential_e_p_d() {
-        for (mode, error) in [
+        const PROTOCOL: &str = "Upstream prefill response did not satisfy the required protocol.";
+        const TRANSPORT: &str = "Unable to communicate with the upstream prefill service.";
+        for (mode, status, error) in [
             (
                 Mode::StallBodyInvalidJson,
-                "Failed to parse prefill response as JSON",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
             ),
-            (Mode::StallBodyWithoutKv, "refusing metadata-only decode"),
-            (Mode::BreakBody, "Failed to read response body"),
+            (
+                Mode::StallBodyWithoutKv,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
+            ),
+            (Mode::BreakBody, StatusCode::BAD_GATEWAY, TRANSPORT),
         ] {
             let (mut rig, client) = p_body_stalled(Path::SplitPdSequential, mode).await;
             // While P's body stalls, D waits.
             rig.decode.expect_no_request();
             rig.consumer.release();
             let response = answer(client).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client] {mode:?}"
-            );
+            assert_eq!(response.status(), status, "[client] {mode:?}");
             let text = text(response).await;
             assert!(text.contains(error), "[client] {text}");
             rig.expect_cancel().await;
@@ -143,12 +146,12 @@ mod consumer_2xx_with_stalled_or_invalid_body {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "[client] P's read error, although D answered"
             );
             let text = text(response).await;
             assert!(
-                text.contains("Failed to read response body"),
+                text.contains("Unable to communicate with the upstream prefill service."),
                 "[client] {text}"
             );
             rig.expect_cancel().await;
@@ -243,11 +246,14 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P has used the embeddings, and the guard was disarmed before D
             // was sent: no EC cancel. What happens to P's KV is a separate
             // question.
@@ -275,14 +281,122 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P answered 2xx, so the guard was disarmed after the join.
             rig.expect_no_cancel().await;
         }
         decode_breaks_mid_sse(Path::SplitPdConcurrent).await;
+    }
+}
+
+/// The client goes away just before or just after a handoff event.
+/// Gates put the drop on one side of the event, so the result does not depend
+/// on which one runs first.
+mod client_drop_races_the_handoff {
+    use super::*;
+
+    #[tokio::test]
+    async fn regular_e_pd() {
+        // Just before: PD has the request, but has not sent its headers.
+        {
+            let mut rig = Rig::new(Path::CombinedPd).await;
+            rig.consumer.set_mode(Mode::HoldThenReply);
+            let mut client = rig.send(two_images());
+            rig.consumer.wait_requests(1).await;
+            expect_waiting(&mut client).await;
+            disconnect(client).await;
+            rig.consumer.expect_aborted().await;
+            rig.expect_cancel().await;
+        }
+        // Just after: PD sent its 2xx headers and streams.
+        {
+            let mut rig = Rig::new(Path::CombinedPd).await;
+            rig.consumer.set_mode(Mode::StallBody);
+            let response = answer(rig.send(two_images_stream())).await;
+            assert_eq!(response.status(), StatusCode::OK, "[client]");
+            let mut body = response.into_body().into_data_stream();
+            next_chunk(&mut body).await;
+            drop(body); // [local drop]: the response body
+            rig.consumer.expect_aborted().await;
+            rig.expect_no_cancel().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sequential_e_p_d() {
+        // Just before: P has the request.
+        {
+            let mut rig = Rig::new(Path::SplitPdSequential).await;
+            rig.consumer.set_mode(Mode::HoldThenReply);
+            let mut client = rig.send(two_images());
+            rig.consumer.wait_requests(1).await;
+            expect_waiting(&mut client).await;
+            disconnect(client).await;
+            rig.consumer.expect_aborted().await;
+            rig.expect_cancel().await;
+            rig.decode.expect_no_request();
+        }
+        // Just after: P is done, and D has the request.
+        {
+            let mut rig = Rig::new(Path::SplitPdSequential).await;
+            rig.decode.set_mode(Mode::HoldThenReply);
+            let mut client = rig.send(two_images());
+            rig.decode.wait_requests(1).await;
+            rig.consumer.expect_completed().await;
+            expect_waiting(&mut client).await;
+            disconnect(client).await;
+            rig.decode.expect_aborted().await;
+            rig.expect_no_cancel().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_nixl() {
+        // Just before: P and D both have the request.
+        {
+            let mut rig = Rig::new(Path::SplitPdConcurrent).await;
+            rig.consumer.set_mode(Mode::HoldThenReply);
+            rig.decode.set_mode(Mode::HoldThenReply);
+            let mut client = rig.send(two_images());
+            rig.consumer.wait_requests(1).await;
+            // [dispatch] D gets its request while P holds: the concurrent path.
+            rig.decode.wait_requests(1).await;
+            expect_waiting(&mut client).await;
+            disconnect(client).await;
+            rig.consumer.expect_aborted().await;
+            rig.decode.expect_aborted().await;
+            rig.expect_cancel().await;
+        }
+        // P has sent its whole 2xx reply; D has not sent its headers.
+        {
+            let mut rig = Rig::new(Path::SplitPdConcurrent).await;
+            rig.decode.set_mode(Mode::HoldThenReply);
+            let mut client = rig.send(two_images());
+            rig.consumer.expect_completed().await;
+            rig.decode.wait_requests(1).await;
+            expect_waiting(&mut client).await;
+            disconnect(client).await;
+            rig.decode.expect_aborted().await;
+            rig.expect_cancel().await;
+        }
+        // Just after: D sent its headers and streams.
+        {
+            let mut rig = Rig::new(Path::SplitPdConcurrent).await;
+            rig.decode.set_mode(Mode::StallBody);
+            let response = answer(rig.send(two_images_stream())).await;
+            assert_eq!(response.status(), StatusCode::OK, "[client]");
+            let mut body = response.into_body().into_data_stream();
+            next_chunk(&mut body).await;
+            drop(body); // [local drop]: the response body
+            rig.decode.expect_aborted().await;
+            rig.expect_no_cancel().await;
+        }
     }
 }
