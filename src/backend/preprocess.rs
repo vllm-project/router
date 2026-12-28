@@ -29,7 +29,7 @@ use crate::protocols::spec::{
 };
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
-    ReasoningEffort as VllmReasoningEffort,
+    EffortValue as VllmReasoningEffort,
 };
 
 /// HTTP routing uses the worker's own render contract, not the gRPC model
@@ -1413,6 +1413,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
                 strict: None,
+                defer_loading: None,
             })
         })
         .collect()
@@ -2498,8 +2499,8 @@ mod tests {
             session_id: None,
         })
         .unwrap();
-        assert_eq!(chat.tools().len(), 1);
-        assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.initial_tools().len(), 1);
+        assert_eq!(chat.initial_tools()[0].name, "weather");
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"
