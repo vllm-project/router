@@ -293,3 +293,24 @@ def test_pd_agentx_fits_all_pd_cases():
         worker = case["workers"]["per_worker"]
         assert longest <= worker["max_model_len"] == 65536
         assert worker["kv_cache_memory_bytes"] == 12 * 1024**3
+
+
+def test_bypass_trace_fits_one_l4_wave():
+    suite = Path(case_loader.__file__).parent
+    case = case_loader.load_case(suite / "cases/pd_disagg_kv_aware_bypass.json")
+    trace = suite.parents[4] / case["runtime"]["trace_path"]
+    assert trace.name == "agentx-l4-pd-bypass-c8.jsonl"
+    data = trace.read_bytes().replace(b"\r\n", b"\n")
+    assert hashlib.sha256(data).hexdigest() == case["runtime"]["trace_sha256"]
+    sessions = [json.loads(line) for line in data.splitlines()]
+    bench = case["benchmark_params"]
+    assert bench["task-num"] == len({s["id"] for s in sessions}) == 8
+    assert bench["max-concurrency"] == [8]
+    assert bench["task_waves"] is True
+    assert [len(s["requests"]) for s in sessions] == [1, 7, 1, 4, 5, 12, 7, 1]
+    requests = [r for s in sessions for r in s["requests"]]
+    assert len(requests) == 38
+    assert sum(r["in"] for r in requests) == 1595072
+    assert sum(r["out"] for r in requests) == 11226
+    budget = case["workers"]["per_worker"]["max_model_len"]
+    assert max(r["in"] + r["out"] for r in requests) <= budget == 65536
