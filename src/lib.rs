@@ -73,6 +73,7 @@ struct Router {
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     kv_aware_completion_history: bool,
+    kv_aware_prefill_history: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
     prefill_session_affinity: Option<config::SessionAffinityMode>,
@@ -321,6 +322,7 @@ impl Router {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            kv_aware_prefill_history: self.kv_aware_prefill_history,
             epd: self
                 .epd_config
                 .as_deref()
@@ -482,7 +484,8 @@ impl Router {
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
-        epd_config = None
+        epd_config = None,
+        kv_aware_prefill_history = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -583,6 +586,7 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
+        kv_aware_prefill_history: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -628,6 +632,7 @@ impl Router {
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history,
+            kv_aware_prefill_history,
             session_affinity,
             session_affinity_ttl_secs,
             prefill_session_affinity,

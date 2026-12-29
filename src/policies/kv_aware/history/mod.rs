@@ -1,4 +1,4 @@
-//! Advisory prefix history for regular KV-aware selection.
+//! Advisory prefix history for Regular and Prefill KV-aware selection.
 
 use super::{
     kv_aware_policy, CandidateView, CostComponents, CostParams, KvAwarePolicy, KvRequestTokens,
@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+mod prefill;
 mod store;
+pub(super) use prefill::PrefillHint;
 pub(super) type Store = std::sync::OnceLock<Arc<store::CompletionHistory>>;
 pub(crate) use store::HistoryObservation;
 use store::{HistoryHit, PREFIX_TOKENS};
 
-/// Installed only for opted-in Regular routers. Registration and request
+/// Installed only for opted-in routers. Registration and request
 /// capture require the same hook. The bounded store stays lazy per policy.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HistoryPlugin;
@@ -80,10 +82,9 @@ impl CompletionHistoryRequest {
 }
 
 impl HistoryObservation {
-    pub(crate) fn commit(self, policy: &dyn LoadBalancingPolicy, worker: &dyn Worker) {
-        if let Some(policy) = kv_aware_policy(policy) {
-            policy.observe_completion_milestone(worker, self);
-        }
+    pub(crate) fn commit(self, policy: &dyn LoadBalancingPolicy, worker: &dyn Worker) -> bool {
+        kv_aware_policy(policy)
+            .is_some_and(|policy| policy.observe_completion_milestone(worker, self))
     }
 }
 
@@ -178,12 +179,23 @@ impl KvAwarePolicy {
         workers: &[Arc<dyn Worker>],
         requested_model: &str,
     ) -> CompletionHistoryRequest {
+        self.capture_registrations(workers, requested_model, |worker| {
+            worker.worker_type() == crate::core::WorkerType::Regular
+        })
+    }
+
+    fn capture_registrations(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        requested_model: &str,
+        eligible: impl Fn(&dyn Worker) -> bool,
+    ) -> CompletionHistoryRequest {
         let registrations = workers
             .iter()
             .filter_map(|worker| {
                 let b = self.targets.get(worker.url())?;
                 let history = b.history.as_ref()?;
-                (worker.worker_type() == crate::core::WorkerType::Regular
+                (eligible(worker.as_ref())
                     && worker.dp_rank().is_none()
                     && b.target.dp_rank == 0
                     && b.is_history_worker(worker.as_ref())
@@ -209,19 +221,22 @@ impl KvAwarePolicy {
         &self,
         worker: &dyn Worker,
         observation: HistoryObservation,
-    ) {
+    ) -> bool {
         // Keep this read guard through publication so replacement either
         // removes this insertion or makes its old registration fail the check.
         let Some(binding) = self.targets.get(worker.url()) else {
-            return;
+            return false;
         };
         let Some(store) = self.completion_history.get() else {
-            return;
+            return false;
         };
         if binding.history.as_ref().map(|history| history.id) == Some(observation.registration_id)
             && binding.is_history_worker(worker)
         {
             store.insert(observation, binding.block_size, Instant::now());
+            true
+        } else {
+            false
         }
     }
 

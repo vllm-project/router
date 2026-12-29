@@ -358,6 +358,12 @@ impl KvIndexSupervisor {
         (supervisor, signals)
     }
 
+    pub(crate) fn has_static_pd_source(&self, worker_url: &str) -> bool {
+        self.static_pd_sources
+            .get(worker_url)
+            .is_some_and(crate::config::PdKvEventSources::is_named_single_rank)
+    }
+
     /// Resolve source-owned feedback to registered URLs, never remote metadata addresses.
     pub fn worker_urls_for_source(&self, source: &SourceId) -> Vec<String> {
         if let Some(observers) = &self.observers {

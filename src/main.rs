@@ -222,6 +222,10 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     kv_aware_completion_history: bool,
 
+    /// Break eligible static HTTP NIXL Prefill ties using validated handoff history.
+    #[arg(long)]
+    kv_aware_prefill_history: bool,
+
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
     /// `soft` keeps the pin while its load is below `ceil((sum(load)+1)/n)`
@@ -801,6 +805,7 @@ impl CliArgs {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            kv_aware_prefill_history: self.kv_aware_prefill_history,
             session_affinity: session_affinity_mode(&self.session_affinity),
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefill_session_affinity: self
@@ -1177,6 +1182,7 @@ mod tests {
                     "--vllm-pd-disaggregation",
                     "--decode",
                     "http://127.0.0.1:8001",
+                    "--kv-aware-prefill-history",
                     "--pd-kv-events",
                 ]);
                 vec![(worker.to_owned(), None)]
@@ -1194,6 +1200,7 @@ mod tests {
                 config.mooncake_store_events.as_deref(),
                 Some(store_endpoint)
             );
+            assert_eq!(config.kv_aware_prefill_history, pd);
             let layout = if pd {
                 config.pd_kv_event_sources[worker].hybrid.as_ref().unwrap()
             } else {

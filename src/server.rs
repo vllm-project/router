@@ -85,6 +85,11 @@ impl AppContext {
                 warn!(reason, "Completion history disabled");
             }
         }
+        if router_config.kv_aware_prefill_history {
+            if let Err(reason) = router_config.prefill_history_support() {
+                warn!(reason, "Prefill history disabled");
+            }
+        }
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
@@ -1262,6 +1267,12 @@ pub async fn startup_with_prefill_bypass(
     };
     println!("DEBUG: Logging initialized");
     let prefill_bypass = bypass.prepare(&config.router_config)?;
+    if prefill_bypass.is_some()
+        && config.router_config.kv_aware_prefill_history
+        && config.router_config.prefill_history_support().is_ok()
+    {
+        warn!(reason = "bypass_enabled", "Prefill history disabled");
+    }
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1651,6 +1662,30 @@ mod handler_tests;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prefill_history_warns_on_opt_in_outside_pd() {
+        use std::io::{Read, Seek};
+
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for requested in [false, true] {
+            let config = crate::config::RouterConfig {
+                kv_aware_prefill_history: requested,
+                ..Default::default()
+            };
+            AppContext::new(config, reqwest::Client::new(), 64, None, vec![]).unwrap();
+            log.rewind().unwrap();
+            let mut output = String::new();
+            log.read_to_string(&mut output).unwrap();
+            assert_eq!(output.contains("Prefill history disabled"), requested);
+            assert_eq!(output.contains("not_prefill_decode"), requested);
+        }
+    }
 
     #[tokio::test]
     async fn completion_extractor_matches_locked_axum_json() {

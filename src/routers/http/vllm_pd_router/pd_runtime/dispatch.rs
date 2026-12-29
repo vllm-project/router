@@ -31,6 +31,7 @@ impl PdRuntime {
         attempt: PdAttempt,
         program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
+        prefill_observation: Option<PrefillObservation>,
     ) -> Result<Response, PdRequestError> {
         if program_prefill.is_none() {
             let bypass_request = (&request, path, headers);
@@ -52,6 +53,7 @@ impl PdRuntime {
                 attempt.clone(),
                 program_prefill,
                 commit,
+                prefill_observation,
                 &mut metrics,
                 &mut profiling,
             )
@@ -119,6 +121,7 @@ impl PdRuntime {
         attempt: PdAttempt,
         program_prefill: Option<ProgramPrefill>,
         commit: Option<&DecodeCommitInput>,
+        prefill_observation: Option<PrefillObservation>,
         request_metrics: &mut RequestMetrics<'_>,
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
@@ -336,6 +339,10 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
+        let same_endpoint = prefill_observation.is_some()
+            && prefill_response.as_ref().is_ok_and(|response| {
+                reqwest::Url::parse(&prefill_url).is_ok_and(|url| &url == response.url())
+            });
         let prefill_bytes = self
             .finish_prefill_response(
                 prefill_response,
@@ -362,6 +369,36 @@ impl PdRuntime {
                 .is_some_and(Value::is_object)
         {
             return Err(PdRequestError::protocol(PdPhase::Prefill).into());
+        }
+
+        // P is done. Never replay its transfer parameters, and never wait
+        // for D success to record a complete, correlated pull handoff.
+        if let Some(observation) = prefill_observation {
+            let reason = if !same_endpoint {
+                "redirected_prefill"
+            } else if let Err(reason) = fresh_prefill_handoff(
+                &prefill_response_json,
+                &request_id,
+                observation.input_tokens,
+                observation.min_blocks,
+            ) {
+                reason
+            } else if self.prefill_pinned_to_provisional(
+                prefill_worker.as_ref(),
+                Some(&prefill_response_json),
+            ) {
+                "push_handoff"
+            } else if self.pd_router.worker_registry.is_current(&prefill_worker)
+                && observation.ticket.commit(
+                    self.policy_registry.get_prefill_policy().as_ref(),
+                    prefill_worker.as_ref(),
+                )
+            {
+                "validated_handoff"
+            } else {
+                "stale_registration"
+            };
+            RouterMetrics::record_history_decision("prefill_history_commit", reason);
         }
 
         // The Prefill response is the first point where a deferred decode

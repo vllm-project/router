@@ -69,6 +69,35 @@ impl PdRuntime {
         // local estimation walks the prompts in sequence.
         let (prefill_inputs, decode_inputs, prices) = match &self.pd_router.kv_state {
             Some(state) => {
+                // Capture before rendering. A bypass can skip P after admission,
+                // so keep its choices and counters independent of history.
+                let history = if !state.history_enabled {
+                    None
+                } else if self.prefill_bypass.get().is_some() {
+                    RouterMetrics::record_history_decision(
+                        "prefill_history_input",
+                        "bypass_enabled",
+                    );
+                    None
+                } else {
+                    let capture =
+                        (defer_decode && path == "/v1/completions" && router_prompts.is_none())
+                            .then(|| {
+                                crate::policies::kv_aware_policy(prefill_policy.as_ref())?
+                                    .capture_prefill_history(
+                                        prefill_workers,
+                                        prefill_history_model(request)?,
+                                    )
+                            })
+                            .flatten();
+                    if capture.is_none() {
+                        RouterMetrics::record_history_decision(
+                            "prefill_history_input",
+                            "unsupported_input",
+                        );
+                    }
+                    capture
+                };
                 let (stages, decode_inputs) = tokio::join!(
                     state.prepare_stages(
                         prefill_workers,
@@ -80,6 +109,7 @@ impl PdRuntime {
                         headers,
                         router_prompts,
                         defer_decode,
+                        history,
                     ),
                     self.pd_router.prepare_decode_inputs(
                         decode_workers,
@@ -198,8 +228,29 @@ impl PdRuntime {
                     .hold(session_key.as_deref())
             })
             .flatten();
+        let prefill_observation = prefill_prices
+            .as_ref()
+            .filter(|prices| prices.prefill_history)
+            .and_then(|prices| {
+                let worker = prefill_workers.get(selection.prefill.worker_index)?;
+                let [ids] = prefill_inputs
+                    .as_ref()?
+                    .get(worker.base_url())?
+                    .prompts
+                    .as_deref()?
+                else {
+                    return None;
+                };
+                let (ticket, min_blocks) = prices.prefill_observation(worker.as_ref(), ids)?;
+                Some(PrefillObservation {
+                    input_tokens: ids.len(),
+                    ticket,
+                    min_blocks,
+                })
+            });
         Some(Admission {
             selection,
+            prefill_observation,
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
             affinity_key,
@@ -292,6 +343,7 @@ impl PdRuntime {
                 attempt.clone(),
                 None,
                 commit.as_ref(),
+                None,
             )
             .await
         {
@@ -342,6 +394,7 @@ impl PdRuntime {
 
             let Admission {
                 selection,
+                prefill_observation,
                 attempt,
                 decode_tokens,
                 affinity_key,
@@ -406,6 +459,7 @@ impl PdRuntime {
                     attempt.clone(),
                     None,
                     commit.as_ref(),
+                    prefill_observation,
                 )
                 .await
             {

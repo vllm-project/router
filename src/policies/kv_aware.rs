@@ -235,6 +235,8 @@ struct LookupCoverage {
 }
 
 struct PdWorkPrice {
+    positive_credit: bool,
+    history: Option<Box<history::PrefillHint>>,
     local_available: bool,
     has_prefix: bool,
     additional_tokens: u64,
@@ -266,17 +268,20 @@ enum WorkStage {
 
 #[doc(hidden)]
 pub struct PdWorkPrices {
+    pub(crate) prefill_history: bool,
     workers: WorkerMap<String, PdWorkPrice>,
     evidence: WorkerMap<RoutableTarget, smallvec::SmallVec<[PlacementEvidence; 1]>>,
 }
 
 struct ValidatedCandidate<'a> {
+    history_ready: bool,
     price: &'a PdWorkPrice,
     work: ObservedPrefillWork,
     prediction: Option<u64>,
 }
 
 pub(crate) struct ValidatedWorkPrices<'a> {
+    pub(crate) prefill_history: bool,
     candidates: WorkerMap<&'a str, ValidatedCandidate<'a>>,
     tokens: OnceLock<HashMap<String, u64>>,
     decode_pool_credits: HashMap<String, u64>,
@@ -359,7 +364,21 @@ impl PdWorkPrices {
             work.lookup_available = false;
             let mut prediction = None;
             let proofs = self.evidence.get(&price.target).into_iter().flatten();
-            let pin = |include_pool| {
+            let mut history_ready = false;
+            let mut pin = |include_pool| {
+                // A history override needs a current local layout as well as
+                // the ordinary price proof. Failure must not change the price.
+                if include_pool
+                    && price.history.is_some()
+                    && !price.positive_credit
+                    && price.local_available
+                    && price.lookup_available
+                {
+                    if let Ok(guards) = PlacementEvidence::try_pin_require_layout(proofs.clone()) {
+                        history_ready = true;
+                        return Some((guards, true));
+                    }
+                }
                 pin_credit(
                     proofs
                         .clone()
@@ -400,6 +419,7 @@ impl PdWorkPrices {
             candidates.insert(
                 url.as_str(),
                 ValidatedCandidate {
+                    history_ready,
                     price,
                     work,
                     prediction,
@@ -407,6 +427,7 @@ impl PdWorkPrices {
             );
         }
         ValidatedWorkPrices {
+            prefill_history: self.prefill_history,
             candidates,
             tokens: OnceLock::new(),
             decode_pool_credits,
@@ -1791,6 +1812,9 @@ impl KvAwarePolicy {
         inputs.iter().map(move |&(worker, prompts, credit)| {
             let binding = self.binding_for_worker(worker);
             let identity_verified = credit && binding.cache_key.is_some();
+            hashes.hashes.require_layout_for_pinning = matches!(stage, WorkStage::Prefill)
+                && binding.registered().is_some_and(|b| b.history.is_some());
+            let mut positive_credit = false;
             let mut params = CostParams {
                 block_size: binding.block_size,
                 ..self.params
@@ -1858,6 +1882,8 @@ impl KvAwarePolicy {
                             &params,
                             &matches.store_disk_continuations,
                         );
+                        // The rounded charge can hide a fractional transfer credit.
+                        positive_credit |= prefix.credited_tokens > 0.0;
                         has_prefix |= prefix.predicted_cached_tokens != 0;
                         if prompts.len() == 1 && (has_prefix || coverage.local) {
                             predicted_cached_tokens = Some(prefix.predicted_cached_tokens);
@@ -1928,6 +1954,8 @@ impl KvAwarePolicy {
                 local_additional_tokens = local_additional_tokens.saturating_mul(copies as u64);
             }
             PdWorkPrice {
+                history: None,
+                positive_credit,
                 local_available,
                 has_prefix,
                 additional_tokens: if identity_verified {
@@ -1976,7 +2004,11 @@ impl KvAwarePolicy {
                 .or_default()
                 .push(proof);
         }
-        Some(PdWorkPrices { workers, evidence })
+        Some(PdWorkPrices {
+            workers,
+            evidence,
+            prefill_history: false,
+        })
     }
 
     pub fn new(params: CostParams) -> Self {

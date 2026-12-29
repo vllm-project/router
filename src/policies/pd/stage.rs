@@ -1,5 +1,6 @@
 use super::types::{
     ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
+    StagePricing,
 };
 use super::worker::with_sampled_load;
 use crate::core::Worker;
@@ -102,6 +103,14 @@ pub(super) fn select_stage(
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill && unknown_work;
+    let history = match (stage, context.prefill_pricing) {
+        (Stage::Prefill, Some(StagePricing::Validated(prices)))
+            if prices.prefill_history && !context.probe =>
+        {
+            Some(prices)
+        }
+        _ => None,
+    };
     let mut prefill_fallback = "pool_estimate_unavailable";
     if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
@@ -135,7 +144,22 @@ pub(super) fn select_stage(
                 remaining_work = ?work, "P/D token-cost candidates");
             // P follows actual token work across the full eligible pool;
             // decode session affinity must never filter or pin prefill.
-            if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
+            if let Some(ordinary) = kv.pick_prefill(&costs, &occupancy) {
+                let picked = history.map_or(ordinary, |prices| {
+                    let (picked, reason) = prices.refine_prefill_tie(
+                        policy,
+                        ordinary,
+                        indices.iter().map(|&index| workers[index].as_ref()),
+                        &costs,
+                        &occupancy,
+                        &samples,
+                    );
+                    crate::metrics::RouterMetrics::record_history_decision(
+                        "prefill_history",
+                        reason,
+                    );
+                    picked
+                });
                 let (input, tokens, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
@@ -144,7 +168,9 @@ pub(super) fn select_stage(
                     .map(|ids| ids.len() as u64)
                     .sum::<u64>()
                     .saturating_sub(new_tokens);
-                let outcome = if !estimate.placement_verified {
+                let outcome = if picked != ordinary {
+                    "history_hint"
+                } else if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
                     "prefix_cost"
@@ -196,6 +222,16 @@ pub(super) fn select_stage(
             );
             prefill_fallback = "invalid_prefill_costs";
         }
+    }
+    if history.is_some() {
+        crate::metrics::RouterMetrics::record_history_decision(
+            "prefill_history",
+            if unknown_backlog {
+                "unknown_prefill_backlog"
+            } else {
+                "unknown_prefill_work"
+            },
+        );
     }
     let mut decode_prices_used = false;
     let pinned = context.session.and_then(|session| {
