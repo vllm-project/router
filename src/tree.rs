@@ -628,7 +628,7 @@ impl Tree {
 
     #[allow(dead_code)]
     pub fn prefix_match_tenant(&self, text: &str, tenant: &str) -> String {
-        let (matched_chars, curr, tenant_id) = self.prefix_match_tenant_state(text, tenant);
+        let (matched_chars, curr, tenant_id, _) = self.prefix_match_tenant_state(text, tenant);
 
         // Only update timestamp if we found a match for the specified tenant.
         // Update matched node only - ancestor propagation is unnecessary.
@@ -650,7 +650,33 @@ impl Tree {
         self.prefix_match_tenant_state(text, tenant).0
     }
 
-    fn prefix_match_tenant_state(&self, text: &str, tenant: &str) -> (usize, NodeRef, TenantId) {
+    /// Like `prefix_match_tenant_char_count`, and whether `text` continues
+    /// past the end of an entry of this tenant instead of leaving it midway.
+    /// An entry that already has a longer one for this tenant does not count.
+    pub(crate) fn prefix_match_tenant_continuation(
+        &self,
+        text: &str,
+        tenant: &str,
+    ) -> (usize, bool) {
+        let (matched_chars, node, tenant_id, whole_node) =
+            self.prefix_match_tenant_state(text, tenant);
+        let continues = whole_node
+            && matched_chars > 0
+            && !advance_by_chars(text, matched_chars).is_empty()
+            && !node.children.iter().any(|child| {
+                child
+                    .tenant_last_access_time
+                    .contains_key(tenant_id.as_ref())
+            });
+        (matched_chars, continues)
+    }
+
+    /// The last element is false if the match ends inside the returned node.
+    fn prefix_match_tenant_state(
+        &self,
+        text: &str,
+        tenant: &str,
+    ) -> (usize, NodeRef, TenantId, bool) {
         let tenant_id = intern_tenant(tenant);
         let mut remaining = text;
         let mut matched_chars = 0;
@@ -677,11 +703,11 @@ impl Tree {
             matched_chars += shared_chars;
             previous = matched_node;
             if shared_chars != node_chars {
-                break;
+                return (matched_chars, previous, tenant_id, false);
             }
             remaining = advance_by_chars(remaining, shared_chars);
         }
-        (matched_chars, previous, tenant_id)
+        (matched_chars, previous, tenant_id, true)
     }
 
     /// Return the list of tenants for which this node is a leaf.

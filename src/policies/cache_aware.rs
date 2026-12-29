@@ -26,7 +26,9 @@
     Process:
     a. For each request, find the worker with the highest prefix match
     b. If match rate > cache_threshold:
-    Route to the worker with highest match (likely has relevant data cached)
+    Route to the worker with the most matching full KV blocks (likely has
+    relevant data cached). Among equals, prefer one that served the prompt
+    this request continues, then the least loaded one
     c. If match rate ≤ cache_threshold:
     Route to the worker with the lowest load
     d. Background maintenance:
@@ -93,10 +95,24 @@ pub struct CacheAwarePlacement {
     pub match_rate: f32,
 }
 
+/// vLLM's default KV block size. The engine reuses only full blocks.
+const KV_BLOCK_TOKENS: usize = 64;
+
+/// One worker's recorded match for a request, summed over its prompts.
+struct CandidateMatch {
+    keys: Vec<Arc<str>>,
+    rate: f64,
+    full_blocks: usize,
+    /// Matched tokens of prompts that continue one this worker served, such
+    /// as the next turn of a chat. The worker can also hold KV blocks of the
+    /// response, which the tree does not record.
+    continued_tokens: usize,
+}
+
 /// Prefix matching prepared before PD admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
-    candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
+    candidates: HashMap<String, CandidateMatch>,
 }
 
 impl PreparedCacheSelection {
@@ -104,8 +120,8 @@ impl PreparedCacheSelection {
     /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
     /// used `Worker::base_url()` when those keys were built.
     fn record_selected(&self, worker_url: &str) {
-        if let Some((keys, _)) = self.candidates.get(worker_url) {
-            for key in keys {
+        if let Some(candidate) = self.candidates.get(worker_url) {
+            for key in &candidate.keys {
                 self.tree.insert(key, worker_url);
             }
         }
@@ -309,8 +325,8 @@ impl CacheAwarePolicy {
         else {
             return;
         };
-        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
-            for key in keys {
+        if let Some(candidate) = prepared.candidates.get(worker.url()) {
+            for key in &candidate.keys {
                 prepared.tree.insert(key, worker.url());
             }
         }
@@ -366,9 +382,11 @@ impl CacheAwarePolicy {
                 })
                 .collect();
             let mut matched = 0usize;
+            let mut full_blocks = 0usize;
+            let mut continued_tokens = 0usize;
             let mut input = 0usize;
             for key in &keys {
-                let hit = tree.prefix_match_tenant_char_count(key, worker.url());
+                let (hit, continues) = tree.prefix_match_tenant_continuation(key, worker.url());
                 // The ASCII identity prefix isolates caches but earns no
                 // token credit, including partial matches between digests.
                 let (hit_tokens, input_tokens) = cache_routing::token_prefix_counts(
@@ -376,6 +394,11 @@ impl CacheAwarePolicy {
                     hit.saturating_sub(scope_prefix.len()),
                 );
                 matched += hit_tokens;
+                // The engine always computes the last prompt token.
+                full_blocks += hit_tokens.min(input_tokens - 1) / KV_BLOCK_TOKENS;
+                if continues {
+                    continued_tokens += hit_tokens;
+                }
                 input += input_tokens;
             }
             let rate = if input == 0 {
@@ -383,7 +406,15 @@ impl CacheAwarePolicy {
             } else {
                 matched as f64 / input as f64
             };
-            candidates.insert(worker.url().to_owned(), (keys, rate));
+            candidates.insert(
+                worker.url().to_owned(),
+                CandidateMatch {
+                    keys,
+                    rate,
+                    full_blocks,
+                    continued_tokens,
+                },
+            );
         }
         Some(PreparedCacheSelection { tree, candidates })
     }
@@ -418,18 +449,25 @@ impl CacheAwarePolicy {
             Self::record_selection(workers, index);
             return Some(index);
         };
-        let best_rate = matches
-            .iter()
-            .map(|(_, rate)| *rate)
-            .fold(0.0_f64, f64::max);
+        let best_rate = matches.iter().map(|m| m.rate).fold(0.0_f64, f64::max);
         let use_prefix = !imbalanced && best_rate > self.config.cache_threshold as f64;
+        let reuse = |m: &CandidateMatch| (m.full_blocks, m.continued_tokens);
+        let best_reuse = matches.iter().map(|m| reuse(m)).max().unwrap_or_default();
+        let has_best_match = |m: &CandidateMatch| {
+            if best_reuse.0 > 0 {
+                reuse(m) == best_reuse
+            } else {
+                // Matches too short to fill a block still rank by token.
+                m.rate == best_rate
+            }
+        };
         let position = Self::pick_least_loaded(
             (0..healthy.len())
-                .filter(|&i| !use_prefix || matches[i].1 == best_rate)
+                .filter(|&i| !use_prefix || has_best_match(matches[i]))
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
-        for key in &matches[position].0 {
+        for key in &matches[position].keys {
             prepared.tree.insert(key, workers[index].url());
         }
         if !probe {
@@ -448,8 +486,8 @@ impl CacheAwarePolicy {
         debug!(
             stage,
             selected = workers[index].url(),
-            match_rate = matches[position].1,
-            batch_prompts = matches[position].0.len(),
+            match_rate = matches[position].rate,
+            batch_prompts = matches[position].keys.len(),
             "Cache prefix decision"
         );
         Self::record_selection(workers, index);
@@ -931,7 +969,7 @@ mod tests {
                     salt,
                 )
                 .unwrap();
-            assert_eq!(fresh.candidates[workers[1].url()].1, 0.0);
+            assert_eq!(fresh.candidates[workers[1].url()].rate, 0.0);
             policy.select_worker_with_inputs(
                 std::slice::from_ref(&workers[1]),
                 KvRequestTokens::Shared(Some(&ids)),
@@ -950,7 +988,7 @@ mod tests {
                 )
                 .unwrap();
             // Namespace characters must not inflate either token count.
-            assert_eq!(partial.candidates[workers[1].url()].1, 0.5);
+            assert_eq!(partial.candidates[workers[1].url()].rate, 0.5);
             assert_eq!(
                 policy.select_prepared(&workers, Some(&partial), "prefill", false),
                 Some(1)
@@ -1344,6 +1382,53 @@ mod tests {
         }
         let seen = reached(3, |_| select_tokens(&policy, &workers, &ids));
         assert_eq!(seen, [true, true, false]);
+    }
+
+    #[test]
+    fn match_within_a_block_does_not_outrank_a_less_loaded_worker() {
+        let query = [vec![1; 200], vec![2; 200]];
+        // `tail` makes a recorded prompt leave the query after `lengths`.
+        let prompts = |lengths: [usize; 2], tail: &[u32]| -> Arc<[Vec<u32>]> {
+            query
+                .iter()
+                .zip(lengths)
+                .map(|(ids, len)| [&ids[..len], tail].concat())
+                .collect()
+        };
+        // Worker 0 is idle and holds two full blocks of each prompt.
+        for (busy_match, tail, expected) in [
+            ([129, 128], &[9; 8][..], 0),
+            // 64 more tokens in total, but neither prompt gains a block.
+            ([160, 160], &[9; 8], 0),
+            ([192, 128], &[9; 8], 1),
+            // The query continues these prompts, so worker 1 can also hold
+            // blocks of the responses.
+            ([129, 129], &[], 1),
+        ] {
+            let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+            let select = |workers: &[Arc<dyn Worker>], prompts: Arc<[Vec<u32>]>| {
+                let inputs = workers
+                    .iter()
+                    .map(|worker| (worker.base_url().to_owned(), prompts.clone()))
+                    .collect();
+                policy.select_worker_with_inputs(
+                    workers,
+                    KvRequestTokens::PerWorker(&inputs),
+                    Some("model"),
+                    None,
+                    None,
+                    "regular",
+                )
+            };
+            select(&workers[..1], prompts([128, 128], &[9; 8]));
+            select(&workers[1..], prompts(busy_match, tail));
+            workers[1].increment_load();
+            assert_eq!(
+                select(&workers, prompts([200, 200], &[])),
+                Some(expected),
+                "{busy_match:?} {tail:?}"
+            );
+        }
     }
 
     #[test]
