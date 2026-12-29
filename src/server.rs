@@ -1,5 +1,8 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{
+        HistoryBackend, PinSetting, RouterConfig, SessionAffinityMode, StageSessionAffinity,
+        TraceConfig,
+    },
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -19,6 +22,7 @@ use crate::{
         RouterFactory, RouterTrait, WorkerResponse,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    session_affinity::{SessionAffinity, StagePins},
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
@@ -97,27 +101,11 @@ impl AppContext {
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
         );
-        let policy_registry = Arc::new(match router_config.session_affinity {
-            crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {
-                warn!("session affinity is not used by the P/D router yet");
-                policy_registry
-            }
-            crate::config::SessionAffinityMode::Hard
-                if matches!(
-                    router_config.mode,
-                    crate::config::RoutingMode::OpenAI { .. }
-                ) =>
-            {
-                warn!("session affinity is not used by the OpenAI router");
-                policy_registry
-            }
-            crate::config::SessionAffinityMode::Hard => policy_registry.with_session_affinity(
-                Arc::new(crate::session_affinity::SessionAffinity::hard(
-                    router_config.session_affinity_ttl_secs,
-                )),
-            ),
-            crate::config::SessionAffinityMode::Off => policy_registry,
-        });
+        let policy_registry = Arc::new(
+            policy_registry
+                .with_session_affinity(regular_session_pin(&router_config))
+                .with_stage_pins(stage_session_pins(&router_config)),
+        );
 
         let router_manager = None;
 
@@ -139,6 +127,77 @@ impl AppContext {
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
     }
+}
+
+fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
+    Arc::new(match setting.mode {
+        SessionAffinityMode::Off => SessionAffinity::off(),
+        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+    })
+}
+
+/// The pin of the regular router. P/D pins each stage on its own instead.
+fn regular_session_pin(config: &RouterConfig) -> Arc<SessionAffinity> {
+    let requested = config.session_affinity != SessionAffinityMode::Off;
+    let openai = matches!(config.mode, crate::config::RoutingMode::OpenAI { .. });
+    if requested && openai {
+        warn!("session affinity is not used by the OpenAI router");
+    }
+    if openai || config.mode.is_pd_mode() {
+        return Arc::new(SessionAffinity::off());
+    }
+    let pin = session_pin(PinSetting {
+        mode: config.session_affinity,
+        ttl_secs: config.session_affinity_ttl_secs,
+    });
+    // Each request asks for its own model's policy, so other models can still
+    // be pinned under a default policy that is not.
+    if requested && pin.for_policy(config.policy.name()).is_none() {
+        warn!(
+            policy = config.policy.name(),
+            "session affinity skips models on this policy; it keeps its own placement"
+        );
+    }
+    pin
+}
+
+fn stage_session_pins(config: &RouterConfig) -> StagePins {
+    let stages = StageSessionAffinity::resolve(config);
+    for warning in &stages.warnings {
+        warn!("{warning}");
+    }
+    let pins = StagePins {
+        prefill: session_pin(stages.prefill),
+        decode: session_pin(stages.decode),
+    };
+    let (prefill_policy, decode_policy) = config.stage_policies();
+    for (stage, setting, pin, policy) in [
+        (
+            "prefill",
+            stages.prefill,
+            &pins.prefill,
+            prefill_policy.name(),
+        ),
+        ("decode", stages.decode, &pins.decode, decode_policy.name()),
+    ] {
+        if setting.mode == SessionAffinityMode::Off {
+            continue;
+        }
+        if pin.for_policy(policy).is_some() {
+            info!(
+                stage,
+                policy,
+                ttl_secs = setting.ttl_secs,
+                "hard session affinity is on for this P/D stage"
+            );
+        } else {
+            warn!(
+                stage,
+                policy, "session affinity is off for this stage policy; it keeps its own placement"
+            );
+        }
+    }
+    pins
 }
 
 #[derive(Clone)]
