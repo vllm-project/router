@@ -321,7 +321,15 @@ impl Inference for MockEncoder {
         let mut token_ids = Vec::new();
         let mut media_out = Vec::new();
         let mut params = Map::new();
-        for (index, (marker, media)) in prompt.ids.iter().zip(&request.media).enumerate() {
+        let mut media = request.media.iter();
+        for &tok in &prompt.ids {
+            let expand = (tok == IMAGE || tok == VIDEO)
+                .then(|| media.next())
+                .flatten();
+            let Some(media) = expand else {
+                token_ids.push(tok);
+                continue;
+            };
             let identifier = if media.uuid.is_empty() {
                 let Some(pb::media_item::Source::Url(url)) = &media.source else {
                     unreachable!()
@@ -344,7 +352,8 @@ impl Inference for MockEncoder {
                 )),
                 ..Default::default()
             });
-            token_ids.extend(std::iter::repeat_n(*marker, EXPANSION));
+            token_ids.extend(std::iter::repeat_n(tok, EXPANSION));
+            let index = media_out.len() - 1;
             let entry = params.entry(identifier).or_insert_with(
                 || json!({"metadata": {"image_grid_thw": [1, 2, 6]}, "item_indices": []}),
             );
@@ -464,7 +473,7 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
     let Some(pb::generate_request::Prompt::TokenIds(ids)) = &images.prompt else {
         panic!("token ids expected");
     };
-    assert_eq!(ids.ids, [IMAGE, IMAGE]);
+    assert_eq!(ids.ids, [50, IMAGE, IMAGE, 51]);
     assert!(images.media.iter().all(|media| media.uuid.is_empty()));
     assert_eq!(images.stopping.as_ref().unwrap().max_new_tokens, 1);
     let response = images.response.as_ref().unwrap();
@@ -475,6 +484,10 @@ async fn stage_sends_marker_prompts_and_pd_gets_metadata_only_features() {
         json!({"video": {"fps": 1}})
     );
     let video = seen.iter().find(|r| r.media.len() == 1).unwrap();
+    let Some(pb::generate_request::Prompt::TokenIds(ids)) = &video.prompt else {
+        panic!("token ids expected");
+    };
+    assert_eq!(ids.ids, [50, VIDEO, 51]);
     assert_eq!(video.media[0].uuid, "vid");
     assert!(video.media_io_kwargs.is_some());
 

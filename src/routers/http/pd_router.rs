@@ -584,7 +584,7 @@ impl PdRouterBase {
         if let Some(reason) = self
             .epd
             .as_ref()
-            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode))
+            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode, self.dp_size))
         {
             return Err(PDRouterError::InvalidConfiguration { reason });
         }
@@ -615,6 +615,7 @@ impl PdRouterBase {
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+        let embeds = worker_type != WorkerType::Decode;
         let workers = build_dp_workers(
             &url,
             dp_size,
@@ -625,6 +626,15 @@ impl PdRouterBase {
             None,
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        if embeds {
+            if let Some(reason) = self.epd.as_ref().and_then(|epd| {
+                workers
+                    .iter()
+                    .find_map(|worker| epd.worker_error(worker.url(), true, 1))
+            }) {
+                return Err(PDRouterError::InvalidConfiguration { reason });
+            }
+        }
 
         if workers
             .iter()

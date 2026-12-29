@@ -4,13 +4,14 @@
 //! encodes which item, Mooncake transfers and the fan-out belong to the
 //! router's encoder stage (`routers::http::epd`).
 //!
-//! An encoder gets a prompt of bare placeholder markers, one per item, and
-//! returns one feature per item (range in the expanded prompt, and the
-//! CPU-side kwargs bytes) plus its `ec_transfer_params`. When every item
-//! comes back with an expansion and kwargs, PD gets those features at the
-//! spliced offsets and does not preprocess the media; the kwargs bytes are
-//! forwarded as the encoder sent them. vLLM refuses raw media mixed with
-//! features, so one item that cannot be featured sends every item raw.
+//! An encoder gets the request's text tokens plus this group's markers so
+//! the vision-token budget matches direct PD, and returns one feature per
+//! item (range in the expanded prompt, and the CPU-side kwargs bytes) plus
+//! its `ec_transfer_params`. When every item comes back with an expansion
+//! and kwargs, PD gets those features at the spliced offsets and does not
+//! preprocess the media; the kwargs bytes are forwarded as the encoder sent
+//! them. vLLM refuses raw media mixed with features, so one item that cannot
+//! be featured sends every item raw.
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value};
@@ -216,8 +217,9 @@ impl EncoderOptions {
 /// One encoder call: a group of a request's media parts.
 pub struct EncoderCall<'a> {
     pub engine_request_id: String,
-    /// Each part's template marker, concatenated in part order.
-    pub marker_ids: Vec<u32>,
+    /// Chat tokens the encoder uses for the vision-token budget: the
+    /// request's text plus this group's markers.
+    pub prompt_ids: Vec<u32>,
     pub parts: Vec<&'a MediaPart>,
     /// Where the encoder pushes the embeddings (Mooncake); sent as its
     /// `ec_transfer_params`.
@@ -230,7 +232,7 @@ pub struct Published {
     /// Encoder-cache key, which `ec_transfer_params` entries are keyed by.
     pub identifier: String,
     pub mm_hash: String,
-    /// The item's expansion, when the encoder's ranges tile its prompt.
+    /// The item's expansion, taken from the encoder's feature range.
     pub tokens: Option<Vec<u32>>,
     pub is_embed: Vec<bool>,
     /// The encoder's CPU-side kwargs, forwarded unchanged. `None` means the
@@ -294,8 +296,8 @@ fn rejects_request(status: &tonic::Status) -> bool {
     )
 }
 
-/// A prompt of the items' bare markers, one output token, prompt ids and
-/// placeholder ranges returned: the encoder needs the media, not the chat.
+/// The group's budget prompt, one output token, prompt ids and placeholder
+/// ranges returned. Surrounding text is part of the vision-token budget.
 fn encoder_request(
     options: &EncoderOptions,
     call: EncoderCall<'_>,
@@ -304,7 +306,7 @@ fn encoder_request(
         request_id: call.engine_request_id,
         model: options.model.clone(),
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
-            ids: call.marker_ids,
+            ids: call.prompt_ids,
         })),
         media: call.parts.iter().map(|part| part.raw.clone()).collect(),
         media_io_kwargs: options.media_io_kwargs.clone(),
@@ -364,13 +366,6 @@ fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<EncoderRepl
             spans.len()
         ));
     }
-    // A marker-only prompt expands into exactly its items' ranges.
-    let mut cursor = 0u64;
-    let tiles = spans.iter().all(|feature| {
-        let starts_here = feature.offset == cursor && feature.length > 0;
-        cursor = feature.offset.saturating_add(feature.length);
-        starts_here
-    }) && cursor == prompt.token_ids.len() as u64;
     let ec_transfer_params = reply
         .outputs
         .as_ref()
@@ -398,13 +393,13 @@ fn split_reply(reply: &pb::GenerateResponse, items: usize) -> Result<EncoderRepl
                 .and_then(|handle| handle.get("unavailable"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let tokens = if tiles {
-                let start = feature.offset as usize;
-                let end = start + feature.length as usize;
-                prompt.token_ids.get(start..end).map(|ids| ids.to_vec())
-            } else {
-                None
-            };
+            let start = feature.offset as usize;
+            let end = start.saturating_add(feature.length as usize);
+            let tokens = prompt
+                .token_ids
+                .get(start..end)
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| ids.to_vec());
             Some(Published {
                 tokens,
                 is_embed: feature.is_embed.clone(),

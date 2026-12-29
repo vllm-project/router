@@ -8,11 +8,12 @@
 //! cannot take the features. In E→P→D, "PD" below is P; D gets the
 //! same media and prompt without `ec_transfer_params`.
 //!
-//! Each encoder call gets its items' template markers. Splicing the
-//! encoders' placeholder ranges into PD's marker prompt gives PD's exact
-//! prompt for KV-aware selection and admission. Without Mooncake the stage
-//! runs before selection; Mooncake needs the consumer's address first, so it
-//! still runs after selection and routes on the marker prompt.
+//! Each encoder call gets the request's text plus that group's markers, so
+//! the vision-token budget matches direct PD. Splicing the encoders'
+//! placeholder ranges into PD's marker prompt gives PD's exact prompt for
+//! KV-aware selection and admission. Without Mooncake the stage runs before
+//! selection; Mooncake needs the consumer's address first, so it still runs
+//! after selection and routes on the marker prompt.
 //!
 //! When every item is featured, PD loads the embeddings from the EC
 //! connector. Otherwise every item goes raw and PD preprocesses them all. A
@@ -40,7 +41,7 @@ use crate::backend::frontend::{
 };
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -149,6 +150,18 @@ impl EncoderStage {
             }
         };
         let marker_ids = markers.as_deref().unwrap_or_default();
+        let prompt = prepared.tokenized.token_ids.clone();
+        let positions = markers.as_ref().and_then(|markers| {
+            marker_positions(&prompt, markers)
+                .inspect_err(|error| {
+                    warn_once(
+                        &MARKERS_NOT_FOUND,
+                        request_id,
+                        &format!("EPD markers not found in PD's prompt; PD preprocesses every item: {error}"),
+                    );
+                })
+                .ok()
+        });
         // A hard rejection is the request's fault, so PD would fail the same
         // way: it ends the fan-out. A transport or encoder failure does not:
         // those items degrade to raw media and the rest is still useful.
@@ -163,11 +176,16 @@ impl EncoderStage {
                             first,
                             &items[first].transfer_id,
                         ),
-                        marker_ids: group
-                            .items
-                            .iter()
-                            .flat_map(|&index| marker_ids[index].iter().copied())
-                            .collect(),
+                        prompt_ids: match positions.as_deref() {
+                            Some(positions) => {
+                                encoder_budget_prompt(&prompt, marker_ids, positions, &group.items)
+                            }
+                            None => group
+                                .items
+                                .iter()
+                                .flat_map(|&index| marker_ids[index].iter().copied())
+                                .collect(),
+                        },
                         parts: group
                             .items
                             .iter()
@@ -222,18 +240,6 @@ impl EncoderStage {
             }
         }
 
-        let prompt = prepared.tokenized.token_ids.clone();
-        let positions = markers.as_ref().and_then(|markers| {
-            marker_positions(&prompt, markers)
-                .inspect_err(|error| {
-                    warn_once(
-                        &MARKERS_NOT_FOUND,
-                        request_id,
-                        &format!("EPD markers not found in PD's prompt; PD preprocesses every item: {error}"),
-                    );
-                })
-                .ok()
-        });
         let assembled = assemble(
             &prompt,
             &items,
@@ -289,6 +295,36 @@ fn place_items(items: Vec<Item>, order: Option<&[MediaPartSource]>) -> Result<Ve
                 })
         })
         .collect()
+}
+
+/// The request's text plus this group's markers. Other groups' markers are
+/// dropped so placeholders still match the media on the call, while the
+/// text length that sets the vision-token budget stays that of the chat.
+fn encoder_budget_prompt(
+    prompt: &[u32],
+    markers: &[Vec<u32>],
+    positions: &[usize],
+    group: &[usize],
+) -> Vec<u32> {
+    let keep: HashSet<usize> = group.iter().copied().collect();
+    let mut out = Vec::with_capacity(prompt.len());
+    let mut cursor = 0;
+    for (index, marker) in markers.iter().enumerate() {
+        let at = positions[index];
+        if at < cursor {
+            return group
+                .iter()
+                .flat_map(|&index| markers[index].iter().copied())
+                .collect();
+        }
+        out.extend_from_slice(&prompt[cursor..at]);
+        if keep.contains(&index) {
+            out.extend_from_slice(marker);
+        }
+        cursor = at + marker.len();
+    }
+    out.extend_from_slice(&prompt[cursor..]);
+    out
 }
 
 /// Start of each item's marker in `prompt`. Items of one modality take that

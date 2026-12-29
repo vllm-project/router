@@ -1988,6 +1988,10 @@ impl Router {
         let prepared = &prepared;
         let injected_body = &injected_body;
         let completion = completion.as_ref();
+        let cache_tokens = prepared
+            .as_ref()
+            .filter(|_| !is_http)
+            .map(|prepared| prepared.cache_routing_token_ids());
         let placement = typed_placement::TypedPlacement::new(
             self,
             typed_req,
@@ -1998,6 +2002,7 @@ impl Router {
                 .as_ref()
                 .filter(|_| !is_http)
                 .map(|prepared| prepared.routing_token_ids()),
+            cache_tokens.as_deref(),
             completion,
         );
         let placement = &placement;
@@ -2294,7 +2299,7 @@ impl Router {
         if let Some(error) = self
             .epd
             .as_ref()
-            .and_then(|epd| epd.worker_error(worker_url))
+            .and_then(|epd| epd.worker_error(worker_url, self.intra_node_data_parallel_size))
         {
             return Err(error);
         }

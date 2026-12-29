@@ -39,6 +39,21 @@ impl PdRuntime {
         Arc::from([prepared.routing_token_ids().to_vec()])
     }
 
+    /// `cache_aware` Decode tags media spans with their identity so two items
+    /// that expand to the same pads do not share prefix credit. Other policies
+    /// still score the expanded pads.
+    fn grpc_pd_prompts(&self, prepared: &crate::backend::PreparedRequest) -> Arc<[Vec<u32>]> {
+        if self
+            .policy_registry
+            .get_decode_policy()
+            .needs_cache_routing_key()
+        {
+            Arc::from([prepared.cache_routing_token_ids()])
+        } else {
+            Self::grpc_pd_decode_commit_prompts(prepared)
+        }
+    }
+
     /// After P answers a raw fallback, the deferred Decode commit must score
     /// P's expanded prompt rather than the marker snapshot taken at admission.
     pub(in crate::routers::http::vllm_pd_router) async fn refresh_grpc_decode_commit_from_prepared(
@@ -48,7 +63,7 @@ impl PdRuntime {
         request: &Value,
         headers: Option<&HeaderMap>,
     ) {
-        let prompts = Self::grpc_pd_decode_commit_prompts(prepared);
+        let prompts = self.grpc_pd_prompts(prepared);
         if input.router_prompts.as_ref() == Some(&prompts) {
             return;
         }
@@ -92,7 +107,7 @@ impl PdRuntime {
                 return error.into_response();
             }
         }
-        let router_prompts: Arc<[Vec<u32>]> = Arc::from([prepared.routing_token_ids().to_vec()]);
+        let router_prompts = self.grpc_pd_prompts(&prepared);
         let Some(Admission {
             selection,
             attempt,
@@ -146,7 +161,7 @@ impl PdRuntime {
         // Admission may have scored the marker prompt: Mooncake encodes only
         // after the pair is chosen. The deferred Decode commit runs after that
         // encode, so it prices the prompt PD will actually see.
-        let commit_prompts = Self::grpc_pd_decode_commit_prompts(&prepared);
+        let commit_prompts = self.grpc_pd_prompts(&prepared);
         let commit_decode_tokens = if attempt.decode_pending_commit()
             && commit_prompts.as_ref() != router_prompts.as_ref()
         {
@@ -577,6 +592,21 @@ impl PdRuntime {
             Some(&request_id),
         );
         if decode_params.is_none() {
+            if prepared.metadata_only_media() {
+                attempt.release();
+                warn!(
+                    "No kv_transfer_params for prefill {}; refusing metadata-only Decode",
+                    prefill_base_url
+                );
+                RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+                RouterMetrics::record_pd_request(path);
+                RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    "Prefill returned no KV transfer params for metadata-only media",
+                )
+                    .into_response();
+            }
             warn!(
                 "No kv_transfer_params for prefill {}, decode will proceed without them",
                 prefill_base_url

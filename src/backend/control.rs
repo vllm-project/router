@@ -121,15 +121,24 @@ fn grpc_engine_release(version: &str) -> Option<(u64, u64, u64)> {
 }
 
 // Keep unrecognized builds distinct from known old releases. Native P/D
-// only warns about old releases, but Program P/D requires a verified floor.
-fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
+// only warns about old releases, but Program P/D and gRPC EPD require a
+// verified floor. A prerelease of the floor (`0.36.0.dev1`) is not enough.
+fn grpc_release_at_least(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
     static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^v?(\d+)\.(\d+)\.(\d+)((?:a|b|rc|\.dev)\d+)?(?:\.post\d+(?:\.dev\d+)?)?(?:\+[a-z0-9._-]+)?$").unwrap()
     });
     let parts = RELEASE.captures(version.trim())?;
     let number = |i: usize| parts[i].parse::<u64>().ok();
     let release = (number(1)?, number(2)?, number(3)?);
-    Some(release > (0, 30, 0) || (release == (0, 30, 0) && parts.get(4).is_none()))
+    Some(release > floor || (release == floor && parts.get(4).is_none()))
+}
+
+fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
+    grpc_release_at_least(version, (0, 30, 0))
+}
+
+fn supports_grpc_prompt_media(version: &str) -> Option<bool> {
+    grpc_release_at_least(version, (0, 36, 0))
 }
 
 /// True when `version` is a dotted release older than 0.30.0.
@@ -259,9 +268,7 @@ pub(crate) async fn refuse_grpc_epd_without_prompt_media<'a>(
         )
         .await
         {
-            Ok(info)
-                if grpc_engine_release(&info.engine_version)
-                    .is_some_and(|release| release >= (0, 36, 0)) => {}
+            Ok(info) if supports_grpc_prompt_media(&info.engine_version) == Some(true) => {}
             Ok(info) => {
                 return Err(format!(
                     "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later so the encoder can return PromptInfo.media and the consumer can accept ResponseOptions.prompt_media. {url} reports engine version {}. Start without --epd-config for text-only serving, or upgrade the worker.",
@@ -423,6 +430,13 @@ mod tests {
             Some(true)
         );
         assert_eq!(supports_grpc_kv_transfer("vllm-0.29.0"), None);
+        assert_eq!(supports_grpc_prompt_media("0.36.0"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("v0.36.0+cu129"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("0.36.0.dev1"), Some(false));
+        assert_eq!(supports_grpc_prompt_media("0.36.0rc1"), Some(false));
+        assert_eq!(supports_grpc_prompt_media("0.37.0.dev1"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("2026-nightly"), None);
+        assert_eq!(supports_grpc_prompt_media("mock"), None);
         assert!(!grpc_engine_version_older_than_0_30("0.30.0"));
         assert!(!grpc_engine_version_older_than_0_30("0.32.0"));
         assert!(!grpc_engine_version_older_than_0_30("mock"));

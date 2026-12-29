@@ -92,7 +92,7 @@ fn options_carry_only_what_the_proto_can_express() {
 }
 
 #[test]
-fn encoder_request_is_a_marker_prompt_with_one_output_token() {
+fn encoder_request_keeps_the_chat_text_for_the_vision_budget() {
     let options = EncoderOptions::from_request(
         &serde_json::from_value(json!({"model": "m", "messages": []})).unwrap(),
     )
@@ -104,13 +104,17 @@ fn encoder_request_is_a_marker_prompt_with_one_output_token() {
         &options,
         EncoderCall {
             engine_request_id: "req:0:abc".into(),
-            marker_ids: vec![1],
+            prompt_ids: vec![50, 1, 51],
             parts: vec![&part],
             ec_transfer_params: Some(push),
         },
     )
     .unwrap();
     assert_eq!(request.request_id, "req:0:abc");
+    let Some(pb::generate_request::Prompt::TokenIds(ids)) = &request.prompt else {
+        panic!("token ids expected");
+    };
+    assert_eq!(ids.ids, [50, 1, 51]);
     assert_eq!(request.media, std::slice::from_ref(&part.raw));
     assert_eq!(request.stopping.unwrap().max_new_tokens, 1);
     let response = request.response.unwrap();
@@ -214,17 +218,32 @@ fn encoder_reply_splits_by_placeholder_ranges() {
     assert_eq!(split.items[2], published("c", Some(vec![1, 1]), None));
     assert_eq!(split.ec_transfer_params.len(), 2);
 
-    // Ranges that do not tile the prompt give no expansion, only the report.
+    // Text around the features is the vision budget; each range still expands.
+    let with_text = reply(
+        vec![50, 1, 1, 1, 51],
+        &[("a", 1, 3, grid.clone())],
+        json!({"a": {}}),
+    );
+    let split = split_reply(&with_text, 1).unwrap();
+    assert_eq!(
+        split.items[0],
+        published("a", Some(vec![1, 1, 1]), Some(b"grid"))
+    );
+
     let gap = reply(
         vec![1, 1, 9, 1],
         &[("a", 0, 2, grid.clone()), ("b", 3, 1, grid)],
         json!({"a": {}, "b": {}}),
     );
     let split = split_reply(&gap, 2).unwrap();
-    assert!(split
-        .items
-        .iter()
-        .all(|p| p.as_ref().unwrap().tokens.is_none()));
+    assert_eq!(
+        split.items[0].as_ref().unwrap().tokens.as_deref(),
+        Some(&[1, 1][..])
+    );
+    assert_eq!(
+        split.items[1].as_ref().unwrap().tokens.as_deref(),
+        Some(&[1][..])
+    );
 
     let short = reply(vec![1], &[("a", 0, 1, Some(b"grid".to_vec()))], json!({}));
     assert!(split_reply(&short, 2)

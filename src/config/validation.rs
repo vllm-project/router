@@ -21,22 +21,34 @@ impl EpdConfig {
     /// for a combined PD or P worker, which receives the embeddings. A push
     /// connector has no address for a consumer that is not in the map, so its
     /// media requests would fail.
-    pub(crate) fn worker_error(&self, url: &str, embeds: bool) -> Option<String> {
+    pub(crate) fn worker_error(&self, url: &str, embeds: bool, dp_size: usize) -> Option<String> {
         let expected = match (self.is_grpc(), crate::backend::is_grpc_url(url)) {
             (true, false) => "a grpc://",
             (false, true) => "an http(s)://",
-            _ if embeds
-                && !self.consumer_zmq_addrs.is_empty()
-                && !self
-                    .consumer_zmq_addrs
-                    .keys()
-                    .any(|key| key == url || key.rsplit_once('@').is_some_and(|k| k.0 == url)) =>
-            {
-                return Some(format!("EPD consumer_zmq_addrs has no address for {url}"));
+            _ if embeds && !self.consumer_zmq_addrs.is_empty() => {
+                for resolved in resolved_consumer_urls(url, dp_size.max(1)) {
+                    if !self.consumer_zmq_addrs.contains_key(&resolved) {
+                        return Some(format!(
+                            "EPD consumer_zmq_addrs has no address for {resolved}"
+                        ));
+                    }
+                }
+                return None;
             }
             _ => return None,
         };
         Some(format!("EPD encoders need {expected} worker, not {url}"))
+    }
+}
+
+/// Ranks `url` would register at `dp_size`. A pinned `@rank` stays one URL;
+/// a bare URL expands to every rank so an incomplete Mooncake map cannot
+/// accept a base address when only one sibling is mapped.
+fn resolved_consumer_urls(url: &str, dp_size: usize) -> Vec<String> {
+    match crate::backend::parse_dp_rank(url) {
+        Some(_) => vec![url.to_string()],
+        None if dp_size > 1 => (0..dp_size).map(|rank| format!("{url}@{rank}")).collect(),
+        None => vec![url.to_string()],
     }
 }
 
@@ -1749,6 +1761,27 @@ mod tests {
             .insert("grpc://prefill:9000".into(), "tcp://prefill:5555".into());
         config.epd = Some(mooncake);
         ConfigValidator::validate(&config).unwrap();
+    }
+
+    #[test]
+    fn worker_error_rejects_every_unmapped_expanded_rank() {
+        let epd = EpdConfig {
+            encoder_urls: vec!["grpc://encoder:9000".into()],
+            consumer_zmq_addrs: [("grpc://pd:50051@0".into(), "tcp://127.0.0.1:1".into())].into(),
+        };
+        assert!(epd.worker_error("grpc://pd:50051@0", true, 2).is_none());
+        let error = epd
+            .worker_error("grpc://pd:50051", true, 2)
+            .expect("bare URL must not join on a partial map");
+        assert!(error.contains("@1"), "{error}");
+        assert!(epd
+            .worker_error("grpc://pd:50051@1", true, 2)
+            .unwrap()
+            .contains("@1"));
+        let mut both = epd.clone();
+        both.consumer_zmq_addrs
+            .insert("grpc://pd:50051@1".into(), "tcp://127.0.0.1:2".into());
+        assert!(both.worker_error("grpc://pd:50051", true, 2).is_none());
     }
 
     #[test]

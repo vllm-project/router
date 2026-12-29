@@ -94,6 +94,42 @@ impl PreparedRequest {
             .unwrap_or(&self.tokenized.token_ids)
     }
 
+    /// Token ids for `cache_aware` prefix matching. Admission still uses
+    /// [`Self::routing_token_ids`]: the expanded length is unchanged. Media
+    /// spans are tagged with their identity so two items that expand to the
+    /// same pads do not share prefix credit after the first media item. A
+    /// missing hash credits only the text before that item.
+    pub fn cache_routing_token_ids(&self) -> Vec<u32> {
+        let ids = self.routing_token_ids();
+        let Some(media) = self.encoded_media() else {
+            return ids.to_vec();
+        };
+        let mut tagged = ids.to_vec();
+        let mut first_media = None;
+        for item in &media.items {
+            let Some(pb::media_item::Source::Features(feature)) = &item.source else {
+                continue;
+            };
+            let start = feature.offset as usize;
+            let len = feature.length as usize;
+            first_media = Some(first_media.unwrap_or(start));
+            let identity = feature
+                .mm_hash
+                .as_deref()
+                .filter(|hash| !hash.is_empty())
+                .or(Some(feature.identifier.as_str()).filter(|id| !id.is_empty()));
+            let Some(identity) = identity else {
+                return ids[..first_media.unwrap_or(0).min(ids.len())].to_vec();
+            };
+            if start.saturating_add(len) > tagged.len() {
+                continue;
+            }
+            let tag = media_identity_tokens(identity, len);
+            tagged[start..start + len].copy_from_slice(&tag);
+        }
+        tagged
+    }
+
     pub fn media(&self) -> Option<&MediaState> {
         self.handle.media.as_ref()
     }
@@ -131,6 +167,12 @@ impl PreparedRequest {
         self.encoded_media().is_some_and(GrpcMedia::has_raw_items)
     }
 
+    /// Featured embeddings with no raw media: Decode needs a KV handoff to
+    /// obtain them. Text-only and raw-fallback-before-P are false.
+    pub fn metadata_only_media(&self) -> bool {
+        self.encoded_media().is_some_and(GrpcMedia::metadata_only)
+    }
+
     /// Exact prompt length the worker receives. `None` while EPD media still
     /// sit at unexpanded markers: the marker prompt is shorter than the
     /// worker's, so it must not be reported as exact.
@@ -160,6 +202,19 @@ pub enum MediaState {
         order: Option<Vec<MediaPartSource>>,
     },
     Encoded(Box<GrpcMedia>),
+}
+
+fn media_identity_tokens(identity: &str, len: usize) -> Vec<u32> {
+    let bytes = identity.as_bytes();
+    (0..len)
+        .map(|i| {
+            let mut n = 0x9e37_79b9u32.wrapping_mul((i as u32).wrapping_add(1));
+            for &byte in bytes {
+                n = n.rotate_left(5) ^ u32::from(byte);
+            }
+            n
+        })
+        .collect()
 }
 
 impl MediaState {
@@ -213,6 +268,10 @@ impl GrpcMedia {
         self.items
             .iter()
             .any(|item| !matches!(item.source, Some(pb::media_item::Source::Features(_))))
+    }
+
+    fn metadata_only(&self) -> bool {
+        !self.items.is_empty() && !self.has_raw_items()
     }
 
     /// What D gets after P preprocessed raw media: P's expanded prompt and
@@ -944,6 +1003,64 @@ mod tests {
         };
         assert_eq!(media.items.len(), 1);
         assert!(media.ec_transfer_params.is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_routing_tokens_tag_media_identity_and_keep_length() {
+        let frontend = EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 2, 2, 2, 51]);
+        let video: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "http://x/a.mp4"}}
+            ]}]
+        }))
+        .unwrap();
+        let mut prepared = frontend.prepare_with_media(video).await.unwrap();
+        let feature = |hash: &str| pb::MediaItem {
+            source: Some(pb::media_item::Source::Features(
+                pb::PreprocessedMediaFeatures {
+                    identifier: hash.into(),
+                    mm_hash: Some(hash.into()),
+                    offset: 1,
+                    length: 3,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let pads: Arc<[u32]> = Arc::from([50, 2, 2, 2, 51]);
+        prepared.set_media(GrpcMedia {
+            items: vec![feature("vid-a")],
+            routing_token_ids: Some(pads.clone()),
+            ..Default::default()
+        });
+        let a = prepared.cache_routing_token_ids();
+        assert_eq!(a.len(), 5);
+        assert_eq!(a[0], 50);
+        assert_ne!(&a[1..4], &[2, 2, 2]);
+        prepared.set_media(GrpcMedia {
+            items: vec![feature("vid-b")],
+            routing_token_ids: Some(pads.clone()),
+            ..Default::default()
+        });
+        let b = prepared.cache_routing_token_ids();
+        assert_eq!(b.len(), prepared.routing_token_ids().len());
+        assert_ne!(a, b);
+        prepared.set_media(GrpcMedia {
+            items: vec![pb::MediaItem {
+                source: Some(pb::media_item::Source::Features(
+                    pb::PreprocessedMediaFeatures {
+                        offset: 1,
+                        length: 3,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }],
+            routing_token_ids: Some(pads),
+            ..Default::default()
+        });
+        assert_eq!(prepared.cache_routing_token_ids(), vec![50]);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -43,11 +43,11 @@ fn text_chat() -> ChatCompletionRequest {
     .unwrap()
 }
 
-fn video_chat(stream: bool) -> ChatCompletionRequest {
+fn video_at(url: &str, stream: bool) -> ChatCompletionRequest {
     serde_json::from_value(json!({
         "model": "test-model",
         "messages": [{"role": "user", "content": [
-            {"type": "video_url", "video_url": {"url": "http://x/a.mp4"}},
+            {"type": "video_url", "video_url": {"url": url}},
             {"type": "text", "text": "describe"},
         ]}],
         "media_io_kwargs": {"video": {"fps": 2.0}},
@@ -55,6 +55,10 @@ fn video_chat(stream: bool) -> ChatCompletionRequest {
         "stream": stream,
     }))
     .unwrap()
+}
+
+fn video_chat(stream: bool) -> ChatCompletionRequest {
+    video_at("http://x/a.mp4", stream)
 }
 
 /// A finished reply that describes `token_ids` with one expanded video.
@@ -108,6 +112,17 @@ fn answer_next(server: &MockVllmRsServer, reply: pb::GenerateResponse) {
 
 fn encode_next(encoder: &MockVllmRsServer, finish_reason: FinishReason) {
     answer_next(encoder, described(vec![2; 3], 0, finish_reason, None));
+}
+
+fn encode_identity(encoder: &MockVllmRsServer, identity: &str) {
+    let mut reply = described(vec![2; 3], 0, FinishReason::Length, None);
+    if let Some(info) = reply.prompt_info.as_mut() {
+        if let Some(Source::Features(feature)) = &mut info.media[0].source {
+            feature.identifier = identity.into();
+            feature.mm_hash = Some(identity.into());
+        }
+    }
+    answer_next(encoder, reply);
 }
 
 fn fail_next(server: &MockVllmRsServer) {
@@ -190,6 +205,10 @@ async fn read(response: Response) -> (StatusCode, String) {
 
 async fn send(router: &dyn RouterTrait, stream: bool) -> (StatusCode, String) {
     read(router.route_chat(None, &video_chat(stream), None).await).await
+}
+
+async fn send_video(router: &dyn RouterTrait, url: &str) -> (StatusCode, String) {
+    read(router.route_chat(None, &video_at(url, false), None).await).await
 }
 
 fn last_request(server: &MockVllmRsServer) -> pb::GenerateRequest {
@@ -796,7 +815,25 @@ fn cache_aware_decode() -> PolicyConfig {
 #[tokio::test]
 async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
     let encoder = spawn_epd().await;
-    let prefill = spawn_epd().await;
+    // Pull-style handoff so the first featured request is 200 (metadata-only
+    // Decode requires KV params) without caching a NIXL push identity. A push
+    // identity would pin Decode to the admission pick and hide whether commit
+    // scored P's expansion.
+    let kv_handoff = json!({
+        "do_remote_prefill": true,
+        "do_remote_decode": false,
+        "remote_engine_id": "P",
+        "remote_block_ids": [[7, 8]],
+        "remote_host": "prefill",
+        "remote_port": 5600,
+        "tp_size": 1,
+    });
+    let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: Some(kv_handoff.clone()),
+        server_info: mock_reporting("0.36.0").server_info,
+        ..Default::default()
+    })
+    .await;
     let hold = HoldGate::new(1);
     let marker_decode = MockVllmRsServer::spawn_with_state(MockVllmRs {
         hold: Some(hold.clone()),
@@ -861,7 +898,7 @@ async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
     fail_next(&encoder);
     answer_next(
         &prefill,
-        described(EXPANDED.to_vec(), 1, FinishReason::Length, None),
+        described(EXPANDED.to_vec(), 1, FinishReason::Length, Some(kv_handoff)),
     );
     assert_eq!(send(router.as_ref(), false).await.0, StatusCode::OK);
     assert_eq!(
@@ -870,6 +907,73 @@ async fn decode_commit_scores_prefill_expansion_after_raw_fallback() {
         "Decode commit must follow P's expanded prompt"
     );
     assert_features(&last_request(&expanded_decode));
+}
+
+/// Two videos can expand to the same pad ids. `cache_aware` must not credit
+/// the second item as a prefix of the first. Scoring the pads alone sends
+/// both to the warmed worker; tagging the media identity sends the second
+/// to the idle worker.
+#[tokio::test]
+async fn cache_aware_does_not_credit_shared_media_pads() {
+    let encoder = spawn_epd().await;
+    let hold = HoldGate::new(1);
+    let worker_a = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        hold: Some(hold.clone()),
+        server_info: mock_reporting("0.36.0").server_info,
+        ..Default::default()
+    })
+    .await;
+    let worker_b = spawn_epd().await;
+    let config = RouterConfig {
+        policy: cache_aware_decode(),
+        ..epd_config(&encoder, None)
+    };
+    vllm_router_rs::config::ConfigValidator::validate(&config).unwrap();
+    let router = Arc::new(
+        Router::new(
+            vec![worker_a.grpc_url.clone()],
+            &create_test_context(config),
+        )
+        .await
+        .unwrap(),
+    );
+    router.pin_test_token_ids(PROMPT.to_vec());
+
+    encode_identity(&encoder, "vid-a");
+    assert_eq!(
+        send_video(router.as_ref(), "http://x/a.mp4").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(worker_a.captured().len(), 1);
+
+    encode_identity(&encoder, "vid-a");
+    let held = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            router
+                .route_chat(None, &video_at("http://x/a.mp4", false), None)
+                .await
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while worker_a.captured().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(worker_a.captured().len(), 2);
+    router.add_worker(&worker_b.grpc_url).await.unwrap();
+
+    encode_identity(&encoder, "vid-b");
+    assert_eq!(
+        send_video(router.as_ref(), "http://x/b.mp4").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        worker_b.captured().len(),
+        1,
+        "different media identity must not stick to the warmed worker's pads"
+    );
+    hold.release();
+    assert_eq!(read(held.await.unwrap()).await.0, StatusCode::OK);
 }
 
 /// The proto has no `video.num_frames` field. Dropping it would sample with
@@ -953,4 +1057,80 @@ async fn media_io_kwargs_num_frames_is_client_error_without_encoder_call() {
     );
     assert!(encoder.captured().is_empty());
     assert!(pd.captured().is_empty());
+}
+
+/// Featured media on the serial NIXL path needs P's KV handoff. Decode with
+/// metadata only and no transfer is a 502, not a mock 200.
+#[tokio::test]
+async fn serial_nixl_refuses_metadata_decode_without_kv_handoff() {
+    let encoder = spawn_epd().await;
+    let prefill = spawn_epd().await;
+    let decode = spawn_epd().await;
+    let router = split_router(&encoder, &prefill, &decode).await;
+    encode_next(&encoder, FinishReason::Length);
+    let (status, body) = send(&router, false).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains("KV transfer"), "{body}");
+    assert_eq!(decode.captured().len(), 0, "Decode must not be called");
+    assert_eq!(prefill.captured().len(), 1);
+
+    let (status, body) = read(router.route_chat(None, &text_chat(), None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(decode.captured().len(), 1);
+}
+
+/// A base PD URL expands to every DP rank. One mapped sibling is not enough.
+#[tokio::test]
+async fn epd_add_refuses_a_bare_url_when_a_rank_is_unmapped() {
+    let encoder = spawn_epd().await;
+    let pd = spawn_epd().await;
+    let mapped = format!("{}@0", pd.grpc_url);
+    let mut config = epd_config(&encoder, Some((&mapped, "tcp://127.0.0.1:1")));
+    config.intra_node_data_parallel_size = 2;
+    let router = Router::new(vec![mapped.clone()], &create_test_context(config))
+        .await
+        .unwrap();
+    let error = router.add_worker(&pd.grpc_url).await.unwrap_err();
+    assert!(error.contains("@1"), "{error}");
+    assert!(
+        error.contains("consumer_zmq_addrs has no address"),
+        "{error}"
+    );
+}
+
+/// `wait_for_healthy_workers` returns once one encoder is up. GetServerInfo
+/// for a sibling still loading must retry inside the startup budget.
+#[tokio::test]
+async fn epd_startup_retries_a_late_encoder_get_server_info() {
+    let ready = spawn_epd().await;
+    let late = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        server_info: mock_reporting("0.36.0").server_info,
+        server_info_failures_remaining: Arc::new(AtomicUsize::new(2)),
+        ..Default::default()
+    })
+    .await;
+    let pd = spawn_epd().await;
+    let mut config = epd_config(&ready, None);
+    config.epd.as_mut().unwrap().encoder_urls = vec![ready.grpc_url.clone(), late.grpc_url.clone()];
+    config.worker_startup_check_interval_secs = 0;
+    Router::new(vec![pd.grpc_url.clone()], &create_test_context(config))
+        .await
+        .unwrap();
+}
+
+/// Nightly and `.dev` strings are not a Prompt.Media release.
+#[tokio::test]
+async fn epd_startup_refuses_unparseable_and_prerelease_versions() {
+    for version in ["2026-nightly", "0.36.0.dev1"] {
+        let encoder = MockVllmRsServer::spawn_with_state(mock_reporting(version)).await;
+        let pd = spawn_epd().await;
+        let error = Router::new(
+            vec![pd.grpc_url.clone()],
+            &create_test_context(epd_config(&encoder, None)),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("0.36.0"), "{version}: {error}");
+        assert!(error.contains(&encoder.grpc_url), "{version}: {error}");
+    }
 }

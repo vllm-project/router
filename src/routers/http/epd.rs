@@ -15,6 +15,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::future::Future;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 mod assign;
@@ -150,8 +151,8 @@ impl EncoderStage {
     }
 
     /// See [`EpdConfig::worker_error`]; this router's workers are combined PD.
-    pub(super) fn worker_error(&self, url: &str) -> Option<String> {
-        self.config.worker_error(url, true)
+    pub(super) fn worker_error(&self, url: &str, dp_size: usize) -> Option<String> {
+        self.config.worker_error(url, true, dp_size)
     }
 
     /// Whether the encoder stage must wait for the consumer to be selected:
@@ -172,6 +173,7 @@ impl EncoderStage {
         if !config.is_grpc() {
             return Ok(());
         }
+        let deadline = Instant::now() + Duration::from_secs(worker_startup_timeout_secs);
         crate::routers::http::router::Router::wait_for_healthy_workers_with_auth(
             &config.encoder_urls,
             worker_startup_timeout_secs,
@@ -179,12 +181,33 @@ impl EncoderStage {
             |url| auth.key_for(url),
         )
         .await?;
-        let urls = config
+        let urls: Vec<&str> = config
             .encoder_urls
             .iter()
             .chain(consumer_urls.iter())
-            .map(String::as_str);
-        crate::backend::control::refuse_grpc_epd_without_prompt_media(urls, auth).await
+            .map(String::as_str)
+            .collect();
+        loop {
+            match crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                urls.iter().copied(),
+                auth,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if error.contains("could not read the engine version") => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    let pause = Duration::from_secs(worker_startup_check_interval_secs)
+                        .max(Duration::from_millis(50))
+                        .min(remaining);
+                    tokio::time::sleep(pause).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 

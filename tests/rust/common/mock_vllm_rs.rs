@@ -115,6 +115,9 @@ pub struct MockVllmRs {
     /// Discovery RPC name and whether its metadata matched the credential gate.
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
     pub server_info: pb::ServerInfo,
+    /// Transient GetServerInfo failures before a successful reply. Health
+    /// still reports SERVING so startup can pass the shared host probe.
+    pub server_info_failures_remaining: Arc<AtomicUsize>,
     pub served_model_name: String,
     pub served_model_aliases: Vec<String>,
     pub supports_token_ids_input: bool,
@@ -196,6 +199,7 @@ impl Default for MockVllmRs {
                 engine_version: "0.30.0".into(),
                 ..Default::default()
             },
+            server_info_failures_remaining: Arc::new(AtomicUsize::new(0)),
             served_model_name: String::new(),
             served_model_aliases: Vec::new(),
             supports_token_ids_input: true,
@@ -617,6 +621,13 @@ macro_rules! mock_control {
                 request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 self.verify_control("GetServerInfo", &request)?;
+                if self
+                    .server_info_failures_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(Status::unavailable("encoder still loading"));
+                }
                 Ok(Response::new(self.server_info.clone()))
             }
 
