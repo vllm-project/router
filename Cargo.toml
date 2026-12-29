@@ -115,6 +115,9 @@ vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf12
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
+# Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
+# finds the package by name under rust/src/. Override with a path patch
+# to a local checkout if you already have the rust workspace.
 vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
 vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
 vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }

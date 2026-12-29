@@ -21,6 +21,8 @@ from uuid import uuid4
 
 from tests.python.e2e.function.helpers import launch
 
+VLLM_VERSION = "0.36.0"
+
 
 def _required_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
@@ -121,7 +123,7 @@ def slurm_workers(case: dict, protocol: str, directory: Path):
                 raise RuntimeError(f"Unexpected allocation for {role}: {worker}")
             if worker["role"] != role or worker["protocol"] != protocol:
                 raise RuntimeError(f"Unexpected endpoint for {role}: {worker}")
-            if not worker["listener_owned"] or worker["vllm_version"] != "0.30.0":
+            if not worker["listener_owned"] or worker["vllm_version"] != VLLM_VERSION:
                 raise RuntimeError(f"Invalid worker readiness: {worker}")
             workers.append(worker)
         # Detect a worker that died while its peer loaded.
@@ -142,8 +144,11 @@ def worker_main(args):
         raise RuntimeError(
             f"Worker requires {tp} GPUs; visible={torch.cuda.device_count()}"
         )
-    if version("vllm") != "0.30.0":
-        raise RuntimeError("Hybrid acceptance requires vLLM 0.30.0")
+    worker_version = version("vllm")
+    if worker_version != VLLM_VERSION:
+        raise RuntimeError(
+            f"Hybrid acceptance requires vLLM {VLLM_VERSION}, found {worker_version}"
+        )
     (rank,) = case["router_params"]["--kv-hybrid-layout"]["ranks"]
     host = os.environ.get("SLURMD_NODENAME") or socket.gethostname()
     ip = socket.gethostbyname(host)
@@ -244,7 +249,7 @@ def worker_main(args):
                 "gpu_count": tp,
                 "pid": proc.pid,
                 "listener_owned": True,
-                "vllm_version": version("vllm"),
+                "vllm_version": worker_version,
                 "url": url,
                 "http_url": http_url,
                 "live": f"tcp://{ip}:{live}",
