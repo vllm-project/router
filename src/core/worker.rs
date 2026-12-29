@@ -64,9 +64,8 @@ pub(crate) async fn fetch_worker_load(
     api_key: Option<&str>,
 ) -> Option<isize> {
     // Normalize like the cache flush path so a configured trailing slash
-    // does not produce `//get_load`.
-    let base_url = base_url.trim_end_matches('/');
-    let url = format!("{base_url}/get_load");
+    // does not produce `//load`. vLLM serves GET /load as {"server_load": N}.
+    let url = worker_load_endpoint(base_url);
     let request = worker_get(client, &url, api_key);
     let response = match crate::otel_http::send_request(request).await {
         Ok(response) if response.status().is_success() => response,
@@ -79,13 +78,31 @@ pub(crate) async fn fetch_worker_load(
             return None;
         }
     };
-    match response.json::<serde_json::Value>().await {
-        Ok(body) => body.get("load")?.as_i64().map(|load| load as isize),
+    match response.bytes().await {
+        Ok(bytes) => match parse_reported_server_load(&bytes) {
+            Some(load) => Some(load),
+            None => {
+                tracing::debug!(%base_url, "no integer server_load in load response");
+                None
+            }
+        },
         Err(error) => {
             tracing::debug!(%base_url, %error, "Failed to read worker load");
             None
         }
     }
+}
+
+/// vLLM `GET /load` URL after the caller has stripped a DP `@rank` suffix.
+pub(crate) fn worker_load_endpoint(base_url: &str) -> String {
+    format!("{}/load", base_url.trim_end_matches('/'))
+}
+
+/// vLLM `GET /load` body. A negative count is not a sample; keep the local counter.
+pub(crate) fn parse_reported_server_load(bytes: &[u8]) -> Option<isize> {
+    let data: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let load = data.get("server_load").and_then(|v| v.as_i64())?;
+    (load >= 0).then_some(load as isize)
 }
 
 /// Core worker abstraction that represents a backend service
@@ -657,7 +674,7 @@ impl BasicWorker {
         self
     }
 
-    /// Engine-discovered P/D workers are built per request outside WorkerRegistry.
+    /// Engine-discovered P/D workers are built outside WorkerRegistry.
     pub(crate) fn with_discovery_metrics(mut self) -> Self {
         self.load = Arc::new(WorkerLoad {
             discovery_load_key: Some(RouterMetrics::worker_load_key(self.url())),

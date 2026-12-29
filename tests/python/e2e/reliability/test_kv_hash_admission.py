@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tests.python.e2e.acc.runtime import ResponseGate, Scenario, wait_for
+from tests.python.e2e.helpers.kv_runtime import ResponseGate, Scenario, wait_for
 
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
@@ -104,6 +104,14 @@ def test_missing_hash_uses_event_validation(admission_case, valid_event_hash):
                 "default KV hash root does not match" in line for line in case.lines()
             ),
             "rejection of the incompatible root event",
+        )
+        assert (
+            case.metric(
+                "vllm_router_kv_events_total",
+                event_type="stored",
+                status="root_hash_mismatch",
+            )
+            >= 1
         )
     case.assert_a_credit(valid_event_hash, tokens=target, actual_cached=32)
     case.check_b()

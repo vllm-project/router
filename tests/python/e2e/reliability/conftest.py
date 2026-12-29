@@ -15,11 +15,11 @@ if str(ROOT) not in sys.path:
 
 @pytest.fixture
 def acc_case(tmp_path, request):
-    from tests.python.e2e.acc.runtime import Scenario
+    from tests.python.e2e.helpers.kv_runtime import Scenario
 
     strict = getattr(request, "param", False)
     scenario = Scenario(tmp_path, strict=strict).start()
-    print(f"[acc] scenario artifacts: {tmp_path}", flush=True)
+    print(f"[reliability] scenario artifacts: {tmp_path}", flush=True)
     try:
         yield scenario
     finally:
