@@ -5,19 +5,20 @@
 
 use crate::core::{Worker, WorkerLoadGuard};
 use rand::Rng;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
 mod factory;
-pub(crate) mod hash_key;
 mod kv_aware;
 mod least_load;
+pub(crate) mod pd;
 mod power_of_two;
+pub(crate) mod prefill_charge;
 mod random;
 mod registry;
+pub(crate) mod regular;
 mod rendezvous_hash;
 mod round_robin;
 mod sticky_least_loaded;
@@ -28,7 +29,6 @@ pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
@@ -41,38 +41,21 @@ pub use kv_aware::{
     WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
-    select_with_kv_observation, ObservedKvSelection, QualifiedKvInput, ValidatedWorkPrices,
+    register_kv_target_for_policy, select_with_kv_observation,
+    select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
+    ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
+pub use prefill_charge::PrefillCharge;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
 pub use round_robin::RoundRobinPolicy;
-pub use sticky_least_loaded::{PrefillLoad, StickyLeastLoadedPolicy};
+pub use sticky_least_loaded::StickyLeastLoadedPolicy;
 
-/// HTTP headers passed to policies for routing decisions
-/// Key is lowercase header name, value is header value
-pub type RequestHeaders = HashMap<String, String>;
-
-/// Prompt work a P/D prefill pick adds to its worker, as the policy sizes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrefillCharge {
-    /// Prompt tokens the worker has to compute.
-    pub new_tokens: u64,
-    /// Prompt tokens the worker is expected to hold already.
-    pub cached_tokens: u64,
-}
-
-impl PrefillCharge {
-    /// A prompt that nothing is cached for.
-    pub fn whole(prompt_tokens: u64) -> Self {
-        Self {
-            new_tokens: prompt_tokens,
-            cached_tokens: 0,
-        }
-    }
-}
+pub use crate::request_identity::RequestHeaders;
 
 /// Coordinates selection and reservation for one worker pool.
 ///
@@ -166,6 +149,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         false
     }
 
+    /// Whether a P/D prefill stage ranks this policy's candidates by their
+    /// in-flight prompt tokens instead of in-flight requests, and charges each
+    /// prefill pick its prompt work (see [`prefill_charge`]). A session pin in
+    /// front of the policy then places new sessions by those loads, not by its
+    /// session counts. The stage still compares request counts while any
+    /// eligible candidate holds a request of unknown size.
+    fn ranks_prefill_by_tokens(&self) -> bool {
+        false
+    }
+
     /// Pick from `(worker index, load)` pairs the caller built from healthy,
     /// allowed workers. Called only when [`Self::ranks_by_load`] is true.
     fn select_by_loads(
@@ -176,28 +169,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         None
     }
 
-    /// Whether a P/D prefill stage passes this policy each candidate's
-    /// in-flight prompt tokens as its [`Worker::load`] instead of its in-flight
-    /// requests. The stage still passes request counts while any eligible
-    /// candidate holds a request of unknown size. Only a policy whose
-    /// [`Self::select_prefill`] sizes its picks may answer yes: those sizes are
-    /// the token counts.
-    fn ranks_prefill_by_tokens(&self) -> bool {
-        false
-    }
-
-    /// Select a P/D prefill worker, with the prompt work the pick adds to it
-    /// when this policy sizes requests. P/D admission charges that work to the
-    /// worker until the prefill leg ends. The default sizes nothing, so the
-    /// request is counted without tokens.
-    fn select_prefill(
+    /// Count a request that a session pin placed on `worker` without running
+    /// this policy. `prompt` is the prefix selection prepared for that worker;
+    /// a policy that keeps a prefix tree records it there.
+    fn record_sticky_hit(
         &self,
-        workers: &[Arc<dyn Worker>],
-        request_text: Option<&str>,
-        headers: Option<&RequestHeaders>,
-    ) -> Option<(usize, Option<PrefillCharge>)> {
-        self.select_worker_with_headers(workers, request_text, headers)
-            .map(|idx| (idx, None))
+        worker: &dyn Worker,
+        _prompt: Option<&PreparedCacheSelection>,
+        _stage: &'static str,
+    ) {
+        worker.record_processed_policy_decision(self.name());
     }
 
     /// Update policy state after request completion
@@ -274,7 +255,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
-    fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    fn update_loads(&self, loads: &std::collections::HashMap<String, isize>) {
+        self.on_sampled_loads(loads, &std::collections::HashMap::new());
+    }
+
+    /// Same as [`update_loads`], with each worker's local in-flight count at
+    /// sample time. `power_of_two` uses that baseline so `server_load` is not
+    /// added to the same requests a second time.
+    fn on_sampled_loads(
+        &self,
+        _loads: &std::collections::HashMap<String, isize>,
+        _locals: &std::collections::HashMap<String, isize>,
+    ) {
         // Default: no-op for policies that don't use load information
     }
 
@@ -325,12 +317,13 @@ impl Default for CacheAwareConfig {
     }
 }
 
-/// Helper function to filter healthy workers and return their indices
+/// Ask the worker for live availability. P/D projections delegate this
+/// check while isolating the mutable breaker handle.
 pub(crate) fn get_healthy_worker_indices(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
     workers
         .iter()
         .enumerate()
-        .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+        .filter(|(_, w)| w.is_available())
         .map(|(idx, _)| idx)
         .collect()
 }

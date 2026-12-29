@@ -121,13 +121,24 @@ pub fn init_metrics() {
         "vllm_router_worker_health",
         "Worker health status (1=healthy, 0=unhealthy)"
     );
-    describe_gauge!("vllm_router_worker_load", "Current load on each worker");
+    describe_gauge!(
+        "vllm_router_worker_load",
+        "Current worker load; registered slots are listed by /list_workers"
+    );
+    describe_counter!(
+        "vllm_router_unbound_worker_events_total",
+        "Policy decisions and breaker outcomes from workers without a registry or discovery binding"
+    );
     describe_counter!(
         "vllm_router_processed_requests_total",
         "Total requests processed by each worker"
     );
 
     // Policy metrics
+    describe_counter!(
+        "vllm_router_history_decisions_total",
+        "Advisory history eligibility and refinement reasons, separate from routing decisions"
+    );
     describe_counter!(
         "vllm_router_kv_routing_inputs_total",
         "KV-aware token preparation by transport and result"
@@ -157,6 +168,7 @@ pub fn init_metrics() {
         "KV event ingestion warnings by bounded kind"
     );
     describe_gauge!("vllm_router_kv_source_last_event_age_seconds", "Seconds since Router read the last matching live KV frame, or since the subscriber started; NaN for inactive slots");
+    describe_gauge!("vllm_router_kv_source_state", "Sampled recovery state of an indexed worker/rank subscription; 1 for its current state, 0 for inactive states and retired slots");
     describe_counter!(
         "vllm_router_kv_source_recovery_events_total",
         "KV event source recovery events by mode and reason"
@@ -403,6 +415,10 @@ pub fn init_metrics() {
         "Uncached prompt tokens estimated at Prefill admission"
     );
 
+    describe_counter!(
+        "vllm_router_pd_phase_errors_total",
+        "Returned P/D failures by phase and fixed error category"
+    );
     // Service discovery metrics
     describe_counter!(
         "vllm_router_discovery_updates_total",
@@ -761,6 +777,12 @@ fn sse_forward_route_label(route: &str) -> &'static str {
 }
 
 impl RouterMetrics {
+    /// Fixed history phases and reasons; neither a routing-stage denominator nor APC hits.
+    pub(crate) fn record_history_decision(phase: &'static str, reason: &'static str) {
+        counter!("vllm_router_history_decisions_total", "phase" => phase, "reason" => reason)
+            .increment(1);
+    }
+
     /// Separates real prefix decisions, explicit binding, and load fallback.
     pub fn record_prefix_routing_decision(
         policy: &'static str,
@@ -911,12 +933,19 @@ impl RouterMetrics {
         .set(if healthy { 1.0 } else { 0.0 });
     }
 
-    /// Build the gauge key for a worker once, then reuse it on every load
-    /// transition of that worker.
-    pub fn worker_load_key(worker_url: &str) -> metrics::Key {
+    pub(crate) fn clear_worker_status(label: &str) {
+        let worker = label.to_owned();
+        gauge!("vllm_router_worker_health", "worker" => worker.clone()).set(f64::NAN);
+        gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
+    }
+
+    /// Build a reusable gauge key from the literal `worker` label.
+    /// Pass the current decimal slot in slot mode or the worker URL in URL mode.
+    /// This helper does not look up slots in a registry.
+    pub fn worker_load_key(label: &str) -> metrics::Key {
         metrics::Key::from_parts(
             "vllm_router_worker_load",
-            vec![metrics::Label::new("worker", worker_url.to_string())],
+            vec![metrics::Label::new("worker", label.to_owned())],
         )
     }
 
@@ -929,18 +958,24 @@ impl RouterMetrics {
         });
     }
 
-    pub fn set_worker_load(worker_url: &str, load: usize) {
-        Self::set_worker_load_by_key(&Self::worker_load_key(worker_url), load);
+    /// Publish load using the literal `worker` label (see [`Self::worker_load_key`]).
+    pub fn set_worker_load(label: &str, load: usize) {
+        Self::set_worker_load_by_key(&Self::worker_load_key(label), load);
     }
 
-    pub fn record_processed_request(worker_url: &str) {
+    pub(crate) fn record_unbound_worker_event() {
+        counter!("vllm_router_unbound_worker_events_total").increment(1);
+    }
+
+    /// Count a request using the literal `worker` label (see [`Self::worker_load_key`]).
+    pub fn record_processed_request(label: &str) {
         counter!("vllm_router_processed_requests_total",
-            "worker" => worker_url.to_string()
+            "worker" => label.to_owned()
         )
         .increment(1);
     }
 
-    // Policy metrics
+    /// Count a decision using the literal `worker` label (see [`Self::worker_load_key`]).
     pub fn record_policy_decision(policy: &str, worker: &str) {
         counter!("vllm_router_policy_decisions_total",
             "policy" => policy.to_string(),

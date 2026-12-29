@@ -31,6 +31,9 @@ use vllm_router_rs::config::{
 use vllm_router_rs::core::WorkerFactory;
 use vllm_router_rs::routers::http::router::Router;
 
+#[path = "grpc_vs_http_e2e/history.rs"]
+mod history;
+
 fn test_config(worker_urls: Vec<String>) -> RouterConfig {
     RouterConfig {
         epd: None,
@@ -52,6 +55,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         worker_startup_check_interval_secs: 1,
         intra_node_data_parallel_size: 1,
         api_key: None,
+        allow_plaintext_grpc_worker_auth: false,
         api_key_validation_urls: vec![],
         discovery: None,
         metrics: None,
@@ -71,8 +75,14 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         disable_retries: true,
         disable_circuit_breaker: true,
         kv_aware_session_affinity_ttl_secs: None,
+        kv_aware_completion_history: false,
         session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
         session_affinity_ttl_secs: 7200,
+        prefill_session_affinity: None,
+        decode_session_affinity: None,
+        prefill_session_affinity_ttl_secs: None,
+        decode_session_affinity_ttl_secs: None,
+        least_load_signal: Default::default(),
         prefix_preparation_timeout_ms: 1000,
         health_check: vllm_router_rs::config::HealthCheckConfig::default(),
         enable_igw: false,

@@ -8,20 +8,36 @@
 //! passes its active-session counts through `select_by_loads` instead.
 //!
 //! Equal loads pick one of the tied workers at random, the same way
-//! `cache_aware` breaks its load ties. The request text is not read.
+//! `cache_aware` breaks its load ties.
+//!
+//! With `--least-load-signal tokens`, a P/D prefill stage ranks this policy's
+//! candidates by in-flight prompt tokens instead of in-flight requests, and a
+//! session pin in front of it places new sessions by those tokens instead of
+//! by its session counts (see `policies::prefill_charge`). The policy then
+//! reads the request text, to size each prefill. Otherwise the request text is
+//! not read.
 
 use super::{get_healthy_worker_indices, pick_tied, LoadBalancingPolicy, RequestHeaders};
+use crate::config::LeastLoadSignal;
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use std::sync::Arc;
 
 /// Place a request on the healthy worker with the smallest in-flight load.
 #[derive(Debug, Default)]
-pub struct LeastLoadPolicy;
+pub struct LeastLoadPolicy {
+    prefill_signal: LeastLoadSignal,
+}
 
 impl LeastLoadPolicy {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A policy whose P/D prefill stage ranks by `signal`.
+    pub fn with_prefill_signal(signal: LeastLoadSignal) -> Self {
+        Self {
+            prefill_signal: signal,
+        }
     }
 }
 
@@ -43,15 +59,21 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
         true
     }
 
+    fn ranks_prefill_by_tokens(&self) -> bool {
+        self.prefill_signal == LeastLoadSignal::Tokens
+    }
+
+    fn needs_request_text(&self) -> bool {
+        self.ranks_prefill_by_tokens()
+    }
+
     fn select_by_loads(
         &self,
         workers: &[Arc<dyn Worker>],
         loads: &[(usize, usize)],
     ) -> Option<usize> {
         let idx = least_by_load(loads)?;
-        let worker = workers[idx].url();
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
+        workers[idx].record_processed_policy_decision(self.name());
         Some(idx)
     }
 
@@ -127,6 +149,19 @@ mod tests {
     #[test]
     fn does_not_ask_for_request_text() {
         assert!(!LeastLoadPolicy::new().needs_request_text());
+        assert!(!LeastLoadPolicy::new().ranks_prefill_by_tokens());
+    }
+
+    #[test]
+    fn token_signal_ranks_prefill_by_tokens_and_reads_the_body() {
+        let policy = LeastLoadPolicy::with_prefill_signal(LeastLoadSignal::Tokens);
+        assert!(policy.ranks_prefill_by_tokens());
+        assert!(policy.needs_request_text());
+        // Selection itself is unchanged: the stage puts the load on the views.
+        let workers = workers(&[3, 1, 2]);
+        assert_eq!(policy.select_worker(&workers, None).unwrap(), 1);
+        let requests = LeastLoadPolicy::with_prefill_signal(LeastLoadSignal::Requests);
+        assert!(!requests.ranks_prefill_by_tokens());
     }
 
     #[test]

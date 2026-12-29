@@ -61,12 +61,13 @@ impl RouterFactory {
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
         let config = &ctx.router_config;
+        let (prefill_policy, decode_policy) = config.stage_policies();
         Self::create_vllm_pd_router(
             &[],
             &[],
             None,
-            config.prefill_policy.as_ref(),
-            config.decode_policy.as_ref(),
+            Some(prefill_policy),
+            Some(decode_policy),
             &config.policy,
             ctx,
         )
@@ -87,10 +88,16 @@ impl RouterFactory {
         // Build both policies against the registry-owned affinity table so the
         // router-level kv_aware session-affinity TTL applies to the PD path too.
         let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
-        let prefill_policy = PolicyFactory::create_from_config(
-            prefill_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
-        );
+        let prefill_config = prefill_policy_config.unwrap_or(main_policy_config);
+        // `--least-load-signal tokens` ranks the prefill stage by prompt tokens.
+        let prefill_policy: Arc<dyn crate::policies::LoadBalancingPolicy> =
+            if matches!(prefill_config, PolicyConfig::LeastLoad) {
+                Arc::new(crate::policies::LeastLoadPolicy::with_prefill_signal(
+                    ctx.router_config.least_load_signal,
+                ))
+            } else {
+                PolicyFactory::create_from_config(prefill_config, Some(&kv_affinity_table))
+            };
         let decode_policy = PolicyFactory::create_from_config(
             decode_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),
@@ -221,6 +228,7 @@ mod tests {
                 max_tree_size: 1_000_000,
             }),
             decode_policy: Some(PolicyConfig::ConsistentHash { virtual_nodes: 160 }),
+            session_affinity: crate::config::SessionAffinityMode::Hard,
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
@@ -239,5 +247,12 @@ mod tests {
             ctx.policy_registry.get_decode_policy().name(),
             "consistent_hash"
         );
+
+        // The session pins of both IGW routers come from the same flags.
+        let pins = ctx.policy_registry.stage_pins();
+        assert!(pins.prefill.for_policy("cache_aware").is_some());
+        assert!(pins.decode.for_policy("consistent_hash").is_none());
+        let regular = ctx.policy_registry.session_affinity();
+        assert!(regular.for_policy("round_robin").is_some());
     }
 }

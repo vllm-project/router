@@ -23,7 +23,7 @@ use tokio::{
 use super::{
     worker::UNLABELED_WORKER_MODEL_ID, ConnectionMode, Worker, WorkerId, WorkerRegistry, WorkerType,
 };
-use crate::{config::types::HealthCheckConfig, metrics::RouterMetrics};
+use crate::config::types::HealthCheckConfig;
 
 const CONCURRENCY: usize = 4;
 const RESPONSE_LIMIT_BYTES: usize = 64 * 1024;
@@ -297,7 +297,7 @@ impl Probe {
         }
         if healthy != was_healthy {
             self.state.inner.blocked.store(!healthy, Ordering::Release);
-            RouterMetrics::set_worker_health(worker.url(), worker.is_healthy());
+            super::worker::publish_worker_health(worker);
             tracing::info!(
                 worker = worker.url(),
                 healthy,
@@ -1035,6 +1035,41 @@ mod tests {
             ),
             ResultKind::Superseded
         );
+    }
+
+    #[test]
+    fn canary_health_uses_the_registered_slot() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let registry = WorkerRegistry::new();
+        assert!(registry.enable_canary());
+        let worker = Arc::new(BasicWorker::new(
+            "http://canary".into(),
+            WorkerType::Regular,
+        ));
+        registry.register(worker.clone());
+        let config = ProbeConfig::from(&test_config(5));
+        let state = worker.canary_state().unwrap();
+        let apply = |result| {
+            state
+                .reserve(Instant::now(), Duration::ZERO)
+                .unwrap()
+                .apply(worker.as_ref(), config, result)
+        };
+        // Failures only affect health once the endpoint has answered a probe.
+        assert_eq!(apply(ResultKind::Ok), ResultKind::Ok);
+        for _ in 0..config.failure_threshold {
+            assert_eq!(apply(ResultKind::Failed), ResultKind::Failed);
+        }
+        assert!(!worker.is_healthy());
+        assert!(handle
+            .render()
+            .contains(r#"vllm_router_worker_health{worker="0"} 0"#));
+        registry.disable_canary();
+        let metrics = handle.render();
+        assert!(metrics.contains(r#"vllm_router_worker_health{worker="0"} 1"#));
+        assert!(!metrics.contains(worker.url()), "{metrics}");
     }
 
     #[test]

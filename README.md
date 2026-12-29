@@ -113,6 +113,10 @@ v0.1 resource / fail-closed defaults on attached routes (not configurable via CL
 Prometheus metrics for the WASM runtime are deferred to a later revision.
 
 #### Prefill-Decode Disaggregation
+
+See [Handling HTTP P/D errors](docs/pd_error_handling.md) for what each error
+status means and when to retry.
+
 ```bash
 # When vLLM runs the NIXL connector, prefill/decode URLs are required.
 # See a working example in scripts/llama3.1/ folder.
@@ -302,6 +306,9 @@ chat-completion responses.
 
 See [gRPC backend details](docs/backend/grpc.md) for module boundaries,
 capability limits, vLLM 0.29 launch notes, tests, and troubleshooting.
+
+See [Route compatibility](docs/backend/route_compatibility.md) for how each
+inference route, including `/v1/messages`, is handled per backend.
 
 Quick local launch:
 

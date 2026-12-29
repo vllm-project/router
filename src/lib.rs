@@ -1,6 +1,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use pyo3::prelude::*;
+pub mod admission;
 pub mod backend;
 pub mod config;
 pub mod logging;
@@ -8,16 +9,31 @@ use std::collections::HashMap;
 
 pub mod core;
 pub mod data_connector;
+pub mod kv_decision;
 pub mod kv_index;
 pub mod metrics;
 pub mod middleware;
 pub mod otel_http;
 pub mod otel_trace;
 pub mod policies;
-pub mod program_scheduling;
+#[path = "program_scheduling/mod.rs"]
+mod program_core;
+
+/// Stable public API for Program scheduling. Internal modules import the
+/// components they use directly so the core never depends on the router.
+pub mod program_scheduling {
+    pub use crate::admission::{
+        BackendObservationEpoch, ProgramDiagnostic, ProgramRequestHandle, ProgramRuntime,
+        ProgramSchedulerDiagnostic, RankDiagnostic, RankRollingDiagnostic,
+    };
+    pub use crate::program_core::*;
+    pub use crate::routers::program::ProgramScheduler;
+}
+
 pub mod protocols;
 pub mod request_identity;
 pub mod routers;
+mod routing_key;
 pub mod server;
 pub mod service_discovery;
 pub mod session_affinity;
@@ -56,8 +72,14 @@ struct Router {
     kv_penalty_external: f64,
     kv_penalty_disk: f64,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
+    kv_aware_completion_history: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefill_session_affinity: Option<config::SessionAffinityMode>,
+    decode_session_affinity: Option<config::SessionAffinityMode>,
+    prefill_session_affinity_ttl_secs: Option<u64>,
+    decode_session_affinity_ttl_secs: Option<u64>,
+    least_load_signal: config::LeastLoadSignal,
     prefix_preparation_timeout_ms: u64,
     pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
@@ -83,6 +105,7 @@ struct Router {
     wasm_middleware_routes: Vec<String>,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    allow_plaintext_grpc_worker_auth: bool,
     api_key_validation_urls: Vec<String>,
     log_dir: Option<String>,
 
@@ -96,6 +119,7 @@ struct Router {
     bootstrap_port_annotation: String,
     prometheus_port: Option<u16>,
     prometheus_host: Option<String>,
+    worker_metric_label: config::WorkerMetricLabel,
     request_timeout_secs: u64,
     listen_backlog: u32,
     sse_forward_stall_timeout_secs: u64,
@@ -241,13 +265,12 @@ impl Router {
         };
 
         // Metrics configuration
-        let metrics = match (self.prometheus_port, self.prometheus_host.as_ref()) {
-            (Some(port), Some(host)) => Some(MetricsConfig {
-                port,
-                host: host.clone(),
-            }),
-            _ => None,
-        };
+        let defaults = MetricsConfig::default();
+        let metrics = Some(MetricsConfig {
+            port: self.prometheus_port.unwrap_or(defaults.port),
+            host: self.prometheus_host.clone().unwrap_or(defaults.host),
+            worker_metric_label: self.worker_metric_label,
+        });
 
         Ok(config::RouterConfig {
             epd: None,
@@ -269,6 +292,7 @@ impl Router {
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
+            allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
             api_key_validation_urls: self.api_key_validation_urls.clone(),
             discovery,
             metrics,
@@ -296,8 +320,14 @@ impl Router {
             disable_retries: self.disable_retries,
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history: self.kv_aware_completion_history,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity,
+            decode_session_affinity: self.decode_session_affinity,
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
+            least_load_signal: self.least_load_signal,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -437,7 +467,15 @@ impl Router {
         pd_bypass_d_max_tokens = 2048,
         pd_bypass_d_max_ratio = 0.7,
         pd_bypass_policy = None,
-        pd_bypass_p_busy_ratio = None
+        pd_bypass_p_busy_ratio = None,
+        worker_metric_label = String::from("slot"),
+        allow_plaintext_grpc_worker_auth = false,
+        kv_aware_completion_history = false,
+        prefill_session_affinity = None,
+        decode_session_affinity = None,
+        prefill_session_affinity_ttl_secs = None,
+        decode_session_affinity_ttl_secs = None,
+        least_load_signal = String::from("requests")
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -530,16 +568,35 @@ impl Router {
         pd_bypass_d_max_ratio: f64,
         pd_bypass_policy: Option<&str>,
         pd_bypass_p_busy_ratio: Option<f64>,
+        worker_metric_label: String,
+        allow_plaintext_grpc_worker_auth: bool,
+        kv_aware_completion_history: bool,
+        prefill_session_affinity: Option<String>,
+        decode_session_affinity: Option<String>,
+        prefill_session_affinity_ttl_secs: Option<u64>,
+        decode_session_affinity_ttl_secs: Option<u64>,
+        least_load_signal: String,
     ) -> PyResult<Self> {
-        let session_affinity = match session_affinity.as_str() {
-            "off" => config::SessionAffinityMode::Off,
-            "hard" => config::SessionAffinityMode::Hard,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
-                )))
-            }
+        use clap::ValueEnum;
+        let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let parse_session_affinity = |field: &str, value: &str| match value {
+            "off" => Ok(config::SessionAffinityMode::Off),
+            "hard" => Ok(config::SessionAffinityMode::Hard),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 'off' or 'hard', got {other:?}"
+            ))),
         };
+        let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
+        let prefill_session_affinity = prefill_session_affinity
+            .map(|value| parse_session_affinity("prefill_session_affinity", &value))
+            .transpose()?;
+        let decode_session_affinity = decode_session_affinity
+            .map(|value| parse_session_affinity("decode_session_affinity", &value))
+            .transpose()?;
+        let least_load_signal = least_load_signal
+            .parse::<config::LeastLoadSignal>()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -565,8 +622,14 @@ impl Router {
             kv_penalty_external,
             kv_penalty_disk,
             kv_aware_session_affinity_ttl_secs,
+            kv_aware_completion_history,
             session_affinity,
             session_affinity_ttl_secs,
+            prefill_session_affinity,
+            decode_session_affinity,
+            prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs,
+            least_load_signal,
             prefix_preparation_timeout_ms,
             pd_prefill_bypass: PdPrefillBypassConfig {
                 max_tokens: pd_bypass_d_max_tokens
@@ -602,6 +665,7 @@ impl Router {
             enable_program_scheduling,
             intra_node_data_parallel_size,
             api_key,
+            allow_plaintext_grpc_worker_auth,
             api_key_validation_urls,
             log_dir,
             log_level,
@@ -614,6 +678,7 @@ impl Router {
             bootstrap_port_annotation,
             prometheus_port,
             prometheus_host,
+            worker_metric_label,
             request_timeout_secs,
             listen_backlog,
             sse_forward_stall_timeout_secs,
@@ -686,14 +751,13 @@ impl Router {
             None
         };
 
-        // Create Prometheus config if enabled
-        let prometheus_config = Some(PrometheusConfig {
-            port: self.prometheus_port.unwrap_or(29000),
-            host: self
-                .prometheus_host
-                .clone()
-                .unwrap_or_else(|| "127.0.0.1".to_string()),
-        });
+        let prometheus_config = router_config
+            .metrics
+            .as_ref()
+            .map(|metrics| PrometheusConfig {
+                port: metrics.port,
+                host: metrics.host.clone(),
+            });
 
         // Use tokio runtime instead of actix-web System for better compatibility
         let runtime = tokio::runtime::Runtime::new()

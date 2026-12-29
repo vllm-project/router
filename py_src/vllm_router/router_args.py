@@ -5,6 +5,8 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+_WORKER_METRIC_LABELS = ("slot", "url")
+
 
 @dataclasses.dataclass
 class RouterArgs:
@@ -118,12 +120,25 @@ class RouterArgs:
     mooncake_store_events: Optional[str] = None
     # Maximum wait for a frame to enter the Rust router's downstream SSE queue.
     sse_forward_stall_timeout_secs: int = 120
-    # Idle worker generation probe interval; appended last to preserve positional slots.
+    # Idle worker generation probe interval.
     worker_canary_interval_secs: int = 0
     pd_bypass_d_max_tokens: Optional[int] = 2048
     pd_bypass_d_max_ratio: float = 0.7
     pd_bypass_policy: Optional[str] = None
     pd_bypass_p_busy_ratio: Optional[float] = None
+    worker_metric_label: str = "slot"
+    # Explicit opt-in for credentials over plaintext gRPC; preserve positional slots.
+    allow_plaintext_grpc_worker_auth: bool = False
+    kv_aware_completion_history: bool = False
+    # P/D stage pins. Unset inherits session_affinity and its TTL.
+    # Appended after main's last native slot so existing positional callers keep
+    # binding kv_aware_completion_history.
+    prefill_session_affinity: Optional[str] = None
+    decode_session_affinity: Optional[str] = None
+    prefill_session_affinity_ttl_secs: Optional[int] = None
+    decode_session_affinity_ttl_secs: Optional[int] = None
+    # What least_load ranks P/D prefill candidates by: "requests" or "tokens".
+    least_load_signal: str = "requests"
 
     @staticmethod
     def add_cli_args(
@@ -259,13 +274,13 @@ class RouterArgs:
             f"--{prefix}pd-bypass-d-max-tokens",
             type=int,
             default=RouterArgs.pd_bypass_d_max_tokens,
-            help="Exclusive D-side uncached token limit (minimum 2). Requires a cached prefix.",
+            help="Exclusive threshold for estimated uncached tokens on D (minimum 2). Requires a cached prefix.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-d-max-ratio",
             type=float,
             default=RouterArgs.pd_bypass_d_max_ratio,
-            help="D-side uncached prompt fraction limit for short-suffix checks (exclusive)",
+            help="Exclusive threshold for the estimated uncached prompt fraction on D in short-suffix checks.",
         )
         parser.add_argument(
             f"--{prefix}pd-bypass-policy",
@@ -287,6 +302,12 @@ class RouterArgs:
             "Omit to disable affinity.",
         )
         parser.add_argument(
+            f"--{prefix}kv-aware-completion-history",
+            action="store_true",
+            default=RouterArgs.kv_aware_completion_history,
+            help="Use bounded prefix history to break eligible Regular kv_aware ties",
+        )
+        parser.add_argument(
             f"--{prefix}session-affinity",
             type=str,
             default=RouterArgs.session_affinity,
@@ -294,13 +315,39 @@ class RouterArgs:
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
             "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
-            "rendezvous_hash keep their own placement.",
+            "rendezvous_hash keep their own placement. In P/D it sets both the "
+            "prefill and the decode pin; a stage flag overrides one stage.",
         )
         parser.add_argument(
             f"--{prefix}session-affinity-ttl-secs",
             type=int,
             default=RouterArgs.session_affinity_ttl_secs,
             help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+        )
+        for stage in ("prefill", "decode"):
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity",
+                type=str,
+                default=None,
+                choices=["off", "hard"],
+                help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
+                "Ignored with a warning without --vllm-pd-disaggregation or --enable-igw.",
+            )
+            parser.add_argument(
+                f"--{prefix}{stage}-session-affinity-ttl-secs",
+                type=int,
+                default=None,
+                help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
+                "inherits --session-affinity-ttl-secs.",
+            )
+        parser.add_argument(
+            f"--{prefix}least-load-signal",
+            type=str,
+            default=RouterArgs.least_load_signal,
+            choices=["requests", "tokens"],
+            help="What least_load ranks P/D prefill candidates by: in-flight "
+            "requests, or in-flight prompt tokens (tokens needs "
+            "--vllm-pd-disaggregation with a least_load prefill policy).",
         )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
@@ -493,6 +540,12 @@ class RouterArgs:
             help="The API key used for authorization with workers. Required when using intra-node data parallel routing (intra_node_data_parallel_size > 1).",
         )
         parser.add_argument(
+            f"--{prefix}allow-plaintext-grpc-worker-auth",
+            action="store_true",
+            default=RouterArgs.allow_plaintext_grpc_worker_auth,
+            help="Allow the worker API key on configured plaintext gRPC transports.",
+        )
+        parser.add_argument(
             f"--{prefix}log-dir",
             type=str,
             default=None,
@@ -572,6 +625,12 @@ class RouterArgs:
             type=str,
             default="127.0.0.1",
             help="Host address to bind the Prometheus metrics server",
+        )
+        parser.add_argument(
+            f"--{prefix}worker-metric-label",
+            choices=_WORKER_METRIC_LABELS,
+            default=RouterArgs.worker_metric_label,
+            help="Label registered worker metrics by reusable slot or worker URL",
         )
         parser.add_argument(
             f"--{prefix}request-id-headers",
@@ -779,6 +838,8 @@ class RouterArgs:
                 raise ValueError("Load-based bypass requires --pd-bypass-p-busy-ratio")
             if ratio is not None and not 0 <= ratio < float("inf"):
                 raise ValueError("--pd-bypass-p-busy-ratio must be finite and >= 0")
+        if self.worker_metric_label not in _WORKER_METRIC_LABELS:
+            raise ValueError("worker_metric_label must be 'slot' or 'url'")
 
         if not 1 <= self.listen_backlog <= 2**31 - 1:
             raise ValueError("listen_backlog must be between 1 and 2147483647")
@@ -795,6 +856,13 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
+        for field in (
+            "prefill_session_affinity_ttl_secs",
+            "decode_session_affinity_ttl_secs",
+        ):
+            ttl = getattr(self, field)
+            if ttl is not None and not 1 <= ttl <= 31_536_000:
+                raise ValueError(f"{field} must be between 1 and 31536000")
 
         if not 1 <= self.prefix_preparation_timeout_ms <= 60_000:
             raise ValueError(

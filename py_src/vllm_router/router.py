@@ -56,6 +56,8 @@ class Router:
             policies. Default: False
         api_key: API key for authorization with workers. Required when using data parallel routing (intra_node_data_parallel_size > 1).
             Default: None
+        allow_plaintext_grpc_worker_auth: Allow the worker API key on configured plaintext
+            gRPC transports. Default: False
         log_dir: Directory to store log files. If None, logs are only output to console. Default: None
         log_level: Logging level. Options: 'debug', 'info', 'warning', 'error', 'critical'.
         service_discovery: Enable Kubernetes service discovery. When enabled, the router will
@@ -70,8 +72,9 @@ class Router:
             for prefill servers (PD mode only). Default: {}
         decode_selector: Dictionary mapping of label keys to values for Kubernetes pod selection
             for decode servers (PD mode only). Default: {}
-        prometheus_port: Port to expose Prometheus metrics. Default: None
-        prometheus_host: Host address to bind the Prometheus metrics server. Default: None
+        prometheus_port: Prometheus port. None uses 29000. The port must be positive.
+        prometheus_host: Prometheus bind address. None uses 127.0.0.1.
+        worker_metric_label: Label registered workers by "slot" (default) or "url".
         vllm_pd_disaggregation: Enable vLLM PD (Prefill-Decode) disaggregated mode. Default: False
         prefill_urls: List of (url, bootstrap_port) tuples for prefill servers (PD mode only)
         decode_urls: List of URLs for decode servers (PD mode only)
@@ -85,10 +88,26 @@ class Router:
         kv_penalty_disk: Disk-tier transfer credit for kv_aware. Default: 0.3
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
+        kv_aware_completion_history: Use bounded prefix history to break eligible
+            Regular kv_aware ties. Default: False
         session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
-            served it, in front of a stateless policy. Default: 'off'
+            served it, in front of a stateless policy. In P/D it sets both stage
+            pins. Default: 'off'
         session_affinity_ttl_secs: Idle seconds before a hard session pin is
             forgotten (1-31536000). Default: 7200
+        prefill_session_affinity: P/D prefill pin, 'off' or 'hard'. None inherits
+            session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
+        decode_session_affinity: P/D decode pin, 'off' or 'hard'. None inherits
+            session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
+        prefill_session_affinity_ttl_secs: Idle seconds for the P/D prefill pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
+        decode_session_affinity_ttl_secs: Idle seconds for the P/D decode pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
+        least_load_signal: What least_load ranks P/D prefill candidates by,
+            'requests' or 'tokens'. 'tokens' needs --vllm-pd-disaggregation with
+            a least_load prefill policy. Default: 'requests'
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
