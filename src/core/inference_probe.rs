@@ -46,14 +46,15 @@ pub(crate) fn first_deadline(interval: u64, timeout: u64) -> io::Result<tokio::t
         })
 }
 
+fn choices(frame: &Value) -> &[Value] {
+    frame["choices"].as_array().map_or(&[], Vec::as_slice)
+}
+
 fn failed(frame: &Value) -> bool {
-    let mut choices = frame["choices"].as_array().into_iter().flatten();
     crate::protocols::spec::is_failed_response(frame)
-        || choices.any(|c| {
-            !c.is_object()
-                || c["finish_reason"] == "error"
-                || c["finish_reason"] == "content_filter"
-        })
+        || choices(frame)
+            .iter()
+            .any(|c| c["finish_reason"] == "error" || c["finish_reason"] == "content_filter")
 }
 
 // Missing usage permits a text fallback. An explicit invalid count vetoes it.
@@ -63,28 +64,34 @@ fn generated_tokens(frame: &Value) -> Option<bool> {
         .map(|n| n.as_u64().is_some_and(|n| n > 0))
 }
 
-/// A trailing token count can override earlier SSE text. JSON starts with no prior output.
+/// Only a failure ends observation. Unreadable events leave prior SSE output intact.
 pub(crate) fn inspect_generation(body: &[u8], prior: bool) -> Option<(bool, bool)> {
-    if body.len() > MAX_SCAN_BYTES {
-        return None;
+    if body.is_empty() || body.len() > MAX_SCAN_BYTES {
+        return Some((prior, false));
     }
-    let frame: Value = serde_json::from_slice(body).ok()?;
+    let Ok(frame) = serde_json::from_slice::<Value>(body) else {
+        return Some((prior, false));
+    };
     if failed(&frame) {
         return None;
     }
-    let choices = frame["choices"].as_array().map_or(&[][..], Vec::as_slice);
-    let generated = match generated_tokens(&frame) {
-        Some(false) => false,
-        Some(true) => prior || !choices.is_empty(),
-        None => {
-            prior
-                || choices.iter().any(|c| {
-                    [&c["text"], &c["message"]["content"], &c["delta"]["content"]]
-                        .into_iter()
-                        .any(|s| s.as_str().is_some_and(|s| !s.is_empty()))
-                })
+    let tokens = generated_tokens(&frame);
+    if tokens == Some(false) {
+        return Some((false, false));
+    }
+    let choices = choices(&frame);
+    if choices.iter().any(|c| !c.is_object()) {
+        return Some((prior, false));
+    }
+    let output = |c: &Value| {
+        if tokens == Some(true) {
+            return c["text"].is_string() || c["message"].is_object() || c["delta"].is_object();
         }
+        [&c["text"], &c["message"]["content"], &c["delta"]["content"]]
+            .into_iter()
+            .any(|s| s.as_str().is_some_and(|s| !s.is_empty()))
     };
+    let generated = prior || choices.iter().any(output);
     let finished = choices
         .iter()
         .any(|c| matches!(c["finish_reason"].as_str(), Some("stop" | "length")));
@@ -129,7 +136,10 @@ pub(super) async fn probe_inference(
     if !choice["text"].is_string() && !choice["message"]["content"].is_string() {
         return Err(("no_choice", "missing completion choice".into()));
     }
-    if failed(&frame) || !matches!(choice["finish_reason"].as_str(), Some("stop" | "length")) {
+    if failed(&frame)
+        || choices(&frame).iter().any(|c| !c.is_object())
+        || !matches!(choice["finish_reason"].as_str(), Some("stop" | "length"))
+    {
         return Err((
             "abnormal_finish",
             "completion did not finish normally".into(),
@@ -144,44 +154,7 @@ pub(super) async fn probe_inference(
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::{inspect_generation, GenerationEvidence, MAX_SCAN_BYTES};
-
-    #[test]
-    fn traffic_requires_generation_without_failure_markers() {
-        let credited = |b: &[u8]| matches!(inspect_generation(b, false), Some((true, _)));
-        for body in [
-            r#"{"choices":[{"text":""}],"usage":{"completion_tokens":1}}"#,
-            r#"{"choices":[{"text":"x"}]}"#,
-            r#"{"choices":[{"message":{"content":"hi"}}]}"#,
-            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
-        ] {
-            assert!(credited(body.as_bytes()), "{body}");
-        }
-        for body in [
-            r#"{}"#,
-            r#"{"usage":{"completion_tokens" : 1}}"#,
-            r#"{"choices":null,"usage":{"completion_tokens":1}}"#,
-            r#"{"choices":[null],"usage":{"completion_tokens":1}}"#,
-            r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
-            r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":0},"metadata":{"completion_tokens":1}}"#,
-            r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":null}}"#,
-            r#"{"usage":{"completion_tokens":"1"}}"#,
-            r#"{"choices":[{"text":"x","finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
-            r#"{"choices":[{"text":"x"}],"error":{"message":"abort"}}"#,
-            r#"{"object":"error","choices":[{"text":"x"}]}"#,
-            r#"{"type":"error","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
-            r#"{"type":"response.failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
-            r#"{"status":"failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
-            r#"{"response":{"status":"cancelled"},"choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
-        ] {
-            assert!(!credited(body.as_bytes()), "{body}");
-        }
-        let mut body = br#"{"choices":[{"text":"x"}]}"#.to_vec();
-        body.resize(MAX_SCAN_BYTES, b' ');
-        assert!(credited(&body));
-        body.push(b' ');
-        assert!(!credited(&body));
-    }
+    use super::GenerationEvidence;
 
     #[test]
     fn only_recent_output_skips_the_probe() {

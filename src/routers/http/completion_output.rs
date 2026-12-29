@@ -217,6 +217,58 @@ pub(super) fn observe_generation_body(evidence: Option<GenerationEvidence>, body
     }
 }
 
+/// Cap each data payload, but keep reading event names even after an oversized line.
+fn generation_events() -> impl FnMut(Option<&[u8]>) -> ControlFlow<bool> {
+    use ControlFlow::{Break, Continue};
+    let (mut line, mut data) = (Vec::new(), Vec::new());
+    let (mut first, mut skip_lf) = (true, false);
+    let (mut generated, mut finished) = (false, false);
+    move |chunk| {
+        let Some(chunk) = chunk else {
+            return Break(finished);
+        };
+        for (part, end) in sse_lines(chunk) {
+            if std::mem::take(&mut skip_lf) && part.is_empty() && end == b"\n" {
+                continue;
+            }
+            skip_lf = end == b"\r";
+            // Allow a BOM, "data: " and one byte to detect overflow.
+            let remaining = MAX_SCAN_BYTES + b"\xef\xbb\xbfdata: ".len() + 1 - line.len();
+            line.extend_from_slice(&part[..part.len().min(remaining)]);
+            if end.is_empty() {
+                continue;
+            }
+            if std::mem::take(&mut first) && line.starts_with(b"\xef\xbb\xbf") {
+                line.drain(..3);
+            }
+            if let Some(name) = line.strip_prefix(b"event:") {
+                if matches!(name.trim_ascii(), b"abort" | b"error" | b"response.failed") {
+                    return Break(false);
+                }
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                if !data.is_empty() && data.len() <= MAX_SCAN_BYTES {
+                    data.push(b'\n');
+                }
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                let remaining = MAX_SCAN_BYTES + 1 - data.len();
+                data.extend_from_slice(&value[..value.len().min(remaining)]);
+            } else if line.is_empty() {
+                if data.len() <= MAX_SCAN_BYTES && data.trim_ascii() == b"[DONE]" {
+                    return Break(generated);
+                }
+                let Some((output, normal)) = inspect_generation(&data, generated) else {
+                    return Break(false);
+                };
+                generated = output;
+                finished = output && (finished || normal);
+                data.clear();
+            }
+            line.clear();
+        }
+        Continue(())
+    }
+}
+
 /// Forward each fragment immediately. A JSON prefix cannot prove the absence
 /// of a trailing zero token count. SSE events are independent JSON documents.
 pub(super) fn observe_generation_stream<S, E>(
@@ -228,46 +280,24 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
     let mut json = Vec::new();
-    let mut sse = CompletionOutputObserver::new(false);
-    let (mut generated, mut finished) = (false, false);
+    let mut sse = generation_events();
     stream::poll_fn(move |cx| {
         let item = ready!(source.poll_next_unpin(cx));
         if let Some(selected) = &evidence {
             match item.as_ref().map(Result::as_deref).transpose() {
-                Err(_) => evidence = None,
                 Ok(chunk) if is_sse => {
-                    // A later abort can invalidate text, even after one choice has finished.
-                    let done = sse.observe_with(chunk, |event, data| {
-                        if matches!(event, Some(b"error" | b"abort" | b"response.failed")) {
-                            return ControlFlow::Break(false);
+                    if let ControlFlow::Break(success) = sse(chunk) {
+                        if success {
+                            selected.record();
                         }
-                        if data.trim_ascii() == b"[DONE]" {
-                            return ControlFlow::Break(generated);
-                        }
-                        if !data.is_empty() {
-                            let Some((output, normal)) = inspect_generation(data, generated) else {
-                                return ControlFlow::Break(false);
-                            };
-                            generated = output;
-                            finished = output && (finished || normal);
-                        }
-                        ControlFlow::Continue(())
-                    });
-                    if done || (chunk.is_none() && finished) {
-                        selected.record();
-                    }
-                    if sse.stopped {
                         evidence = None;
                     }
                 }
                 Ok(Some(bytes)) if bytes.len() <= MAX_SCAN_BYTES - json.len() => {
                     json.extend_from_slice(bytes)
                 }
-                Ok(Some(_)) => {
-                    evidence = None;
-                    json = Vec::new();
-                }
                 Ok(None) => observe_generation_body(evidence.take(), &json),
+                _ => evidence = None,
             }
         }
         Poll::Ready(item)
