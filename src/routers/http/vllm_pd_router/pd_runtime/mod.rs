@@ -20,8 +20,10 @@ pub(super) struct AuthorizedTurn<'a> {
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.
+/// Decode-only completion batches skip the Prefill semaphore, so `permit` is
+/// absent then; the deadline still covers Decode preparation.
 pub(super) struct ProgramPrefill {
-    permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
 }
 
@@ -30,7 +32,6 @@ pub(super) enum PdStart<'a> {
     Grpc {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
-        prompts: Arc<[Vec<u32>]>,
     },
     Program(AuthorizedTurn<'a>),
 }
@@ -45,12 +46,8 @@ impl PdRuntime {
     ) -> Response {
         match start {
             PdStart::Http => self.native_http(request, path, headers).await,
-            PdStart::Grpc {
-                prepared,
-                workers,
-                prompts,
-            } => {
-                self.native_grpc(headers, request, path, prepared, workers, prompts)
+            PdStart::Grpc { prepared, workers } => {
+                self.native_grpc(headers, request, path, prepared, workers)
                     .await
             }
             PdStart::Program(turn) => self.program(request, path, headers, turn).await,
