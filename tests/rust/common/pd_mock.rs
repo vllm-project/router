@@ -380,12 +380,18 @@ async fn stage(State(stage): State<Stage>, request: Request) -> Response {
             "p-null" => return Json(Value::Null).into_response(),
             "p-array" => return Json(json!([])).into_response(),
             "p-string" => return Json(json!("ack")).into_response(),
+            "p-choice-error" | "p-choice-error-d-timeout" => {
+                return Json(
+                    json!({"choices":[{"finish_reason":"stop"},{"finish_reason":"error"}]}),
+                )
+                .into_response()
+            }
             "p-abort-d-timeout" => {
                 return Json(json!({"choices":[{"finish_reason":"abort"}]})).into_response()
             }
             _ => {}
         }
-    } else if model == "p-abort-d-timeout" {
+    } else if matches!(model, "p-abort-d-timeout" | "p-choice-error-d-timeout") {
         std::future::pending::<()>().await;
     }
     if model == "p-invalid-json" && stage.prefill {

@@ -191,28 +191,34 @@ async fn required_prefill_protocol_is_checked_and_optional_push_body_is_not_requ
 }
 
 #[tokio::test]
-async fn concurrent_ack_abort_precedes_decode_timeout_in_metrics() {
+async fn concurrent_prefill_failure_precedes_decode_outcome_in_metrics() {
     let timeout = Duration::from_secs(1);
-    check_abort_before_timeout(Fixture::direct(timeout).await).await;
-    check_abort_before_timeout(Fixture::mooncake(timeout).await).await;
+    check_prefill_failure(Fixture::direct(timeout).await).await;
+    check_prefill_failure(Fixture::mooncake(timeout).await).await;
 }
 
-async fn check_abort_before_timeout(f: Fixture) {
+async fn check_prefill_failure(f: Fixture) {
     f.warmup().await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    assert_error(
-        f.request("/v1/chat/completions", "p-abort-d-timeout", false)
-            .await,
-        504,
-        "decode",
-    )
-    .await;
+    let response = f
+        .request("/v1/chat/completions", "p-choice-error", false)
+        .await;
+    assert_eq!(response.status(), 200);
+    response.bytes().await.unwrap();
+    for model in ["p-abort-d-timeout", "p-choice-error-d-timeout"] {
+        assert_error(
+            f.request("/v1/chat/completions", model, false).await,
+            504,
+            "decode",
+        )
+        .await;
+    }
     let scrape = recorder.handle().render();
     assert!(
         scrape
             .lines()
-            .any(|line| line == r#"vllm_router_pd_handoff_total{result="failed"} 1"#),
+            .any(|line| line == r#"vllm_router_pd_handoff_total{result="failed"} 3"#),
         "{scrape}"
     );
     assert!(!scrape.contains(r#"vllm_router_pd_handoff_total{result="timeout"}"#));

@@ -55,10 +55,15 @@ impl Handoff {
     }
 
     pub(super) fn prefill(&mut self, path: &str, reply: &Value) {
-        // A Responses prefill acknowledgement may carry only KV metadata.
-        if !reply.is_object() || is_failed_response(reply) {
+        let choice_error = reply["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"] == "error")
+        });
+        if !reply.is_object() || is_failed_response(reply) || choice_error {
             *self = Self::Invalid;
         } else if path == "/v1/responses" {
+            // A Responses prefill acknowledgement may carry only KV metadata.
             match reply.get("status").and_then(Value::as_str) {
                 Some("queued" | "in_progress") => *self = Self::PrefillInProgress,
                 Some("completed") => {}
