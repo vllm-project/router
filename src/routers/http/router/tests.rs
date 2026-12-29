@@ -2570,6 +2570,137 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
     server.abort();
 }
 
+fn start_probe(router: &Router) -> tokio::task::JoinHandle<()> {
+    let registry = &router.worker_registry;
+    registry.start_inference_probe(60, 5, 1).unwrap()
+}
+
+fn has_recent_generation(router: &Router) -> bool {
+    let registry = &router.worker_registry;
+    let [worker]: [_; 1] = registry.get_all().try_into().unwrap();
+    let evidence = registry.generation_evidence(worker.as_ref()).unwrap();
+    evidence.is_fresh(60_000)
+}
+
+#[tokio::test]
+async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
+    use axum::routing::post;
+    use serde_json::{from_value, json};
+
+    const TEXT: &str = "data: {\"choices\":[{\"text\":\"hi\"}]}\n\ndata: [DONE]\n\n";
+    const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+    let app = axum::Router::new()
+        .route("/v1/completions", post(|| async { TEXT }))
+        .route("/v1/chat/completions", post(|| async { CHAT }));
+    let (url, server) = spawn_mock_http_worker(app).await;
+    for (chat, expected) in [(false, TEXT), (true, CHAT)] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        router.worker_registry.register(worker);
+        let probe = start_probe(&router);
+        for echo in [true, false] {
+            let mut input = json!({"model": "m", "stream": true, "echo": echo});
+            let response = if chat {
+                input["messages"] = json!([{"role": "assistant", "content": "hi"}]);
+                let request = from_value(input).unwrap();
+                router.route_chat(None, &request, None).await
+            } else {
+                input["prompt"] = json!("hi");
+                input["max_tokens"] = json!(if echo { 0 } else { 1 });
+                let request = from_value(input).unwrap();
+                router.route_completion(None, &request, None).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.ends_with(expected.as_bytes()));
+            assert_eq!(has_recent_generation(&router), !echo, "chat={chat}");
+        }
+        probe.abort();
+    }
+    server.abort();
+}
+
+async fn transparent_completion(router: &Router) -> Body {
+    let input = serde_json::json!({"prompt":[1]});
+    let response = router
+        .route_transparent(None, "/v1/completions", &Method::POST, input)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body()
+}
+
+#[tokio::test]
+async fn redirected_response_preserves_body_without_crediting_the_selected_worker() {
+    const BODY: &str = r#"{"choices":[{"text":"hi"}],"usage":{"completion_tokens":1}}"#;
+    let app = axum::Router::new().route("/v1/completions", axum::routing::post(|| async { BODY }));
+    let (url, server) = spawn_mock_http_worker(app).await;
+    let fixture = completion_response_fixture().await;
+    let probe = start_probe(&fixture.router);
+    let redirect = axum::response::Redirect::temporary(&format!("{url}/v1/completions"));
+    fixture.responses.send(redirect.into_response()).unwrap();
+    let body = transparent_completion(&fixture.router).await;
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(bytes, BODY);
+    assert!(!has_recent_generation(&fixture.router));
+    probe.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_generation_cannot_credit_a_reregistered_worker() {
+    let mut fixture = completion_response_fixture().await;
+    let registry = &fixture.router.worker_registry;
+    let probe = start_probe(&fixture.router);
+    for reregister in [true, false] {
+        let reply = async {
+            fixture.requests.recv().await.unwrap();
+            if reregister {
+                let worker = registry.remove_by_url(fixture.worker.url()).unwrap();
+                registry.register(worker);
+            }
+            let body = r#"{"choices":[{"text":"hi"}]}"#;
+            fixture.responses.send(body.into_response()).unwrap();
+        };
+        let (body, ()) =
+            history_timeout(async { tokio::join!(transparent_completion(&fixture.router), reply) })
+                .await;
+        to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(has_recent_generation(&fixture.router), !reregister);
+    }
+    probe.abort();
+}
+
+#[tokio::test]
+async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
+    use bytes::Bytes;
+
+    let fixture = completion_response_fixture().await;
+    let probe = start_probe(&fixture.router);
+    for count in [0, 1] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let prefix = Bytes::from_static(br#"{"choices":[{"text":".","finish_reason":"length"}]"#);
+        tx.send(Ok(prefix.clone())).unwrap();
+        let stream = Body::from_stream(UnboundedReceiverStream::new(rx));
+        fixture.responses.send(Response::new(stream)).unwrap();
+        let mut body = transparent_completion(&fixture.router)
+            .await
+            .into_data_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.next())
+            .await
+            .unwrap();
+        assert_eq!(first.unwrap().unwrap(), prefix);
+        assert!(!has_recent_generation(&fixture.router));
+        let tail = Bytes::from(format!(r#","usage":{{"completion_tokens":{count}}}}}"#));
+        tx.send(Ok(tail.clone())).unwrap();
+        drop(tx);
+        assert_eq!(body.next().await.unwrap().unwrap(), tail);
+        assert!(body.next().await.is_none());
+        assert_eq!(has_recent_generation(&fixture.router), count == 1);
+    }
+    probe.abort();
+}
+
 #[tokio::test]
 async fn test_transparent_response_preserves_encoding_and_filters_connection() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2653,8 +2784,9 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
             TypedDispatch {
                 headers: Some(&headers),
                 route: "/v1/chat/completions",
-                worker_url: &worker_url,
+                worker: &router.worker_registry.get_by_url(&worker_url).unwrap(),
                 is_stream: false,
+                echo: false,
                 worker_key_overrides_auth: false,
                 completion: None,
                 // No worker is tracked, so this dispatch does not count against
@@ -5512,8 +5644,9 @@ async fn http_completion_stream_requires_complete_model_output() {
             TypedDispatch {
                 headers: None,
                 route: "/v1/completions",
-                worker_url: worker.url(),
+                worker: &worker,
                 is_stream: true,
+                echo: request.echo,
                 worker_key_overrides_auth: false,
                 completion: Some(&completion),
                 load,
@@ -5775,8 +5908,9 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                 TypedDispatch {
                     headers: None,
                     route: "/v1/completions",
-                    worker_url: fixture.worker.url(),
+                    worker: &fixture.worker,
                     is_stream: true,
+                    echo,
                     worker_key_overrides_auth: false,
                     completion: Some(&completion),
                     load,
@@ -7508,7 +7642,6 @@ async fn streaming_response_pulls_from_the_worker_only_as_the_client_reads() {
 /// completed. `release` keeps the failure back until the test asks for it,
 /// so the error always lands on a full queue.
 struct FailingStreamWorker {
-    url: String,
     worker: Arc<dyn Worker>,
     reached: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
@@ -7555,7 +7688,6 @@ async fn spawn_worker_that_fails_on_a_full_queue() -> FailingStreamWorker {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     FailingStreamWorker {
-        url,
         worker,
         reached,
         release,
@@ -7578,8 +7710,9 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
             TypedDispatch {
                 headers: None,
                 route: "/v1/chat/completions",
-                worker_url: &worker.url,
+                worker: &worker.worker,
                 is_stream: true,
+                echo: false,
                 worker_key_overrides_auth: false,
                 completion: None,
                 load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
@@ -7733,8 +7866,9 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                 TypedDispatch {
                     headers: None,
                     route: "/v1/chat/completions",
-                    worker_url: &url,
+                    worker: &worker,
                     is_stream: true,
+                    echo: false,
                     worker_key_overrides_auth: false,
                     completion: None,
                     load: RequestLoadGuard::new(Some(worker.clone()), None),

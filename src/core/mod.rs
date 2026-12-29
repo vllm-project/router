@@ -8,6 +8,7 @@
 
 pub mod circuit_breaker;
 pub mod error;
+pub(crate) mod inference_probe;
 pub mod retry;
 pub mod token_bucket;
 pub mod worker;

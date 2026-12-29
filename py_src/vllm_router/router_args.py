@@ -137,6 +137,10 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    inference_probe: bool = False
+    inference_probe_interval_secs: int = 60
+    inference_probe_timeout_secs: int = 30
+    inference_probe_concurrency: int = 32
 
     @staticmethod
     def add_cli_args(
@@ -732,6 +736,30 @@ class RouterArgs:
             type=str,
             default=RouterArgs.health_check_endpoint,
             help="Health check endpoint path",
+        )
+        parser.add_argument(
+            f"--{prefix}inference-probe",
+            action="store_true",
+            default=RouterArgs.inference_probe,
+            help="Check whether HTTP workers can generate a token without changing routing.",
+        )
+        parser.add_argument(
+            f"--{prefix}inference-probe-interval-secs",
+            type=int,
+            default=RouterArgs.inference_probe_interval_secs,
+            help="Seconds between inference checks",
+        )
+        parser.add_argument(
+            f"--{prefix}inference-probe-timeout-secs",
+            type=int,
+            default=RouterArgs.inference_probe_timeout_secs,
+            help="Timeout in seconds for a single inference probe request",
+        )
+        parser.add_argument(
+            f"--{prefix}inference-probe-concurrency",
+            type=int,
+            default=RouterArgs.inference_probe_concurrency,
+            help="Maximum number of inference probes in flight at once",
         )
         parser.add_argument(
             f"--{prefix}worker-canary-interval-secs",

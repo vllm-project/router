@@ -2048,6 +2048,23 @@ pub struct ErrorResponse {
     pub error: ErrorDetail,
 }
 
+/// Failure markers shared by response accounting and worker probes.
+pub(crate) fn is_failed_response(value: &Value) -> bool {
+    !value["error"].is_null()
+        || value["object"] == "error"
+        || matches!(value["type"].as_str(), Some("error" | "response.failed"))
+        || matches!(value["status"].as_str(), Some("cancelled" | "failed"))
+        || matches!(
+            value["response"]["status"].as_str(),
+            Some("cancelled" | "failed")
+        )
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"] == "abort")
+        })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ErrorDetail {
     pub message: String,

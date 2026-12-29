@@ -2,14 +2,16 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use super::inference_probe::{self, GenerationEvidence};
 use super::worker::WorkerLoadGauge;
 use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
+use crate::metrics::RouterMetrics;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, RwLock,
 };
 use uuid::Uuid;
@@ -126,6 +128,7 @@ pub struct WorkerRegistry {
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
     canary: parking_lot::Mutex<Option<RetiredTraffic>>,
+    inference_probe_enabled: AtomicBool,
 
     /// Serialize ownership transfers, including concurrent first registration
     /// and removal/re-registration of the same URL. Load transitions never take it.
@@ -160,6 +163,7 @@ impl WorkerRegistry {
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
             canary: parking_lot::Mutex::new(None),
+            inference_probe_enabled: AtomicBool::new(false),
             mutation_lock: parking_lot::Mutex::new(WorkerLoadSlots {
                 label,
                 ..Default::default()
@@ -220,6 +224,13 @@ impl WorkerRegistry {
         }
 
         let previous = self.get(&worker_id);
+        let replaced = previous
+            .as_ref()
+            .filter(|old| !Arc::ptr_eq(old, &worker))
+            .map(Arc::as_ref);
+        if replaced.is_some() {
+            self.retire_inference_probe(slots, worker.url());
+        }
         let worker_type = worker.worker_type();
         let connection_mode = worker.connection_mode();
         let mut replaces_same_type = false;
@@ -251,10 +262,6 @@ impl WorkerRegistry {
             // Keep publication and the canary lifecycle ordered with canary
             // startup/shutdown, without holding this lock during load handoff.
             let mut canary = self.canary.lock();
-            let replaced = previous
-                .as_ref()
-                .filter(|old| !Arc::ptr_eq(old, &worker))
-                .map(Arc::as_ref);
             if let Some(retired) = canary.as_mut() {
                 // Attach traffic accounting before this worker is visible to
                 // new requests. Probe evidence stays registration-scoped.
@@ -372,6 +379,7 @@ impl WorkerRegistry {
         } else if let Some(state) = worker.canary_state() {
             state.retire();
         }
+        self.retire_inference_probe(slots, worker.url());
         slots.remove(worker.url());
         self.url_to_id.remove(worker.url());
         self.remove_type_index(worker_id, &worker.worker_type());
@@ -721,6 +729,97 @@ impl WorkerRegistry {
 
         crate::core::HealthChecker::new(handle, shutdown)
     }
+
+    pub(crate) fn generation_evidence(&self, worker: &dyn Worker) -> Option<GenerationEvidence> {
+        if !self.inference_probe_enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        worker.load_state()?.generation_evidence()
+    }
+
+    fn retire_inference_probe(&self, slots: &WorkerLoadSlots, url: &str) {
+        if self.inference_probe_enabled.load(Ordering::Relaxed) {
+            if let Some(gauge) = slots.by_url.get(url) {
+                RouterMetrics::retire_inference_probe(&gauge.label);
+            }
+        }
+    }
+
+    /// Report inference outcomes for HTTP workers without changing routing.
+    /// Recent output skips a probe. Abort the returned task to stop the sweep.
+    pub fn start_inference_probe(
+        self: &Arc<Self>,
+        interval_secs: u64,
+        timeout_secs: u64,
+        concurrency: usize,
+    ) -> std::io::Result<tokio::task::JoinHandle<()>> {
+        let interval_secs = interval_secs.max(1);
+        let first = inference_probe::first_deadline(interval_secs, timeout_secs)?;
+        let period = tokio::time::Duration::from_secs(interval_secs);
+        let window_ms = interval_secs.saturating_mul(1000);
+        let registry = Arc::downgrade(self);
+        self.inference_probe_enabled.store(true, Ordering::Relaxed);
+
+        Ok(tokio::spawn(async move {
+            // Let workers warm up and avoid catch-up bursts on a slow sweep.
+            let mut interval = tokio::time::interval_at(first, period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                let Some(registry) = registry.upgrade() else {
+                    break;
+                };
+                let mut workers = registry.get_all_with_ids();
+                workers.retain(|(_, worker)| worker.connection_mode() == ConnectionMode::Http);
+                for batch in workers.chunks(concurrency.max(1)) {
+                    futures::future::join_all(batch.iter().map(|(id, worker)| {
+                        registry.probe_worker(id, worker, timeout_secs, window_ms)
+                    }))
+                    .await;
+                }
+            }
+        }))
+    }
+
+    async fn probe_worker(
+        &self,
+        id: &WorkerId,
+        worker: &Arc<dyn Worker>,
+        timeout_secs: u64,
+        window_ms: u64,
+    ) {
+        // A worker may retire while waiting for a previous batch or a reply.
+        if self.with_registered_worker(id, worker, || ()).is_none() {
+            return;
+        }
+        let fresh = self
+            .generation_evidence(worker.as_ref())
+            .is_some_and(|e| e.is_fresh(window_ms));
+        let start = std::time::Instant::now();
+        let result = if fresh {
+            Ok("fresh_traffic")
+        } else {
+            inference_probe::probe_inference(worker.as_ref(), timeout_secs)
+                .await
+                .map(|_| "ok")
+        };
+        let latency_ms = start.elapsed().as_millis();
+        let slots = self.mutation_lock.lock();
+        self.with_registered_worker(id, worker, || {
+            let Some(gauge) = slots.by_url.get(worker.url()) else {
+                return;
+            };
+            let reason = result.unwrap_or_else(|(reason, detail)| {
+                tracing::warn!(
+                    worker = %worker.url(), reason, detail,
+                    health_checker_healthy = worker.is_healthy(),
+                    "Inference probe failed"
+                );
+                reason
+            });
+            RouterMetrics::record_inference_probe(&gauge.label, reason, latency_ms);
+        });
+    }
 }
 
 impl Default for WorkerRegistry {
@@ -875,6 +974,85 @@ mod tests {
                 scrape.lines().any(|s| s == *sample),
                 "missing {sample} in {scrape}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn inference_probe_rejects_overflow_before_enabling_observation() {
+        let registry = Arc::new(WorkerRegistry::new());
+        for (interval, timeout) in [(u64::MAX, 5), (60, 0)] {
+            let error = registry
+                .start_inference_probe(interval, timeout, 1)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!registry.inference_probe_enabled.load(Ordering::Relaxed));
+        }
+    }
+
+    #[tokio::test]
+    async fn inference_probe_discards_retired_results_and_fresh_traffic() {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        for replace in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let registry = Arc::new(WorkerRegistry::new());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+            let id = registry.register(worker.clone());
+            let probe = registry.start_inference_probe(60, 5, 1).unwrap();
+            let evidence = registry.generation_evidence(worker.as_ref()).unwrap();
+            evidence.record();
+            registry.probe_worker(&id, &worker, 5, 60_000).await;
+            assert!(handle.render().contains("result=\"fresh_traffic\""));
+
+            // Release the failed HTTP response only after the registration changes.
+            // Replacement reuses the ID, removal and re-registration reuse the Arc.
+            let requests = Arc::new(AtomicU64::new(0));
+            let hits = requests.clone();
+            let replacement = Arc::new(BasicWorker::new(worker.url().into(), WorkerType::Regular));
+            let current = registry.clone();
+            let old_id = id.clone();
+            let app = Router::new().route(
+                "/v1/completions",
+                post(move || async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    if replace {
+                        current.register(replacement);
+                    } else if let Some(old) = current.remove(&old_id) {
+                        current.register(old);
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            registry.probe_worker(&id, &worker, 5, 0).await;
+            assert_eq!(registry.get(&id).is_some(), replace);
+            assert_eq!(registry.is_current(&worker), !replace);
+            registry.probe_worker(&id, &worker, 5, 60_000).await;
+            // A queued batch must not send another request with the old registration.
+            registry.probe_worker(&id, &worker, 5, 0).await;
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+            assert_samples(
+                &handle,
+                &[
+                    "vllm_router_worker_inference_last_probe_ts{worker=\"0\"} 0",
+                    "vllm_router_worker_inference_ok{worker=\"0\"} 1",
+                ],
+            );
+            assert!(!handle.render().contains("result=\"http_error\""));
+            if !replace {
+                // The new ID must be probed even though it reuses the same worker.
+                let (new_id, current) = registry.get_all_with_ids().pop().unwrap();
+                assert_ne!(id, new_id);
+                registry.probe_worker(&new_id, &current, 5, 60_000).await;
+                assert_eq!(requests.load(Ordering::Relaxed), 2);
+                assert!(handle.render().contains("result=\"http_error\""));
+            }
+            probe.abort();
+            server.abort();
         }
     }
 

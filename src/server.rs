@@ -1212,6 +1212,10 @@ pub async fn startup_with_prefill_bypass(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Fail before starting services. WorkerCanary::start also checks direct callers.
     crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+    let probe = &config.router_config.inference_probe;
+    if probe.enabled {
+        crate::core::inference_probe::first_deadline(probe.interval_secs, probe.timeout_secs)?;
+    }
 
     println!("DEBUG: Server startup function called");
 
@@ -1512,10 +1516,23 @@ pub async fn startup_with_prefill_bypass(
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
+    let inference_probe = if probe.enabled {
+        info!(?probe, "Starting inference probe");
+        Some(app_context.worker_registry.start_inference_probe(
+            probe.interval_secs,
+            probe.timeout_secs,
+            probe.concurrency,
+        )?)
+    } else {
+        None
+    };
     info!("Starting server on {}", addr);
     let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await;
+    if let Some(probe) = inference_probe {
+        probe.abort();
+    }
     if let Some(canary) = worker_canary {
         canary.shutdown().await;
     }

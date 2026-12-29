@@ -130,6 +130,22 @@ pub fn init_metrics() {
         "Policy decisions and breaker outcomes from workers without a registry or discovery binding"
     );
     describe_counter!(
+        "vllm_router_worker_inference_probe_total",
+        "Inference checks by worker and result, including checks skipped for fresh traffic"
+    );
+    describe_gauge!(
+        "vllm_router_worker_inference_ok",
+        "Last inference check (1 for a successful probe or fresh traffic, 0 for failure)"
+    );
+    describe_gauge!(
+        "vllm_router_worker_inference_last_probe_ts",
+        "Unix seconds of the last inference check, zero after worker removal or replacement"
+    );
+    describe_histogram!(
+        "vllm_router_worker_inference_probe_latency_ms",
+        "Latency of successful one-token inference probes in milliseconds"
+    );
+    describe_counter!(
         "vllm_router_processed_requests_total",
         "Total requests processed by each worker"
     );
@@ -937,6 +953,28 @@ impl RouterMetrics {
         let worker = label.to_owned();
         gauge!("vllm_router_worker_health", "worker" => worker.clone()).set(f64::NAN);
         gauge!("vllm_router_cb_state", "worker" => worker).set(f64::NAN);
+    }
+
+    pub(crate) fn record_inference_probe(label: &str, result: &'static str, latency_ms: u128) {
+        let ok = matches!(result, "ok" | "fresh_traffic");
+        counter!("vllm_router_worker_inference_probe_total",
+            "worker" => label.to_owned(), "result" => result
+        )
+        .increment(1);
+        gauge!("vllm_router_worker_inference_ok", "worker" => label.to_owned()).set(f64::from(ok));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        gauge!("vllm_router_worker_inference_last_probe_ts", "worker" => label.to_owned())
+            .set(now.as_secs() as f64);
+        if result == "ok" {
+            histogram!("vllm_router_worker_inference_probe_latency_ms", "worker" => label.to_owned())
+                .record(latency_ms as f64);
+        }
+    }
+
+    pub(crate) fn retire_inference_probe(label: &str) {
+        gauge!("vllm_router_worker_inference_last_probe_ts", "worker" => label.to_owned()).set(0.0);
     }
 
     /// Build a reusable gauge key from the literal `worker` label.

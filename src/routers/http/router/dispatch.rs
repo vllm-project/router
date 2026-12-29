@@ -14,6 +14,7 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::routers::header_utils;
 use crate::routers::http::{
+    completion_output::{observe_generation_body, observe_generation_stream, probe_evidence},
     dp_utils,
     program_adapter::{settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd},
     response_usage::{observe_json_response, observe_json_stream, observe_unavailable},
@@ -49,8 +50,9 @@ impl Router {
         let TypedDispatch {
             headers,
             route,
-            worker_url,
+            worker,
             is_stream,
+            echo,
             worker_key_overrides_auth,
             completion,
             load,
@@ -59,6 +61,7 @@ impl Router {
             request_body,
             traffic,
         } = dispatch;
+        let worker_url = worker.url();
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
             // endpoints. Treat all other routes as client errors so they do not
@@ -210,10 +213,7 @@ impl Router {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
 
-        // Add X-data-parallel-rank header for DP-aware routing
-        if let Some(dp_rank) = extracted_dp_rank {
-            request_builder = request_builder.header("X-data-parallel-rank", dp_rank.to_string());
-        }
+        request_builder = dp_utils::add_dp_rank_header(request_builder, extracted_dp_rank);
 
         if strip_usage {
             // The usage filter consumes SSE text. Negotiate an identity body
@@ -225,6 +225,7 @@ impl Router {
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
 
+        let evidence = self.worker_registry.generation_evidence(worker.as_ref());
         let t_send = Instant::now();
         let res = match otel_http::send_client_request(
             request_builder,
@@ -279,6 +280,7 @@ impl Router {
                 .map(|c| c.dispatch().target_id.as_str()),
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
+        let evidence = probe_evidence(evidence, &request_url, echo, &res);
 
         if strip_usage
             && res
@@ -318,6 +320,7 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    observe_generation_body(evidence, &body);
                     if let Some(attempt) = &kv_attempt {
                         observe_json_response(attempt, status, &body);
                     }
@@ -382,7 +385,8 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
+            let stream = observe_generation_stream(res.bytes_stream(), evidence, true);
+            let stream = usage_stream::observe_sse_stream(stream, kv_attempt, status);
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if tracked_completion.is_some() {
@@ -642,6 +646,7 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let evidence = self.worker_registry.generation_evidence(worker.as_ref());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -688,10 +693,12 @@ impl Router {
                     }
                 }
 
+                let evidence = probe_evidence(evidence, &url, body["echo"] == true, &response);
                 // Only Program completion needs a full JSON buffer. Ordinary KV
-                // observation stays on the forwarding stream with a bounded copy.
+                // and probe observation use bounded copies while forwarding.
                 if program_completion.is_none() {
-                    let stream = response.bytes_stream();
+                    let stream =
+                        observe_generation_stream(response.bytes_stream(), evidence, is_stream);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -716,6 +723,7 @@ impl Router {
                 } else if !is_stream {
                     match response.bytes().await {
                         Ok(bytes) => {
+                            observe_generation_body(evidence, &bytes);
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -756,11 +764,8 @@ impl Router {
                         }
                     }
                 } else {
-                    let stream = usage_stream::observe_sse_stream(
-                        response.bytes_stream(),
-                        kv_attempt,
-                        status,
-                    );
+                    let stream = observe_generation_stream(response.bytes_stream(), evidence, true);
+                    let stream = usage_stream::observe_sse_stream(stream, kv_attempt, status);
                     let (forward, body_stream) =
                         sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
                     let completion = status.is_success().then_some(program_completion).flatten();

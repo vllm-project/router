@@ -159,6 +159,9 @@ pub struct RouterConfig {
     pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
+    /// Optional one-token inference probe. Its results never affect worker health.
+    #[serde(default)]
+    pub inference_probe: InferenceProbeConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
     #[serde(default)]
     pub enable_igw: bool,
@@ -1394,6 +1397,26 @@ fn default_retry_jitter_factor() -> f32 {
     0.2
 }
 
+/// One-token HTTP checks that report results without changing routing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceProbeConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub concurrency: usize,
+}
+
+impl Default for InferenceProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 60,
+            timeout_secs: 30,
+            concurrency: 32,
+        }
+    }
+}
+
 /// Health check configuration for worker monitoring
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthCheckConfig {
@@ -1569,6 +1592,7 @@ impl Default for RouterConfig {
             decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
+            inference_probe: InferenceProbeConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
             history_backend: default_history_backend(),
@@ -2600,6 +2624,7 @@ mod tests {
             decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
+            inference_probe: InferenceProbeConfig::default(),
             enable_igw: false,
             queue_size: 100,
             queue_timeout_secs: 60,
@@ -2685,6 +2710,7 @@ mod tests {
             decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
+            inference_probe: InferenceProbeConfig::default(),
             enable_igw: false,
             queue_size: 100,
             queue_timeout_secs: 60,
@@ -2767,6 +2793,7 @@ mod tests {
             decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
+            inference_probe: InferenceProbeConfig::default(),
             enable_igw: false,
             queue_size: 100,
             queue_timeout_secs: 60,

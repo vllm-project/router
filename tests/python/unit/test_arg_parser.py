@@ -48,7 +48,9 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("inference_probe")
+            > names.index("decode_session_affinity_ttl_secs")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -414,7 +416,12 @@ class TestSessionAffinityArgs:
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
+            "inference_probe",
+            "inference_probe_interval_secs",
+            "inference_probe_timeout_secs",
+            "inference_probe_concurrency",
         ]
+        assert signature.parameters["inference_probe"].default is False
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
 
@@ -650,6 +657,10 @@ class TestRouterArgs:
             router_health_check_timeout_secs=3,
             router_health_check_interval_secs=30,
             router_health_check_endpoint="/healthz",
+            router_inference_probe=True,
+            router_inference_probe_interval_secs=120,
+            router_inference_probe_timeout_secs=45,
+            router_inference_probe_concurrency=8,
         )
 
         router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
@@ -709,6 +720,10 @@ class TestRouterArgs:
         assert router_args.health_check_timeout_secs == 3
         assert router_args.health_check_interval_secs == 30
         assert router_args.health_check_endpoint == "/healthz"
+        assert router_args.inference_probe is True
+        assert router_args.inference_probe_interval_secs == 120
+        assert router_args.inference_probe_timeout_secs == 45
+        assert router_args.inference_probe_concurrency == 8
 
     def test_from_cli_args_pd_mode(self):
         """Test creating RouterArgs from CLI arguments in PD mode."""

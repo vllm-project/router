@@ -1,5 +1,6 @@
 //! Finish P on body consumption and hand D occupancy to the outgoing body.
 use super::*;
+use crate::routers::http::completion_output;
 
 impl PdRuntime {
     /// Leave HTTP errors unread so the caller can record the failure at headers
@@ -86,6 +87,7 @@ impl PdRuntime {
             prefill_http,
             decode_http,
             decode_base_url,
+            evidence,
             profiling,
             request,
         } = context;
@@ -122,6 +124,7 @@ impl PdRuntime {
                 prefill_response_json,
                 path,
                 attempt.kv_observation(),
+                evidence,
             )
             .map_err(Into::into)
         } else {
@@ -137,6 +140,7 @@ impl PdRuntime {
                 })? {
                 ResponseBody::Buffered(bytes) => {
                     attempt.finish_decode();
+                    completion_output::observe_generation_body(evidence, &bytes);
                     finalize_decode_body(
                         status,
                         headers,

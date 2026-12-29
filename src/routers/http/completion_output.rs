@@ -1,6 +1,11 @@
 //! Bounded HTTP output observation for Completion and Chat.
 
 use std::ops::ControlFlow;
+use std::task::{ready, Poll};
+
+use crate::core::inference_probe::{inspect_generation, GenerationEvidence, MAX_SCAN_BYTES};
+use bytes::Bytes;
+use futures_util::{stream, Stream, StreamExt};
 
 use serde_json::Value;
 
@@ -184,10 +189,218 @@ pub(super) fn inspect_output(
     (load, output)
 }
 
+pub(super) fn probe_evidence(
+    evidence: Option<GenerationEvidence>,
+    request_url: &str,
+    echo: bool,
+    response: &reqwest::Response,
+) -> Option<GenerationEvidence> {
+    // Prompt echoes can precede any generated token. A redirect can return
+    // another worker's output. Forward both, but keep probing this worker.
+    evidence.filter(|_| {
+        !echo
+            && response.status().is_success()
+            && reqwest::Url::parse(request_url).is_ok_and(|url| url == *response.url())
+            && response
+                .headers()
+                .get_all(http::header::CONTENT_ENCODING)
+                .iter()
+                .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    })
+}
+
+pub(super) fn observe_generation_body(evidence: Option<GenerationEvidence>, body: &[u8]) {
+    if let Some(evidence) =
+        evidence.filter(|_| matches!(inspect_generation(body, false), Some((true, _))))
+    {
+        evidence.record();
+    }
+}
+
+/// Cap each data payload, but keep reading event names even after an oversized line.
+fn generation_events() -> impl FnMut(Option<&[u8]>) -> ControlFlow<bool> {
+    use ControlFlow::{Break, Continue};
+    let (mut line, mut data) = (Vec::new(), Vec::new());
+    let (mut first, mut skip_lf) = (true, false);
+    let (mut generated, mut finished) = (false, false);
+    move |chunk| {
+        let Some(chunk) = chunk else {
+            return Break(finished);
+        };
+        for (part, end) in sse_lines(chunk) {
+            if std::mem::take(&mut skip_lf) && part.is_empty() && end == b"\n" {
+                continue;
+            }
+            skip_lf = end == b"\r";
+            // Allow a BOM, "data: " and one byte to detect overflow.
+            let remaining = MAX_SCAN_BYTES + b"\xef\xbb\xbfdata: ".len() + 1 - line.len();
+            line.extend_from_slice(&part[..part.len().min(remaining)]);
+            if end.is_empty() {
+                continue;
+            }
+            if std::mem::take(&mut first) && line.starts_with(b"\xef\xbb\xbf") {
+                line.drain(..3);
+            }
+            if let Some(name) = line.strip_prefix(b"event:") {
+                if matches!(name.trim_ascii(), b"abort" | b"error" | b"response.failed") {
+                    return Break(false);
+                }
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                if !data.is_empty() && data.len() <= MAX_SCAN_BYTES {
+                    data.push(b'\n');
+                }
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                let remaining = MAX_SCAN_BYTES + 1 - data.len();
+                data.extend_from_slice(&value[..value.len().min(remaining)]);
+            } else if line.is_empty() {
+                if data.len() <= MAX_SCAN_BYTES && data.trim_ascii() == b"[DONE]" {
+                    return Break(generated);
+                }
+                let Some((output, normal)) = inspect_generation(&data, generated) else {
+                    return Break(false);
+                };
+                generated = output;
+                finished = output && (finished || normal);
+                data.clear();
+            }
+            line.clear();
+        }
+        Continue(())
+    }
+}
+
+/// Forward each fragment immediately. A JSON prefix cannot prove the absence
+/// of a trailing zero token count. SSE events are independent JSON documents.
+pub(super) fn observe_generation_stream<S, E>(
+    mut source: S,
+    mut evidence: Option<GenerationEvidence>,
+    is_sse: bool,
+) -> impl Stream<Item = Result<Bytes, E>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+{
+    let mut json = Vec::new();
+    let mut sse = generation_events();
+    stream::poll_fn(move |cx| {
+        let item = ready!(source.poll_next_unpin(cx));
+        if let Some(selected) = &evidence {
+            match item.as_ref().map(Result::as_deref).transpose() {
+                Ok(chunk) if is_sse => {
+                    if let ControlFlow::Break(success) = sse(chunk) {
+                        if success {
+                            selected.record();
+                        }
+                        evidence = None;
+                    }
+                }
+                Ok(Some(bytes)) if bytes.len() <= MAX_SCAN_BYTES - json.len() => {
+                    json.extend_from_slice(bytes)
+                }
+                Ok(None) => observe_generation_body(evidence.take(), &json),
+                _ => evidence = None,
+            }
+        }
+        Poll::Ready(item)
+    })
+}
+
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn json_waits_for_clean_eof_before_crediting_text() {
+        let prefix = Bytes::from_static(br#"{"choices":[{"text":".","finish_reason":"length"}]"#);
+        for (tail, expected) in [
+            (
+                Ok(Bytes::from_static(br#","usage":{"completion_tokens":0}}"#)),
+                false,
+            ),
+            (Ok(Bytes::from_static(b"}")), true),
+            (Ok(Bytes::new()), false),
+            (Err("truncated"), false),
+        ] {
+            let evidence = GenerationEvidence::default();
+            let source = stream::iter([Ok(prefix.clone()), tail.clone()]);
+            let mut stream = observe_generation_stream(source, Some(evidence.clone()), false);
+            assert_eq!(stream.next().await, Some(Ok(prefix.clone())));
+            assert_eq!(stream.next().await, Some(tail));
+            assert!(!evidence.is_fresh(60_000));
+            assert!(stream.next().await.is_none());
+            assert_eq!(evidence.is_fresh(60_000), expected);
+        }
+    }
+
+    async fn assert_sse_chunks(chunks: &[&'static [u8]], generated: bool) {
+        let evidence = GenerationEvidence::default();
+        let source = stream::iter(chunks.iter().map(|b| Ok::<_, ()>(Bytes::from_static(b))));
+        let mut stream = observe_generation_stream(source, Some(evidence.clone()), true);
+        for &chunk in chunks {
+            assert!(!evidence.is_fresh(60_000));
+            assert_eq!(stream.next().await.unwrap().unwrap(), chunk);
+        }
+        if chunks.last().unwrap().ends_with(b"[DONE]\n\n") {
+            assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_sse_events_stop_observation_without_changing_the_stream() {
+        let late = b"data: {\"choices\":[{\"text\":\"late\"}]}\n\n";
+        for event in [
+            "event: abort\ndata: {\"choices\":[{\"text\":\"echo\"}]}\n\n",
+            "data: {\"object\":\"error\",\"choices\":[{\"text\":\"echo\"}]}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            assert_sse_chunks(&[event.as_bytes(), late, b"data: [DONE]\n\n"], false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_requires_a_normal_end_after_generated_text() {
+        let text = b"data: {\"choices\":[{\"text\":\"x\"}]}\n\n";
+        let done = b"data: [DONE]\n\n";
+        for failure in [
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":0}}\n\n",
+            "data: {\"usage\":{\"completion_tokens\":null}}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\n",
+            "event: abort\ndata: {}\n\n",
+            "event: error\ndata: {}\n\n",
+            "event: response.failed\ndata: {}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            assert_sse_chunks(&[text, failure.as_bytes(), done], false).await;
+        }
+        let stop = b"data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":0}}\n\n";
+        assert_sse_chunks(&[text, stop], false).await;
+        assert_sse_chunks(&[text], false).await;
+        assert_sse_chunks(&[text, done], true).await;
+        let usage = b"data: {\"usage\":{\"completion_tokens\":1}}\n\n";
+        assert_sse_chunks(&[usage, done], false).await;
+        for finish in [
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+        ] {
+            assert_sse_chunks(&[text, finish.as_bytes()], true).await;
+            let abort = b"event: abort\ndata: {}\n\n";
+            assert_sse_chunks(&[text, finish.as_bytes(), abort, done], false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_observes_complete_events_across_transport_chunks() {
+        let chunks: &[&[u8]] = &[
+            br#"data: {"choices":[{"text":"."}]"#,
+            b",\"usage\":{\"completion_tokens\":0}}\r\n\r",
+            b"\ndata: {\"choices\":[]}\n\ndata: {\"choices\":[{\"delta\":{\"con",
+            b"tent\":\"hi\"}}]}\n",
+            b"\ndata: [DONE]\n\n",
+        ];
+        assert_sse_chunks(chunks, true).await;
+    }
 
     fn assert_output_at(event: &[u8], complete_at: usize) {
         for split in 0..=event.len() {

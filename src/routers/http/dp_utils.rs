@@ -219,15 +219,7 @@ pub fn expand_dp_ranks(worker_url: &str, dp_size: usize) -> Result<Vec<Option<us
 /// request = add_dp_rank_header(request, Some(3));
 /// // Request now has "X-data-parallel-rank: 3" header
 /// ```
-pub fn add_dp_rank_header(
-    mut request: reqwest::RequestBuilder,
-    dp_rank: Option<usize>,
-) -> reqwest::RequestBuilder {
-    if let Some(rank) = dp_rank {
-        request = request.header("X-data-parallel-rank", rank.to_string());
-    }
-    request
-}
+pub use crate::core::worker::add_dp_rank_header;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

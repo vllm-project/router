@@ -334,8 +334,9 @@ async fn emit_http_first_sse(
 struct TypedDispatch<'a> {
     headers: Option<&'a HeaderMap>,
     route: &'a str,
-    worker_url: &'a str,
+    worker: &'a Arc<dyn Worker>,
     is_stream: bool,
+    echo: bool,
     worker_key_overrides_auth: bool,
     completion: Option<&'a CompletionRoute>,
     load: RequestLoadGuard,
@@ -2040,8 +2041,13 @@ impl Router {
                         TypedDispatch {
                             headers,
                             route,
-                            worker_url: worker.url(),
+                            worker: &worker,
                             is_stream,
+                            echo: match typed_req.grpc_request() {
+                                Some(GrpcRequestRef::Chat(chat)) => chat.echo == Some(true),
+                                Some(GrpcRequestRef::Completion(req)) => req.echo,
+                                None => false,
+                            },
                             worker_key_overrides_auth,
                             completion,
                             load,

@@ -23,7 +23,7 @@ use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
-use crate::core::{Worker, WorkerType};
+use crate::core::{inference_probe::GenerationEvidence, Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -85,6 +85,7 @@ struct DecodeResponseContext<'a> {
     prefill_http: &'a str,
     decode_http: &'a str,
     decode_base_url: &'a str,
+    evidence: Option<GenerationEvidence>,
     profiling: &'a mut Option<Uuid>,
     request: &'a Value,
 }
@@ -541,6 +542,7 @@ fn finalize_decode_stream(
     prefill_response_json: Option<&Value>,
     path: &str,
     observation: Option<&Arc<KvRouteAttempt>>,
+    evidence: Option<GenerationEvidence>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
     let is_encoded = response_is_encoded(decode_response.headers());
@@ -551,7 +553,11 @@ fn finalize_decode_stream(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
-    let stream = decode_stream(decode_response.bytes_stream());
+    let stream = decode_stream(super::completion_output::observe_generation_stream(
+        decode_response.bytes_stream(),
+        evidence,
+        is_sse,
+    ));
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
             let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
@@ -2612,7 +2618,7 @@ mod tests {
         logprobs: bool,
     ) -> Result<Response, PdRequestError> {
         if streaming {
-            finalize_decode_stream(response, prefill, path, None)
+            finalize_decode_stream(response, prefill, path, None, None)
         } else {
             let status = response.status();
             let headers = response.headers().clone();
@@ -3582,7 +3588,7 @@ mod tests {
                 let path = "/v1/chat/completions";
                 let response = if streaming {
                     let res = reqwest::get(&server).await.unwrap();
-                    finalize_decode_stream(res, Some(&prefill), path, Some(&attempt)).unwrap()
+                    finalize_decode_stream(res, Some(&prefill), path, Some(&attempt), None).unwrap()
                 } else {
                     finalize_decode_body(
                         StatusCode::OK,
@@ -3647,6 +3653,7 @@ mod tests {
                         Some(&prefill),
                         "/v1/completions",
                         attempt.as_ref(),
+                        None,
                     )
                 } else {
                     finalize_decode_body(
@@ -3720,6 +3727,7 @@ mod tests {
             Some(&prefill),
             "/v1/completions",
             Some(&attempt),
+            None,
         )
         .unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -4139,6 +4147,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },
@@ -4225,6 +4234,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },
@@ -4297,6 +4307,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_base_url: "decode",
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },

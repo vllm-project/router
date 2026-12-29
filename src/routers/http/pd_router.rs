@@ -85,6 +85,8 @@ pub struct PdRouterBase {
     program_scheduling: Option<Arc<ProgramSchedulingConfig>>,
     prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
+    // Discovered workers use the same endpoint and thresholds as startup workers.
+    health_config: HealthConfig,
     // Fallback DP size for servers that report no engine metrics
     pub dp_size: usize,
 }
@@ -601,7 +603,7 @@ impl PdRouterBase {
             api_key,
             labels,
             &self.circuit_breaker_config,
-            None,
+            Some(&self.health_config),
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
@@ -1064,6 +1066,7 @@ impl PdRouterBase {
             program_scheduling: program_scheduling.cloned().map(Arc::new),
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
+            health_config,
             dp_size: fallback_dp_size,
         })
     }
@@ -1741,6 +1744,7 @@ mod tests {
             program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
+            health_config: HealthConfig::default(),
             dp_size: 1,
         }
     }
@@ -1766,6 +1770,7 @@ mod tests {
             program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
+            health_config: HealthConfig::default(),
             dp_size,
         }
     }

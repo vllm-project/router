@@ -161,6 +161,7 @@ mod test_pd_routing {
     struct MockCalls {
         stages: Mutex<Vec<&'static str>>,
         release: tokio::sync::Notify,
+        reply: Mutex<Option<String>>,
     }
 
     async fn bypass_decode(
@@ -168,6 +169,9 @@ mod test_pd_routing {
         uri: Uri,
         Json(body): Json<Value>,
     ) -> Response {
+        if body["prompt"] == "hi" {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         if body["kv_transfer_params"]["remote_engine_id"] == "P" {
             let bound = uri.path().starts_with("/bound/");
             calls.stages.lock().push(if bound { "bound" } else { "D" });
@@ -180,6 +184,15 @@ mod test_pd_routing {
         assert_eq!(body["max_tokens"], 8);
         calls.stages.lock().push("local");
         match user {
+            "generated" | "streamed" => {
+                let mime = if body["stream"] == true {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let reply = calls.reply.lock().take().unwrap();
+                ([(axum::http::header::CONTENT_TYPE, mime)], reply).into_response()
+            }
             "limited" => Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("retry-after", "7")
@@ -222,6 +235,7 @@ mod test_pd_routing {
         Affinity,
         Errors,
         LiveBody,
+        Evidence(&'static str, String, bool),
         Replacement(u16),
         Load(&'static [&'static str]),
     }
@@ -365,6 +379,47 @@ mod test_pd_routing {
                     assert_eq!(send(request).await.status(), StatusCode::OK);
                 }
                 assert_eq!(take(), ["P", "bound", "P", "bound", "local"]);
+            } else if let Case::Evidence(user, reply, fresh) = case {
+                wait_for("warm", &["local"]).await;
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                let probe = registry.start_inference_probe(60, 5, 2).unwrap();
+                *calls.reply.lock() = Some(reply.clone());
+                let mut request = completion(user);
+                request["stream"] = json!(user != "generated");
+                let response = send(request).await;
+                assert_eq!(take(), ["local"]);
+                calls.release.notify_one();
+                let body = axum::body::to_bytes(response.into_body(), reply.len())
+                    .await
+                    .unwrap();
+                assert_eq!(body, reply.as_bytes());
+                assert_eq!(decode.load(), 0);
+
+                // Sweep only Decode, after consuming the entire bypass response.
+                registry.remove_by_url(&format!("{base}/p")).unwrap();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                tokio::time::resume();
+                let handle = recorder.handle();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !handle
+                        .render()
+                        .contains("vllm_router_worker_inference_probe_total{")
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let metrics = handle.render();
+                let expected = if fresh { "fresh_traffic" } else { "http_error" };
+                assert!(
+                    metrics.contains(&format!(r#"result="{expected}""#)),
+                    "{user} expected {expected} for {reply:.120}: {metrics}"
+                );
+                probe.abort();
             } else if matches!(case, Case::Errors) {
                 let mut multi = completion("warm");
                 multi["extra_body"] = json!({"n": 2});
@@ -437,6 +492,128 @@ mod test_pd_routing {
         check_bypass(Policy::ShortSuffix, Case::Replacement(port)).await;
         check_bypass(Policy::BusyPrefill, Case::Load(&["P", "D"])).await;
         check_bypass(Policy::ShortSuffixOrBusyPrefill, Case::Load(&["local"])).await;
+    }
+
+    const OUTPUT: &str = r#"{"choices":[{"text":"x","finish_reason":"stop"}]}"#;
+    const EMPTY: &str = r#"{"choices":[{}],"usage":{"completion_tokens":1}}"#;
+    const DONE: &str = "data: [DONE]\n\n";
+
+    async fn check_evidence(user: &'static str, reply: impl Into<String>, fresh: bool) {
+        check_bypass(
+            Policy::ShortSuffix,
+            Case::Evidence(user, reply.into(), fresh),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_credits_only_generated_decode_output() {
+        check_evidence("generated", OUTPUT, true).await;
+        check_evidence("streamed", format!("data: {OUTPUT}\n\n{DONE}"), true).await;
+        check_evidence("live", DONE, false).await;
+    }
+
+    #[tokio::test]
+    async fn traffic_requires_generation_without_failure_markers() {
+        for body in [
+            r#"{"choices":[{"text":""}],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"x"}]}"#,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[{}]}}],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"delta":{"content":""}}],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"message":{"content":"hi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+        ] {
+            check_evidence("generated", body, true).await;
+        }
+        for body in [
+            r#"{}"#,
+            r#"{"choices":[{"text":null,"message":false,"delta":1}],"usage":{"completion_tokens":1}}"#,
+            r#"{"usage":{"completion_tokens" : 1}}"#,
+            r#"{"choices":null,"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[null],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":0},"metadata":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":null}}"#,
+            r#"{"usage":{"completion_tokens":"1"}}"#,
+            r#"{"choices":[{"text":"x","finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[{"text":"x"}],"error":{"message":"abort"}}"#,
+            r#"{"object":"error","choices":[{"text":"x"}]}"#,
+            r#"{"type":"error","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"type":"response.failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"status":"failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"response":{"status":"cancelled"},"choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+        ] {
+            check_evidence("generated", body, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn inference_probe_json_scan_limit() {
+        let mut body = r#"{"choices":[{"text":"x"}]}"#.to_owned();
+        body.push_str(&" ".repeat(64 * 1024 - body.len()));
+        check_evidence("generated", body.clone(), true).await;
+        body.push(' ');
+        check_evidence("generated", body, false).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_rejects_empty_json_choice_with_usage() {
+        check_evidence("generated", EMPTY, false).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_rejects_empty_sse_choice_with_usage() {
+        check_evidence("streamed", format!("data: {EMPTY}\n\n{DONE}"), false).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_ignores_heartbeats_without_masking_failures() {
+        let stream = format!("data: ping\n\ndata: {OUTPUT}\n\ndata: keepalive\n\n");
+        check_evidence("streamed", format!("{stream}{DONE}"), true).await;
+        check_evidence(
+            "streamed",
+            format!("\u{feff}data: {OUTPUT}\r\rdata: ping\r\r"),
+            true,
+        )
+        .await;
+        let zero = r#"{"choices":[null],"usage":{"completion_tokens":0}}"#;
+        check_evidence("streamed", format!("{stream}data: {zero}\n\n{DONE}"), false).await;
+        check_evidence(
+            "streamed",
+            format!("{stream}event: error\ndata: bad\n\n{DONE}"),
+            false,
+        )
+        .await;
+    }
+
+    async fn check_large_event(size: usize) {
+        let large = format!("data: {{\"padding\":\"{}\"}}\r\n\r\n", "x".repeat(size));
+        let reply = format!("data: {{}}\n\n{large}data: {OUTPUT}\n\n{large}{DONE}");
+        check_evidence("streamed", reply, true).await;
+        let oversized = format!("data: {OUTPUT}{}\n\n{DONE}", " ".repeat(size));
+        check_evidence("streamed", oversized, false).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_skips_oversized_json_event() {
+        check_large_event(64 * 1024).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_resumes_after_oversized_wire_frame() {
+        check_large_event(1024 * 1024).await;
+    }
+
+    #[tokio::test]
+    async fn inference_probe_honors_error_headers_around_oversized_data() {
+        let data = "x".repeat(1024 * 1024);
+        for error in [
+            format!("event: error\ndata: {data}"),
+            format!("data: {data}\nevent: response.failed"),
+        ] {
+            let reply = format!("data: {OUTPUT}\n\n{error}\n\n{DONE}");
+            check_evidence("streamed", reply, false).await;
+        }
     }
 
     #[tokio::test]
@@ -1202,6 +1379,7 @@ mod test_pd_routing {
                 decode_session_affinity_ttl_secs: None,
                 prefix_preparation_timeout_ms: 1000,
                 health_check: vllm_router_rs::config::HealthCheckConfig::default(),
+                inference_probe: vllm_router_rs::config::InferenceProbeConfig::default(),
                 program_scheduling: None,
                 enable_igw: false,
                 rate_limit_tokens_per_second: None,

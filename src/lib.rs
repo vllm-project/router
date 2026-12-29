@@ -150,6 +150,10 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
+    inference_probe: bool,
+    inference_probe_interval_secs: u64,
+    inference_probe_timeout_secs: u64,
+    inference_probe_concurrency: usize,
     worker_canary_interval_secs: u64,
     // IGW (Inference Gateway) configuration
     enable_igw: bool,
@@ -334,6 +338,12 @@ impl Router {
                 check_interval_secs: self.health_check_interval_secs,
                 endpoint: self.health_check_endpoint.clone(),
             },
+            inference_probe: config::InferenceProbeConfig {
+                enabled: self.inference_probe,
+                interval_secs: self.inference_probe_interval_secs,
+                timeout_secs: self.inference_probe_timeout_secs,
+                concurrency: self.inference_probe_concurrency,
+            },
             enable_igw: self.enable_igw,
             history_backend: config::HistoryBackend::Memory,
             enable_profiling: false, // Profiling disabled in Python binding by default
@@ -472,7 +482,11 @@ impl Router {
         prefill_session_affinity = None,
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
-        decode_session_affinity_ttl_secs = None
+        decode_session_affinity_ttl_secs = None,
+        inference_probe = false,
+        inference_probe_interval_secs = 60,
+        inference_probe_timeout_secs = 30,
+        inference_probe_concurrency = 32
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -572,6 +586,10 @@ impl Router {
         decode_session_affinity: Option<String>,
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
+        inference_probe: bool,
+        inference_probe_interval_secs: u64,
+        inference_probe_timeout_secs: u64,
+        inference_probe_concurrency: usize,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -699,6 +717,10 @@ impl Router {
             health_check_timeout_secs,
             health_check_interval_secs,
             health_check_endpoint,
+            inference_probe,
+            inference_probe_interval_secs,
+            inference_probe_timeout_secs,
+            inference_probe_concurrency,
             worker_canary_interval_secs,
             enable_igw,
             queue_size,

@@ -1,5 +1,6 @@
 //! HTTP serial and concurrent dispatch, including transfer cancellation.
 use super::*;
+use crate::routers::http::completion_output::probe_evidence;
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
@@ -429,6 +430,8 @@ impl PdRuntime {
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
         attempt.begin_decode();
+        let worker = decode_worker.as_ref();
+        let evidence = self.pd_router.worker_registry.generation_evidence(worker);
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
         let decode_response = match sent
@@ -443,6 +446,8 @@ impl PdRuntime {
             }
         };
 
+        let echo = original_request["echo"] == true;
+        let evidence = probe_evidence(evidence, &decode_url, echo, &decode_response);
         self.handle_decode_response(
             decode_response,
             Some(&prefill_response_json),
@@ -451,6 +456,7 @@ impl PdRuntime {
                 prefill_http: &prefill_base_url,
                 decode_http: &decode_base_url,
                 decode_base_url: &decode_base_url,
+                evidence,
                 profiling: &mut profiling.decode,
                 request: &original_request,
             },
@@ -619,6 +625,8 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
+        let worker = decode_worker.as_ref();
+        let evidence = self.pd_router.worker_registry.generation_evidence(worker);
         let prefill_permit = program_prefill.map(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
@@ -679,6 +687,8 @@ impl PdRuntime {
             )
         };
 
+        let echo = decode_request["echo"] == true;
+        let evidence = probe_evidence(evidence, &decode_url, echo, &decode_response);
         self.handle_decode_response(
             decode_response,
             prefill_response_json.as_ref(),
@@ -687,6 +697,7 @@ impl PdRuntime {
                 prefill_http,
                 decode_http,
                 decode_base_url: &decode_base_url,
+                evidence,
                 profiling: &mut profiling.decode,
                 request: &decode_request,
             },

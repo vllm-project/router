@@ -7,8 +7,8 @@ use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
-    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
-    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    HealthCheckConfig, HistoryBackend, InferenceProbeConfig, KvConnector, MetricsConfig,
+    PolicyConfig, ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
     WorkerMetricLabel,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
@@ -501,6 +501,22 @@ struct CliArgs {
     #[arg(long, default_value = "/health")]
     health_check_endpoint: String,
 
+    /// Check whether HTTP workers can generate a token without changing routing.
+    #[arg(long, default_value_t = false)]
+    inference_probe: bool,
+
+    /// Seconds between inference checks
+    #[arg(long, default_value_t = 60)]
+    inference_probe_interval_secs: u64,
+
+    /// Timeout in seconds for one inference probe
+    #[arg(long, default_value_t = 30)]
+    inference_probe_timeout_secs: u64,
+
+    /// Maximum number of simultaneous inference probes
+    #[arg(long, default_value_t = 32)]
+    inference_probe_concurrency: usize,
+
     /// Probe idle standalone HTTP workers every N seconds (0 disables generation canaries)
     #[arg(long, default_value_t = 0)]
     worker_canary_interval_secs: u64,
@@ -814,6 +830,12 @@ impl CliArgs {
                 timeout_secs: self.health_check_timeout_secs,
                 check_interval_secs: self.health_check_interval_secs,
                 endpoint: self.health_check_endpoint.clone(),
+            },
+            inference_probe: InferenceProbeConfig {
+                enabled: self.inference_probe,
+                interval_secs: self.inference_probe_interval_secs,
+                timeout_secs: self.inference_probe_timeout_secs,
+                concurrency: self.inference_probe_concurrency,
             },
             enable_igw: self.enable_igw,
             rate_limit_tokens_per_second: None,

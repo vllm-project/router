@@ -84,6 +84,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         decode_session_affinity_ttl_secs: None,
         prefix_preparation_timeout_ms: 1000,
         health_check: vllm_router_rs::config::HealthCheckConfig::default(),
+        inference_probe: vllm_router_rs::config::InferenceProbeConfig::default(),
         enable_igw: false,
         connection_mode: ConnectionMode::Http,
         history_backend: HistoryBackend::Memory,

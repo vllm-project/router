@@ -254,6 +254,39 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
 | `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
+| `--inference-probe` | `flag` | `false` | `flag` | `false` | [Check whether HTTP workers can generate a token](#monitor-worker-inference) without changing routing. |
+| `--inference-probe-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between checks. The first check runs after one interval. |
+| `--inference-probe-timeout-secs` | `u64` | `30` | `integer` | `30` | Timeout in seconds for one inference probe request. Must be at least 1 when probes are enabled. |
+| `--inference-probe-concurrency` | `usize` | `32` | `integer` | `32` | Maximum simultaneous inference probe requests. |
+
+### Monitor worker inference
+
+If `/health` passes but inference fails, enable `--inference-probe` to check
+which HTTP workers can generate a token. Workers stay in rotation even if
+this check fails. Both `vllm-router` and `python -m vllm_router.launch_router`
+accept the same flags.
+
+```bash
+vllm-router --worker-urls http://127.0.0.1:8000 --inference-probe
+```
+
+After one minute, check the metrics from another terminal.
+
+```bash
+curl -s http://127.0.0.1:29000/metrics | grep '^vllm_router_worker_inference_'
+```
+
+1. Find the [worker label](load_balancing/README.md#worker-metric-labels) and check
+   `vllm_router_worker_inference_last_probe_ts`. Ignore zero or stale timestamps.
+2. Read `vllm_router_worker_inference_ok` for that worker. A value of `1` means
+   the probe passed or recent user traffic already produced output (`fresh_traffic`).
+3. If the value is `0`, check which `result` counter increased in
+   `vllm_router_worker_inference_probe_total`. For `http_error`, check access to
+   `/v1/completions`. For `zero_tokens`, try a one-token request directly on the worker.
+
+Increase the interval to send fewer requests. Lower concurrency to reduce bursts.
+In P/D deployments, each worker must support standalone completions. Check KV
+transfer separately. The probe skips gRPC and ZMQ-only workers.
 
 ## Logging and metrics
 

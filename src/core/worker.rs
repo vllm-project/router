@@ -1,3 +1,4 @@
+use super::inference_probe::GenerationEvidence;
 use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::config::WorkerMetricLabel;
@@ -37,6 +38,17 @@ fn worker_http_auth(
         Some(key) => request.bearer_auth(key),
         None => request,
     }
+}
+
+/// Pin HTTP requests to the selected data-parallel rank.
+pub fn add_dp_rank_header(
+    mut request: reqwest::RequestBuilder,
+    dp_rank: Option<usize>,
+) -> reqwest::RequestBuilder {
+    if let Some(rank) = dp_rank {
+        request = request.header("X-data-parallel-rank", rank.to_string());
+    }
+    request
 }
 
 /// Flush the cache at one HTTP worker endpoint.
@@ -479,6 +491,7 @@ struct WorkerMetricBinding {
     gauge: Arc<WorkerLoadGauge>,
     generation: u64,
     breaker: CircuitBreaker,
+    evidence: GenerationEvidence,
 }
 
 /// One registration's metric slot. Replacing a worker at the same URL keeps
@@ -486,7 +499,7 @@ struct WorkerMetricBinding {
 #[derive(Debug)]
 pub(super) struct WorkerLoadGauge {
     pub(super) slot: usize,
-    label: String,
+    pub(super) label: String,
     key: metrics::Key,
     // Registration takes instance gauge -> generation -> load state.
     // Event readers never reacquire the instance gauge while holding generation.
@@ -539,6 +552,10 @@ pub struct WorkerLoad {
 }
 
 impl WorkerLoad {
+    pub(super) fn generation_evidence(&self) -> Option<GenerationEvidence> {
+        Some(self.gauge.lock().as_ref()?.evidence.clone())
+    }
+
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -580,6 +597,7 @@ impl WorkerLoad {
             gauge: gauge.clone(),
             generation: *generation,
             breaker: breaker.clone(),
+            evidence: GenerationEvidence::default(),
         }));
     }
 
@@ -709,23 +727,19 @@ impl BasicWorker {
     }
 
     pub fn normalised_url(&self) -> WorkerResult<&str> {
-        if self.url().contains("@") {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let parts: Vec<&str> = self.url().split('@').collect();
-            if parts.len() != 2 {
-                return Err(WorkerError::InvalidUrl {
-                    url: self.url().to_string(),
-                });
+        self.url_and_rank().map(|(url, _)| url)
+    }
+
+    fn url_and_rank(&self) -> WorkerResult<(&str, Option<usize>)> {
+        match self.url().split_once('@') {
+            Some((base, rank)) => {
+                rank.parse()
+                    .map(|rank| (base, Some(rank)))
+                    .map_err(|_| WorkerError::InvalidUrl {
+                        url: self.url().to_string(),
+                    })
             }
-            // Ensure the second part (the dp_rank) can be parsed as an integer
-            match parts[1].parse::<usize>() {
-                Ok(_) => Ok(parts[0]),
-                Err(_) => Err(WorkerError::InvalidUrl {
-                    url: self.url().to_string(),
-                }),
-            }
-        } else {
-            Ok(self.url())
+            None => Ok((self.url(), None)),
         }
     }
 }
@@ -769,13 +783,13 @@ impl Worker for BasicWorker {
         let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
                 // Perform HTTP health check
-                let url = self.normalised_url()?;
+                let (url, rank) = self.url_and_rank()?;
                 let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-                // Use the shared client with a custom timeout for this request
+                let request = add_dp_rank_header(WORKER_CLIENT.get(&health_url), rank);
                 match self
-                    .authorize_http_probe(WORKER_CLIENT.get(&health_url))
+                    .authorize_http_probe(request)
                     .timeout(timeout)
                     .send()
                     .await
