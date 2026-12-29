@@ -142,6 +142,8 @@ class Router:
             Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}
             for compatible byte-estimated counts; HTTP chat tokenization requires a separate
             exact_text_endpoints opt-in. Default: None
+        epd_config: Optional JSON encoder orchestration for E+PD or E/P/D routing.
+            Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later. Default: None
     """
 
     def __init__(self, router: Optional[_Router] = None, **kwargs):

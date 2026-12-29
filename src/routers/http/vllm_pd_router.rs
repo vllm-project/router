@@ -1763,8 +1763,17 @@ impl VllmPDRouter {
             Err(response) => return *response,
         };
         // Tokenize before admission so kv_aware and cache_aware score the
-        // exact ids P will prefill.
-        let prepared = match self.runtime.grpc_frontend.prepare(body.clone()).await {
+        // exact ids P will prefill. EPD keeps the media items so the encoder
+        // stage can replace the markers before the pair is scored.
+        let prepared = if self.runtime.epd.is_some() {
+            self.runtime
+                .grpc_frontend
+                .prepare_with_media(body.clone())
+                .await
+        } else {
+            self.runtime.grpc_frontend.prepare(body.clone()).await
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return (prepare_error_status(&error), error.to_string()).into_response();
@@ -1830,8 +1839,8 @@ impl VllmPDRouter {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
     ) -> Response {
-        let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
         if let Some(runtime) = &self.program_runtime {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
             match self
                 .acquire_program_turn(runtime, headers, &request, path, Some(&prompts))
                 .await
@@ -1847,11 +1856,7 @@ impl VllmPDRouter {
                 Err(error) => return pd_program_adapter::error_response(error),
             }
         }
-        let start = PdStart::Grpc {
-            prepared,
-            workers,
-            prompts,
-        };
+        let start = PdStart::Grpc { prepared, workers };
         self.runtime.execute(request, path, headers, start).await
     }
 }
@@ -8700,6 +8705,134 @@ mod tests {
                 decode.decrement_load();
             }
         }
+    }
+
+    /// Mooncake admission scores the marker prompt. After encode, the deferred
+    /// Decode commit must score the expanded ids, not that marker snapshot.
+    /// This fails if `PdRuntime::grpc_pd_decode_commit_prompts` returns the tokenized
+    /// marker prompt after `routing_token_ids` has been filled.
+    #[tokio::test]
+    async fn grpc_decode_commit_prompts_follow_encoder_expansion() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+        assert_eq!(
+            PdRuntime::grpc_pd_decode_commit_prompts(&prepared).as_ref(),
+            std::slice::from_ref(&marker)
+        );
+
+        let expanded = crate::backend::frontend::GrpcMedia::from_prefill(
+            crate::backend::pb::PromptInfo {
+                token_ids: vec![50, 1, 1, 1, 51],
+                media: vec![crate::backend::pb::MediaItem {
+                    source: Some(crate::backend::pb::media_item::Source::Features(
+                        crate::backend::pb::PreprocessedMediaFeatures {
+                            kwargs: Some(b"grid".to_vec()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        prepared.set_media(expanded);
+        let commit = PdRuntime::grpc_pd_decode_commit_prompts(&prepared);
+        assert_eq!(commit.as_ref(), &[vec![50, 1, 1, 1, 51]]);
+        assert_ne!(commit.as_ref(), &[marker]);
+    }
+
+    /// Encoder unavailable: P is the first place the expanded prompt is known.
+    /// The deferred Decode commit still holds the marker snapshot until this
+    /// refresh. Distinct marker and P-expanded ids; fails if the refresh is
+    /// removed or still scores the marker prompt.
+    #[tokio::test]
+    async fn grpc_decode_commit_refreshes_after_prefill_raw_fallback() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+
+        let mut commit = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            PdEndpoint {
+                http_url: "grpc://decode:50051".into(),
+                dp_rank: None,
+            },
+            None,
+            None,
+            None,
+            None,
+            &json!({"model": "m"}),
+            "/v1/chat/completions",
+            Some(Arc::from([marker.clone()])),
+        );
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([marker.clone()].as_slice())
+        );
+
+        prepared.set_media(
+            crate::backend::frontend::GrpcMedia::from_prefill(
+                crate::backend::pb::PromptInfo {
+                    token_ids: vec![50, 1, 1, 1, 51],
+                    media: vec![crate::backend::pb::MediaItem {
+                        source: Some(crate::backend::pb::media_item::Source::Features(
+                            crate::backend::pb::PreprocessedMediaFeatures {
+                                kwargs: Some(b"grid".to_vec()),
+                                identifier: "img".into(),
+                                offset: 1,
+                                length: 3,
+                                mm_hash: Some("mm-img".into()),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap(),
+        );
+        let router = test_vllm_pd_router().await;
+        router
+            .runtime
+            .refresh_grpc_decode_commit_from_prepared(
+                &mut commit,
+                &prepared,
+                &json!({"model": "m"}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([vec![50, 1, 1, 1, 51]].as_slice())
+        );
+        assert_ne!(commit.router_prompts.as_deref(), Some([marker].as_slice()));
     }
 
     fn pd_mode() -> crate::config::RoutingMode {
