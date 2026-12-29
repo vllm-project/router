@@ -221,25 +221,27 @@ struct CliArgs {
 
     /// Pin a session to the worker that served it. `off` leaves every current
     /// launch line unchanged. `hard` never moves a pin because of load.
+    /// `soft` keeps the pin while its load is below `ceil((sum(load)+1)/n)`
+    /// and otherwise places again with `--policy`.
     /// `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and
     /// `rendezvous_hash` keep their own placement. In P/D it sets both the
     /// prefill and the decode pin; a stage flag overrides one stage.
-    #[arg(long, default_value = "off", value_parser = ["off", "hard"])]
+    #[arg(long, default_value = "off", value_parser = ["off", "hard", "soft"])]
     session_affinity: String,
 
-    /// Idle seconds before a hard session pin is forgotten. Bounded to
-    /// 1..=31536000 by config validation, only when `--session-affinity hard`.
+    /// Idle seconds before a hard or soft session pin is forgotten. Bounded to
+    /// 1..=31536000 by config validation, only when the pin is on.
     #[arg(long, default_value_t = 7200)]
     session_affinity_ttl_secs: u64,
 
     /// P/D prefill session pin. Unset inherits `--session-affinity`.
     /// Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`.
-    #[arg(long, value_parser = ["off", "hard"])]
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
     prefill_session_affinity: Option<String>,
 
     /// P/D decode session pin. Unset inherits `--session-affinity`.
     /// Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`.
-    #[arg(long, value_parser = ["off", "hard"])]
+    #[arg(long, value_parser = ["off", "hard", "soft"])]
     decode_session_affinity: Option<String>,
 
     /// Idle seconds for the P/D prefill pin. Unset inherits
@@ -536,10 +538,11 @@ struct CliArgs {
     kv_connector: KvConnector,
 }
 
-/// Clap admits only `off` and `hard`.
+/// Clap admits only `off`, `hard`, and `soft`.
 fn session_affinity_mode(value: &str) -> vllm_router_rs::config::SessionAffinityMode {
     match value {
         "hard" => vllm_router_rs::config::SessionAffinityMode::Hard,
+        "soft" => vllm_router_rs::config::SessionAffinityMode::Soft,
         _ => vllm_router_rs::config::SessionAffinityMode::Off,
     }
 }
@@ -1268,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn session_affinity_ttl_is_bounded_only_in_hard_mode() {
+    fn session_affinity_ttl_is_bounded_only_when_the_pin_is_on() {
         let config = |mode: &str, ttl: &str| {
             CliArgs::try_parse_from([
                 "vllm-router",
@@ -1286,13 +1289,16 @@ mod tests {
         config("off", "0").validate().unwrap();
         config("off", "31536001").validate().unwrap();
         config("hard", "31536000").validate().unwrap();
+        config("soft", "31536000").validate().unwrap();
         assert!(config("hard", "0").validate().is_err());
         assert!(config("hard", "31536001").validate().is_err());
+        assert!(config("soft", "0").validate().is_err());
+        assert!(config("soft", "31536001").validate().is_err());
     }
 
     #[test]
     fn parses_stage_session_affinity_flags() {
-        use vllm_router_rs::config::SessionAffinityMode::{Hard, Off};
+        use vllm_router_rs::config::SessionAffinityMode::{Off, Soft};
         let config = |extra: &[&str]| {
             let args = ["vllm-router", "--worker-urls", "http://127.0.0.1:8000"];
             CliArgs::try_parse_from(args.iter().chain(extra))
@@ -1310,14 +1316,14 @@ mod tests {
             "--prefill-session-affinity",
             "off",
             "--decode-session-affinity",
-            "hard",
+            "soft",
             "--prefill-session-affinity-ttl-secs",
             "60",
             "--decode-session-affinity-ttl-secs",
             "90",
         ]);
         assert_eq!(set.prefill_session_affinity, Some(Off));
-        assert_eq!(set.decode_session_affinity, Some(Hard));
+        assert_eq!(set.decode_session_affinity, Some(Soft));
         assert_eq!(set.prefill_session_affinity_ttl_secs, Some(60));
         assert_eq!(set.decode_session_affinity_ttl_secs, Some(90));
     }

@@ -9,13 +9,15 @@ use crate::program_core::{
     ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
 
-/// Hard session pin in front of `--policy`. `off` is the current behavior.
+/// Session pin in front of `--policy`. `off` is the current behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SessionAffinityMode {
     #[default]
     Off,
     Hard,
+    Soft,
 }
 
 fn default_session_affinity_ttl_secs() -> u64 {
@@ -164,11 +166,11 @@ pub struct RouterConfig {
     /// This heuristic is separate from worker-reported KV events and session affinity.
     #[serde(default)]
     pub kv_aware_completion_history: bool,
-    /// Hard pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    /// Pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     /// In P/D it is the default for both stage pins.
     #[serde(default)]
     pub session_affinity: SessionAffinityMode,
-    /// Idle seconds for [`SessionAffinityMode::Hard`]. Ignored while the mode is off.
+    /// Idle seconds for a hard or soft pin. Ignored while the mode is off.
     #[serde(default = "default_session_affinity_ttl_secs")]
     pub session_affinity_ttl_secs: u64,
     /// P/D prefill session pin. Unset inherits [`Self::session_affinity`].
