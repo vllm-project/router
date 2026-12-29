@@ -233,7 +233,7 @@ vllm-router \
   - Keep the limit above the longest time to first output. If every probe takes longer than that, the circuit reopens each time and the worker stays out. gRPC prefill progress does not count as output.
   - If the client stops reading, the next request can become the probe after twice the limit.
   - A healthy worker that streams answers longer than the limit is back after about success-threshold × `--cb-timeout-duration-secs`.
-  - A non-streaming probe is limited only by `--request-timeout-secs`.
+  - A non-streaming probe is limited only by `--request-timeout-secs`. So is the encoder call of a probe under `--epd-config` with Mooncake, streaming or not: it runs after the worker is chosen and before the limit starts.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

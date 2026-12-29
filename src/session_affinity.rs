@@ -1164,9 +1164,9 @@ mod tests {
             Arc::new(pinned),
             Arc::new(DropAfterAvailable::new(
                 BasicWorker::new("http://w1:8000".into(), WorkerType::Regular),
-                // Asked by: the bind, the fair share, the alternative check
-                // and the second pick. Gone when the pick ranks.
-                4,
+                // Asked by: the fair share, the alternative check and the
+                // retry exclusions. Gone when the pick ranks.
+                3,
             )),
         ];
         let round_robin = crate::policies::RoundRobinPolicy::new();
