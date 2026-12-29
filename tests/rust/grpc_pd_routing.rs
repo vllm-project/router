@@ -1083,9 +1083,18 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
         "tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}],
         "tool_choice":"auto","stream":true,"max_tokens":8192
     })).unwrap();
-    for (count, fail_decode, hold_prefill) in
-        [(64, true, true), (64, false, false), (1800, false, true)]
-    {
+    enum Client {
+        Drain,
+        Stall,
+        Disconnect,
+    }
+    for (count, fail_decode, hold_prefill, client) in [
+        (64, true, true, Client::Drain),
+        (64, false, false, Client::Drain),
+        (1800, false, true, Client::Drain),
+        (1800, false, false, Client::Stall),
+        (1800, false, false, Client::Disconnect),
+    ] {
         let prefill = MockVllmRsServer::spawn_with_state(MockVllmRs {
             reply_delay: if hold_prefill {
                 std::time::Duration::from_secs(30)
@@ -1122,7 +1131,7 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
         .await;
         // Nobody reads the body before route_chat returns. A failed D must
         // cancel P even when the parser has filled its ordinary forwarding queue.
-        let response = tokio::time::timeout(
+        let mut response = tokio::time::timeout(
             std::time::Duration::from_secs(8),
             router.route_chat(None, &request, None),
         )
@@ -1133,6 +1142,35 @@ async fn parsed_decode_failure_cancels_prefill_behind_a_full_sse_queue() {
         if hold_prefill {
             wait_for_abort(&prefill, &id).await;
             wait_for_abort(&decode, &id).await;
+        }
+        if !matches!(client, Client::Drain) {
+            use http_body_util::BodyExt;
+            assert_eq!(status, 200);
+            // Staging can fill both the prefix and live queue. Neither internal
+            // reads nor holding the response count as polling the client body.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(decode.aborts().is_empty());
+            let frame = response.body_mut().frame().await.unwrap().unwrap();
+            assert!(frame.data_ref().unwrap().starts_with(b"data: "));
+            if matches!(client, Client::Disconnect) {
+                drop(response);
+                wait_for_abort(&decode, &id).await;
+            } else {
+                // The client stops at a replayed frame without polling live data.
+                wait_for_abort(&decode, &id).await;
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let tail = String::from_utf8(bytes.to_vec()).unwrap();
+                assert!(tail.matches("data: ").count() > 8);
+                assert!(tail.trim_end().lines().last().unwrap().contains("stalled"));
+                assert!(!tail.contains("[DONE]"));
+            }
+            // Wait past the 500 ms retry for an unanswered RPC. This one answered.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(prefill.aborts().is_empty());
+            assert_eq!(decode.aborts(), vec![id]);
+            continue;
         }
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

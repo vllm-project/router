@@ -225,6 +225,9 @@ vllm-router \
 - `Open` → `HalfOpen` after timeout (timeout-duration-secs)
 - `HalfOpen` → `Closed` after M consecutive successes (success-threshold)
 
+On the regular HTTP router, a 2xx response counts once its body ends: a worker
+that breaks a stream partway counts as a failure, a client that disconnects does not.
+
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 
 ### Request ID Tracking

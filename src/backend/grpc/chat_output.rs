@@ -2,11 +2,11 @@
 //! Transport, P/D handoff and cancellation remain owned by the gRPC backend.
 
 use super::{
-    decode_stream, final_response, grpc_status_code, has_generated_output, notify_first_output,
-    output_frame_tracking, progress_only, read_generation, sse_usage_chunk, stages_header,
-    ChatReply, EngineUsage, FinishReason, GrpcStreamTask, ResponseShape, Usage, SSE_DONE,
+    decode_stream, final_response, grpc_sse_channel, grpc_status_code, has_generated_output,
+    notify_first_output, progress_only, publish_terminal, read_generation, sse_usage_chunk,
+    stages_header, ChatReply, EngineUsage, Enqueue, FinishReason, GrpcStreamTask, ResponseShape,
+    Usage, SSE_DONE,
 };
-use crate::backend::sse::{HandOff, SseForward, SseForwardBody};
 use axum::{
     body::Body,
     http::StatusCode,
@@ -15,6 +15,7 @@ use axum::{
 use futures_util::{stream::BoxStream, StreamExt};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::sync::watch;
 use vllm_chat::{AssistantBlockKind, AssistantMessageExt, ChatEvent, DynChatOutputProcessor};
 use vllm_text::output::{DecodedText, DecodedTextEvent, Finished, SampledDelta};
@@ -192,7 +193,7 @@ pub(super) async fn respond(
     opening: Option<super::super::pb::GenerateResponse>,
     mut reply: ChatReply,
     processor: DynChatOutputProcessor,
-    forward: Option<(SseForward, SseForwardBody)>,
+    stall_timeout: Option<Duration>,
 ) -> Response {
     // A guarded Decode has already read one frame to detect a refusal.
     // It may contain actual output, including the only finish frame.
@@ -211,8 +212,8 @@ pub(super) async fn respond(
                 .into_response();
         }
     };
-    if let Some(forward) = forward {
-        stream_events(events, reply, forward).await
+    if let Some(timeout) = stall_timeout {
+        stream_events(events, reply, timeout).await
     } else {
         collect_events(events, reply, error_status).await
     }
@@ -310,9 +311,10 @@ async fn collect_events(
 async fn stream_events(
     mut events: BoxStream<'static, vllm_chat::Result<ChatEvent>>,
     reply: ChatReply,
-    (tx, rx): (SseForward, SseForwardBody),
+    timeout: Duration,
 ) -> Response {
-    let (mut producer_output_frame, output_frame) = output_frame_tracking();
+    let (mut sender, body, output_frame) = grpc_sse_channel(timeout);
+    let handoff = body.stall_arm.clone();
     let (failed_tx, failed_rx) = watch::channel(false);
     let stages = reply.stages.clone();
     let producer = tokio::spawn(async move {
@@ -320,7 +322,7 @@ async fn stream_events(
         loop {
             let event = tokio::select! {
                 biased;
-                _ = tx.closed() => return,
+                _ = sender.tx.closed() => return,
                 event = events.next() => match event {
                     Some(event) => event,
                     None => break,
@@ -397,11 +399,12 @@ async fn stream_events(
                         message.has_tool_calls(),
                         reply.is_named_tool_choice,
                     ));
-                    if tx
-                        .send(super::super::openai::format_sse(&chunk).into())
-                        .await
-                        != HandOff::Sent
-                    {
+                    if !matches!(
+                        sender
+                            .enqueue(super::super::openai::format_sse(&chunk), false)
+                            .await,
+                        Enqueue::Queued
+                    ) {
                         return;
                     }
                     if reply.include_usage {
@@ -412,11 +415,11 @@ async fn stream_events(
                             reply.created,
                             usage(&tokens),
                         );
-                        if tx.send(line.into()).await != HandOff::Sent {
+                        if !matches!(sender.enqueue(line, false).await, Enqueue::Queued) {
                             return;
                         }
                     }
-                    let _ = tx.send(SSE_DONE.into()).await;
+                    let _ = sender.enqueue(SSE_DONE.into(), false).await;
                     return;
                 }
                 Err(error) => {
@@ -426,11 +429,7 @@ async fn stream_events(
                 _ => continue,
             }
             let frame = super::super::openai::format_sse(&chunk);
-            if tx
-                .send_with_output(frame.into(), Some(&mut producer_output_frame), generated)
-                .await
-                != HandOff::Sent
-            {
+            if !matches!(sender.enqueue(frame, generated).await, Enqueue::Queued) {
                 // Disconnect and stall both drop the unfinished RPC. A slow
                 // client is not an engine error and must not trip its circuit.
                 return;
@@ -443,20 +442,20 @@ async fn stream_events(
         drop(events);
         drop(reply.abort);
         failed_tx.send_replace(true);
-        tx.fail(failure);
+        publish_terminal(
+            &sender.terminal,
+            format!("data: {}\n\n", serde_json::json!({"error":failure})),
+        );
     });
     let mut response = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        // Preserve the OpenAI SSE error contract. The forwarder stores the
-        // terminal error outside the queue and emits it after queued data.
-        .body(Body::from_stream(rx.map(|item| {
-            Ok::<_, std::convert::Infallible>(item.unwrap_or_else(|error| {
-                format!("data: {}\n\n", serde_json::json!({"error":error})).into()
-            }))
-        })))
+        .body(Body::from_stream(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    if let Some(arm) = handoff {
+        response.extensions_mut().insert(arm);
+    }
     if crate::backend::stages_enabled() {
         response
             .headers_mut()
@@ -477,15 +476,8 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
 
-    use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS as FRAME_CAPACITY;
-
-    fn test_forward() -> (SseForward, SseForwardBody) {
-        crate::backend::sse::sse_forward_channel(
-            Duration::from_secs(3),
-            "grpc://worker",
-            "/v1/chat/completions",
-        )
-    }
+    use super::super::GRPC_SSE_QUEUE_CHUNKS as FRAME_CAPACITY;
+    const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
     fn test_reply(observer: Option<Arc<EngineOutcomeObserver>>) -> ChatReply {
         ChatReply {
@@ -574,7 +566,7 @@ mod tests {
             }));
             let mut reply = test_reply(None);
             let mut abort = arm_abort(&mut reply);
-            let mut response = stream_events(events.boxed(), reply, test_forward()).await;
+            let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
             let failure = response
                 .extensions()
                 .get::<GrpcStreamTask>()
@@ -611,8 +603,8 @@ mod tests {
         // Fill the queue before the finish, usage or [DONE] frame.
         for (count, stall) in [
             (FRAME_CAPACITY, false),
+            (FRAME_CAPACITY, true),
             (FRAME_CAPACITY - 1, true),
-            (FRAME_CAPACITY - 2, true),
         ] {
             let observer = Arc::new(EngineOutcomeObserver::default());
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -641,7 +633,7 @@ mod tests {
             }));
             let mut reply = test_reply(Some(observer.clone()));
             let abort = arm_abort(&mut reply);
-            let response = stream_events(events.boxed(), reply, test_forward()).await;
+            let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
             let task = response
                 .extensions()
                 .get::<GrpcStreamTask>()
@@ -650,6 +642,8 @@ mod tests {
                 .unwrap();
             rx.await.unwrap();
             if stall {
+                use http_body_util::BodyExt;
+                response.body_mut().frame().await.unwrap().unwrap();
                 tokio::time::timeout(Duration::from_secs(4), task)
                     .await
                     .unwrap()
@@ -672,38 +666,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn open_unread_body_releases_the_producer_and_reports_stall_after_queued_frames() {
-        let events = futures_util::stream::repeat_with(|| {
-            Ok(ChatEvent::BlockDelta {
-                index: 0,
-                kind: AssistantBlockKind::Text,
-                delta: "x".into(),
-                token_count: Some(1),
-            })
-        });
-        let observer = Arc::new(EngineOutcomeObserver::default());
-        let mut reply = test_reply(Some(observer.clone()));
-        let abort = arm_abort(&mut reply);
-        let response = stream_events(events.boxed(), reply, test_forward()).await;
-        let task = response
-            .extensions()
-            .get::<GrpcStreamTask>()
-            .unwrap()
-            .take()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(4), task)
-            .await
-            .expect("producer stalled while the unread body stayed open")
-            .unwrap();
-        abort.await.expect("unfinished engine must abort");
-        assert!(!observer.failed());
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert_eq!(text.matches("data: ").count(), FRAME_CAPACITY + 1);
-        assert!(text.trim_end().lines().last().unwrap().contains("stalled"));
-        assert!(!text.contains("[DONE]"));
+    async fn parsed_stall_starts_at_client_handoff_and_preserves_buffered_frames() {
+        use http_body_util::BodyExt;
+        for staged in [false, true] {
+            let events = futures_util::stream::repeat_with(|| {
+                Ok(ChatEvent::BlockDelta {
+                    index: 0,
+                    kind: AssistantBlockKind::Text,
+                    delta: "x".into(),
+                    token_count: Some(1),
+                })
+            });
+            let observer = Arc::new(EngineOutcomeObserver::default());
+            let mut reply = test_reply(Some(observer.clone()));
+            let mut abort = arm_abort(&mut reply);
+            let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
+            let task = response
+                .extensions()
+                .get::<GrpcStreamTask>()
+                .unwrap()
+                .take()
+                .unwrap();
+            let handoff = if staged {
+                let arm = super::super::GrpcSseHandoff::defer(&mut response).unwrap();
+                response.body_mut().frame().await.unwrap().unwrap();
+                Some(arm)
+            } else {
+                None
+            };
+            tokio::task::yield_now().await;
+            tokio::time::advance(STALL_TIMEOUT * 2).await;
+            tokio::task::yield_now().await;
+            assert!(!task.is_finished());
+            assert_eq!(
+                abort.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            if let Some(arm) = handoff {
+                // The client reads only the first replayed frame, not the live stream.
+                arm.arm();
+            } else {
+                response.body_mut().frame().await.unwrap().unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(4), task)
+                .await
+                .expect("producer stalled while the unread body stayed open")
+                .unwrap();
+            abort.await.expect("unfinished engine must abort");
+            assert!(!observer.failed());
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert_eq!(text.matches("data: ").count(), FRAME_CAPACITY + 1);
+            assert!(text.trim_end().lines().last().unwrap().contains("stalled"));
+            assert!(!text.contains("[DONE]"));
+        }
     }
 
     #[tokio::test]
@@ -720,7 +738,7 @@ mod tests {
         });
         let mut reply = test_reply(None);
         let abort = arm_abort(&mut reply);
-        let response = stream_events(events.boxed(), reply, test_forward()).await;
+        let response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
         let task = response
             .extensions()
             .get::<GrpcStreamTask>()

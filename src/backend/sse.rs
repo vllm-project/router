@@ -1,4 +1,4 @@
-//! Bounded SSE hand-off shared by the HTTP proxy and gRPC chat adapter.
+//! Bounded SSE hand-off for HTTP proxy responses.
 use super::stream_output::OutputFrameProducer;
 use crate::metrics::RouterMetrics;
 use futures_util::Stream;

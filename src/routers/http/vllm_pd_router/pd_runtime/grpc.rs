@@ -833,21 +833,27 @@ impl PdRuntime {
                     }
                 };
                 let mut stream = prepared.parsed_sse().then(|| {
-                    std::mem::take(response.body_mut()).into_data_stream().fuse()
+                    let arm = crate::backend::grpc::GrpcSseHandoff::defer(&mut response);
+                    let stream = std::mem::take(response.body_mut()).into_data_stream().fuse();
+                    (stream, arm)
                 });
                 let mut prefix = Vec::new();
                 let result = tokio::select! {
                     prefill_result = &mut prefill => Some(prefill_result),
                     () = decode_failed => None,
                     () = stage_parsed_decode(
-                        stream.as_mut(), &mut prefix, self.sse_forward_stall_timeout,
+                        stream.as_mut().map(|(stream, _)| stream), &mut prefix, self.sse_forward_stall_timeout,
                     ) => return fail((
                         StatusCode::GATEWAY_TIMEOUT, "gRPC Decode stalled waiting for Prefill",
                     ).into_response(), false),
                 };
-                if let Some(rest) = stream {
-                    let replay = futures_util::stream::iter(prefix).chain(rest);
-                    *response.body_mut() = Body::from_stream(replay);
+                if let Some((rest, arm)) = stream {
+                    // A staged frame may be the only frame the client ever polls.
+                    let replay = futures_util::stream::once(async move {
+                        if let Some(arm) = arm { arm.arm(); }
+                        futures_util::stream::iter(prefix).chain(rest)
+                    });
+                    *response.body_mut() = Body::from_stream(replay.flatten());
                 }
                 let Some(prefill_result) = result else {
                     return fail(response, false);

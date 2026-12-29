@@ -325,10 +325,15 @@ sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
 
-For parsed SSE, `--sse-forward-stall-timeout-secs` (default 120) limits
-how long the router waits for a slow reader or for Prefill when the Decode
-buffer is full. A timeout before headers returns 504. After headers, the
-stream ends with an error and no `[DONE]`.
+Plain and parsed gRPC streams start timing a full client queue on the first
+client body poll. Parsed streams use `--sse-forward-stall-timeout-secs`
+(default 120), plain streams use the request timeout. A stalled stream drains
+queued data before an error and has no `[DONE]`.
+
+While Prefill is pending, the router can stage a parsed Decode prefix (256 KiB
+plus at most one frame) to detect a failed Decode. This read does not start
+the client timer. If the prefix fills, the same parsed timeout limits the
+remaining wait for Prefill and expiry returns 504 before headers.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill
