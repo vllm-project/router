@@ -71,6 +71,8 @@ impl PdAdminAuth {
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
+    /// Checks workers added later against the EPD pool.
+    epd: Option<crate::config::EpdConfig>,
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
@@ -579,10 +581,29 @@ impl PdRouterBase {
         } else {
             "prefill"
         };
+        if let Some(reason) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode, self.dp_size))
+        {
+            return Err(PDRouterError::InvalidConfiguration { reason });
+        }
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
+        if self
+            .epd
+            .as_ref()
+            .is_some_and(crate::config::EpdConfig::is_grpc)
+        {
+            crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                [url.as_str()],
+                &self.worker_auth,
+            )
+            .await
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        }
 
         let labels = program_worker_labels(
             &url,
@@ -594,6 +615,7 @@ impl PdRouterBase {
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+        let embeds = worker_type != WorkerType::Decode;
         let workers = build_dp_workers(
             &url,
             dp_size,
@@ -604,6 +626,15 @@ impl PdRouterBase {
             None,
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        if embeds {
+            if let Some(reason) = self.epd.as_ref().and_then(|epd| {
+                workers
+                    .iter()
+                    .find_map(|worker| epd.worker_error(worker.url(), true, 1))
+            }) {
+                return Err(PDRouterError::InvalidConfiguration { reason });
+            }
+        }
 
         if workers
             .iter()
@@ -875,12 +906,19 @@ impl PdRouterBase {
         // Workers must be up before they can report their engine count.
         let prefill_base_urls: Vec<String> =
             prefill_urls.iter().map(|(url, _)| url.clone()).collect();
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_base_urls
                 .iter()
                 .chain(decode_urls.iter())
-                .map(String::as_str),
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         for urls in [&prefill_base_urls, &decode_urls] {
@@ -956,6 +994,21 @@ impl PdRouterBase {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_prefill_workers()
+                .iter()
+                .chain(ctx.worker_registry.get_decode_workers().iter())
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Get all workers from registry for load monitoring
@@ -1048,6 +1101,7 @@ impl PdRouterBase {
         };
         Ok(PdRouterBase {
             worker_auth,
+            epd: ctx.router_config.epd.clone(),
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
@@ -1727,6 +1781,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -1752,6 +1807,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -6213,5 +6269,544 @@ mod admission_tests {
         let selection = select_pair(&loads, &p, &d, &policy, &policy, &context(), true).unwrap();
         assert_eq!(selection.prefill.worker_index, 1);
         assert_eq!(selection.decode.worker_index, 1);
+    }
+
+    fn occupancy_loads(
+        p: &[Arc<dyn Worker>],
+        d: &[Arc<dyn Worker>],
+        prefill: &[usize],
+        decode: &[usize],
+    ) -> Loads {
+        let mut loads = Loads::new();
+        for (index, worker) in p.iter().enumerate() {
+            loads.insert(
+                (Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())),
+                PdLoadSample {
+                    prefill_requests: prefill[index],
+                    ..Default::default()
+                },
+            );
+        }
+        for (index, worker) in d.iter().enumerate() {
+            loads.insert(
+                (Stage::Decode, PdEndpoint::for_worker(worker.as_ref())),
+                PdLoadSample {
+                    active_decode_requests: decode[index],
+                    ..Default::default()
+                },
+            );
+        }
+        loads
+    }
+
+    fn soft_stage_pins(prefill: bool, decode: bool) -> crate::session_affinity::StagePins {
+        use crate::session_affinity::{SessionAffinity, StagePins};
+        let pin = |on: bool| {
+            Arc::new(if on {
+                SessionAffinity::soft(7200)
+            } else {
+                SessionAffinity::off()
+            })
+        };
+        StagePins {
+            prefill: pin(prefill),
+            decode: pin(decode),
+        }
+    }
+
+    #[test]
+    fn soft_prefill_stays_under_fair_share() {
+        let p = pool("p", 2);
+        let d = pool("d", 2);
+        let prefill_policy = crate::policies::LeastLoadPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(true, false);
+        let context = pinned_context("body|s|", &pins);
+        let idle = occupancy_loads(&p, &d, &[0, 0], &[0, 0]);
+        let first = select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let second = select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(first.prefill.worker_index, second.prefill.worker_index);
+        assert_eq!(second.prefill.affinity_outcome, Some("sticky_hit"));
+    }
+
+    #[test]
+    fn soft_prefill_reads_stage_occupancy() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill_policy = crate::policies::LeastLoadPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(true, false);
+        let context = pinned_context("body|s|", &pins);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let pinned = first.prefill.worker_index;
+        let mut busy = [0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &busy, &[0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.prefill.worker_index, pinned);
+        assert_ne!(moved.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(pins.prefill.active_sessions(p[pinned].as_ref()), 0);
+    }
+
+    #[test]
+    fn soft_decode_reads_stage_occupancy() {
+        let p = pool("p", 1);
+        let d = pool("d", 2);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = crate::policies::LeastLoadPolicy::new();
+        let pins = soft_stage_pins(false, true);
+        let context = pinned_context("body|s|", &pins);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let pinned = first.decode.worker_index;
+        let stay = select_pair(
+            &occupancy_loads(&p, &d, &[0], &[0, 0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stay.decode.worker_index, pinned);
+        assert_eq!(stay.decode.affinity_outcome, Some("sticky_hit"));
+        let mut busy = [0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &[0], &busy),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.decode.worker_index, pinned);
+        assert_ne!(moved.decode.affinity_outcome, Some("sticky_hit"));
+    }
+
+    /// Three workers so the next round-robin tick lands on the pin. Two
+    /// workers would move even if the over-share exclusion were dropped.
+    #[test]
+    fn soft_prefill_round_robin_skips_the_over_share_pin() {
+        let p = pool("p", 3);
+        let d = pool("d", 1);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(true, false);
+        let idle = occupancy_loads(&p, &d, &[0, 0, 0], &[0]);
+        let first = select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+            true,
+        )
+        .unwrap();
+        let pinned = first.prefill.worker_index;
+        select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|b|", &pins),
+            true,
+        )
+        .unwrap();
+        select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|c|", &pins),
+            true,
+        )
+        .unwrap();
+        let mut busy = [0, 0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &busy, &[0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.prefill.worker_index, pinned);
+        assert_ne!(moved.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(pins.prefill.active_sessions(p[pinned].as_ref()), 0);
+    }
+
+    #[test]
+    fn soft_decode_round_robin_skips_the_over_share_pin() {
+        let p = pool("p", 1);
+        let d = pool("d", 3);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(false, true);
+        let idle = occupancy_loads(&p, &d, &[0], &[0, 0, 0]);
+        let first = select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+            true,
+        )
+        .unwrap();
+        let pinned = first.decode.worker_index;
+        select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|b|", &pins),
+            true,
+        )
+        .unwrap();
+        select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|c|", &pins),
+            true,
+        )
+        .unwrap();
+        let mut busy = [0, 0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &[0], &busy),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.decode.worker_index, pinned);
+        assert_ne!(moved.decode.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(pins.decode.active_sessions(d[pinned].as_ref()), 0);
+    }
+
+    #[test]
+    fn soft_decode_commit_round_robin_skips_the_over_share_pin() {
+        use crate::policies::pd::select_decode;
+        let p = pool("p", 1);
+        let d = pool("d", 3);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(false, true);
+        let idle = occupancy_loads(&p, &d, &[0], &[0, 0, 0]);
+        select_pair(
+            &idle,
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+            false,
+        )
+        .unwrap();
+        let (first, _) =
+            select_decode(&idle, &d, &decode_policy, &pinned_context("body|a|", &pins)).unwrap();
+        let pinned = first.worker_index;
+        select_decode(&idle, &d, &decode_policy, &pinned_context("body|b|", &pins)).unwrap();
+        select_decode(&idle, &d, &decode_policy, &pinned_context("body|c|", &pins)).unwrap();
+        let mut busy = [0, 0, 0];
+        busy[pinned] = 1;
+        let (moved, _) = select_decode(
+            &occupancy_loads(&p, &d, &[0], &busy),
+            &d,
+            &decode_policy,
+            &pinned_context("body|a|", &pins),
+        )
+        .unwrap();
+        assert_ne!(moved.worker_index, pinned);
+        assert_ne!(moved.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(pins.decode.active_sessions(d[pinned].as_ref()), 0);
+    }
+
+    #[test]
+    fn soft_prefill_random_skips_the_over_share_pin() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let decode_policy = RoundRobinPolicy::new();
+        for trial in 0..24 {
+            let prefill_policy = crate::policies::RandomPolicy::new();
+            let pins = soft_stage_pins(true, false);
+            let key = format!("body|r{trial}|");
+            let context = pinned_context(&key, &pins);
+            let first = select_pair(
+                &Loads::new(),
+                &p,
+                &d,
+                &prefill_policy,
+                &decode_policy,
+                &context,
+                true,
+            )
+            .unwrap();
+            let pinned = first.prefill.worker_index;
+            let mut busy = [0, 0];
+            busy[pinned] = 1;
+            let moved = select_pair(
+                &occupancy_loads(&p, &d, &busy, &[0]),
+                &p,
+                &d,
+                &prefill_policy,
+                &decode_policy,
+                &context,
+                true,
+            )
+            .unwrap();
+            assert_ne!(moved.prefill.worker_index, pinned, "trial {trial}");
+        }
+    }
+
+    #[test]
+    fn soft_prefill_cache_aware_skips_the_over_share_pin() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = soft_stage_pins(true, false);
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let prepared = prefill_policy
+            .prepare_selection(&p, KvRequestTokens::Shared(Some(&tokens)), None, None, None)
+            .unwrap();
+        let mut context = pinned_context("body|s|", &pins);
+        context.prefill_cache = Some(&prepared);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let pinned = first.prefill.worker_index;
+        let stay = select_pair(
+            &occupancy_loads(&p, &d, &[0, 0], &[0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stay.prefill.worker_index, pinned);
+        assert_eq!(stay.prefill.affinity_outcome, Some("sticky_hit"));
+        // Match rates are snapshotted at prepare time. Rebuild after the pin
+        // recorded the prompt, or the over-share pick falls back to least load
+        // and would move even if the exclusion list were ignored.
+        let ranked = prefill_policy
+            .prepare_selection(&p, KvRequestTokens::Shared(Some(&tokens)), None, None, None)
+            .unwrap();
+        context.prefill_cache = Some(&ranked);
+        let mut busy = [0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &busy, &[0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.prefill.worker_index, pinned);
+        assert_ne!(moved.prefill.affinity_outcome, Some("sticky_hit"));
+    }
+
+    #[test]
+    fn soft_decode_cache_aware_skips_the_over_share_pin() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+        let p = pool("p", 1);
+        let d = pool("d", 2);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let pins = soft_stage_pins(false, true);
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let prepared = decode_policy
+            .prepare_selection(&d, KvRequestTokens::Shared(Some(&tokens)), None, None, None)
+            .unwrap();
+        let mut context = pinned_context("body|s|", &pins);
+        context.decode_cache = Some(&prepared);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let pinned = first.decode.worker_index;
+        let stay = select_pair(
+            &occupancy_loads(&p, &d, &[0], &[0, 0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(stay.decode.worker_index, pinned);
+        assert_eq!(stay.decode.affinity_outcome, Some("sticky_hit"));
+        let ranked = decode_policy
+            .prepare_selection(&d, KvRequestTokens::Shared(Some(&tokens)), None, None, None)
+            .unwrap();
+        context.decode_cache = Some(&ranked);
+        let mut busy = [0, 0];
+        busy[pinned] = 1;
+        let moved = select_pair(
+            &occupancy_loads(&p, &d, &[0], &busy),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(moved.decode.worker_index, pinned);
+        assert_ne!(moved.decode.affinity_outcome, Some("sticky_hit"));
+    }
+
+    #[test]
+    fn hard_prefill_ignores_stage_occupancy() {
+        let p = pool("p", 2);
+        let d = pool("d", 1);
+        let prefill_policy = crate::policies::LeastLoadPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = stage_pins(true, false);
+        let context = pinned_context("body|s|", &pins);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let pinned = first.prefill.worker_index;
+        let mut busy = [0, 0];
+        busy[pinned] = 5;
+        let again = select_pair(
+            &occupancy_loads(&p, &d, &busy, &[0]),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_eq!(again.prefill.worker_index, pinned);
+        assert_eq!(again.prefill.affinity_outcome, Some("sticky_hit"));
+    }
+
+    #[test]
+    fn pin_off_does_not_stick_a_returning_session() {
+        let p = pool("p", 2);
+        let d = pool("d", 2);
+        let prefill_policy = RoundRobinPolicy::new();
+        let decode_policy = RoundRobinPolicy::new();
+        let pins = crate::session_affinity::StagePins::off();
+        let context = pinned_context("body|s|", &pins);
+        let first = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        let second = select_pair(
+            &Loads::new(),
+            &p,
+            &d,
+            &prefill_policy,
+            &decode_policy,
+            &context,
+            true,
+        )
+        .unwrap();
+        assert_ne!(first.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_ne!(second.decode.affinity_outcome, Some("sticky_hit"));
+        assert_ne!(first.decode.worker_index, second.decode.worker_index);
     }
 }
