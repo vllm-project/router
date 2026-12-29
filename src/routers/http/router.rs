@@ -717,6 +717,7 @@ impl Router {
             let client_clone = ctx.client.clone();
             let monitor_api_key = ctx.router_config.api_key.clone();
 
+            let monitor_workers = ctx.worker_registry.clone();
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
                     monitor_urls,
@@ -725,6 +726,7 @@ impl Router {
                     policy_clone,
                     client_clone,
                     monitor_api_key,
+                    monitor_workers,
                 )
                 .await;
             })))
@@ -2483,6 +2485,7 @@ impl Router {
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
         api_key: Option<String>,
+        workers: Arc<WorkerRegistry>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
@@ -2491,15 +2494,18 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) =
-                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
-                {
-                    loads.insert(url.clone(), load);
-                }
+                super::worker_load::insert_probe(
+                    &mut loads,
+                    url.clone(),
+                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await,
+                );
             }
 
-            // An empty poll clears the last samples so selection uses local load.
-            policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled. An all-error poll must
+            // not keep the previous ranking. Both publish an empty map.
+            let loads = super::worker_load::loads_for_policy(loads);
+            let locals = super::worker_load::local_loads(&workers);
+            policy.on_sampled_loads(&loads, &locals);
             if tx.send(loads).is_err() {
                 break;
             }

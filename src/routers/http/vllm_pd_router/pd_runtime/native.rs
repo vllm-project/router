@@ -29,7 +29,7 @@ impl PdRuntime {
     /// `router_prompts` replaces backend rendering with the router's own
     /// token ids, which is what `grpc://` workers receive.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn admit_pair_with_tokens(
+    pub(in crate::routers::http::vllm_pd_router) async fn admit_pair_with_tokens(
         &self,
         prefill_workers: &[Arc<dyn Worker>],
         decode_workers: &[Arc<dyn Worker>],
@@ -135,8 +135,31 @@ impl PdRuntime {
         .map(|(policy, workers, inputs)| {
             policy.prepare_cache_selection(workers, inputs, model_id, None, cache_salt)
         });
-        let affinity_key =
-            PdRuntime::extract_affinity_key(decode_policy.as_ref(), headers, request);
+        let kv_affinity =
+            kv_aware_ops(decode_policy.as_ref()).is_some_and(|kv| kv.session_affinity_enabled());
+        let pins = self.policy_registry.stage_pins();
+        let stage_pin = pins
+            .prefill
+            .for_policy(prefill_policy.name())
+            .or_else(|| pins.decode.for_policy(decode_policy.name()))
+            .is_some();
+        // One identity for the kv_aware decode binding and the stage pin.
+        let identity = (kv_affinity || stage_pin)
+            .then(|| {
+                crate::request_identity::resolve_affinity_identity(
+                    headers,
+                    crate::request_identity::IdentityFields::from_body(request),
+                )
+                .ok()
+                .flatten()
+            })
+            .flatten();
+        let affinity_key = identity.clone().and_then(|identity| {
+            PdRuntime::affinity_key_from_identity(decode_policy.as_ref(), identity, request)
+        });
+        let session_key = identity
+            .filter(|_| stage_pin)
+            .map(|identity| crate::session_affinity::pin_key_from_identity(&identity, model_id));
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -149,6 +172,7 @@ impl PdRuntime {
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
             affinity_key: affinity_key.clone(),
+            session: self.stage_session(session_key.as_deref()),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt,
             prefill_pricing: prefill_prices.as_ref().map(StagePricing::Prepared),
@@ -165,11 +189,22 @@ impl PdRuntime {
             &context,
             defer_decode,
         )?;
+        let session_hold = attempt
+            .decode_pending_commit()
+            .then(|| {
+                self.policy_registry
+                    .stage_pins()
+                    .decode
+                    .hold(session_key.as_deref())
+            })
+            .flatten();
         Some(Admission {
             selection,
             attempt,
             decode_tokens: decode_cache.map(|_| decode_tokens),
             affinity_key,
+            session_key,
+            session_hold,
         })
     }
 
@@ -181,16 +216,8 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Result<AdmittedPair, String> {
-        let prefill_workers = self.discovery_candidates(
-            self.service_registry
-                .get_instance_snapshots(ServiceType::Prefill),
-            ServiceType::Prefill,
-        )?;
-        let decode_workers = self.discovery_candidates(
-            self.service_registry
-                .get_instance_snapshots(ServiceType::Decode),
-            ServiceType::Decode,
-        )?;
+        let prefill_workers = self.native_discovery_candidates(ServiceType::Prefill)?;
+        let decode_workers = self.native_discovery_candidates(ServiceType::Decode)?;
         let admission = self
             .admit_pair(
                 &prefill_workers,
@@ -225,6 +252,8 @@ impl PdRuntime {
                 attempt,
                 decode_tokens,
                 affinity_key,
+                session_key,
+                session_hold,
                 ..
             },
         ) = match self.admit_discovered_pair(&request, path, headers).await {
@@ -246,6 +275,8 @@ impl PdRuntime {
                 PdEndpoint::for_worker(decode_worker.as_ref()),
                 decode_tokens,
                 affinity_key,
+                session_key,
+                session_hold,
                 &request,
                 path,
                 None,
@@ -314,6 +345,8 @@ impl PdRuntime {
                 attempt,
                 decode_tokens,
                 affinity_key,
+                session_key,
+                session_hold,
             } = match self
                 .admit_pair(
                     &prefill_workers,
@@ -347,6 +380,8 @@ impl PdRuntime {
                     selection.decode.endpoint.clone(),
                     decode_tokens,
                     affinity_key,
+                    session_key,
+                    session_hold,
                     &request_json,
                     path,
                     None,
