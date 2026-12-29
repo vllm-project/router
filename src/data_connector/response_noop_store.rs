@@ -51,3 +51,32 @@ impl ResponseStorage for NoOpResponseStorage {
         Ok(0)
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn acknowledges_the_supplied_id_without_retaining_history() {
+        let store = NoOpResponseStorage::new();
+        let mut response = StoredResponse::new("hello".into(), "world".into(), None);
+        response.user = Some("alice".into());
+        let id = response.id.clone();
+        assert_eq!(store.store_response(response).await.unwrap(), id);
+        assert!(store.get_response(&id).await.unwrap().is_none());
+        assert!(store
+            .get_response_chain(&id, None)
+            .await
+            .unwrap()
+            .responses
+            .is_empty());
+        assert!(store
+            .list_user_responses("alice", None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.delete_user_responses("alice").await.unwrap(), 0);
+        store.delete_response(&id).await.unwrap();
+    }
+}

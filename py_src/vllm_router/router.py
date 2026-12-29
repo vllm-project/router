@@ -90,10 +90,21 @@ class Router:
             affinity (1-31536000). None disables affinity. Default: None
         kv_aware_completion_history: Use bounded prefix history to break eligible
             Regular kv_aware ties. Default: False
-        session_affinity: 'off' or 'hard'. 'hard' pins a session to the worker that
-            served it, in front of a stateless policy. Default: 'off'
-        session_affinity_ttl_secs: Idle seconds before a hard session pin is
-            forgotten (1-31536000). Default: 7200
+        session_affinity: 'off', 'hard', or 'soft'. 'hard' pins a session to the
+            worker that served it. 'soft' keeps that pin while its load is below
+            the pool fair share. In P/D it sets both stage pins. Default: 'off'
+        session_affinity_ttl_secs: Idle seconds before a hard or soft session pin
+            is forgotten (1-31536000). Default: 7200
+        prefill_session_affinity: P/D prefill pin, 'off', 'hard', or 'soft'. None
+            inherits session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
+        decode_session_affinity: P/D decode pin, 'off', 'hard', or 'soft'. None
+            inherits session_affinity. Ignored with a warning without
+            --vllm-pd-disaggregation or --enable-igw. Default: None
+        prefill_session_affinity_ttl_secs: Idle seconds for the P/D prefill pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
+        decode_session_affinity_ttl_secs: Idle seconds for the P/D decode pin
+            (1-31536000). None inherits session_affinity_ttl_secs. Default: None
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
@@ -125,6 +136,8 @@ class Router:
             Requires enable_program_scheduling. Use {"token_count_mode":"estimated"}
             for compatible byte-estimated counts; HTTP chat tokenization requires a separate
             exact_text_endpoints opt-in. Default: None
+        epd_config: Optional JSON encoder orchestration for E+PD or E/P/D routing.
+            Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later. Default: None
     """
 
     def __init__(self, router: Optional[_Router] = None, **kwargs):
