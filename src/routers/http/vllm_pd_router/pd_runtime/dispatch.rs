@@ -544,6 +544,7 @@ impl PdRuntime {
         // deadline covers its preparation as it covers Prefill's on P/D.
         let prepared = prepare_before_dispatch(deadline, async {
             if let Some(commit) = commit {
+                let _routing_stage = stage_metrics::stage(MetricStage::Route);
                 decode_worker = self
                     .select_and_commit_decode(attempt, commit, &request, headers, false)
                     .await?;
