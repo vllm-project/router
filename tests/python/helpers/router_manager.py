@@ -214,9 +214,14 @@ class RouterManager:
                 "kv_aware_session_affinity_ttl_secs": "--kv-aware-session-affinity-ttl-secs",
                 "session_affinity": "--session-affinity",
                 "session_affinity_ttl_secs": "--session-affinity-ttl-secs",
+                "prefill_session_affinity": "--prefill-session-affinity",
+                "decode_session_affinity": "--decode-session-affinity",
+                "prefill_session_affinity_ttl_secs": "--prefill-session-affinity-ttl-secs",
+                "decode_session_affinity_ttl_secs": "--decode-session-affinity-ttl-secs",
                 # Program scheduling
                 "enable_program_scheduling": "--enable-program-scheduling",
                 "program_scheduling_config_json": "--program-scheduling-config-json",
+                "epd_config": "--epd-config",
                 # Retry
                 "retry_max_retries": "--retry-max-retries",
                 "retry_initial_backoff_ms": "--retry-initial-backoff-ms",

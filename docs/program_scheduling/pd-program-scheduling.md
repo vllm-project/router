@@ -14,7 +14,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 | Warm remote KV reuse | A returning turn may read retained KV from the same D source (`WarmRemote`); every mismatch, expiry or read failure falls back to cold. | off (`pd.warm_remote=false`) |
 | Automatic Acting TTL | The Program keeps its logical seat across tool gaps; the TTL is fitted online or from a calibration table. | off (`pd.automatic_ttl=false`) |
 
-A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
+A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path. A turn that Program scheduling takes is never held by `--session-affinity`. Every other request follows the stage policy, with the session pin in front when the pin is on and the request has a session id.
 
 Static gRPC Program placement checks the model and aliases reported by both workers.
 The reported model is stored for Program placement. Native requests use the existing worker registry model.
@@ -116,6 +116,10 @@ require HTTP P/D workers. The Router rejects incompatible configurations.
 KV-aware Program binding, queued Prefill reservations, recompute weighting
 and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
 The gRPC Program path requires the KV settings above and supports cold Progress-TTL.
+
+Static gRPC P/D with Program scheduling cannot be combined with `--epd-config`.
+This path does not run the encoder stage, so startup refuses the combination.
+HTTP P/D and gRPC E+PD can be combined. See [EPD routing](../epd.md#program-scheduling).
 
 ### Queue accounting and local prefill
 

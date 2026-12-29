@@ -29,7 +29,6 @@ pub(super) enum PdStart<'a> {
     Grpc {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
-        prompts: Arc<[Vec<u32>]>,
     },
     Program(AuthorizedTurn<'a>),
 }
@@ -44,12 +43,8 @@ impl PdRuntime {
     ) -> Response {
         match start {
             PdStart::Http => self.native_http(request, path, headers).await,
-            PdStart::Grpc {
-                prepared,
-                workers,
-                prompts,
-            } => {
-                self.native_grpc(headers, request, path, prepared, workers, prompts)
+            PdStart::Grpc { prepared, workers } => {
+                self.native_grpc(headers, request, path, prepared, workers)
                     .await
             }
             PdStart::Program(turn) => self.program(request, path, headers, turn).await,
