@@ -4508,7 +4508,8 @@ mod tests {
         let param_keys: Vec<&String> = tool
             .function
             .parameters
-            .as_object()
+            .as_ref()
+            .and_then(|parameters| parameters.as_object())
             .unwrap()
             .keys()
             .collect();
