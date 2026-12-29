@@ -258,6 +258,12 @@ struct CliArgs {
     #[arg(long, default_value = "requests", value_parser = ["requests", "tokens"])]
     least_load_signal: String,
 
+    /// Request header naming a new session's parent session id, for example
+    /// `X-Dynamo-Parent-Session-ID`. A new session whose parent holds a live
+    /// session pin goes to the parent's worker. Unset: sessions do not inherit.
+    #[arg(long)]
+    session_affinity_parent_header: Option<String>,
+
     /// Deadline in milliseconds (1-60000) shared by one request's candidate
     /// HTTP workers to prepare token IDs (/render or /tokenize), used by
     /// cache_aware and kv_aware. A worker that has not answered by then has no
@@ -818,6 +824,7 @@ impl CliArgs {
                 .least_load_signal
                 .parse()
                 .expect("clap restricts --least-load-signal to requests or tokens"),
+            session_affinity_parent_header: self.session_affinity_parent_header.clone(),
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -1333,6 +1340,23 @@ mod tests {
         );
         let args = ["vllm-router", "--least-load-signal", "sessions"];
         assert!(CliArgs::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn parses_session_affinity_parent_header() {
+        let header = |extra: &[&str]| {
+            let args = ["vllm-router", "--worker-urls", "http://127.0.0.1:8000"];
+            CliArgs::try_parse_from(args.iter().chain(extra))
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap()
+                .session_affinity_parent_header
+        };
+        assert_eq!(header(&[]), None);
+        assert_eq!(
+            header(&["--session-affinity-parent-header", "X-Parent-Session-ID"]).as_deref(),
+            Some("X-Parent-Session-ID")
+        );
     }
 
     #[test]

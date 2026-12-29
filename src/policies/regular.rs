@@ -65,6 +65,7 @@ impl RegularRequest<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn select<'a>(
         &self,
         available: &[Arc<dyn Worker>],
@@ -72,6 +73,7 @@ impl RegularRequest<'_> {
         excluded: &[String],
         pin: Option<&SessionAffinity>,
         session_key: Option<&str>,
+        parent: Option<&str>,
         legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
@@ -99,6 +101,7 @@ impl RegularRequest<'_> {
                     excluded,
                     stage: "regular",
                     rank_by_candidate_load: false,
+                    parent,
                     hold: None,
                 },
                 |skip| self.first_pick(available, skip, None, || legacy_input(LegacyText::Request)),
@@ -260,7 +263,7 @@ mod tests {
         let pin = SessionAffinity::hard(60);
         let pick = |pin, key| {
             request
-                .select(&workers, None, &[], pin, key, |kind| {
+                .select(&workers, None, &[], pin, key, None, |kind| {
                     let text = match kind {
                         LegacyText::CacheKey => "cache",
                         LegacyText::Request => "request",
@@ -274,7 +277,7 @@ mod tests {
         assert_eq!(pick(Some(&pin), None).url(), workers[1].url());
         assert_eq!(pick(Some(&pin), Some("turn")).url(), workers[1].url());
         let hit = request
-            .select(&workers, None, &[], Some(&pin), Some("turn"), |_| {
+            .select(&workers, None, &[], Some(&pin), Some("turn"), None, |_| {
                 panic!("a sticky hit must not materialize either text")
             })
             .unwrap();
@@ -311,6 +314,7 @@ mod tests {
                     excluded,
                     Some(&affinity),
                     Some("turn"),
+                    None,
                     |_| (None, None),
                 )
                 .unwrap()

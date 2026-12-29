@@ -238,6 +238,7 @@ impl Router {
                 excluded,
                 pin,
                 session,
+                session.and(pin.and_then(|pin| pin.parent_session(headers))),
                 |text| {
                     (
                         legacy_text(text),

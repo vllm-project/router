@@ -9,11 +9,17 @@
 //!
 //! A pin belongs to one worker registration. A worker removed and added again
 //! at the same URL is a new instance: its old pins neither match nor count.
+//!
+//! With a parent header ([`SessionAffinity::with_parent_header`]), a new
+//! session whose request names a live parent session binds to the parent's
+//! worker instead of running the policy, within a fan-out bound.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+use http::{HeaderMap, HeaderName};
 
 use crate::core::Worker;
 use crate::policies::prefill_charge::SizedPrompt;
@@ -26,6 +32,8 @@ pub enum AffinityOutcome {
     Bind,
     Rebind,
     RetryBypass,
+    /// A new session bound to its parent session's worker.
+    Inherit,
 }
 
 /// Live pins per worker registration, copied for one first pick.
@@ -53,6 +61,9 @@ pub struct PinRequest<'a> {
     pub excluded: &'a [String],
     /// `stage` label of the prefix routing metric.
     pub stage: &'static str,
+    /// Parent session id the request names, from
+    /// [`SessionAffinity::parent_session`]. Only a new session inherits.
+    pub parent: Option<&'a str>,
     /// Place a new session by the candidates' own loads (the policy's signal)
     /// instead of live pin counts. A P/D prefill stage that ranks by prompt
     /// tokens sets it, so the tokens are not replaced by session counts.
@@ -67,6 +78,8 @@ pub struct PinRequest<'a> {
 pub struct StageSession<'a> {
     pub key: &'a str,
     pub pins: &'a StagePins,
+    /// Parent session id, from [`StagePins::parent_session`].
+    pub parent: Option<&'a str>,
     pub(crate) hold: Option<&'a SessionHold>,
 }
 
@@ -96,6 +109,14 @@ impl StagePins {
             prefill: Arc::new(SessionAffinity::off()),
             decode: Arc::new(SessionAffinity::off()),
         }
+    }
+
+    /// The parent session id a request names, when either stage pin is on
+    /// with a parent header.
+    pub fn parent_session<'h>(&self, headers: Option<&'h HeaderMap>) -> Option<&'h str> {
+        self.prefill
+            .parent_session(headers)
+            .or_else(|| self.decode.parent_session(headers))
     }
 }
 
@@ -257,6 +278,9 @@ fn unescape_segment(segment: &str) -> String {
 pub struct SessionAffinity {
     enabled: bool,
     ttl: Duration,
+    /// Header naming a new session's parent session id. `None`: no session
+    /// inherits.
+    parent_header: Option<HeaderName>,
     store: Mutex<SessionStore>,
 }
 
@@ -265,6 +289,7 @@ impl SessionAffinity {
         Self {
             enabled: false,
             ttl: Duration::from_secs(7200),
+            parent_header: None,
             store: Mutex::new(SessionStore::default()),
         }
     }
@@ -273,8 +298,25 @@ impl SessionAffinity {
         Self {
             enabled: true,
             ttl: Duration::from_secs(ttl_secs),
+            parent_header: None,
             store: Mutex::new(SessionStore::default()),
         }
+    }
+
+    /// Let a new session inherit its parent session's worker. `header` names
+    /// the request header that carries the parent's session id; `None` turns
+    /// inheritance off.
+    pub fn with_parent_header(mut self, header: Option<HeaderName>) -> Self {
+        self.parent_header = header;
+        self
+    }
+
+    /// The parent session id a request names, when this pin is on and has a
+    /// parent header. An empty value names no parent.
+    pub fn parent_session<'h>(&self, headers: Option<&'h HeaderMap>) -> Option<&'h str> {
+        let name = self.parent_header.as_ref().filter(|_| self.enabled)?;
+        let value = headers?.get(name)?.to_str().ok()?.trim();
+        (!value.is_empty()).then_some(value)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -301,7 +343,13 @@ impl SessionAffinity {
     /// has not bound the decode pin yet, so `finish_session` would otherwise
     /// miss this request and the commit would install a pin for a session
     /// that already ended.
-    pub(crate) fn hold(self: &Arc<Self>, key: Option<&str>) -> Option<SessionHold> {
+    ///
+    /// The hold also keeps the request's `parent`, so the commit can inherit.
+    pub(crate) fn hold(
+        self: &Arc<Self>,
+        key: Option<&str>,
+        parent: Option<&str>,
+    ) -> Option<SessionHold> {
         if !self.enabled {
             return None;
         }
@@ -314,16 +362,19 @@ impl SessionAffinity {
         Some(SessionHold {
             affinity: Arc::clone(self),
             key: key.to_string(),
+            parent: parent.map(str::to_string),
             binder: Some(binder),
         })
     }
 
     /// Route one request through the pin, with `policy` behind it.
     ///
-    /// A policy that ranks by load places a new session by live pin counts.
-    /// Any other placement runs `first_pick`, which gets the URLs to skip.
-    /// A sticky hit does not run the policy, so the policy records the hit and
-    /// the `prompt` prepared for the pinned worker.
+    /// A new session that names a live parent goes to the parent's worker
+    /// when the fan-out bound allows. Otherwise a policy that ranks by load
+    /// places a new session by live pin counts, and any other placement runs
+    /// `first_pick`, which gets the URLs to skip. A sticky hit or an inherited
+    /// placement does not run the policy, so the policy records it, with the
+    /// `prompt` prepared for that worker, as a sticky hit.
     pub fn select<'p>(
         &self,
         policy: &dyn LoadBalancingPolicy,
@@ -331,8 +382,12 @@ impl SessionAffinity {
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, AffinityOutcome)> {
+        let parent = request
+            .parent
+            .or_else(|| request.hold.and_then(SessionHold::parent));
         let (idx, outcome) = self.route_with(
             request.key,
+            parent,
             request.registered,
             request.excluded,
             policy.ranks_by_load() && !request.rank_by_candidate_load,
@@ -345,7 +400,10 @@ impl SessionAffinity {
                 }
             },
         )?;
-        if outcome == AffinityOutcome::StickyHit {
+        if matches!(
+            outcome,
+            AffinityOutcome::StickyHit | AffinityOutcome::Inherit
+        ) {
             let prompt = prompt(&request.registered[idx]);
             policy.record_sticky_hit(request.candidates[idx].as_ref(), prompt, request.stage);
         }
@@ -419,6 +477,7 @@ impl SessionAffinity {
     {
         self.route_with(
             key,
+            None,
             workers,
             excluded,
             wants_session_counts,
@@ -427,9 +486,11 @@ impl SessionAffinity {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route_with<F>(
         &self,
         key: Option<&str>,
+        parent: Option<&str>,
         workers: &[Arc<dyn Worker>],
         excluded: &[String],
         wants_session_counts: bool,
@@ -497,7 +558,25 @@ impl SessionAffinity {
                 touch(&mut store, key, self.ttl, now);
                 return Some((idx, AffinityOutcome::StickyHit));
             }
-            (snapshot(&store), store.pins.contains_key(key))
+            // Only a new session inherits: a pin that is no longer usable is
+            // placed again as usual. An expired pin was evicted above. The
+            // bound check and the insert share this lock, so concurrent
+            // siblings each see the pins the others took.
+            let had_pin = store.pins.contains_key(key);
+            if let Some(idx) = parent
+                .filter(|_| !had_pin)
+                .and_then(|parent| parent_worker(&store, key, parent, workers, excluded))
+            {
+                self.store_pin(&mut store, key, &workers[idx], now);
+                tracing::debug!(
+                    session = key,
+                    parent,
+                    worker = workers[idx].url(),
+                    "new session inherits its parent session's worker"
+                );
+                return Some((idx, AffinityOutcome::Inherit));
+            }
+            (snapshot(&store), had_pin)
         };
 
         let picked = first_pick(counts.as_ref());
@@ -536,6 +615,18 @@ impl SessionAffinity {
         if binder.aborted.load(Ordering::Acquire) {
             return false;
         }
+        self.store_pin(&mut store, key, worker, now);
+        true
+    }
+
+    /// Point `key` at `worker`, with the caller holding the store lock.
+    fn store_pin(
+        &self,
+        store: &mut SessionStore,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+    ) {
         if let Some(previous) = store.pins.get(key).map(|pin| pin.last_access) {
             store
                 .expiry
@@ -560,7 +651,6 @@ impl SessionAffinity {
             .expiry
             .insert((deadline(now, self.ttl), key.to_string()), ());
         store.reindex(key);
-        true
     }
 
     /// A failed first pick must not leave a binder behind: expiry only walks
@@ -576,6 +666,8 @@ impl SessionAffinity {
 pub(crate) struct SessionHold {
     affinity: Arc<SessionAffinity>,
     key: String,
+    /// Parent session id the admitted request named.
+    parent: Option<String>,
     binder: Option<Arc<Binder>>,
 }
 
@@ -588,6 +680,10 @@ impl SessionHold {
 
     fn binder(&self) -> Option<Arc<Binder>> {
         self.binder.clone()
+    }
+
+    fn parent(&self) -> Option<&str> {
+        self.parent.as_deref()
     }
 }
 
@@ -628,6 +724,57 @@ fn pick_by_session_counts(
         .map(|idx| (idx, counts.get(request.registered[idx].as_ref())))
         .collect();
     policy.select_by_loads(request.candidates, &loads)
+}
+
+/// Worker that a new session `key` inherits from session `parent`.
+///
+/// The parent is the session `finish_session(parent)` would end: its own pin
+/// and its `parent:*` agents, with the same identity source and model as
+/// `key`. The most recently used of those pins wins when it is live on a
+/// usable worker that holds at most the fewest pins of any usable worker plus
+/// `max(1, 10%` of their mean`)`, so a large fan-out cannot pile onto one
+/// worker. A fixed slack of one would refuse all but the first child or two
+/// once workers hold hundreds of sessions each.
+fn parent_worker(
+    store: &SessionStore,
+    key: &str,
+    parent: &str,
+    workers: &[Arc<dyn Worker>],
+    excluded: &[String],
+) -> Option<usize> {
+    let usable = |worker: &Arc<dyn Worker>| {
+        worker.is_healthy()
+            && worker.is_available()
+            && !excluded.iter().any(|url| url == worker.url())
+    };
+    let scope = scope_of(key);
+    let (idx, _) = store
+        .keys_of_session(parent)
+        .iter()
+        .filter(|other| other.as_str() != key && scope_of(other) == scope)
+        .filter_map(|other| {
+            let idx = live_pin(store, other, workers)?;
+            Some((idx, store.pins.get(other)?.last_access))
+        })
+        .filter(|&(idx, _)| usable(&workers[idx]))
+        .max_by_key(|&(_, last_access)| last_access)?;
+    let pins = |worker: &Arc<dyn Worker>| {
+        store
+            .counts
+            .get(&instance(worker.as_ref()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let loads: Vec<usize> = workers.iter().filter(|w| usable(w)).map(pins).collect();
+    let fewest = *loads.iter().min()?;
+    let mean = loads.iter().sum::<usize>() as f64 / loads.len() as f64;
+    (pins(&workers[idx]) as f64 <= fewest as f64 + (0.1 * mean).max(1.0)).then_some(idx)
+}
+
+/// Identity source and model segments of a `source|identity|model` key.
+fn scope_of(key: &str) -> Option<(&str, &str)> {
+    let (source, rest) = key.split_once('|')?;
+    Some((source, rest.rsplit_once('|').map_or("", |(_, model)| model)))
 }
 
 /// Index of the pinned registration among the candidates, if it is usable.
@@ -897,6 +1044,7 @@ mod tests {
                         excluded,
                         stage: "regular",
                         rank_by_candidate_load: false,
+                        parent: None,
                         hold: None,
                     },
                     |_| panic!("a counted policy ranks by session counts"),
@@ -937,6 +1085,7 @@ mod tests {
                         excluded: &[],
                         stage: "prefill",
                         rank_by_candidate_load: true,
+                        parent: None,
                         hold: None,
                     },
                     |excluded| {
@@ -1355,7 +1504,7 @@ mod tests {
         let affinity = Arc::new(SessionAffinity::hard(7200));
         {
             let holds: Vec<_> = (0..8)
-                .map(|i| affinity.hold(Some(&format!("k{i}"))))
+                .map(|i| affinity.hold(Some(&format!("k{i}")), None))
                 .collect();
             assert_eq!(affinity.binder_count(), 8);
             drop(holds);
@@ -1368,7 +1517,7 @@ mod tests {
     fn a_held_binder_does_not_rebind_after_finish_session() {
         let affinity = Arc::new(SessionAffinity::hard(7200));
         let workers = pool(&["http://w0:8000", "http://w1:8000"]);
-        let hold = affinity.hold(Some("task-1")).unwrap();
+        let hold = affinity.hold(Some("task-1"), None).unwrap();
         assert_eq!(affinity.finish_session("task-1"), 0);
         assert!(hold.aborted());
         let policy = crate::policies::RoundRobinPolicy::new();
@@ -1382,6 +1531,7 @@ mod tests {
                     excluded: &[],
                     stage: "decode",
                     rank_by_candidate_load: false,
+                    parent: None,
                     hold: Some(&hold),
                 },
                 |_| Some(0),
@@ -1445,5 +1595,287 @@ mod tests {
         assert_eq!(affinity.active_sessions(workers[1].as_ref()), 1);
         assert_eq!(affinity.active_sessions(workers[0].as_ref()), 0);
         assert_index_matches(&affinity);
+    }
+
+    const PARENT: &str = "x-parent-session-id";
+
+    fn inheriting(ttl_secs: u64) -> SessionAffinity {
+        SessionAffinity::hard(ttl_secs).with_parent_header(Some(HeaderName::from_static(PARENT)))
+    }
+
+    /// Route `key`, which names session `parent`. A placement that does not
+    /// inherit goes to `pick`.
+    fn route_child(
+        affinity: &SessionAffinity,
+        key: &str,
+        parent: &str,
+        workers: &[Arc<dyn Worker>],
+        pick: usize,
+    ) -> (usize, AffinityOutcome) {
+        affinity
+            .route_with(Some(key), Some(parent), workers, &[], false, None, |_| {
+                Some(pick)
+            })
+            .unwrap()
+    }
+
+    fn bind(affinity: &SessionAffinity, key: &str, workers: &[Arc<dyn Worker>], idx: usize) {
+        let (picked, _) = affinity
+            .route(Some(key), workers, &[], false, |_| Some(idx))
+            .unwrap();
+        assert_eq!(picked, idx);
+    }
+
+    #[test]
+    fn parent_session_reads_the_configured_header_of_an_enabled_pin() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Parent-Session-ID", " p1 ".parse().unwrap());
+        let mut blank = HeaderMap::new();
+        blank.insert(PARENT, " ".parse().unwrap());
+
+        let affinity = inheriting(7200);
+        assert_eq!(affinity.parent_session(Some(&headers)), Some("p1"));
+        assert_eq!(affinity.parent_session(Some(&blank)), None);
+        assert_eq!(affinity.parent_session(Some(&HeaderMap::new())), None);
+        assert_eq!(affinity.parent_session(None), None);
+
+        // No header configured, or the pin is off: no parent.
+        assert_eq!(
+            SessionAffinity::hard(7200).parent_session(Some(&headers)),
+            None
+        );
+        let off = SessionAffinity::off().with_parent_header(Some(HeaderName::from_static(PARENT)));
+        assert_eq!(off.parent_session(Some(&headers)), None);
+
+        // Either P/D stage pin reads it.
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::off()),
+            decode: Arc::new(inheriting(7200)),
+        };
+        assert_eq!(pins.parent_session(Some(&headers)), Some("p1"));
+        assert_eq!(StagePins::off().parent_session(Some(&headers)), None);
+    }
+
+    #[test]
+    fn a_new_session_inherits_its_parents_worker() {
+        let affinity = inheriting(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        bind(&affinity, "p", &workers, 1);
+        bind(&affinity, "s", &workers, 0);
+        let parent_access = affinity.store.lock().unwrap().pins["p"].last_access;
+
+        // The policy would pick the idle w2.
+        assert_eq!(
+            route_child(&affinity, "c", "p", &workers, 2),
+            (1, AffinityOutcome::Inherit)
+        );
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 2);
+        // The child does not refresh the parent's pin.
+        assert_eq!(
+            affinity.store.lock().unwrap().pins["p"].last_access,
+            parent_access
+        );
+
+        // The child is a session of its own: it stays when the parent ends.
+        assert_eq!(affinity.finish_session("p"), 1);
+        let (idx, outcome) = affinity
+            .route(Some("c"), &workers, &[], false, |_| {
+                panic!("the child holds its own pin")
+            })
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::StickyHit));
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn inheritance_is_bounded_by_pin_counts() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+
+        // Fewest 0 and a small mean: the slack is one pin. The first child
+        // fits (1 <= 0 + 1), the second does not (2 > 0 + 1).
+        let affinity = inheriting(7200);
+        bind(&affinity, "p", &workers, 0);
+        assert_eq!(
+            route_child(&affinity, "c1", "p", &workers, 1),
+            (0, AffinityOutcome::Inherit)
+        );
+        assert_eq!(
+            route_child(&affinity, "c2", "p", &workers, 1),
+            (1, AffinityOutcome::Bind)
+        );
+
+        // With more sessions the slack is 10% of the mean pin count.
+        let affinity = inheriting(7200);
+        for i in 0..40 {
+            bind(&affinity, &format!("s{i}"), &workers, i % 2);
+        }
+        bind(&affinity, "p", &workers, 0);
+        let inherited = (0..10)
+            .filter(|i| {
+                route_child(&affinity, &format!("c{i}"), "p", &workers, 1).1
+                    == AffinityOutcome::Inherit
+            })
+            .count();
+        // From 21 against 20 pins, a child inherits while the parent's worker
+        // holds at most the fewest plus about 2; the others go to w1, which
+        // lets later children inherit again.
+        assert_eq!(inherited, 6);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 27);
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 24);
+    }
+
+    #[test]
+    fn a_child_without_a_usable_parent_is_placed_as_usual() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let affinity = inheriting(7200);
+        bind(&affinity, "p", &workers, 0);
+
+        // An unknown parent, or the session naming itself.
+        assert_eq!(
+            route_child(&affinity, "orphan", "nobody", &workers, 1),
+            (1, AffinityOutcome::Bind)
+        );
+        assert_eq!(
+            route_child(&affinity, "self", "self", &workers, 2),
+            (2, AffinityOutcome::Bind)
+        );
+
+        // The parent's worker is unhealthy, or already failed this request.
+        workers[0].set_healthy(false);
+        assert_eq!(
+            route_child(&affinity, "c1", "p", &workers, 1),
+            (1, AffinityOutcome::Bind)
+        );
+        workers[0].set_healthy(true);
+        let failed = [workers[0].url().to_string()];
+        let (idx, outcome) = affinity
+            .route_with(
+                Some("c2"),
+                Some("p"),
+                &workers,
+                &failed,
+                false,
+                None,
+                |_| Some(2),
+            )
+            .unwrap();
+        assert_eq!((idx, outcome), (2, AffinityOutcome::Bind));
+
+        // An expired parent.
+        let expiring = inheriting(0);
+        bind(&expiring, "p", &workers, 0);
+        assert_eq!(
+            route_child(&expiring, "c", "p", &workers, 1),
+            (1, AffinityOutcome::Bind)
+        );
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn a_parent_is_a_session_of_the_same_source_and_model() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let affinity = inheriting(7200);
+        // A framework header session is pinned under its `:lead` agent.
+        bind(
+            &affinity,
+            &pin_key("framework_header", "p:lead", "m"),
+            &workers,
+            0,
+        );
+        for (key, expected) in [
+            (pin_key("framework_header", "c:lead", "other"), 1),
+            (pin_key("body_session", "c", "m"), 1),
+            (pin_key("framework_header", "c:lead", "m"), 0),
+        ] {
+            assert_eq!(
+                route_child(&affinity, &key, "p", &workers, 1).0,
+                expected,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_new_session_inherits() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let affinity = inheriting(7200);
+        bind(&affinity, "p", &workers, 0);
+        bind(&affinity, "c", &workers, 1);
+
+        // A pinned session that names a parent stays where it is.
+        assert_eq!(
+            route_child(&affinity, "c", "p", &workers, 2),
+            (1, AffinityOutcome::StickyHit)
+        );
+        // Its worker goes away: the policy places it again, although the
+        // parent's worker is within the bound.
+        workers[1].set_healthy(false);
+        assert_eq!(
+            route_child(&affinity, "c", "p", &workers, 2),
+            (2, AffinityOutcome::Rebind)
+        );
+    }
+
+    #[test]
+    fn concurrent_children_see_each_others_pins() {
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let affinity = inheriting(7200);
+        bind(&affinity, "p", &workers, 0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (affinity, workers, start) = (&affinity, &workers, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    route_child(affinity, &format!("c{i}"), "p", workers, 1);
+                });
+            }
+        });
+        // Each child that inherits was checked against the pins the others
+        // already took, so the parent's worker ends at most two pins ahead.
+        let (w0, w1) = (
+            affinity.active_sessions(workers[0].as_ref()),
+            affinity.active_sessions(workers[1].as_ref()),
+        );
+        assert_eq!(w0 + w1, 9);
+        assert!(w0 <= w1 + 2, "w0 {w0}, w1 {w1}");
+        assert_index_matches(&affinity);
+    }
+
+    #[test]
+    fn select_inherits_from_the_request_or_its_hold() {
+        let affinity = Arc::new(inheriting(7200));
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        let policy = crate::policies::RoundRobinPolicy::new();
+        bind(&affinity, "s", &workers, 0);
+        bind(&affinity, "p", &workers, 1);
+        let place = |key: &str, parent, hold| {
+            affinity
+                .select(
+                    &policy,
+                    PinRequest {
+                        key: Some(key),
+                        registered: &workers,
+                        candidates: &workers,
+                        excluded: &[],
+                        stage: "regular",
+                        rank_by_candidate_load: false,
+                        parent,
+                        hold,
+                    },
+                    |_| Some(0),
+                    |_| None,
+                )
+                .unwrap()
+        };
+        assert_eq!(place("c1", Some("p"), None), (1, AffinityOutcome::Inherit));
+        // A deferred decode commit names no parent; its hold keeps the one the
+        // admitted request named.
+        let hold = affinity.hold(Some("c2"), Some("p")).unwrap();
+        assert_eq!(
+            place("c2", None, Some(&hold)),
+            (1, AffinityOutcome::Inherit)
+        );
+        assert_eq!(place("c3", None, None), (0, AffinityOutcome::Bind));
     }
 }

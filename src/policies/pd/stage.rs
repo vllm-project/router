@@ -201,6 +201,7 @@ pub(super) fn select_stage(
                 excluded: &[],
                 stage: stage_label(stage),
                 rank_by_candidate_load: token_prefill,
+                parent: context.session.and_then(|session| session.parent),
                 hold,
             },
             |_| stateless_stage_pick(stage, &projected, policy, context),
@@ -330,6 +331,7 @@ pub(super) fn select_stage(
                             AffinityOutcome::StickyHit
                                 | AffinityOutcome::Bind
                                 | AffinityOutcome::Rebind
+                                | AffinityOutcome::Inherit
                         ) =>
                 {
                     let previous = pin.exchange_prompt(key, prompt.clone());

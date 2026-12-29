@@ -4348,6 +4348,7 @@ mod admission_tests {
                 session: Some(StageSession {
                     key,
                     pins: &pins,
+                    parent: None,
                     hold: None,
                 }),
                 ..context()
@@ -4396,6 +4397,60 @@ mod admission_tests {
             skipped.new_prefill_tokens,
             Some((skip.len() as u64).div_ceil(4))
         );
+    }
+
+    #[test]
+    fn a_child_session_inherits_its_parents_prefill_worker() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let p = pool("inh", 2);
+        let d = pool("inhd", 1);
+        let parent_header = http::HeaderName::from_static("x-parent-session-id");
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200).with_parent_header(Some(parent_header))),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let mut loads = Loads::new();
+        let select = |loads: &Loads, key: &str, parent: Option<&str>, body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key,
+                    pins: &pins,
+                    parent,
+                    hold: None,
+                }),
+                ..context()
+            };
+            select_pair(loads, &p, &d, &policy, &decode, &context, false)
+                .unwrap()
+                .prefill
+        };
+        let charged = |pick: &crate::policies::pd::StageDecision| {
+            (pick.new_prefill_tokens, pick.credited_prefix_tokens)
+        };
+
+        set_prefill_load(&mut loads, &p[0], 0, 5_000, 0);
+        let parent = select(&loads, "parent", None, &blocks("ab"));
+        assert_eq!(parent.worker_index, 1);
+
+        // The parent's worker now holds more prompt tokens, but a child that
+        // names the parent goes there, as a new session charged whole.
+        set_prefill_load(&mut loads, &p[1], 0, 50_000, 0);
+        let child = select(&loads, "child", Some("parent"), &blocks("abc"));
+        assert_eq!(child.worker_index, 1);
+        assert_eq!(child.affinity_outcome, None);
+        assert_eq!(charged(&child), (Some(768), Some(0)));
+
+        // A session without a parent is placed by prompt tokens.
+        assert_eq!(select(&loads, "other", None, &blocks("z")).worker_index, 0);
+
+        // The child's next turn is a sticky hit sized against its own prompt.
+        let hit = select(&loads, "child", None, &blocks("abcd"));
+        assert_eq!(hit.worker_index, 1);
+        assert_eq!(hit.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(charged(&hit), (Some(256), Some(768)));
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
@@ -5852,6 +5907,7 @@ mod admission_tests {
         context.session = Some(crate::session_affinity::StageSession {
             key,
             pins,
+            parent: None,
             hold: None,
         });
         context

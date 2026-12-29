@@ -108,6 +108,9 @@ class Router:
         least_load_signal: What least_load ranks P/D prefill candidates by,
             'requests' or 'tokens'. 'tokens' needs --vllm-pd-disaggregation with
             a least_load prefill policy. Default: 'requests'
+        session_affinity_parent_header: Request header naming a new session's
+            parent session id. A new session whose parent holds a live session
+            pin goes to the parent's worker. Default: None
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],

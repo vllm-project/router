@@ -160,6 +160,9 @@ impl PdRuntime {
         let session_key = identity
             .filter(|_| stage_pin)
             .map(|identity| crate::session_affinity::pin_key_from_identity(&identity, model_id));
+        let session_parent = session_key
+            .as_ref()
+            .and_then(|_| pins.parent_session(headers));
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -172,7 +175,7 @@ impl PdRuntime {
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
             affinity_key: affinity_key.clone(),
-            session: self.stage_session(session_key.as_deref()),
+            session: self.stage_session(session_key.as_deref(), session_parent),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt,
             prefill_pricing: prefill_prices.as_ref().map(StagePricing::Prepared),
@@ -195,7 +198,7 @@ impl PdRuntime {
                 self.policy_registry
                     .stage_pins()
                     .decode
-                    .hold(session_key.as_deref())
+                    .hold(session_key.as_deref(), session_parent)
             })
             .flatten();
         Some(Admission {

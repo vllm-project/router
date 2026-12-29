@@ -1402,17 +1402,31 @@ impl PdRuntime {
     fn stage_session<'a>(
         &'a self,
         key: Option<&'a str>,
+        parent: Option<&'a str>,
     ) -> Option<crate::session_affinity::StageSession<'a>> {
-        self.stage_session_held(key, None)
+        let pins = self.policy_registry.stage_pins();
+        key.map(|key| crate::session_affinity::StageSession {
+            key,
+            pins,
+            parent,
+            hold: None,
+        })
     }
 
+    /// The deferred decode commit. Its hold carries the parent the admitted
+    /// request named.
     fn stage_session_held<'a>(
         &'a self,
         key: Option<&'a str>,
         hold: Option<&'a crate::session_affinity::SessionHold>,
     ) -> Option<crate::session_affinity::StageSession<'a>> {
         let pins = self.policy_registry.stage_pins();
-        key.map(|key| crate::session_affinity::StageSession { key, pins, hold })
+        key.map(|key| crate::session_affinity::StageSession {
+            key,
+            pins,
+            parent: None,
+            hold,
+        })
     }
 
     /// Pin key for the stage pins. Resolved only while a pin sits in front of
@@ -9188,7 +9202,7 @@ mod tests {
         let prefill_policy = RoundRobinPolicy::new();
         let decode_policy = RoundRobinPolicy::new();
         let mut pinned = context.clone();
-        pinned.session = router.runtime.stage_session(Some("body|chat|m"));
+        pinned.session = router.runtime.stage_session(Some("body|chat|m"), None);
 
         let (first_prefill, first_decode) = lookup(&router);
         let first = crate::policies::pd::select_pair(
@@ -9303,7 +9317,7 @@ mod tests {
         let prefill_policy = RoundRobinPolicy::new();
         let decode_policy = RoundRobinPolicy::new();
         let mut pinned = context.clone();
-        pinned.session = router.runtime.stage_session(Some("body|chat|m"));
+        pinned.session = router.runtime.stage_session(Some("body|chat|m"), None);
         let first = crate::policies::pd::select_pair(
             &crate::routers::http::pd_types::Loads::new(),
             &first_prefill,

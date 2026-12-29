@@ -848,6 +848,15 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if let Some(name) = &config.session_affinity_parent_header {
+            if http::HeaderName::from_bytes(name.trim().as_bytes()).is_err() {
+                return Err(ConfigError::InvalidValue {
+                    field: "session_affinity_parent_header".to_string(),
+                    value: name.clone(),
+                    reason: "Must be an HTTP header name".to_string(),
+                });
+            }
+        }
         // The token signal ranks a P/D prefill stage and charges each prefill
         // its prompt; no other stage or routing mode reads it.
         if config.least_load_signal == LeastLoadSignal::Tokens
@@ -1271,6 +1280,22 @@ mod tests {
         config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
         config.decode_session_affinity = Some(SessionAffinityMode::Hard);
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn parent_session_header_must_be_a_header_name() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::LeastLoad,
+        );
+        config.session_affinity_parent_header = Some("X-Dynamo-Parent-Session-ID".into());
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for bad in ["", "bad header", "x:y"] {
+            config.session_affinity_parent_header = Some(bad.into());
+            assert!(ConfigValidator::validate(&config).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

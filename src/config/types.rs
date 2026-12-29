@@ -191,6 +191,11 @@ pub struct RouterConfig {
     /// P/D mode with a `least_load` prefill policy.
     #[serde(default)]
     pub least_load_signal: LeastLoadSignal,
+    /// Request header naming a new session's parent session id. A new session
+    /// whose parent holds a live session pin goes to the parent's worker.
+    /// Unset: sessions do not inherit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_affinity_parent_header: Option<String>,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate
     /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
     /// cache-aware and KV-aware selection. A worker that has not answered by
@@ -1608,6 +1613,7 @@ impl Default for RouterConfig {
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
             least_load_signal: LeastLoadSignal::Requests,
+            session_affinity_parent_header: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2640,6 +2646,7 @@ mod tests {
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
             least_load_signal: LeastLoadSignal::Requests,
+            session_affinity_parent_header: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2726,6 +2733,7 @@ mod tests {
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
             least_load_signal: LeastLoadSignal::Requests,
+            session_affinity_parent_header: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2809,6 +2817,7 @@ mod tests {
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
             least_load_signal: LeastLoadSignal::Requests,
+            session_affinity_parent_header: None,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
