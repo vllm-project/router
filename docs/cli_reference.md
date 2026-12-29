@@ -112,10 +112,10 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
 | `--kv-aware-completion-history` | `flag` | `false` | `flag` | `false` | Use [recent prompt prefixes](load_balancing/kv_aware.md#optional-prefix-history) to break ties between `kv_aware` workers. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | [Hard session pin](load_balancing/README.md#hard-session-pin) in front of a stateless policy. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning; so does OpenAI mode. In P/D it pins both stages, and a stage flag overrides one stage; see [upgrading a P/D deployment](load_balancing/README.md#upgrading-a-pd-deployment). |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
-| `--prefill-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
-| `--decode-session-affinity` | `off, hard` | `unset` | `off, hard` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--session-affinity` | `off, hard, soft` | `off` | `off, hard, soft` | `off` | [Session pin](load_balancing/README.md#session-pin) in front of a stateless policy. `hard` never moves because of load. `soft` keeps the pin while its load is below `ceil((sum(load)+1)/n)` and otherwise places again with `--policy`. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning; so does OpenAI mode. In P/D it pins both stages, and a stage flag overrides one stage; see [upgrading a P/D deployment](load_balancing/README.md#upgrading-a-pd-deployment). |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard or soft session pin is forgotten. Must be 1–31536000 while the pin is on; ignored while `off`. |
+| `--prefill-session-affinity` | `off, hard, soft` | `unset` | `off, hard, soft` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--decode-session-affinity` | `off, hard, soft` | `unset` | `off, hard, soft` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
 | `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D prefill pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
 | `--decode-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D decode pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
 | `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
@@ -132,7 +132,9 @@ is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 consistent-hash virtual-node count, which is `160`. In the regular router,
 `power_of_two` load polling uses `--worker-startup-check-interval` (default
 `30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
+`load_check_interval_secs` value is not used by this polling loop. The poll
+is vLLM `GET /load`. Enable `--enable-server-load-tracking` on each HTTP
+worker; the default all-zero body is discarded. See
 [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A
@@ -293,12 +295,13 @@ has tracing support.
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
 When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
-requests to workers, including health checks, cache flushes, and load queries.
-For P/D, flush and load probes send it only to workers configured at startup.
-Health checks for workers registered through `--enable-igw` remain anonymous.
-With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
-the token for health, inference and control RPCs.
-Clients authenticate to the router separately with `--api-key-validation-urls`.
+requests to workers, including health checks, cache flushes, and load queries
+(`GET /load`). For P/D, flush and load probes send it only to workers
+configured at startup. Health checks for workers registered through
+`--enable-igw` remain anonymous. With `--allow-plaintext-grpc-worker-auth`,
+configured `grpc://` transports use the token for health, inference and
+control RPCs. Clients authenticate to the router separately with
+`--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.

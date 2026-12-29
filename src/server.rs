@@ -133,6 +133,7 @@ fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
     Arc::new(match setting.mode {
         SessionAffinityMode::Off => SessionAffinity::off(),
         SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+        SessionAffinityMode::Soft => SessionAffinity::soft(setting.ttl_secs),
     })
 }
 
@@ -187,8 +188,9 @@ fn stage_session_pins(config: &RouterConfig) -> StagePins {
             info!(
                 stage,
                 policy,
+                mode = ?setting.mode,
                 ttl_secs = setting.ttl_secs,
-                "hard session affinity is on for this P/D stage"
+                "session affinity is on for this P/D stage"
             );
         } else {
             warn!(

@@ -579,8 +579,9 @@ impl Router {
         let parse_session_affinity = |field: &str, value: &str| match value {
             "off" => Ok(config::SessionAffinityMode::Off),
             "hard" => Ok(config::SessionAffinityMode::Hard),
+            "soft" => Ok(config::SessionAffinityMode::Soft),
             other => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "{field} must be 'off' or 'hard', got {other:?}"
+                "{field} must be 'off', 'hard', or 'soft', got {other:?}"
             ))),
         };
         let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
