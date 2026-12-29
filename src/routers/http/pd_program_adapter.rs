@@ -1167,7 +1167,11 @@ mod tests {
                 json!({"prompt":"a","prompt_embeds":["AAAA","BBBB"]}),
                 Some(300),
             ),
-            (completions, json!({"prompt":[1,2],"max_tokens":32}), Some(32)),
+            (
+                completions,
+                json!({"prompt":[1,2],"max_tokens":32}),
+                Some(32),
+            ),
             (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
             (chat, json!({"n":4}), Some(400)),
             (chat, json!({"n":1}), None),
