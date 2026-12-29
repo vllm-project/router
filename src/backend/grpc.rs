@@ -77,7 +77,7 @@ where
     }
 }
 
-pub(crate) type FirstOutputCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub(crate) type FirstOutputCallback = Box<dyn FnOnce() + Send + Sync + 'static>;
 pub(crate) type PrefillProgressCallback = Box<dyn Fn(u64) + Send + Sync>;
 
 /// P/D fields layered on a prepared chat. Default is a colocated request.
@@ -504,6 +504,10 @@ impl GrpcEngineBackend {
         let detok_tokenizer = handle.tokenizer();
         let detok_prompt_ids = tokenized.token_ids.clone();
         let abort_request_id = handoff.engine_request_id.clone();
+        let guarded_local_prefill = handoff
+            .kv_transfer_params
+            .as_ref()
+            .is_some_and(|params| params.get("max_local_prefill_tokens").is_some());
         let mut proto = match chat_to_generate_request(
             request,
             tokenized.token_ids.as_ref().to_vec(),
@@ -549,7 +553,7 @@ impl GrpcEngineBackend {
 
         let t_invoke = Instant::now();
         let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let stream =
+        let mut stream =
             match tokio::time::timeout_at(deadline, client.generate_stream(tonic_req)).await {
                 Ok(Ok(s)) => {
                     abort.answered();
@@ -558,9 +562,7 @@ impl GrpcEngineBackend {
                 Ok(Err(status)) if !generation_timed_out(&status, deadline) => {
                     abort.disarm();
                     warn!(code = ?status.code(), msg = %status.message(), "GenerateStream failed");
-                    let message = format!("grpc GenerateStream: {}", status.message());
-                    return (grpc_status_code(&status), axum::Extension(status), message)
-                        .into_response();
+                    return opening_error(status, guarded_local_prefill);
                 }
                 Ok(Err(_)) | Err(_) => {
                     return (
@@ -570,6 +572,21 @@ impl GrpcEngineBackend {
                         .into_response();
                 }
             };
+        let opening = if guarded_local_prefill {
+            // Give the scheduler the worker's explicit refusal before publishing
+            // a response body. Once any frame arrives, the attempt owns the stream.
+            match read_generation(&mut stream, self.request_timeout, deadline).await {
+                Ok(frame) => frame,
+                Err(status) => {
+                    if local_prefill_refused(&status) {
+                        abort.disarm();
+                    }
+                    return opening_error(status, true);
+                }
+            }
+        } else {
+            None
+        };
         let grpc_invoke_ms = t_invoke.elapsed().as_secs_f64() * 1000.0;
 
         let xfer_ms = grpc_connect_ms + grpc_invoke_ms;
@@ -613,11 +630,34 @@ impl GrpcEngineBackend {
             observer,
         };
         if request.stream {
-            stream_openai(stream, reply, n_prompt_tokens, deadline).await
+            stream_openai(stream, opening, reply, n_prompt_tokens, deadline).await
         } else {
-            collect_openai(stream, reply, deadline).await
+            collect_openai(stream, opening, reply, deadline).await
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalPrefillRefused;
+
+fn local_prefill_refused(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::FailedPrecondition
+        && status
+            .metadata()
+            .get("x-vllm-error-code")
+            .is_some_and(|value| value == "local_prefill_limit_exceeded")
+}
+
+fn opening_error(status: tonic::Status, guarded: bool) -> Response {
+    let mut response = (
+        grpc_status_code(&status),
+        format!("grpc GenerateStream: {}", status.message()),
+    )
+        .into_response();
+    if guarded && local_prefill_refused(&status) {
+        response.extensions_mut().insert(LocalPrefillRefused);
+    }
+    response
 }
 
 fn stages_header(stages: &serde_json::Value) -> HeaderValue {
@@ -716,6 +756,7 @@ fn progress_only(
 
 async fn stream_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
     deadline: tokio::time::Instant,
@@ -734,7 +775,7 @@ async fn stream_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output: _,
+        mut on_first_output,
         on_progress,
         fail_on_abort: _,
         abort,
@@ -756,7 +797,11 @@ async fn stream_openai(
             let mut engine_prompt_tokens: Option<u32> = None;
             let mut completion_tokens = 0u32;
             loop {
-                match read_generation(&mut stream, request_timeout, deadline).await {
+                let frame = match opening.take() {
+                    Some(frame) => Ok(Some(frame)),
+                    None => read_generation(&mut stream, request_timeout, deadline).await,
+                };
+                match frame {
                     Ok(None) => break,
                     Ok(Some(msg)) => {
                         if progress_only(&msg, on_progress.as_ref()) {
@@ -846,6 +891,9 @@ async fn stream_openai(
                             }
                             first = false;
                         }
+                        if on_first_output.is_some() && !tx.is_closed() {
+                            notify_first_output(&msg, generated_output, &mut on_first_output);
+                        }
                         if finish.is_some() {
                             if let Some(observer) = &observer {
                                 observer.record_usage(EngineUsage {
@@ -930,6 +978,7 @@ async fn stream_openai(
 
 async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
+    mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     deadline: tokio::time::Instant,
 ) -> Response {
@@ -947,7 +996,7 @@ async fn collect_openai(
         request_timeout,
         mut stages,
         t_req,
-        on_first_output,
+        mut on_first_output,
         on_progress,
         fail_on_abort,
         abort,
@@ -962,14 +1011,14 @@ async fn collect_openai(
     let mut prompt_tokens = prompt_ids.len() as u32;
     let mut engine_prompt_tokens: Option<u32> = None;
     let mut completion_tokens = 0u32;
-    let mut first_output_seen = false;
-    let mut received_message = false;
     loop {
-        match read_generation(&mut stream, request_timeout, deadline).await {
+        let frame = match opening.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => read_generation(&mut stream, request_timeout, deadline).await,
+        };
+        match frame {
             Ok(None) => break,
             Ok(Some(msg)) => {
-                // Even a progress-only frame rules out retrying a refusal.
-                received_message = true;
                 if progress_only(&msg, on_progress.as_ref()) {
                     continue;
                 }
@@ -991,12 +1040,13 @@ async fn collect_openai(
                             return (StatusCode::BAD_GATEWAY, error).into_response();
                         }
                     };
-                notify_first_output(
-                    &msg,
-                    &delta,
-                    &mut first_output_seen,
-                    on_first_output.as_ref(),
-                );
+                if on_first_output.is_some() {
+                    notify_first_output(
+                        &msg,
+                        has_generated_output(&msg, &delta),
+                        &mut on_first_output,
+                    );
+                }
                 if stages.get("first_token_ms").is_none() && !delta.is_empty() {
                     stages["first_token_ms"] =
                         serde_json::json!(t_req.elapsed().as_secs_f64() * 1000.0);
@@ -1022,12 +1072,9 @@ async fn collect_openai(
                     return (StatusCode::GATEWAY_TIMEOUT, status.message().to_owned())
                         .into_response();
                 }
-                let message = format!("grpc stream: {}", status.message());
-                // Only a refusal before the first worker message is safe to retry.
                 return (
                     StatusCode::BAD_GATEWAY,
-                    (!received_message).then_some(axum::Extension(status)),
-                    message,
+                    format!("grpc stream: {}", status.message()),
                 )
                     .into_response();
             }
@@ -1091,20 +1138,20 @@ async fn collect_openai(
 
 fn notify_first_output(
     msg: &super::pb::GenerateResponse,
-    text: &str,
-    first_output_seen: &mut bool,
-    callback: Option<&FirstOutputCallback>,
+    generated_output: bool,
+    callback: &mut Option<FirstOutputCallback>,
 ) {
     let aborted = msg
         .outputs
         .as_ref()
         .and_then(|output| output.finish_info.as_ref())
         .is_some_and(|finish| finish.finish_reason == FinishReason::Aborted as i32);
-    if !*first_output_seen && !aborted && has_generated_output(msg, text) {
-        *first_output_seen = true;
-        if let Some(callback) = callback {
-            callback();
-        }
+    if aborted {
+        // Non-streaming collection drains the RPC. Late messages cannot
+        // establish first output after an abort, even a tokenless one.
+        *callback = None;
+    } else if let Some(callback) = callback.take_if(|_| generated_output) {
+        callback();
     }
 }
 
@@ -1373,11 +1420,15 @@ mod tests {
 
         let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Arc::new(move || {
+        let callback: FirstOutputCallback = Box::new(move || {
             decode_started_callback.fetch_add(1, Ordering::Relaxed);
         });
-        let mut first_output_seen = false;
-        notify_first_output(&prompt_info, "", &mut first_output_seen, Some(&callback));
+        let mut pending = Some(callback);
+        notify_first_output(
+            &prompt_info,
+            has_generated_output(&prompt_info, ""),
+            &mut pending,
+        );
         assert_eq!(decode_started.load(Ordering::Relaxed), 0);
 
         let output = GenerateResponse {
@@ -1390,35 +1441,31 @@ mod tests {
             }),
         };
         assert!(has_generated_output(&output, ""));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
-        notify_first_output(&output, "", &mut first_output_seen, Some(&callback));
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
+        notify_first_output(&output, has_generated_output(&output, ""), &mut pending);
         assert_eq!(decode_started.load(Ordering::Relaxed), 1);
     }
 
     #[test]
     fn aborted_response_does_not_notify_first_output() {
-        let aborted = GenerateResponse {
-            outputs: Some(SequenceOutput {
-                num_tokens: 1,
-                token_ids: vec![42],
-                finish_info: Some(super::super::pb::FinishInfo {
-                    finish_reason: FinishReason::Aborted as i32,
+        for token_ids in [vec![], vec![42]] {
+            let aborted = GenerateResponse {
+                outputs: Some(SequenceOutput {
+                    num_tokens: token_ids.len() as u32,
+                    token_ids,
+                    finish_info: Some(super::super::pb::FinishInfo {
+                        finish_reason: FinishReason::Aborted as i32,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            prompt_info: None,
-            prefill_progress: None,
-        };
-        let decode_started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let decode_started_callback = decode_started.clone();
-        let callback: FirstOutputCallback = Arc::new(move || {
-            decode_started_callback.fetch_add(1, Ordering::Relaxed);
-        });
-        let mut first_output_seen = false;
-        notify_first_output(&aborted, "", &mut first_output_seen, Some(&callback));
-        assert!(!first_output_seen);
-        assert_eq!(decode_started.load(Ordering::Relaxed), 0);
+            };
+            let callback: FirstOutputCallback = Box::new(|| panic!("output after abort"));
+            let mut pending = Some(callback);
+            notify_first_output(&aborted, has_generated_output(&aborted, ""), &mut pending);
+            assert!(pending.is_none());
+        }
     }
 
     #[test]
