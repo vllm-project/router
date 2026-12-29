@@ -109,6 +109,41 @@ impl<'a> StageSession<'a> {
     }
 }
 
+/// The prompt a token-ranked prefill pick recorded on its session pin
+/// ([`SessionAffinity::exchange_prompt`]), with the one it replaced. A request
+/// that then never runs prefill withdraws it, so the session's next sticky hit
+/// is not credited a prefix the prefill worker never computed.
+#[derive(Debug)]
+pub(crate) struct RecordedPrompt {
+    pin: Arc<SessionAffinity>,
+    key: String,
+    recorded: SizedPrompt,
+    previous: Option<SizedPrompt>,
+}
+
+impl RecordedPrompt {
+    pub(crate) fn new(
+        pin: Arc<SessionAffinity>,
+        key: &str,
+        recorded: SizedPrompt,
+        previous: Option<SizedPrompt>,
+    ) -> Self {
+        Self {
+            pin,
+            key: key.to_string(),
+            recorded,
+            previous,
+        }
+    }
+
+    /// Put the session's previous prompt back, unless a later request has
+    /// recorded its own since.
+    pub(crate) fn withdraw(&self) {
+        self.pin
+            .restore_prompt(&self.key, &self.recorded, self.previous.clone());
+    }
+}
+
 /// The pin of each P/D stage. The maps are separate, so a prefill URL cannot
 /// move a decode count.
 #[derive(Debug, Clone)]
@@ -454,6 +489,21 @@ impl SessionAffinity {
         }
         let mut store = self.store.lock().unwrap();
         store.pins.get_mut(key)?.prompt.replace(prompt)
+    }
+
+    /// Put `previous` back as the session's prompt while its pin still holds
+    /// `recorded`. A newer request's prompt, or a pin bound again since, is
+    /// left alone.
+    fn restore_prompt(&self, key: &str, recorded: &SizedPrompt, previous: Option<SizedPrompt>) {
+        if !self.is_enabled() {
+            return;
+        }
+        let mut store = self.store.lock().unwrap();
+        if let Some(pin) = store.pins.get_mut(key) {
+            if pin.prompt.as_ref() == Some(recorded) {
+                pin.prompt = previous;
+            }
+        }
     }
 
     pub fn active_sessions(&self, worker: &dyn Worker) -> usize {
@@ -1817,6 +1867,44 @@ mod tests {
         // A module that is off records nothing.
         let off = SessionAffinity::off();
         assert!(off.exchange_prompt("s", SizedPrompt::of("a")).is_none());
+    }
+
+    #[test]
+    fn a_withdrawn_prompt_puts_back_the_previous_one_unless_a_newer_one_came() {
+        use crate::policies::prefill_charge::SizedPrompt;
+        let affinity = Arc::new(SessionAffinity::hard(7200));
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        affinity
+            .route(Some("s"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        affinity.exchange_prompt("s", SizedPrompt::of("a"));
+        // A request that records "b" and then never runs prefill puts "a" back.
+        let record = |prompt: &str| {
+            let prompt = SizedPrompt::of(prompt);
+            let previous = affinity.exchange_prompt("s", prompt.clone());
+            RecordedPrompt::new(affinity.clone(), "s", prompt, previous)
+        };
+        record("b").withdraw();
+        assert_eq!(
+            affinity.exchange_prompt("s", SizedPrompt::of("a")),
+            Some(SizedPrompt::of("a"))
+        );
+        // A later request recorded its own prompt: the withdrawal keeps it.
+        let skipped = record("c");
+        affinity.exchange_prompt("s", SizedPrompt::of("d"));
+        skipped.withdraw();
+        assert_eq!(
+            affinity.exchange_prompt("s", SizedPrompt::of("e")),
+            Some(SizedPrompt::of("d"))
+        );
+        // Bound again since, the pin starts without a prompt and stays so.
+        let skipped = record("f");
+        workers[0].set_healthy(false);
+        affinity
+            .route(Some("s"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        skipped.withdraw();
+        assert_eq!(affinity.exchange_prompt("s", SizedPrompt::of("g")), None);
     }
 
     #[test]

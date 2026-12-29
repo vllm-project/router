@@ -6,7 +6,7 @@ use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
 use crate::policies::prefill_charge::{self, prefill_token_load, SizedPrompt};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
-use crate::session_affinity::{PinRequest, RouteResult};
+use crate::session_affinity::{PinRequest, RecordedPrompt, RouteResult};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -76,6 +76,47 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+) -> Option<ObservedStageDecision> {
+    select_stage_recording(loads, stage, workers, endpoints, indices, policy, context)
+        .map(|(decision, _)| decision)
+}
+
+/// [`select_stage`], also returning the prompt a token-ranked prefill pick
+/// recorded on its session pin, for the attempt to withdraw if prefill never
+/// runs.
+pub(super) fn select_stage_recording(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<(ObservedStageDecision, Option<Arc<RecordedPrompt>>)> {
+    let mut recorded = None;
+    let decision = select_stage_inner(
+        loads,
+        stage,
+        workers,
+        endpoints,
+        indices,
+        policy,
+        context,
+        &mut recorded,
+    )?;
+    Some((decision, recorded))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_stage_inner(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    recorded: &mut Option<Arc<RecordedPrompt>>,
 ) -> Option<ObservedStageDecision> {
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
@@ -376,6 +417,16 @@ pub(super) fn select_stage(
                         ) =>
                 {
                     let previous = pin.exchange_prompt(key, prompt.clone());
+                    // Kept for the attempt: a request that never runs prefill
+                    // puts the session's previous prompt back.
+                    *recorded = context.session.map(|session| {
+                        Arc::new(RecordedPrompt::new(
+                            session.pins.prefill.clone(),
+                            key,
+                            prompt.clone(),
+                            previous.clone(),
+                        ))
+                    });
                     stays(outcome).then_some(previous)
                 }
                 (Some((_, _, outcome)), _) if stays(outcome) => Some(None),

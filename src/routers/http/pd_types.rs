@@ -10,6 +10,7 @@ pub use crate::policies::pd::{
 };
 use crate::policies::pd::{PdReadLoad, StageLoad};
 use crate::policies::AffinityRecord;
+use crate::session_affinity::RecordedPrompt;
 use axum::body::Body;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -283,7 +284,8 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
-        let (selection, prediction) = select(&loads.active)?;
+        let (mut selection, prediction) = select(&loads.active)?;
+        let prefill_prompt = selection.prefill_prompt.take();
         let prefill = &selection.prefill;
         let decode = &selection.decode;
         let prompt = prompt_tokens(prefill);
@@ -333,6 +335,7 @@ impl PdLoadManager {
                 decode: decode_state,
                 decode_endpoint,
                 affinity,
+                prefill_prompt,
                 pending_since,
                 decode_trace: selection.decode_trace.clone(),
             }),
@@ -502,6 +505,7 @@ impl PdLoadManager {
                 decode: DecodeState::Pending,
                 decode_endpoint: Some(decode),
                 affinity: None,
+                prefill_prompt: None,
                 pending_since: Some(std::time::Instant::now()),
                 decode_trace: None,
             }),
@@ -538,6 +542,9 @@ struct AttemptState {
     decode_endpoint: Option<PdEndpoint>,
     /// Decode binding held alive until this attempt finishes.
     affinity: Option<Arc<AffinityRecord>>,
+    /// The prompt the prefill pick recorded on its session pin, withdrawn by
+    /// [`PdAttempt::skip_prefill`].
+    prefill_prompt: Option<Arc<RecordedPrompt>>,
     /// When the decode slot was charged, for the pending histogram.
     pending_since: Option<std::time::Instant>,
 }
@@ -872,6 +879,17 @@ impl PdAttempt {
 
     pub fn finish_prefill(&self) {
         self.0.finish_prefill();
+    }
+
+    /// Release P for a request that goes to Decode without ever running
+    /// prefill. The session pin gets its previous prompt back, so the next
+    /// sticky hit is not credited a prefix P never computed.
+    pub(super) fn skip_prefill(&self) {
+        let recorded = self.0.state.lock().prefill_prompt.take();
+        self.0.finish_prefill();
+        if let Some(recorded) = recorded {
+            recorded.withdraw();
+        }
     }
     pub(super) fn hold_prefill_body(
         &self,

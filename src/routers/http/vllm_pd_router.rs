@@ -3987,6 +3987,7 @@ mod tests {
                                     decode: decision(&decode),
                                     prefill_trace: None,
                                     decode_trace: None,
+                                    prefill_prompt: None,
                                 },
                                 Some(prediction()),
                             ))
@@ -7656,6 +7657,111 @@ mod tests {
             assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
             assert_eq!((prefill.load(), decode.load()), (0, 0));
         }
+    }
+
+    /// A completions body with several prompts runs on Decode alone, so P
+    /// never computes it. Under `--least-load-signal tokens` the session pin
+    /// keeps the body P last computed: the next sticky hit is credited only
+    /// what it shares with that one.
+    #[tokio::test]
+    async fn a_decode_only_completion_leaves_the_session_pin_prompt() {
+        use crate::config::{LeastLoadSignal, RouterConfig, SessionAffinityMode};
+        use crate::protocols::spec::CompletionRequest;
+
+        let prefill_url = spawn_test_server(axum::Router::new().route(
+            "/v1/completions",
+            axum::routing::post(|| async {
+                axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+            }),
+        ))
+        .await;
+        let decode_url = spawn_test_server(axum::Router::new().route(
+            "/v1/completions",
+            axum::routing::post(|| async {
+                axum::Json(json!({"object": "text_completion", "usage":
+                    {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}}))
+            }),
+        ))
+        .await;
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+        let router = router_for(RouterConfig {
+            mode: pd_mode(),
+            kv_connector: KvConnector::Nixl,
+            prefill_session_affinity: Some(SessionAffinityMode::Hard),
+            least_load_signal: LeastLoadSignal::Tokens,
+            ..Default::default()
+        })
+        .await;
+        router.runtime.policy_registry.set_prefill_policy(Arc::new(
+            crate::policies::LeastLoadPolicy::with_prefill_signal(LeastLoadSignal::Tokens),
+        ));
+        let registry = &router.runtime.pd_router.worker_registry;
+        registry.register(prefill.clone());
+        registry.register(decode.clone());
+        let (prefills, decodes) = ([prefill.clone()], [decode.clone()]);
+        // The body as P/D admission serializes a routed request.
+        let request = |prompt: Value| -> CompletionRequest {
+            serde_json::from_value(json!({"model": "test", "prompt": prompt, "max_tokens": 8}))
+                .unwrap()
+        };
+        let long = "a".repeat(4096);
+        let next_turn = request(json!([format!("{long}more")]));
+
+        // Per session: a first turn P computes, a long second turn, then a
+        // third turn that extends the second one's prompt.
+        let mut credited = Vec::new();
+        for (session, second, decode_only) in [
+            ("s-decode-only", json!([long.clone(), "x"]), true),
+            ("s-prefill", json!([long.clone()]), false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", session.parse().unwrap());
+            let admit = |body: &CompletionRequest| {
+                let body = serde_json::to_value(body).unwrap();
+                let router = &router;
+                let (prefills, decodes, headers) = (&prefills, &decodes, &headers);
+                async move {
+                    router
+                        .runtime
+                        .admit_pair(
+                            prefills,
+                            decodes,
+                            &body,
+                            "/v1/completions",
+                            Some(headers),
+                            false,
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                        .selection
+                }
+            };
+            admit(&request(json!("hello"))).await;
+
+            let response = router
+                .route_completion(Some(&headers), &request(second), None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{session}");
+            assert_eq!((prefill.load(), decode.load()), (0, 0), "{session}");
+
+            let third = admit(&next_turn).await;
+            assert_eq!(
+                third.prefill.affinity_outcome,
+                Some("sticky_hit"),
+                "{session}"
+            );
+            credited.push((decode_only, third.prefill.credited_prefix_tokens));
+        }
+        // Decode-only: the pin still holds "hello", which shares no whole
+        // block with the next turn. Prefill ran: the 4 KiB prompt is credited.
+        assert_eq!(credited, [(true, Some(0)), (false, Some(1024))]);
     }
 
     #[tokio::test]

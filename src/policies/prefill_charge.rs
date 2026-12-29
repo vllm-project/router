@@ -130,7 +130,7 @@ impl PrefixFingerprint {
 
 /// A prefill request body as the stage sizes it. A session pin keeps the last
 /// one, so the next sticky hit can be credited what it verifiably shares.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SizedPrompt {
     tokens: u64,
     fingerprint: PrefixFingerprint,
