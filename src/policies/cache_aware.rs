@@ -132,6 +132,10 @@ impl PreparedCacheSelection {
             .all(|(keys, _)| keys.len() == 1 && Arc::ptr_eq(key, &keys[0]))
             .then_some(key)
     }
+
+    fn has_match(&self, threshold: f64) -> bool {
+        self.candidates.values().any(|(_, rate)| *rate > threshold)
+    }
 }
 
 /// Cache-aware routing policy
@@ -319,16 +323,23 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let scope = Self::cache_scope(lora_name, cache_salt)?;
         let mut prepared = self.prepare_scoped(workers, tokens, model_id, &scope);
-        if stage == "regular"
-            && prepared
-                .as_ref()
-                .is_some_and(|p| self.needs_standby(p, scope.len()))
+        let threshold = self.config.cache_threshold as f64;
+        if let Some(rate) = prepared
+            .as_ref()
+            .filter(|p| stage == "regular" && !p.has_match(threshold))
+            .and_then(|p| self.unavailable_match(p, scope.len()))
         {
             // Keep temporary placements in the same eviction budget. Once
             // the original owner returns, its ordinary match takes precedence
             // even if a standby finishes recording an in-flight request later.
             let standby = format!("\0ca:f:{scope}");
-            prepared = self.prepare_scoped(workers, tokens, model_id, &standby);
+            let temporary = self.prepare_scoped(workers, tokens, model_id, &standby);
+            // A growing prompt can outgrow the original match while its
+            // longer standby prefix still qualifies. A weak shared opening
+            // alone must not send new prompts into standby history.
+            if rate > threshold || temporary.as_ref().is_some_and(|p| p.has_match(threshold)) {
+                prepared = temporary;
+            }
         }
         self.select_prepared(workers, prepared.as_ref(), stage, false)
     }
@@ -336,31 +347,22 @@ impl CacheAwarePolicy {
     /// Only borrow a worker when no eligible match clears the threshold and
     /// the same prompt has a registered, unavailable holder. Never compare
     /// token counts across different tokenizers or aggregate batch prompts.
-    fn needs_standby(&self, prepared: &PreparedCacheSelection, scope_len: usize) -> bool {
-        let threshold = self.config.cache_threshold as f64;
-        if prepared
-            .candidates
-            .values()
-            .any(|(_, rate)| *rate > threshold)
-        {
-            return false;
-        }
-        let Some(key) = prepared.common_key() else {
-            return false;
-        };
+    fn unavailable_match(
+        &self,
+        prepared: &PreparedCacheSelection,
+        scope_len: usize,
+    ) -> Option<f64> {
+        let key = prepared.common_key()?;
         let hit = prepared.tree.peek_prefix(key);
         let (matched, total) = cache_routing::token_prefix_counts(
             &key[scope_len..],
             hit.matched_char_count.saturating_sub(scope_len),
         );
-        total > 0
-            && matched as f64 / total as f64 > threshold
-            && !prepared.candidates.contains_key(hit.tenant.as_ref())
-            && self
-                .registered
-                .get(hit.tenant.as_ref())
-                .and_then(|entry| entry.upgrade())
-                .is_some_and(|worker| !worker.is_available())
+        if matched == 0 || total == 0 || prepared.candidates.contains_key(hit.tenant.as_ref()) {
+            return None;
+        }
+        let worker = self.registered.get(hit.tenant.as_ref())?.upgrade()?;
+        (!worker.is_available()).then_some(matched as f64 / total as f64)
     }
 
     pub(crate) fn select_worker_with_tool_chat_prefix(
@@ -573,10 +575,7 @@ impl CacheAwarePolicy {
             && !probe
             && healthy.len() < prepared.candidates.len()
             && best_rate <= self.config.cache_threshold as f64
-            && prepared
-                .candidates
-                .values()
-                .any(|(_, rate)| *rate > self.config.cache_threshold as f64)
+            && prepared.has_match(self.config.cache_threshold as f64)
             && prepared.common_key().is_some();
         if !lost_match {
             for key in &matches[position].0 {
@@ -1533,6 +1532,27 @@ mod tests {
             let key = cache_routing::token_ids(&ids);
             assert!(policy.tenant_prefix_credit(&key, live[standby].url()) < key.len() / 2);
         }
+    }
+
+    #[test]
+    fn a_growing_prompt_can_keep_its_longer_standby_match_during_an_outage() {
+        let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+        select_tokens(&policy, &workers[..1], &[7; 64]);
+        workers[0].set_healthy(false);
+        workers[2].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &[7; 96]), 1);
+        workers[2].decrement_load();
+        workers[1].increment_load();
+        // 64/128 no longer qualifies, but 96/128 on the standby does.
+        assert_eq!(select_tokens(&policy, &workers, &[7; 128]), 1);
+
+        // A short shared opening earns neither match. Record a normal owner.
+        let mut other = [8; 128];
+        other[..16].fill(7);
+        assert_eq!(select_tokens(&policy, &workers, &other), 2);
+        workers[0].set_healthy(true);
+        workers[2].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &other), 2);
     }
 
     #[test]
