@@ -1,8 +1,8 @@
 # HTTP Request Metrics
 
 vLLM Router exports Prometheus metrics for `/v1/chat/completions`, `/v1/completions`,
-`/v1/responses`, `/generate`, and `/inference/v1/generate` on regular HTTP and
-vLLM P/D routers. These metrics exclude gRPC, EPD, the OpenAI provider proxy,
+`/v1/messages`, `/v1/responses`, `/generate`, and `/inference/v1/generate` on
+regular HTTP and vLLM P/D routers. They exclude gRPC, EPD, the OpenAI provider proxy,
 and custom transparent routes. The active request gauge follows the current
 worker pool. If the pool is gRPC-only when a request enters the queue, the
 request stays uncounted unless dispatch selects an HTTP worker. In that case,

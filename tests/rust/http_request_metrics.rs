@@ -31,6 +31,7 @@ use vllm_router_rs::{
 };
 
 const COMPLETIONS: &str = "/v1/completions";
+const MESSAGES: &str = "/v1/messages";
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
 
@@ -95,6 +96,7 @@ impl Worker {
             )
             .route(COMPLETIONS, axum_post(mock))
             .route(CHAT, axum_post(mock))
+            .route(MESSAGES, axum_post(mock))
             .route(RESPONSES, axum_post(mock))
             .route("/generate", axum_post(mock))
             .route("/v1/completions/render", axum_post(mock))
@@ -398,6 +400,67 @@ fn pd_mode(prefill: &Worker, decode: &Worker) -> RoutingMode {
         decode_policy: None,
         discovery_address: None,
     }
+}
+
+fn messages_body() -> Value {
+    json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 8,
+        "stream": true,
+    })
+}
+
+#[tokio::test]
+async fn messages_stream_counts_until_disconnect() {
+    run_scenario(async |metrics| {
+        let mut worker = Worker::start().await;
+        let router = router(config(RoutingMode::Regular {
+            worker_urls: vec![worker.server.url.clone()],
+        }))
+        .await;
+        let request = post(&router, MESSAGES, messages_body());
+        let tx = stream_reply(worker.call().await);
+        let mut response = request.await.unwrap().error_for_status().unwrap();
+        send(&tx, "event: message_start\ndata: {}\n\n").await;
+        read_until(&mut response, "{}\n\n").await;
+        assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
+        drop(response);
+        metrics
+            .wait("Messages disconnect", |s| {
+                sample(s, "active_requests", &[]) == 0.
+            })
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn messages_pd_counts_once_across_prefill_and_decode() {
+    run_scenario(async |metrics| {
+        let mut prefill = Worker::start().await;
+        let mut decode = Worker::start().await;
+        let mut cfg = config(pd_mode(&prefill, &decode));
+        cfg.kv_connector = KvConnector::Nixl;
+        let router = router(cfg).await;
+        let request = post(&router, MESSAGES, messages_body());
+        let p = prefill.call().await;
+        assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
+        p.respond.send(prefill_reply()).unwrap();
+        let d = decode.call().await;
+        assert_eq!(sample(&metrics.scrape(), "active_requests", &[]), 1.);
+        let tx = stream_reply(d);
+        send(&tx, "event: message_stop\ndata: {}\n\n").await;
+        drop(tx);
+        let response = request.await.unwrap().error_for_status().unwrap();
+        response.bytes().await.unwrap();
+        metrics
+            .wait("P/D Messages completion", |s| {
+                sample(s, "active_requests", &[]) == 0.
+            })
+            .await;
+    })
+    .await;
 }
 
 #[tokio::test]
