@@ -512,9 +512,18 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
-            worker_urls.iter().map(String::as_str),
+            worker_urls
+                .iter()
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         let default_policy = ctx.policy_registry.get_default_policy();
@@ -706,6 +715,20 @@ impl Router {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_by_type(&WorkerType::Regular)
+                .iter()
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Setup load monitoring for PowerOfTwo policy
@@ -720,6 +743,7 @@ impl Router {
             let client_clone = ctx.client.clone();
             let monitor_api_key = ctx.router_config.api_key.clone();
 
+            let monitor_workers = ctx.worker_registry.clone();
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
                     monitor_urls,
@@ -728,6 +752,7 @@ impl Router {
                     policy_clone,
                     client_clone,
                     monitor_api_key,
+                    monitor_workers,
                 )
                 .await;
             })))
@@ -1257,7 +1282,8 @@ impl Router {
 
     /// Build the pre-dispatch input-token fact for one attempt.
     ///
-    /// A prepared chat carries the exact IDs the Engine will receive. A
+    /// A prepared chat carries the exact IDs the Engine will receive, except
+    /// gRPC EPD media not yet expanded by the encoder stage. A
     /// token-ID prompt already *is* the Engine input, so the client array
     /// length is the exact fact even on the transparent HTTP path. Every other
     /// shape returns `None` and keeps the byte estimator.
@@ -1277,8 +1303,8 @@ impl Router {
         if !scheduler.prepared_token_pool_enabled(model_pool) {
             return None;
         }
-        if let Some(prepared) = prepared {
-            let tokens = prepared.tokenized.token_ids.len();
+        let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
+        if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
                 let fingerprint = prepared_chat_fingerprint(
                     prepared.request.as_ref(),
@@ -1825,11 +1851,18 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
-        let prepared = match (pool, typed_req.grpc_request()) {
+        let mut prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
             {
-                match self.frontend.prepare(chat.clone()).await {
+                // Experimental gRPC EPD: media render as markers, expanded by
+                // the encoder stage below.
+                let prepared = if self.epd.is_some() {
+                    self.frontend.prepare_with_media(chat.clone()).await
+                } else {
+                    self.frontend.prepare(chat.clone()).await
+                };
+                match prepared {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
@@ -1896,6 +1929,20 @@ impl Router {
             }
             _ => None,
         };
+        // Experimental gRPC EPD: encode before admission and selection so both
+        // see PD's exact prompt. Mooncake needs the consumer first; dispatch
+        // encodes then.
+        if let (Some(epd), Some(prepared)) = (&self.epd, prepared.as_mut()) {
+            if !epd.encodes_after_selection() {
+                if let Err(error) = epd
+                    .prepare_grpc(&self.frontend, prepared, "", headers)
+                    .await
+                {
+                    RouterMetrics::record_request_error(route, "encoder_error");
+                    return error.into_response();
+                }
+            }
+        }
 
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
@@ -1922,7 +1969,7 @@ impl Router {
             grpc_tokens: prepared
                 .as_ref()
                 .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+                .map(|prepared| prepared.routing_token_ids()),
             identity,
             tokens: ProgramTokenEvidence {
                 prepared: prepared_facts,
@@ -1944,13 +1991,21 @@ impl Router {
         let prepared = &prepared;
         let injected_body = &injected_body;
         let completion = completion.as_ref();
+        let cache_tokens = prepared
+            .as_ref()
+            .filter(|_| !is_http)
+            .map(|prepared| prepared.cache_routing_token_ids());
         let placement = typed_placement::TypedPlacement::new(
             self,
             typed_req,
             headers,
             route,
             model_id,
-            arrival.grpc_tokens,
+            prepared
+                .as_ref()
+                .filter(|_| !is_http)
+                .map(|prepared| prepared.routing_token_ids()),
+            cache_tokens.as_deref(),
             completion,
         );
         let placement = &placement;
@@ -2026,7 +2081,13 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
-                } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                } = WorkerAttempt::start(
+                    selection,
+                    policy.as_ref(),
+                    program_completion.is_some(),
+                    pin.as_ref()
+                        .is_some_and(|pin| pin.needs_request_load(policy.name())),
+                );
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -2061,6 +2122,13 @@ impl Router {
                 // Client errors (4xx) are not worker failures - only server errors (5xx)
                 // should count against the circuit breaker.
                 let status = response.status();
+                if response
+                    .extensions()
+                    .get::<super::epd::EncoderStageFailure>()
+                    .is_some()
+                {
+                    return response;
+                }
                 if let Some(outcome) = outcome {
                     outcome.record_status(status);
                 }
@@ -2072,9 +2140,14 @@ impl Router {
 
                 response
             },
-            // Do not restart the KV admission deadline after a local timeout.
-            |res, _| {
+            // should_retry predicate. Encoder-stage failures and local
+            // ScheduleError timeouts are not retried as worker faults.
+            |res, _attempt| {
                 is_retryable_status(res.status())
+                    && res
+                        .extensions()
+                        .get::<super::epd::EncoderStageFailure>()
+                        .is_none()
                     && res.extensions().get::<ScheduleError>().is_none()
             },
             // on_backoff hook
@@ -2091,7 +2164,12 @@ impl Router {
             let duration = start.elapsed();
             RouterMetrics::record_request(route);
             RouterMetrics::record_generate_duration(duration);
-        } else if !is_retryable_status(response.status()) {
+        } else if !is_retryable_status(response.status())
+            && response
+                .extensions()
+                .get::<super::epd::EncoderStageFailure>()
+                .is_none()
+        {
             RouterMetrics::record_request_error(route, "non_retryable_error");
         }
 
@@ -2225,6 +2303,13 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if let Some(error) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_error(worker_url, self.intra_node_data_parallel_size))
+        {
+            return Err(error);
+        }
         if self
             .program_scheduler
             .as_ref()
@@ -2282,6 +2367,13 @@ impl Router {
 
             match health_result {
                 Ok(()) => {
+                    if self.epd.as_ref().is_some_and(|epd| epd.uses_grpc_handoff()) {
+                        crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                            [worker_url],
+                            self.frontend.worker_auth(),
+                        )
+                        .await?;
+                    }
                     if self.intra_node_data_parallel_size > 1 {
                         // Expand worker URL into multiple DP-aware URLs based on configured intra_node_data_parallel_size
                         // (e.g., "http://host:8000" → "http://host:8000@0", "@1", etc.)
@@ -2481,6 +2573,7 @@ impl Router {
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
         api_key: Option<String>,
+        workers: Arc<WorkerRegistry>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
@@ -2489,15 +2582,18 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) =
-                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
-                {
-                    loads.insert(url.clone(), load);
-                }
+                super::worker_load::insert_probe(
+                    &mut loads,
+                    url.clone(),
+                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await,
+                );
             }
 
-            // An empty poll clears the last samples so selection uses local load.
-            policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled. An all-error poll must
+            // not keep the previous ranking. Both publish an empty map.
+            let loads = super::worker_load::loads_for_policy(loads);
+            let locals = super::worker_load::local_loads(&workers);
+            policy.on_sampled_loads(&loads, &locals);
             if tx.send(loads).is_err() {
                 break;
             }
@@ -3107,8 +3203,13 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
-        let attempt =
-            WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        let attempt = WorkerAttempt::start(
+            selection,
+            policy.as_ref(),
+            program_completion.is_some(),
+            pin.as_ref()
+                .is_some_and(|pin| pin.needs_request_load(policy.name())),
+        );
         self.send_transparent_request(
             dispatch::TransparentDispatch {
                 headers,

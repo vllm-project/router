@@ -48,7 +48,8 @@ class TestListenBacklogArg:
         assert backlog > names.index("max_concurrent_requests")
         assert backlog > names.index("prefix_preparation_timeout_ms")
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("epd_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -312,7 +313,7 @@ class TestSessionAffinityArgs:
     @pytest.mark.parametrize("stage", ["prefill", "decode"])
     def test_unknown_stage_mode_is_rejected(self, stage):
         with pytest.raises(SystemExit):
-            parse_router_args([f"--{stage}-session-affinity", "soft"])
+            parse_router_args([f"--{stage}-session-affinity", "sticky"])
 
     @pytest.mark.parametrize("stage", ["prefill", "decode"])
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
@@ -369,7 +370,7 @@ class TestSessionAffinityArgs:
 
         NativeRouter([], prefill_session_affinity="hard", decode_session_affinity="off")
         with pytest.raises(ValueError, match="decode_session_affinity"):
-            NativeRouter([], decode_session_affinity="soft")
+            NativeRouter([], decode_session_affinity="sticky")
 
     def test_pd_kv_events_keeps_its_positional_slot(self):
         """A list in the historical pd_kv_events position must not land on session_affinity.
@@ -389,7 +390,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("kv_aware_completion_history")
+            names.index("epd_config")
+            > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
             > names.index("pd_bypass_p_busy_ratio")
@@ -414,9 +416,11 @@ class TestSessionAffinityArgs:
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
+            "epd_config",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
+        assert signature.parameters["epd_config"].default is None
 
         from vllm_router_rs import PolicyType
 
@@ -452,7 +456,14 @@ class TestSessionAffinityArgs:
 
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
-            parse_router_args(["--session-affinity", "soft"])
+            parse_router_args(["--session-affinity", "sticky"])
+
+    def test_soft_mode_reaches_the_native_router(self):
+        args = parse_router_args(["--session-affinity", "soft"])
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        assert native_router.call_args.kwargs["session_affinity"] == "soft"
 
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
     def test_hard_ttl_is_bounded(self, ttl):
@@ -482,6 +493,7 @@ class TestRouterArgs:
         assert args.decode_urls == []
         assert args.enable_program_scheduling is False
         assert args.program_scheduling_config_json is None
+        assert args.epd_config is None
         assert args.router_temperature == 0.0
         assert args.kv_penalty_host == 0.8
         assert args.kv_penalty_external == 0.6
@@ -1000,6 +1012,33 @@ class TestParseRouterArgs:
         )
         assert router_args.enable_program_scheduling is True
         assert router_args.program_scheduling_config_json == config
+
+    def test_parse_epd_config_json(self):
+        """Keep the encoder JSON opaque until Rust validation."""
+        config = '{"encoder_urls":["http://e0:8000"]}'
+        router_args = parse_router_args(["--epd-config", config])
+        assert router_args.epd_config == config
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(router_args)
+        assert native_router.call_args.kwargs["epd_config"] == config
+
+    def test_epd_config_reaches_native_config(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from vllm_router.launch_router import parse_router_args\n"
+                "from vllm_router.router import Router\n"
+                "args = parse_router_args(['--worker-urls', 'http://pd0:8000', '--epd-config', '{'])\n"
+                "Router.from_args(args).start()",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "Invalid --epd-config" in result.stderr
 
     def test_parse_pd_args(self):
         """Test parsing PD disaggregated mode arguments."""

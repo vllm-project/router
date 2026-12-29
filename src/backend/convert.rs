@@ -14,11 +14,12 @@ use crate::protocols::spec::{
 
 /// Passthrough keys the gRPC pipeline forwards to the worker. Anything else is
 /// rejected: a field the adapter cannot express must not be dropped silently.
-const SUPPORTED_OTHER: [&str; 7] = [
+const SUPPORTED_OTHER: [&str; 8] = [
     "add_special_tokens",
     "cache_salt",
     "documents",
     "lora_name",
+    "media_io_kwargs",
     "priority",
     "truncate_prompt_tokens",
     "watermarking",
@@ -118,6 +119,7 @@ pub fn chat_to_generate_request(
         .unwrap_or_default();
 
     let decoding = pb::DecodingParameters {
+        // Omitted keeps the model default. Zero is an explicit "no penalty".
         presence_penalty: request.presence_penalty,
         frequency_penalty: request.frequency_penalty,
         repetition_penalty: request.repetition_penalty,
@@ -190,8 +192,21 @@ pub fn chat_to_generate_request(
             .map(str::to_string),
         lora_name: lora_name.unwrap_or_default().to_string(),
         watermarking: other_bool(request, "watermarking")?,
+        media_io_kwargs: other_struct(request, "media_io_kwargs")?,
         ..Default::default()
     })
+}
+
+/// A JSON-object field carried as a protobuf `Struct`.
+pub(super) fn other_struct(
+    request: &ChatCompletionRequest,
+    key: &str,
+) -> Result<Option<prost_types::Struct>, String> {
+    match request.other.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value @ serde_json::Value::Object(_)) => json_to_proto_struct(value).map(Some),
+        Some(_) => Err(format!("{key} must be an object")),
+    }
 }
 
 fn structured_output(request: &ChatCompletionRequest) -> Result<Option<StructuredOutput>, String> {
@@ -325,9 +340,47 @@ pub fn set_kv_transfer_params(
     proto: &mut pb::GenerateRequest,
     params: &serde_json::Value,
 ) -> Result<(), String> {
+    // Send KV params as a protobuf Struct, the form vLLM 0.30 P/D reads.
+    // v0.36 accepts that Struct as well. EC params stay JSON because Rust
+    // gRPC EPD already requires 0.36.
     let kv = proto.kv.get_or_insert_with(Default::default);
     kv.kv_transfer_params_encoding = Some(KvTransferParams(json_to_proto_struct(params)?));
     Ok(())
+}
+
+pub fn set_ec_transfer_params(
+    proto: &mut pb::GenerateRequest,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    let object = params
+        .as_object()
+        .ok_or("ec_transfer_params must be a JSON object")?;
+    proto
+        .kv
+        .get_or_insert_with(Default::default)
+        .ec_transfer_params_encoding = Some(
+        pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(
+            serde_json::Value::Object(object.clone()).to_string(),
+        ),
+    );
+    Ok(())
+}
+
+/// Transfer params from a finish message. The JSON form wins when both are
+/// set, because the `Struct` form cannot carry integers past 2^53.
+pub(super) fn finish_transfer_object(
+    json: Option<&str>,
+    strukt: Option<&prost_types::Struct>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(text) = json.filter(|text| !text.is_empty()) {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) {
+            return object;
+        }
+    }
+    match strukt.map(proto_struct_to_json) {
+        Some(serde_json::Value::Object(object)) => object,
+        _ => serde_json::Map::new(),
+    }
 }
 
 /// protobuf `Struct` numbers are `f64`; integers above 2^53 lose precision.
@@ -793,6 +846,18 @@ mod tests {
 
     #[test]
     fn rejects_top_k_minus_one_for_grpc() {
+        let req = chat(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let sampling = chat_to_generate_request(&req, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (sampling.top_k, sampling.top_p, sampling.min_p),
+            (None, None, None)
+        );
+
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -1
