@@ -1,7 +1,7 @@
 use crate::{
     config::{
-        ConfigError, ConfigResult, HistoryBackend, PinSetting, RouterConfig, RoutingMode,
-        SessionAffinityMode, StageSessionAffinity, TraceConfig,
+        ConfigError, ConfigResult, HistoryBackend, PinSetting, RouterConfig, SessionAffinityMode,
+        StageSessionAffinity, TraceConfig,
     },
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
@@ -1193,15 +1193,15 @@ pub fn build_app_with_wasm_middleware(
 
 // Rust callers can supply a watcher independently of RouterConfig.discovery.
 fn validate_effective_discovery(
-    mode: &RoutingMode,
+    config: &RouterConfig,
     discovery: &ServiceDiscoveryConfig,
 ) -> ConfigResult<()> {
     if !discovery.enabled {
         return Ok(());
     }
-    crate::config::validate_kubernetes_discovery_source(mode)?;
+    let pd_mode = crate::config::kubernetes_discovery_pd_mode(config)?;
     discovery
-        .validate_for_router(mode.is_pd_mode())
+        .validate_for_router(pd_mode)
         .map_err(|reason| ConfigError::ValidationFailed {
             reason: reason.into(),
         })
@@ -1231,7 +1231,7 @@ pub async fn startup_with_prefill_bypass(
 
     // Reject configuration errors before the Kubernetes client fallback can hide them.
     if let Some(discovery) = &config.service_discovery_config {
-        validate_effective_discovery(&config.router_config.mode, discovery)?;
+        validate_effective_discovery(&config.router_config, discovery)?;
     }
 
     println!("DEBUG: Server startup function called");
@@ -1658,6 +1658,7 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::config::{PolicyConfig, RoutingMode};
 
     fn pd_routing_mode(discovery_address: Option<String>) -> RoutingMode {
         RoutingMode::VllmPrefillDecode {
@@ -1671,11 +1672,12 @@ mod tests {
 
     #[test]
     fn effective_discovery_respects_enabled_and_pd_mode() {
-        let regular = RoutingMode::Regular {
-            worker_urls: vec![],
-        };
-        let pd = pd_routing_mode(None);
-        let zmq = pd_routing_mode(Some("127.0.0.1:0".into()));
+        let regular = RouterConfig::default();
+        let pd = RouterConfig::new(pd_routing_mode(None), PolicyConfig::Random);
+        let zmq = RouterConfig::new(
+            pd_routing_mode(Some("127.0.0.1:0".into())),
+            PolicyConfig::Random,
+        );
         for enabled in [false, true] {
             for pd_mode in [false, true] {
                 let mut watcher = ServiceDiscoveryConfig {
@@ -1684,10 +1686,10 @@ mod tests {
                     selector: [("app".into(), "vllm".into())].into(),
                     ..Default::default()
                 };
-                let mode = if pd_mode { &pd } else { &regular };
+                let config = if pd_mode { &pd } else { &regular };
                 // Empty P/D selectors are valid for every other combination.
                 assert_eq!(
-                    validate_effective_discovery(mode, &watcher).is_err(),
+                    validate_effective_discovery(config, &watcher).is_err(),
                     enabled && pd_mode,
                     "enabled={enabled}, pd_mode={pd_mode}"
                 );
@@ -1698,14 +1700,14 @@ mod tests {
                     .decode_selector
                     .clone_from(&watcher.prefill_selector);
                 assert_eq!(
-                    validate_effective_discovery(mode, &watcher).is_err(),
+                    validate_effective_discovery(config, &watcher).is_err(),
                     enabled && pd_mode,
                     "identical selectors, enabled={enabled}, pd_mode={pd_mode}"
                 );
                 watcher
                     .decode_selector
                     .insert("role".into(), "decode".into());
-                validate_effective_discovery(mode, &watcher).unwrap();
+                validate_effective_discovery(config, &watcher).unwrap();
                 // A ZMQ router rejects an enabled watcher even if its caller
                 // configured it for regular discovery.
                 assert_eq!(
@@ -1718,10 +1720,28 @@ mod tests {
     }
 
     #[test]
-    fn effective_watcher_rejects_empty_regular_selector() {
-        let regular = RoutingMode::Regular {
-            worker_urls: vec![],
+    fn igw_startup_requires_a_regular_watcher_with_a_pd_placeholder() {
+        let config = RouterConfig {
+            enable_igw: true,
+            mode: pd_routing_mode(None),
+            ..Default::default()
         };
+        let mut watcher = ServiceDiscoveryConfig {
+            enabled: true,
+            selector: [("app".into(), "vllm".into())].into(),
+            ..Default::default()
+        };
+        validate_effective_discovery(&config, &watcher).unwrap();
+
+        watcher.pd_mode = true;
+        watcher.prefill_selector = [("role".into(), "prefill".into())].into();
+        let err = validate_effective_discovery(&config, &watcher).unwrap_err();
+        assert!(err.to_string().contains("pd_mode"), "{err}");
+    }
+
+    #[test]
+    fn effective_watcher_rejects_empty_regular_selector() {
+        let regular = RouterConfig::default();
         let watcher = ServiceDiscoveryConfig {
             enabled: true,
             ..Default::default()
@@ -1732,11 +1752,9 @@ mod tests {
 
     #[test]
     fn effective_watcher_rejects_mismatched_modes() {
-        let regular = RoutingMode::Regular {
-            worker_urls: vec![],
-        };
-        let pd = pd_routing_mode(None);
-        for (mode, pd_mode) in [(&pd, false), (&regular, true)] {
+        let regular = RouterConfig::default();
+        let pd = RouterConfig::new(pd_routing_mode(None), PolicyConfig::Random);
+        for (config, pd_mode) in [(&pd, false), (&regular, true)] {
             let mut watcher = ServiceDiscoveryConfig {
                 enabled: true,
                 pd_mode,
@@ -1744,17 +1762,15 @@ mod tests {
                 prefill_selector: [("role".into(), "prefill".into())].into(),
                 ..Default::default()
             };
-            let err = validate_effective_discovery(mode, &watcher).unwrap_err();
+            let err = validate_effective_discovery(config, &watcher).unwrap_err();
             assert!(err.to_string().contains("pd_mode"), "{err}");
             watcher.enabled = false;
-            validate_effective_discovery(mode, &watcher).unwrap();
+            validate_effective_discovery(config, &watcher).unwrap();
         }
     }
 
     #[tokio::test]
     async fn startup_rejects_invalid_effective_discovery() {
-        use crate::config::PolicyConfig;
-
         // Rust callers can configure the watcher independently of RouterConfig.discovery.
         let regular = RoutingMode::Regular {
             worker_urls: vec![],

@@ -4,7 +4,14 @@ use std::collections::HashMap;
 
 pub(crate) const MIXED_PD_DISCOVERY_ERROR: &str = "P/D worker discovery requires a single source. Choose either --service-discovery (Kubernetes) or --vllm-discovery-address (ZMQ).";
 
-pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> ConfigResult<()> {
+pub(crate) fn kubernetes_discovery_pd_mode(config: &RouterConfig) -> ConfigResult<bool> {
+    // IGW attaches the watcher to RouterManager. Its P/D router is internal
+    // and the placeholder mode does not start a discovery source.
+    if config.enable_igw {
+        return Ok(false);
+    }
+
+    let mode = &config.mode;
     // ZMQ selects from a separate registry, so removing a Pod cannot drain it there.
     if let RoutingMode::VllmPrefillDecode {
         discovery_address: Some(_),
@@ -20,7 +27,7 @@ pub(crate) fn validate_kubernetes_discovery_source(mode: &RoutingMode) -> Config
             reason: "OpenAI mode does not support service discovery".into(),
         });
     }
-    Ok(())
+    Ok(mode.is_pd_mode())
 }
 
 pub(crate) fn validate_discovery_selectors(
@@ -193,7 +200,7 @@ impl ConfigValidator {
         Self::validate_epd(config)?;
 
         if let Some(discovery) = &config.discovery {
-            Self::validate_discovery(discovery, &config.mode)?;
+            Self::validate_discovery(discovery, config)?;
         }
 
         if let Some(metrics) = &config.metrics {
@@ -747,12 +754,12 @@ impl ConfigValidator {
     }
 
     /// Validate service discovery configuration
-    fn validate_discovery(discovery: &DiscoveryConfig, mode: &RoutingMode) -> ConfigResult<()> {
+    fn validate_discovery(discovery: &DiscoveryConfig, config: &RouterConfig) -> ConfigResult<()> {
         if !discovery.enabled {
             return Ok(()); // No validation needed if disabled
         }
 
-        validate_kubernetes_discovery_source(mode)?;
+        let pd_mode = kubernetes_discovery_pd_mode(config)?;
 
         if discovery.port == 0 {
             return Err(ConfigError::InvalidValue {
@@ -771,7 +778,7 @@ impl ConfigValidator {
         }
 
         validate_discovery_selectors(
-            mode.is_pd_mode(),
+            pd_mode,
             &discovery.selector,
             &discovery.prefill_selector,
             &discovery.decode_selector,
@@ -2020,6 +2027,33 @@ mod tests {
     }
 
     #[test]
+    fn igw_discovery_uses_the_regular_selector_even_with_a_zmq_placeholder() {
+        let mut config = RouterConfig {
+            enable_igw: true,
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:30001".into()),
+            },
+            discovery: Some(DiscoveryConfig {
+                enabled: true,
+                selector: [("app".into(), "vllm".into())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+
+        let discovery = config.discovery.as_mut().unwrap();
+        discovery.selector.clear();
+        discovery.prefill_selector = [("role".into(), "prefill".into())].into();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("non-empty selector"), "{err}");
+    }
+
+    #[test]
     fn pd_discovery_rejects_concurrent_kubernetes_and_zmq() {
         let mut config = RouterConfig::new(
             RoutingMode::VllmPrefillDecode {
@@ -2078,7 +2112,8 @@ mod tests {
             decode_policy: None,
             discovery_address: None,
         };
-        let validate = |d: &DiscoveryConfig| ConfigValidator::validate_discovery(d, &mode);
+        let pd = RouterConfig::new(mode, PolicyConfig::Random);
+        let validate = |d: &DiscoveryConfig| ConfigValidator::validate_discovery(d, &pd);
         let err = validate(&discovery).unwrap_err().to_string();
         assert!(
             err.contains("--prefill-selector") && err.contains("--decode-selector"),
@@ -2088,13 +2123,7 @@ mod tests {
         validate(&discovery).unwrap();
         discovery.enabled = true;
         discovery.selector = discovery.prefill_selector.clone();
-        ConfigValidator::validate_discovery(
-            &discovery,
-            &RoutingMode::Regular {
-                worker_urls: vec![],
-            },
-        )
-        .unwrap();
+        ConfigValidator::validate_discovery(&discovery, &RouterConfig::default()).unwrap();
 
         discovery.decode_selector.remove("pool");
         validate(&discovery).unwrap();
