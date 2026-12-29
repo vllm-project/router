@@ -1352,7 +1352,7 @@ async fn grpc_pd_static_moriio_read_waits_for_handoff_and_preserves_rank() {
     .await;
     let d = MockVllmRsServer::spawn().await;
     let router = moriio_router(&p, &d, "READ").await;
-    disconnect_during_prefill(&router, &p).await;
+    disconnect_during_prefill(&router, &p, None).await;
     assert!(d.captured().is_empty());
     send_chat_ok(&router).await;
     let requests = d.captured();
