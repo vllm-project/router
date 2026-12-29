@@ -52,12 +52,34 @@ def _leaf_steps(steps):
             yield step
 
 
+def test_queue_compiles_rust_tests_before_merge_upload():
+    bootstrap = yaml.safe_load(
+        (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    steps = {step["key"]: step for step in bootstrap["steps"]}
+    for suite in ("ready", "nightly"):
+        assert steps[f"upload-{suite}-pipeline"]["depends_on"] == "build"
+    (compile_tests,) = [
+        step
+        for step in steps["build"]["steps"]
+        if step.get("key") == "queue-rust-tests"
+    ]
+    assert compile_tests["if"].strip() == (
+        "build.merge_queue.base_branch == pipeline.default_branch"
+    )
+    (plugin,) = compile_tests["plugins"]
+    (docker,) = plugin.values()
+    command = docker["command"][-1]
+    assert "cargo test --no-run --features cpu,ready --lib --bins --tests" in command
+
+
 @pytest.fixture
 def upload_test_steps(monkeypatch, upload_pipeline):
     bootstrap = yaml.safe_load(
         (ROOT / ".buildkite/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
     )
-    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
+    monkeypatch.setenv("BUILDKITE_MERGE_QUEUE_BASE_BRANCH", "main")
 
     def upload(pipeline_key, changed_files):
         step = next(
@@ -95,7 +117,7 @@ def upload_test_steps(monkeypatch, upload_pipeline):
         (["tests/rust/grpc_pd_routing.rs"], False),
         (["src/otel_trace.rs"], False),
         pytest.param([".buildkite/test-nightly.yml"], False, id="nightly_pipeline"),
-        pytest.param([".buildkite/test-merge.yml"], False, id="merge_pipeline"),
+        pytest.param([".buildkite/test-precheck.yml"], False, id="precheck_pipeline"),
         pytest.param([".buildkite/release-pipeline.yml"], False, id="release_pipeline"),
         pytest.param([".buildkite/pipeline.yml"], False, id="docs_bootstrap_pipeline"),
         pytest.param([".buildkite/scripts/skip_docs.py"], False, id="docs_skip_script"),
@@ -209,7 +231,8 @@ POLICY_JOBS = {
 PERF_JOBS = POLICY_JOBS | {"grpc-perf-e2e"}
 MORI_JOBS = {"pd-disagg-moriio-test", "pd-disagg-moriio-rdma-test"}
 POWER_OF_TWO_JOBS = {"pd-disagg-test", "grpc-pd-disagg-test"}
-PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
+PD_JOBS = POWER_OF_TWO_JOBS
+ENCODE = {"l1-encode-perf-e2e"}
 PD_ROUTER_JOBS = PD_JOBS | {"router-policy-pd-disagg-perf-e2e"}
 PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
 
@@ -217,25 +240,27 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [
-        (None, PERF_JOBS | PD_JOBS),
-        (["src/main.rs"], PERF_JOBS | PD_JOBS),
-        ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS),
+        (None, PERF_JOBS | PD_JOBS | ENCODE),
+        ([], PERF_JOBS | PD_JOBS | ENCODE),
+        (["Cargo.lock"], PERF_JOBS | PD_JOBS | ENCODE),
+        (["src/main.rs"], PERF_JOBS | PD_JOBS | ENCODE),
+        ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS | ENCODE),
         (["tests/python/unit/test_example.py"], set()),
         (["wit/router-middleware.wit"], set()),
         (["src/policies/random.rs"], set()),
         (["src/logging.rs"], set()),
-        (["tests/python/e2e/perf/l1_encode/test_l1_encode.py"], set()),
-        ([".buildkite/ci_mirror_hardwares.yml"], PERF_JOBS | PD_JOBS),
+        (["tests/python/e2e/perf/l1_encode/test_l1_encode.py"], ENCODE),
+        ([".buildkite/ci_mirror_hardwares.yml"], PERF_JOBS | PD_JOBS | ENCODE),
         (
             ["tests/python/e2e/perf/router_policy/cases/pd_merge_new.json"],
             {"router-policy-perf-e2e"},
         ),
-        (["src/policies/consistent_hash.rs"], MORI_JOBS),
+        (["src/policies/consistent_hash.rs"], set()),
         (["src/policies/power_of_two.rs"], POWER_OF_TWO_JOBS),
         (["src/policies/kv_aware.rs"], POLICY_JOBS),
         (["src/kv_index/routing_provider.rs"], POLICY_JOBS),
         (["src/policies/cache_aware.rs"], PERF_JOBS),
-        (["src/backend/grpc.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
+        (["src/backend/grpc.rs"], PERF_JOBS | {"grpc-pd-disagg-test"} | ENCODE),
         (["src/routers/factory.rs"], PERF_JOBS | PD_JOBS),
         (["src/policies/registry.rs"], PERF_JOBS | PD_JOBS),
         (["src/routers/http/dp_utils.rs"], PERF_JOBS | PD_JOBS),
@@ -245,22 +270,22 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         (["src/routers/http/producer_stream.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
         (["src/routers/http/pd_kv_state.rs"], {"router-policy-pd-disagg-perf-e2e"}),
         (["src/routers/http/router.rs"], {"grpc-perf-e2e", "router-policy-perf-e2e"}),
-        (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS),
-        ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS),
-        ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS),
-        (["pytest.ini"], PYTEST_GPU_JOBS),
-        (["conftest.py"], PYTEST_GPU_JOBS),
-        (["tests/python/conftest.py"], PYTEST_GPU_JOBS),
+        (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS | ENCODE),
+        ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS | ENCODE),
+        ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS | ENCODE),
+        (["pytest.ini"], PYTEST_GPU_JOBS | ENCODE),
+        (["conftest.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/conftest.py"], PYTEST_GPU_JOBS | ENCODE),
         (["tests/python/integration/conftest.py"], {"grpc-pd-disagg-test"}),
-        (["tests/python/helpers/fixtures/hardware.py"], PYTEST_GPU_JOBS),
-        (["tests/python/helpers/worker_manager.py"], PYTEST_GPU_JOBS),
-        (["tests/python/helpers/client.py"], PYTEST_GPU_JOBS),
-        (["tests/python/helpers/mark.py"], PYTEST_GPU_JOBS),
-        (["tests/python/helpers/ports.py"], PYTEST_GPU_JOBS),
-        (["tests/python/helpers/process.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/fixtures/hardware.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/helpers/worker_manager.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/helpers/client.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/helpers/mark.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/helpers/ports.py"], PYTEST_GPU_JOBS | ENCODE),
+        (["tests/python/helpers/process.py"], PYTEST_GPU_JOBS | ENCODE),
         (
             ["tests/python/helpers/completion_validation.py"],
-            PYTEST_GPU_JOBS | {"pd-disagg-moriio-rdma-test"},
+            PYTEST_GPU_JOBS | ENCODE,
         ),
         (
             ["tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py"],
@@ -268,7 +293,7 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         ),
         (
             ["src/policies/consistent_hash.rs", "src/policies/kv_aware.rs"],
-            MORI_JOBS | POLICY_JOBS,
+            POLICY_JOBS,
         ),
         (["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"], {"pd-disagg-test"}),
         (
@@ -277,25 +302,23 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         ),
         (
             ["tests/python/e2e/pd_disagg_vllm/run_moriio_accuracy_test.sh"],
-            {"pd-disagg-moriio-test"},
+            set(),
         ),
-        (["tests/python/e2e/perf/baseline.py"], PERF_JOBS),
+        (["tests/python/e2e/perf/baseline.py"], PERF_JOBS | ENCODE),
         (["tests/python/e2e/perf/router_policy/stack_launcher.py"], POLICY_JOBS),
         (["tests/python/e2e/perf/grpc/conftest.py"], {"grpc-perf-e2e"}),
         (["benches/backend/bench_prefix_kvhit.py"], {"grpc-perf-e2e"}),
         (["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"], PD_JOBS),
         (
             ["tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh"],
-            {"pd-disagg-moriio-rdma-test"},
+            set(),
         ),
     ],
 )
-def test_nightly_pr_upload(changes, expected, upload_test_steps):
+def test_nightly_queue_upload(changes, expected, upload_test_steps):
     _, steps = upload_test_steps("upload-nightly-pipeline", changes)
-    assert {step["key"] for step in steps if "key" in step} == expected | {
-        "l1-encode-perf-e2e"
-    }
-    assert len(steps) == len(expected) + 4  # CPU jobs keep their existing conditions.
+    assert {step["key"] for step in steps if "key" in step} == expected | MORI_JOBS
+    assert len(steps) == len(expected) + 5  # Three CPU checks and both AMD matrices.
 
 
 @pytest.mark.parametrize(
@@ -319,10 +342,9 @@ def test_nightly_policy_inputs_follow_layout(layout, job, upload_test_steps):
         )
     for path in sorted(inputs):
         _, steps = upload_test_steps("upload-nightly-pipeline", [path])
-        assert {step["key"] for step in steps if "key" in step} == {
-            "l1-encode-perf-e2e",
-            job,
-        }, path
+        assert {step["key"] for step in steps if "key" in step} == MORI_JOBS | {job}, (
+            path
+        )
 
 
 @pytest.mark.parametrize(
@@ -336,6 +358,7 @@ def test_nightly_policy_inputs_follow_layout(layout, job, upload_test_steps):
     ],
 )
 def test_full_nightly_upload(variable, value, monkeypatch, upload_pipeline, capsys):
+    monkeypatch.delenv("BUILDKITE_MERGE_QUEUE_BASE_BRANCH", raising=False)
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
     monkeypatch.setenv(variable, value)
@@ -349,9 +372,7 @@ def test_full_nightly_upload(variable, value, monkeypatch, upload_pipeline, caps
     assert capsys.readouterr().out == upload_pipeline.render(path)
 
 
-@pytest.mark.parametrize(
-    "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
-)
+@pytest.mark.parametrize("name", ["test-ready.yml", "test-nightly.yml"])
 def test_source_file_dependency_paths_exist(name):
     pipeline = ROOT / ".buildkite" / name
     source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
@@ -393,6 +414,7 @@ def test_render_rejects_invalid_source_file_dependencies(
 
 
 def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pipeline):
+    monkeypatch.delenv("BUILDKITE_MERGE_QUEUE_BASE_BRANCH", raising=False)
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "false")
     monkeypatch.setattr(
         upload_pipeline,
@@ -403,13 +425,11 @@ def test_filter_flag_logs_when_build_is_not_a_pr(monkeypatch, capsys, upload_pip
 
     assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
     captured = capsys.readouterr()
-    assert "Skipping PR path filtering for a non-PR build." in captured.err
+    assert "Skipping path filtering outside the merge queue." in captured.err
     assert yaml.safe_load(captured.out) == yaml.safe_load(upload_pipeline.render(path))
 
 
-@pytest.mark.parametrize(
-    "name", ["test-ready.yml", "test-merge.yml", "test-nightly.yml"]
-)
+@pytest.mark.parametrize("name", ["test-ready.yml", "test-nightly.yml"])
 def test_render_inherits_shared_hardware_retry(name, upload_pipeline):
     path = ROOT / ".buildkite" / name
     source = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -428,7 +448,9 @@ def test_render_inherits_shared_hardware_retry(name, upload_pipeline):
             assert expanded["retry"] == original.get("retry", shared)
             assert "mirror_hardwares" not in expanded
         else:
-            assert expanded == original
+            assert expanded == {
+                k: v for k, v in original.items() if k != "source_file_dependencies"
+            }
     assert hardware_jobs > 0
     assert shared["manual"]["allowed"] is True
     assert shared["manual"]["permit_on_passed"] is True
@@ -543,7 +565,6 @@ def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
         upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
     )
     cpu = next(s for s in rendered["steps"] if s.get("group") == "CPU Test")
-    # A ready+nightly PR must still run L1; only the three duplicate CPU jobs skip.
     assert "if" not in cpu
     assert len(cpu["steps"]) == 4
     assert sum(s.get("key") == "l1-encode-perf-e2e" for s in cpu["steps"]) == 1
@@ -553,11 +574,7 @@ def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):
         ":rust: Rust Integration Tests",
         ":python: Python Tests",
     }
-    for job in duplicate_jobs:
-        assert " ".join(job["if"].split()) == (
-            "build.branch == pipeline.default_branch || "
-            '!(build.pull_request.labels includes "ready")'
-        )
+    assert all("if" not in job for job in duplicate_jobs)
     step = next(s for s in cpu["steps"] if s.get("key") == "l1-encode-perf-e2e")
     assert step["agents"]["queue"] == "medium_cpu_queue_premerge"
     assert "image-build" not in step["depends_on"]

@@ -221,9 +221,8 @@ class TestDocsOnlyChanges:
         self.commit()
         for labels in (
             "ready",
-            "merge-test",
             "nightly-test",
-            "ready,merge-test,nightly-test",
+            "ready,nightly-test",
         ):
             assert skip_docs.docs_only_change(
                 {**self.env, "BUILDKITE_PULL_REQUEST_LABELS": labels}
@@ -240,6 +239,7 @@ class TestDocsOnlyChanges:
 
     @pytest.mark.parametrize("docs_only", [True, False])
     def test_upload_only_when_needed(self, docs_only, monkeypatch):
+        monkeypatch.setattr(skip_docs, "os", type("Env", (), {"environ": {}}))
         uploads = []
         monkeypatch.setattr(skip_docs, "docs_only_change", lambda env: docs_only)
         monkeypatch.setattr(

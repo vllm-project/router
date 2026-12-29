@@ -38,9 +38,7 @@ BUILDKITE_DIR = Path(__file__).resolve().parent.parent
 HARDWARE_PATH = BUILDKITE_DIR / "ci_mirror_hardwares.yml"
 # ``$$`` survives Buildkite upload interpolation as a single ``$``.
 CUDA_HF_TOKEN_ENV = "VLLM_CI_HF_TOKEN"
-CUDA_HF_TOKEN_EXPORT = (
-    f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
-)
+CUDA_HF_TOKEN_EXPORT = f'if [ -n "$${{{CUDA_HF_TOKEN_ENV}:-}}" ]; then export HF_TOKEN="$${{{CUDA_HF_TOKEN_ENV}}}"; fi'
 
 
 class _Dumper(yaml.SafeDumper):
@@ -63,7 +61,9 @@ def load_presets() -> dict[str, dict[str, Any]]:
     doc = yaml.safe_load(HARDWARE_PATH.read_text(encoding="utf-8"))
     presets = doc.get("mirror_hardwares") if isinstance(doc, dict) else None
     if not isinstance(presets, dict) or not presets:
-        raise SystemExit(f"mirror_hardwares must be a non-empty mapping in {HARDWARE_PATH}")
+        raise SystemExit(
+            f"mirror_hardwares must be a non-empty mapping in {HARDWARE_PATH}"
+        )
     return presets
 
 
@@ -134,13 +134,17 @@ def expand_steps(
         if not isinstance(step, dict):
             expanded.append(step)
             continue
+        filtered = "source_file_dependencies" in step
         step = dict(step)
         if "source_file_dependencies" in step:
             dependencies = step.pop("source_file_dependencies")
             if (
                 not isinstance(dependencies, list)
                 or not dependencies
-                or any(not isinstance(path, str) or not path.strip() for path in dependencies)
+                or any(
+                    not isinstance(path, str) or not path.strip()
+                    for path in dependencies
+                )
             ):
                 raise SystemExit(
                     f"source_file_dependencies must be a non-empty list of paths "
@@ -152,9 +156,17 @@ def expand_steps(
                 for dependency in dependencies
             ):
                 print(
-                    f"Skipping {_step_label(step)!r}: no matching changes", file=sys.stderr
+                    f"Skipping {_step_label(step)!r}: no matching changes",
+                    file=sys.stderr,
                 )
                 continue
+        if "steps" not in step:
+            reason = (
+                "full run"
+                if changed_files is None
+                else ("matched path" if filtered else "unfiltered job")
+            )
+            print(f"Selecting {_step_label(step)!r}: {reason}", file=sys.stderr)
         nested = step.get("steps")
         if isinstance(nested, list):
             step["steps"] = expand_steps(nested, presets, changed_files)
@@ -167,7 +179,9 @@ def expand_steps(
         name = step["mirror_hardwares"]
         label = _step_label(step)
         if not isinstance(name, str) or not name.strip():
-            raise SystemExit(f"mirror_hardwares must be a preset name in step {label!r}")
+            raise SystemExit(
+                f"mirror_hardwares must be a preset name in step {label!r}"
+            )
         if "agents" in step or "plugins" in step:
             raise SystemExit(
                 f"step {label!r} sets mirror_hardwares together with agents/plugins; "
@@ -176,9 +190,13 @@ def expand_steps(
         preset = presets.get(name)
         if preset is None:
             known = ", ".join(sorted(presets))
-            raise SystemExit(f"unknown mirror_hardwares {name!r} in step {label!r}; known: {known}")
+            raise SystemExit(
+                f"unknown mirror_hardwares {name!r} in step {label!r}; known: {known}"
+            )
 
-        merged = {key: value for key, value in step.items() if key != "mirror_hardwares"}
+        merged = {
+            key: value for key, value in step.items() if key != "mirror_hardwares"
+        }
         merged.update(copy.deepcopy(preset))
         if CUDA_HF_TOKEN_ENV in _preset_env_names(preset):
             _prepend_hf_token_export(merged)
@@ -204,6 +222,19 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     )
 
 
+def is_shared_build_input(path: str) -> bool:
+    return path in {
+        "Cargo.lock",
+        "Cargo.toml",
+        "build.rs",
+        "pyproject.toml",
+        ".buildkite/bootstrap-upload-steps.yml",
+        ".buildkite/ci_mirror_hardwares.yml",
+        ".buildkite/ci_apt_packages.conf",
+        "docker/Dockerfile.ci",
+    } or path.startswith((".cargo/", ".buildkite/scripts/"))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pipeline", type=Path, help="Pipeline YAML to expand")
@@ -215,21 +246,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--filter-pr-changes",
         action="store_true",
-        help="Omit opted-in steps when the pull request diff has no matching changes",
+        help="Omit opted-in steps when the queue diff has no matching changes",
     )
     args = parser.parse_args(argv)
     changed_files = None
     if args.filter_pr_changes:
-        pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
-        if not pull_request.isdecimal():
-            print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
-        elif args.pipeline.name == "test-nightly.yml" and any(
-            os.environ.get(flag) == "1"
-            for flag in ("ROCM_ONLY", "RUN_ROCM_XGMI", "RUN_ROCM_RDMA")
-        ):
-            print("Skipping PR path filtering for explicit ROCm runs.", file=sys.stderr)
+        if os.environ.get("BUILDKITE_MERGE_QUEUE_BASE_BRANCH"):
+            changed_files = resolve_changed_files(os.environ) or None
+            if args.pipeline.name == "test-nightly.yml" and any(
+                is_shared_build_input(path) for path in changed_files or ()
+            ):
+                print("Shared build input: selecting all Nightly jobs", file=sys.stderr)
+                changed_files = None
         else:
-            changed_files = resolve_changed_files(os.environ)
+            print("Skipping path filtering outside the merge queue.", file=sys.stderr)
     content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)

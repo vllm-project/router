@@ -18,39 +18,63 @@ The bootstrap skips build and test jobs when every changed path is under
 `docs/`, ends in `.md`, or matches `mkdocs.yml` or `.github/CODEOWNERS` exactly.
 This includes additions and deletions. Changes to source code or CI workflows
 alongside these files still run CI.
-For PRs (including `merge-test`), the bootstrap fetches the target branch and
-compares its merge base with `HEAD`. Merge queues compare against Buildkite's
-recorded queue base commit. Default-branch pushes always run full CI because
-the bootstrap has no verified pre-push SHA to compare the complete push range.
-It does not fall back to `HEAD^1`, which could miss earlier code changes in a
-multi-commit push. Skipping post-merge pushes requires a verified push range
-from the webhook before it can be enabled safely.
-Renames include both the old and new paths. Empty or unresolved diffs run CI.
-Scheduled builds and `NIGHTLY=1` always run CI.
-PR labels `ready`, `merge-test`, and `nightly-test` do not override docs-only
-skipping; they select test levels only when the full pipeline is uploaded.
-GitHub Actions quality/security checks and release publishing
-remain enabled. Unlike Omni, pytest skip-mark changes do not qualify.
+PRs use a fresh merge base with the target. Merge groups use the recorded
+queue base through the checked-out candidate, including both paths of renames
+and all deletions. Empty or unreliable diffs keep all eligible jobs.
+Scheduled and explicit `NIGHTLY=1` builds bypass the docs exemption and filters.
 
-Otherwise the bootstrap uploads `bootstrap-upload-steps.yml`, which builds the release
-binary and wheel, pushes the NVIDIA CI image, then uploads L1, L2, and L3.
-Those uploads depend on the build step, not on each other. Jobs in each uploaded file depend on that upload step. The L1 and L3 NVIDIA P/D jobs, the L1 hybrid KV-aware job, and the L3 gRPC perf job also wait for `image-build`. `NIGHTLY=1` on this test pipeline selects tests. `NIGHTLY=1`
-on `release-pipeline.yml` (the `router-release` pipeline) publishes images.
+| Stage | Trigger | Work |
+| --- | --- | --- |
+| L1 | PR head with `ready` or `nightly-test` | Fast release build and wheel, then `test-precheck.yml` on CPU. Keep Rust integration and mock KV coverage here until timing data supports moving them. |
+| L2 | Default branch merge group | Compile Rust test targets. `ready` selects `test-ready.yml`, including both AMD smokes. `nightly-test` selects `test-nightly.yml`, including both AMD matrices. |
+| L3 | Nightly schedule | Full `test-nightly.yml` with existing hardware controls, coverage and artifacts. |
 
-| File | Level | When it is uploaded | What runs |
-| --- | --- | --- | --- |
-| `test-ready.yml` | L1 ready | non-default branch labeled `ready` | Rust and Python unit/integration tests, CPU mock KV reliability and observability, HTTP and gRPC P/D smokes on 2× L4 each, and one hybrid KV-aware job running Qwen3.5-4B and DeepSeek V4 tiny sequentially on 1× H100 (`ROCM_ONLY != 1` on the GPU jobs) |
-| `test-merge.yml` | L2 merge | default branch (except `NIGHTLY=1`), its merge queue, or any other branch labeled `merge-test` | one-mode xGMI smoke and RDMA `SMOKE_ONLY` |
-| `test-nightly.yml` | L3 nightly | default branch with `NIGHTLY=1`, or any other branch labeled `nightly-test` | Rust and Python unit/integration tests and CPU mock KV reliability and observability (skipped when the PR also has `ready`), full NVIDIA GSM8K (`ROCM_ONLY != 1`), gRPC prefix-KV perf on 2× H100 (`ROCM_ONLY != 1`), router_policy TraceLab merged c8 / AgentX PD c8 on 4× L4 (`ROCM_ONLY != 1`), CPU L1 prefix-encoding perf with the shared Qwen3-4B tokenizer and Rust gRPC mock (8 selected on/off waves; no GPU or image-build dependency), full xGMI matrix, full RDMA |
-| `release-pipeline.yml` | release | tag / release pipeline | wheels and images only |
+For code PRs to the default branch, the bootstrap fails before any build or
+test upload until a test label is present. Either label starts one CPU suite
+per build, even when both labels are present. New commits on a labeled PR
+rerun L1. Label changes must trigger a new build. Rebuilding an old build
+reuses its original labels.
+Verified docs-only PRs remain exempt. GPU work waits for the merge queue.
+Manual merge and Merge when ready use the same queue path.
+With both labels, each suite filters independently. Ready smokes and Nightly
+accuracy, coverage and performance jobs are distinct. Both uploads share one
+build group and one NVIDIA image step. Nightly uses full optimization and
+builds the Rust mock. The image step is skipped for `ROCM_ONLY=1`.
+Ordinary default-branch pushes stop after bootstrap. Release publishing
+continues in `release-pipeline.yml`.
 
-A pull request labeled `ready` uploads `test-ready.yml`, including forks,
-unless the bootstrap skips it as documentation-only. The same exception applies
-to `merge-test` and merge-queue L2 uploads. Default-branch push L2 uploads
-remain enabled.
-`test-merge.yml` has no per-job `if`. In `test-ready.yml` and `test-nightly.yml`, a job whose gate is narrower than the upload keeps its own `if`.
+### Queue setup and rollback
 
-The ready and nightly uploaders can omit PR jobs with `source_file_dependencies`
+1. Pilot on a protected target with a matching Buildkite pipeline default
+   branch. Enable GitHub Merge groups events and Buildkite Build merge queues
+   and Cancel builds for destroyed merge groups. Avoid duplicate branch builds
+   for `gh-readonly-queue/*`. Enable PR builds and
+   [Build when pull request labels are changed](https://buildkite.com/docs/pipelines/source-control/github).
+2. Install PyYAML on bootstrap agents. Supply a short-lived, read-only GitHub
+   App token as `ROUTER_QUEUE_READ_TOKEN` only to the queue bootstrap and final
+   verification jobs through a trusted agent hook. Limit it to public Router
+   contents, issues and pull requests. Never put it in pipeline YAML or PR
+   jobs. Use a checkout with enough history to verify PR head ancestry.
+3. Require the same `buildkite/router` check on both SHAs and enable Require
+   merge queue and Only merge non-failing pull requests. Use merge commits
+   so the PR head is an ancestor of the candidate. Start with two concurrent
+   builds. Verify both GitHub Actions checks on merge groups before rollout.
+4. The queue ref supplies a PR number even without a numeric Buildkite PR ID.
+   Verify the live GitHub ref, PR head, target and queue entry. The bootstrap
+   records the entry ID, PR number, head and labels and checks them again
+   after the jobs finish. Missing metadata, incomplete history or changed
+   test labels block the candidate. Remove and requeue after label changes.
+5. Exercise both labels separately and together, missing labels, docs-only
+   changes and a failed first entry with two successors. Check that obsolete
+   builds cancel, MI300 leases release, and replacement SHAs rerun selection.
+   Retry only current candidates. Requeue after removal. Compare the full
+   schedule and release behavior before enabling production. To roll back,
+   restore the previous pipelines and triggers and verify them before
+   disabling queue enforcement. Keep required checks enabled.
+
+### Queue path selection
+
+Ready and Nightly omit jobs with `source_file_dependencies`
 when no changed path matches. Entries can be exact paths, directory prefixes
 ending in `/`, or filename patterns such as `perf/*.py` that match only files
 directly inside that directory. The single-H100 hybrid KV-aware smoke matches the KV index,
@@ -66,30 +90,15 @@ Buildkite files and `.cargo/` do not trigger these L4 ready jobs on their own.
 Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
 `pytest.ini`, standalone Rust integration tests, or Python unit tests skip the
 H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
-unresolved PR diff keep all jobs eligible.
+unresolved queue diff keep all jobs eligible.
 
-Each of the seven GPU jobs on a `nightly-test` PR declares its own inputs.
-All seven jobs use `src/main.rs`, `src/routers/factory.rs`, `src/policies/registry.rs` and
-`src/routers/http/dp_utils.rs`. Changes to the nightly pipeline, the hardware
-preset file or `.buildkite/scripts/install_packages.sh` also select all seven.
-The five CUDA jobs also match `docker/Dockerfile.ci` and
-`.buildkite/ci_apt_packages.conf`. The lists target the routing paths, test
-harnesses and environments that each job exercises. Changes to indirect
-dependencies such as logging alone rely on the scheduled suite for GPU
-coverage. CPU jobs keep their existing conditions.
-
-| Changed input alone | Eligible nightly GPU jobs |
-| --- | --- |
-| `src/policies/factory.rs` or `src/routers/http/pd_request_error.rs` | Four P/D accuracy jobs and disaggregated Router Policy |
-| `src/routers/http/pd_kv_state.rs` | Disaggregated Router Policy |
-| `src/routers/http/producer_stream.rs` | gRPC P/D accuracy and all three performance jobs |
-| `src/policies/power_of_two.rs` | HTTP and gRPC P/D accuracy |
-| `src/policies/consistent_hash.rs` | MoRI xGMI and RDMA |
-| `src/backend/grpc.rs` | gRPC P/D accuracy and all three performance jobs |
-| `src/policies/cache_aware.rs` | gRPC prefix KV (CLI default) and both Router Policy jobs |
-| `src/policies/kv_aware.rs` | Both Router Policy jobs |
-| Router Policy case JSON or trace | The corresponding merged or disaggregated job |
-| `wit/router-middleware.wit` | None of these jobs enables a WASM plugin |
+Both AMD matrices always run for a queued `nightly-test` code change.
+The five CUDA jobs and CPU Prefix Encoding declare their own inputs. Shared
+build changes such as Cargo.lock select every Nightly job. A change to
+`pd_disagg_cache_aware.json` selects only the disaggregated Router Policy
+job of the two. Shared Router Policy Python files select both. A case under
+`l1_encode/` selects CPU Prefix Encoding. The general Nightly CPU checks
+retain their coverage commands.
 
 The gRPC P/D accuracy job and three performance jobs load the same pytest
 plugins. They all match `pytest.ini`, `conftest.py`, `tests/python/conftest.py`
@@ -100,9 +109,6 @@ MoRI RDMA still uses `helpers/completion_validation.py` directly.
 Router Policy jobs match `pd_merge_*.json` and `pd_disagg_*.json` separately.
 List new trace files on the job that uses them. Update each job's inputs when its launcher, policy,
 transport or runtime dependencies change.
-Setting `ROCM_ONLY=1`, `RUN_ROCM_XGMI=1` or
-`RUN_ROCM_RDMA=1` bypasses nightly path filtering. Job-level conditions still apply.
-
 GPU machine presets are in [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml).
 A step names one with `mirror_hardwares`. `scripts/upload_pipeline.py` expands
 that name into `agents` and `plugins` before Buildkite upload. H100 and L4
@@ -127,14 +133,10 @@ CPU steps keep `medium_cpu_queue_premerge` inline. The two premerge builds call 
 
 ### Mock KV reliability and observability tests
 
-The `Python Tests` jobs in ready and nightly run the general CPU Python
+The `Python Tests` jobs in precheck and nightly run the general CPU Python
 tests followed by both mock KV suites in the same job. The
 25-minute limit includes dependency installation, compilation, and all tests.
-The general tests remain serial because some use fixed ports. A PR labeled
-`ready` skips the three duplicate nightly CPU jobs; scheduled default-branch
-nightly builds run them. The nightly `CPU Test` group also contains the separate
-L1 encoding performance job, which still runs when a PR has both `ready` and
-`nightly-test`.
+The general tests remain serial because some use fixed ports.
 
 The general Python setup downloads this build's release Router. After those
 tests, `prepare_kv_reliability` installs the mock dependencies and sets
@@ -212,9 +214,7 @@ runs its existing `cpu,ready` test targets once with coverage instrumentation.
 Instrumentation is limited to the host target so nested WASM component builds
 do not inherit unsupported coverage flags.
 This adds tool installation and instrumented compilation time to those jobs.
-`test-ready.yml` runs ordinary Rust tests without coverage instrumentation.
-The nightly Rust jobs keep their existing scheduling condition, so a PR
-also labeled `ready` skips them and does not produce Rust coverage artifacts.
+`test-precheck.yml` runs ordinary Rust tests without coverage instrumentation.
 
 Each job uploads one machine-readable LCOV file from the mounted checkout:
 
@@ -427,7 +427,7 @@ The `x-hardware-retry` block in
 [`ci_mirror_hardwares.yml`](ci_mirror_hardwares.yml) controls all six CUDA and
 ROCm hardware presets. The uploader expands `retry: *hardware_retry` into each
 job together with its agents and plugins. Update that block to change the
-policy across the ready, merge, and nightly test pipelines.
+policy across the Ready and Nightly test pipelines.
 
 The policy follows
 [vLLM-Omni](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/common/ci_mirror_hardwares.yml).
@@ -448,17 +448,11 @@ The dedicated `router_rocm_mi300_2` queue covers two MoRI lanes:
   RDMA backend.
 
 The hosts restore the digest-pinned ROCm image before each job
-(https://github.com/vllm-project/router/issues/363). L2 xGMI is one
-`read_mode` plus `LM_EVAL_LIMIT=20`, and runs for a default-branch push, the
-default-branch merge queue, or any pull request labeled `merge-test`. L3
-xGMI is the read+write matrix. It runs for `NIGHTLY=1`, any pull request
-labeled `nightly-test`, or a manual/API build with `RUN_ROCM_XGMI=1`. These
-are the L2/L3 triggers, not the old "every trusted PR" condition.
-
-L2 RDMA (`test-merge.yml`) sets `SMOKE_ONLY=true` and `read_mode=true`. Both
-L2 jobs run whenever that file is uploaded. L3 RDMA runs both directions for
-scheduled `NIGHTLY=1`, a pull request labeled `nightly-test`, or a manual/API
-build with `RUN_ROCM_RDMA=1`.
+(https://github.com/vllm-project/router/issues/363). Ready runs a single xGMI read mode with
+`LM_EVAL_LIMIT=20` and RDMA with `SMOKE_ONLY=true` and `read_mode=true`.
+Nightly runs both directions on the schedule and for queued `nightly-test`
+entries. Manual/API runs can enable the corresponding matrix with
+`RUN_ROCM_XGMI=1` or `RUN_ROCM_RDMA=1`.
 
 ROCm-only scheduled builds should set both `NIGHTLY=1` and `ROCM_ONLY=1`.
 `ROCM_ONLY=1` skips the NVIDIA four-GPU step, the H100 hybrid KV-aware ready
@@ -548,7 +542,7 @@ The two jobs get private writable copies of `/opt/router-target`. Cargo
 can rebuild crates with different features for the Python extension.
 Both jobs build the actual checkout and upload the usual artifacts.
 
-Only the default branch's non-PR Rust job seeds the cache. It pulls an
+Use a manual default-branch precheck to seed the cache after dependency changes. It pulls an
 existing image and builds one locally only when Buildx reports the exact
 reference as missing. A failed lookup or 30-second timeout skips creation.
 If building or publishing the image fails, the job logs a warning and
@@ -557,12 +551,18 @@ built image after publication fails. Application build failures fail CI.
 
 PRs and the parallel wheel job only pull. A failed pull falls back to the
 ordinary Rust image, so the wheel job can run cold during the first seed.
-To verify reuse, check the default-branch Rust job for a successful push,
+To verify reuse, check the manual default-branch Rust job for a successful push,
 then check a fresh PR agent with the same key for `Building rust with` or
 `Building wheel with` followed by the full public ECR reference. Compare
 Cargo's `Compiling` lines against a cold build.
 
 L1, L2, and L3 uploads depend on this group. L2 and L3 do not depend on the L1 upload.
+
+For the default branch's merge queue, the build group also compiles Rust unit
+and integration tests on the candidate SHA with the Ready features (`cpu,ready`).
+This catches incompatible changes in test code before the GPU jobs are uploaded.
+The step runs in parallel with the release builds and does not execute tests.
+The existing docs-only check runs before this group.
 
 ### Tests
 Comprehensive test suite:
