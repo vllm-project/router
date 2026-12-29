@@ -2061,21 +2061,6 @@ pub(crate) fn has_failure_marker(
         || matches!(response_status, Some("cancelled" | "failed"))
 }
 
-pub(crate) fn is_failed_response(value: &Value) -> bool {
-    !value["error"].is_null()
-        || has_failure_marker(
-            value["object"].as_str(),
-            value["type"].as_str(),
-            value["status"].as_str(),
-            value["response"]["status"].as_str(),
-        )
-        || value["choices"].as_array().is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice["finish_reason"].as_str() == Some("abort"))
-        })
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ErrorDetail {
     pub message: String,

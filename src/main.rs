@@ -501,21 +501,19 @@ struct CliArgs {
     #[arg(long, default_value = "/health")]
     health_check_endpoint: String,
 
-    /// Report one-token inference results for HTTP workers without recent
-    /// generation evidence. Does not affect routing.
+    /// Check whether HTTP workers can generate a token without changing routing.
     #[arg(long, default_value_t = false)]
     inference_probe: bool,
 
-    /// Interval in seconds between observational inference probe sweeps
+    /// Seconds between inference checks
     #[arg(long, default_value_t = 60)]
     inference_probe_interval_secs: u64,
 
-    /// Timeout in seconds for a single observational inference probe request
+    /// Timeout in seconds for one inference probe
     #[arg(long, default_value_t = 30)]
     inference_probe_timeout_secs: u64,
 
-    /// Maximum number of observational inference probes in flight at once.
-    /// Bounds one sweep at about ceil(workers / concurrency) * timeout seconds.
+    /// Maximum number of simultaneous inference probes
     #[arg(long, default_value_t = 32)]
     inference_probe_concurrency: usize,
 

@@ -1,7 +1,6 @@
 //! HTTP adapters for the shared attempt accounting kernel.
 use super::usage_merge;
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
-pub(super) use crate::protocols::spec::is_failed_response;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::StatusCode;
@@ -19,6 +18,21 @@ fn http_failure(status: StatusCode) -> Option<UnavailableReason> {
     } else {
         None
     }
+}
+
+pub(super) fn is_failed_response(value: &Value) -> bool {
+    !value["error"].is_null()
+        || crate::protocols::spec::has_failure_marker(
+            value["object"].as_str(),
+            value["type"].as_str(),
+            value["status"].as_str(),
+            value["response"]["status"].as_str(),
+        )
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"].as_str() == Some("abort"))
+        })
 }
 
 fn observed_cached_tokens(value: &Value, dialect: usage_merge::UsageDialect) -> Option<u64> {

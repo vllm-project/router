@@ -1,6 +1,6 @@
 //! Finish P on body consumption and hand D occupancy to the outgoing body.
 use super::*;
-use crate::routers::http::generation_evidence;
+use crate::routers::http::completion_output;
 
 impl PdRuntime {
     /// Leave HTTP errors unread so the caller can record the failure at headers
@@ -113,7 +113,7 @@ impl PdRuntime {
         // for this worker's profiling lock.
         self.profiler
             .stop_detached(decode_worker.base_url(), profiling.take());
-        let evidence = generation_evidence::for_response(
+        let evidence = completion_output::probe_evidence(
             evidence,
             decode_worker.as_ref(),
             path,
@@ -147,7 +147,7 @@ impl PdRuntime {
                 })? {
                 ResponseBody::Buffered(bytes) => {
                     attempt.finish_decode();
-                    generation_evidence::observe_body(evidence, &bytes);
+                    completion_output::observe_generation_body(evidence, &bytes);
                     finalize_decode_body(
                         status,
                         headers,

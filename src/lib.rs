@@ -150,7 +150,6 @@ struct Router {
     health_check_timeout_secs: u64,
     health_check_interval_secs: u64,
     health_check_endpoint: String,
-    // Observational inference probes do not affect routing.
     inference_probe: bool,
     inference_probe_interval_secs: u64,
     inference_probe_timeout_secs: u64,

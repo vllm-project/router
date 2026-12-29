@@ -2,10 +2,12 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use super::inference_probe::{self, GenerationEvidence};
 use super::worker::WorkerLoadGauge;
 use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
+use crate::metrics::RouterMetrics;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -732,10 +734,7 @@ impl WorkerRegistry {
         self.inference_probe_enabled.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn generation_evidence(
-        &self,
-        worker: &dyn Worker,
-    ) -> Option<super::worker::GenerationEvidence> {
+    pub(crate) fn generation_evidence(&self, worker: &dyn Worker) -> Option<GenerationEvidence> {
         if !self.inference_probe_enabled() {
             return None;
         }
@@ -745,65 +744,45 @@ impl WorkerRegistry {
     fn retire_inference_probe(&self, slots: &WorkerLoadSlots, url: &str) {
         if self.inference_probe_enabled() {
             if let Some(gauge) = slots.by_url.get(url) {
-                crate::metrics::RouterMetrics::retire_inference_probe(&gauge.label);
+                RouterMetrics::retire_inference_probe(&gauge.label);
             }
         }
     }
 
     /// Report inference outcomes for HTTP workers without changing routing.
-    /// A recent generation from real traffic qualifies in place of a probe.
+    /// Recent output skips a probe. Abort the returned task to stop the sweep.
     pub fn start_inference_probe(
         self: &Arc<Self>,
         interval_secs: u64,
         timeout_secs: u64,
         concurrency: usize,
-    ) -> std::io::Result<crate::core::InferenceProbeHandle> {
-        let first = crate::core::inference_probe::first_deadline(interval_secs)?;
-        self.inference_probe_enabled.store(true, Ordering::Relaxed);
-        let registry = Arc::downgrade(self);
-        let (shutdown, handle) = crate::core::inference_probe::probe_handle();
+    ) -> std::io::Result<tokio::task::JoinHandle<()>> {
         let interval_secs = interval_secs.max(1);
-        let concurrency = concurrency.max(1);
-        // Real generation evidence younger than one interval qualifies a worker
-        // for the skip. A hung stream stops producing tokens, so its evidence
-        // ages out and a later sweep probes it again.
-        let evidence_window_ms = interval_secs.saturating_mul(1000);
+        let first = inference_probe::first_deadline(interval_secs)?;
+        let period = tokio::time::Duration::from_secs(interval_secs);
+        let window_ms = interval_secs.saturating_mul(1000);
+        let registry = Arc::downgrade(self);
+        self.inference_probe_enabled.store(true, Ordering::Relaxed);
 
-        tokio::spawn(async move {
-            let period = tokio::time::Duration::from_secs(interval_secs);
-            // `interval` fires its first tick immediately, so a bare
-            // `interval(period)` would sweep every worker at t≈0 while engines
-            // are still loading and stamp a fresh `inference_ok=0` on every
-            // rollout. Start one full period out instead.
+        Ok(tokio::spawn(async move {
+            // Let workers warm up and avoid catch-up bursts on a slow sweep.
             let mut interval = tokio::time::interval_at(first, period);
-            // A sweep that overruns its interval must not queue back-to-back
-            // catch-up sweeps. A missed interval is harmless for a diagnostic,
-            // whereas a burst of real generations is not.
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
             loop {
                 interval.tick().await;
-
-                if crate::core::inference_probe::should_stop(&shutdown) {
-                    tracing::debug!("Inference probe shutting down");
-                    break;
-                }
-
                 let Some(registry) = registry.upgrade() else {
                     break;
                 };
                 let mut workers = registry.get_all_with_ids();
                 workers.retain(|(_, worker)| worker.connection_mode() == ConnectionMode::Http);
-                for chunk in workers.chunks(concurrency) {
-                    let probes = chunk.iter().map(|(id, worker)| {
-                        registry.probe_worker(id, worker, timeout_secs, evidence_window_ms)
-                    });
-                    futures::future::join_all(probes).await;
+                for batch in workers.chunks(concurrency.max(1)) {
+                    futures::future::join_all(batch.iter().map(|(id, worker)| {
+                        registry.probe_worker(id, worker, timeout_secs, window_ms)
+                    }))
+                    .await;
                 }
             }
-        });
-
-        Ok(handle)
+        }))
     }
 
     async fn probe_worker(
@@ -811,44 +790,38 @@ impl WorkerRegistry {
         id: &WorkerId,
         worker: &Arc<dyn Worker>,
         timeout_secs: u64,
-        evidence_window_ms: u64,
+        window_ms: u64,
     ) {
-        let outcome = if worker.has_fresh_generation_evidence(evidence_window_ms) {
-            None
+        // A worker may retire while waiting for a previous batch or a reply.
+        if self.with_registered_worker(id, worker, || ()).is_none() {
+            return;
+        }
+        let fresh = self
+            .generation_evidence(worker.as_ref())
+            .is_some_and(|e| e.is_fresh(window_ms));
+        let start = std::time::Instant::now();
+        let result = if fresh {
+            Ok("fresh_traffic")
         } else {
-            // This snapshot may have gone stale while an earlier batch ran.
-            if self.with_registered_worker(id, worker, || {}).is_none() {
-                return;
-            }
-            Some(crate::core::inference_probe::probe_inference(worker.as_ref(), timeout_secs).await)
+            inference_probe::probe_inference(worker.as_ref(), timeout_secs)
+                .await
+                .map(|_| "ok")
         };
-
-        // Registration and slot ownership may have changed while awaiting HTTP
-        // or an earlier batch. Pin both through the write, including fresh traffic.
+        let latency_ms = start.elapsed().as_millis();
         let slots = self.mutation_lock.lock();
         self.with_registered_worker(id, worker, || {
             let Some(gauge) = slots.by_url.get(worker.url()) else {
                 return;
             };
-            let Some(outcome) = outcome else {
-                crate::metrics::RouterMetrics::record_inference_probe_fresh_traffic(&gauge.label);
-                return;
-            };
-            crate::metrics::RouterMetrics::record_inference_probe(
-                &gauge.label,
-                outcome.ok,
-                outcome.reason,
-                outcome.latency_ms,
-            );
-            if !outcome.ok {
+            let reason = result.unwrap_or_else(|(reason, detail)| {
                 tracing::warn!(
-                    worker = %worker.url(),
-                    reason = outcome.reason,
-                    detail = %outcome.detail,
+                    worker = %worker.url(), reason, detail,
                     health_checker_healthy = worker.is_healthy(),
-                    "Inference probe failed: worker did not complete a one-token generation"
+                    "Inference probe failed"
                 );
-            }
+                reason
+            });
+            RouterMetrics::record_inference_probe(&gauge.label, reason, latency_ms);
         });
     }
 }
@@ -1033,7 +1006,10 @@ mod tests {
             let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
             let id = registry.register(worker.clone());
             let probe = registry.start_inference_probe(60, 5, 1).unwrap();
-            worker.note_generation_evidence();
+            registry
+                .generation_evidence(worker.as_ref())
+                .unwrap()
+                .record();
             registry.probe_worker(&id, &worker, 5, 60_000).await;
             assert!(handle.render().contains("result=\"fresh_traffic\""));
 
@@ -1084,7 +1060,7 @@ mod tests {
                 assert_eq!(requests.load(Ordering::Relaxed), 2);
                 assert!(handle.render().contains("result=\"http_error\""));
             }
-            probe.stop();
+            probe.abort();
             server.abort();
         }
     }

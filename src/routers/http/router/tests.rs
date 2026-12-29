@@ -2570,6 +2570,14 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
     server.abort();
 }
 
+fn has_recent_generation(router: &Router, worker: &dyn Worker) -> bool {
+    router
+        .worker_registry
+        .generation_evidence(worker)
+        .unwrap()
+        .is_fresh(60_000)
+}
+
 #[tokio::test]
 async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
     use axum::routing::post;
@@ -2608,11 +2616,32 @@ async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             assert!(body.ends_with(if chat { CHAT } else { TEXT }.as_bytes()));
-            assert_eq!(worker.last_generation_ts() > 0, !echo, "chat={chat}");
+            assert_eq!(
+                has_recent_generation(&router, worker.as_ref()),
+                !echo,
+                "chat={chat}"
+            );
         }
-        probe.stop();
+        probe.abort();
     }
     server.abort();
+}
+
+impl CompletionResponseFixture {
+    fn has_recent_generation(&self) -> bool {
+        has_recent_generation(&self.router, self.worker.as_ref())
+    }
+}
+
+async fn transparent_completion(router: &Router) -> Response {
+    router
+        .route_transparent(
+            None,
+            "/v1/completions",
+            &Method::POST,
+            serde_json::json!({"prompt":[1]}),
+        )
+        .await
 }
 
 #[tokio::test]
@@ -2628,20 +2657,12 @@ async fn redirected_response_preserves_body_without_crediting_the_selected_worke
         .unwrap();
     let redirect = axum::response::Redirect::temporary(&format!("{url}/v1/completions"));
     fixture.responses.send(redirect.into_response()).unwrap();
-    let response = fixture
-        .router
-        .route_transparent(
-            None,
-            "/v1/completions",
-            &Method::POST,
-            serde_json::json!({"prompt":[1]}),
-        )
-        .await;
+    let response = transparent_completion(&fixture.router).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     assert_eq!(body.as_ref(), BODY.as_bytes());
-    assert_eq!(fixture.worker.last_generation_ts(), 0);
-    probe.stop();
+    assert!(!fixture.has_recent_generation());
+    probe.abort();
     server.abort();
 }
 
@@ -2651,12 +2672,7 @@ async fn delayed_generation_cannot_credit_a_reregistered_worker() {
     let registry = &fixture.router.worker_registry;
     let probe = registry.start_inference_probe(60, 5, 1).unwrap();
     for reregister in [true, false] {
-        let response = fixture.router.route_transparent(
-            None,
-            "/v1/completions",
-            &Method::POST,
-            serde_json::json!({"prompt":[1]}),
-        );
+        let response = transparent_completion(&fixture.router);
         let reply = async {
             fixture.requests.recv().await.unwrap();
             if reregister {
@@ -2675,9 +2691,9 @@ async fn delayed_generation_cannot_credit_a_reregistered_worker() {
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(fixture.worker.last_generation_ts() > 0, !reregister);
+        assert_eq!(fixture.has_recent_generation(), !reregister);
     }
-    probe.stop();
+    probe.abort();
 }
 
 #[tokio::test]
@@ -2700,15 +2716,7 @@ async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
                 UnboundedReceiverStream::new(rx),
             )))
             .unwrap();
-        let response = fixture
-            .router
-            .route_transparent(
-                None,
-                "/v1/completions",
-                &Method::POST,
-                serde_json::json!({"prompt":[1]}),
-            )
-            .await;
+        let response = transparent_completion(&fixture.router).await;
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body().into_data_stream();
         let first = tokio::time::timeout(Duration::from_secs(2), body.next())
@@ -2717,15 +2725,15 @@ async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
             .unwrap()
             .unwrap();
         assert_eq!(first, prefix);
-        assert_eq!(fixture.worker.last_generation_ts(), 0);
+        assert!(!fixture.has_recent_generation());
         let tail = Bytes::from(format!(r#","usage":{{"completion_tokens":{count}}}}}"#));
         tx.send(Ok(tail.clone())).unwrap();
         drop(tx);
         assert_eq!(body.next().await.unwrap().unwrap(), tail);
         assert!(body.next().await.is_none());
-        assert_eq!(fixture.worker.last_generation_ts() > 0, count == 1);
+        assert_eq!(fixture.has_recent_generation(), count == 1);
     }
-    probe.stop();
+    probe.abort();
 }
 
 #[tokio::test]

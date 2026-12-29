@@ -23,7 +23,7 @@ use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
-use crate::core::{worker::GenerationEvidence, Worker, WorkerType};
+use crate::core::{inference_probe::GenerationEvidence, Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -553,7 +553,7 @@ fn finalize_decode_stream(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
-    let stream = decode_stream(super::generation_evidence::observe_stream(
+    let stream = decode_stream(super::completion_output::observe_generation_stream(
         decode_response.bytes_stream(),
         evidence,
         is_sse,

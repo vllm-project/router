@@ -130,9 +130,9 @@ class Router:
         health_check_timeout_secs: Timeout in seconds for health check requests. Default: 5
         health_check_interval_secs: Interval in seconds between runtime health checks. Default: 60
         health_check_endpoint: Health check endpoint path. Default: '/health'
-        inference_probe: Report one-token inference results for HTTP workers
-            without recent generation evidence. Does not affect routing. Default: False
-        inference_probe_interval_secs: Seconds between probe sweeps. Default: 60
+        inference_probe: Check whether HTTP workers can generate a token
+            without changing routing. Default: False
+        inference_probe_interval_secs: Seconds between checks. Default: 60
         inference_probe_timeout_secs: Timeout in seconds for one probe. Default: 30
         inference_probe_concurrency: Maximum simultaneous probes. Default: 32
         worker_canary_interval_secs: Idle worker generation probe interval. Default: 0 (disabled)

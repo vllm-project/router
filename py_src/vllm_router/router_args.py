@@ -137,7 +137,6 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
-    # Observational inference probes do not affect routing.
     inference_probe: bool = False
     inference_probe_interval_secs: int = 60
     inference_probe_timeout_secs: int = 30
@@ -742,16 +741,13 @@ class RouterArgs:
             f"--{prefix}inference-probe",
             action="store_true",
             default=RouterArgs.inference_probe,
-            help=(
-                "Report one-token inference results for HTTP workers without "
-                "recent generation evidence. Does not affect routing."
-            ),
+            help="Check whether HTTP workers can generate a token without changing routing.",
         )
         parser.add_argument(
             f"--{prefix}inference-probe-interval-secs",
             type=int,
             default=RouterArgs.inference_probe_interval_secs,
-            help="Seconds between observational inference probe sweeps",
+            help="Seconds between inference checks",
         )
         parser.add_argument(
             f"--{prefix}inference-probe-timeout-secs",

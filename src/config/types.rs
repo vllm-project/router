@@ -1397,19 +1397,12 @@ fn default_retry_jitter_factor() -> f32 {
     0.2
 }
 
-/// Configure the observational [`crate::core::inference_probe`].
-///
-/// Each sweep reports recent generation evidence or requests a one-token
-/// completion from an HTTP worker. Results go to logs and metrics only.
+/// One-token HTTP checks that report results without changing routing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceProbeConfig {
-    /// Whether the observational inference probe runs at all
     pub enabled: bool,
-    /// Interval between probe sweeps in seconds
     pub interval_secs: u64,
-    /// Timeout for a single probe request in seconds
     pub timeout_secs: u64,
-    /// Maximum number of probes in flight at once within a sweep
     pub concurrency: usize,
 }
 
@@ -1435,7 +1428,7 @@ pub struct HealthCheckConfig {
     pub timeout_secs: u64,
     /// Interval between health checks in seconds
     pub check_interval_secs: u64,
-    /// Health check endpoint path, fetched with `GET`
+    /// Health check endpoint path
     pub endpoint: String,
 }
 

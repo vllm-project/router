@@ -1536,7 +1536,7 @@ pub async fn startup_with_prefill_bypass(
         .with_graceful_shutdown(shutdown_signal())
         .await;
     if let Some(probe) = inference_probe {
-        probe.stop();
+        probe.abort();
     }
     if let Some(canary) = worker_canary {
         canary.shutdown().await;

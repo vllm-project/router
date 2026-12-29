@@ -5,7 +5,6 @@ pub(super) mod completion_route;
 mod discovered_workers;
 pub mod dp_utils;
 mod epd;
-mod generation_evidence;
 mod kv_aware_history;
 pub mod logprobs_merge;
 pub mod openai_router;

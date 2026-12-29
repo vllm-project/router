@@ -1,3 +1,4 @@
+use super::inference_probe::GenerationEvidence;
 use super::worker_canary::CanaryState;
 use super::{CircuitBreaker, CircuitBreakerConfig, WorkerError, WorkerResult};
 use crate::config::WorkerMetricLabel;
@@ -6,7 +7,7 @@ use async_trait::async_trait;
 use futures;
 use serde_json;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 // Shared HTTP client for worker operations (health checks, server info, etc.)
@@ -37,6 +38,17 @@ fn worker_http_auth(
         Some(key) => request.bearer_auth(key),
         None => request,
     }
+}
+
+/// Pin HTTP requests to the selected data-parallel rank.
+pub fn add_dp_rank_header(
+    mut request: reqwest::RequestBuilder,
+    dp_rank: Option<usize>,
+) -> reqwest::RequestBuilder {
+    if let Some(rank) = dp_rank {
+        request = request.header("X-data-parallel-rank", rank.to_string());
+    }
+    request
 }
 
 /// Flush the cache at one HTTP worker endpoint.
@@ -207,37 +219,6 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the circuit breaker for this worker
     fn circuit_breaker(&self) -> &CircuitBreaker;
 
-    /// Monotonic timestamp (milliseconds since this process started) of the last
-    /// generation this worker completed for a real proxied request, or `0` when
-    /// none has been observed.
-    ///
-    /// Used by the observational inference probe to skip a worker that is
-    /// demonstrably serving (see [`crate::core::generation_evidence`]).
-    fn last_generation_ts(&self) -> u64 {
-        self.load_state()
-            .and_then(WorkerLoad::generation_evidence)
-            .map_or(0, |evidence| evidence.last_generation_ts())
-    }
-
-    /// Record that this worker just returned generated tokens for a real
-    /// request. This is evidence for the inference probe's skip rule; it is not
-    /// a circuit-breaker outcome, a health change, or load accounting.
-    fn note_generation_evidence(&self) {
-        if let Some(evidence) = self.load_state().and_then(WorkerLoad::generation_evidence) {
-            evidence.note_generation_evidence();
-        }
-    }
-
-    /// Whether this worker produced real output within the last `window_ms`.
-    ///
-    /// A hung stream or a stalled worker stops calling
-    /// [`Self::note_generation_evidence`], so its evidence ages out and the
-    /// inference probe picks it up again on a later sweep.
-    fn has_fresh_generation_evidence(&self, window_ms: u64) -> bool {
-        let last = self.last_generation_ts();
-        last != 0 && crate::core::generation_evidence::now_millis().saturating_sub(last) < window_ms
-    }
-
     /// Check if the worker is available (healthy + circuit closed/half-open)
     fn is_available(&self) -> bool {
         self.is_healthy() && self.circuit_breaker().can_execute()
@@ -403,7 +384,7 @@ pub struct HealthConfig {
     pub timeout_secs: u64,
     /// Interval between health checks in seconds
     pub check_interval_secs: u64,
-    /// Health check endpoint path, fetched with `GET`
+    /// Health check endpoint path
     pub endpoint: String,
     /// Number of consecutive failures before marking unhealthy
     pub failure_threshold: u32,
@@ -513,24 +494,6 @@ struct WorkerMetricBinding {
     evidence: GenerationEvidence,
 }
 
-/// Each registration owns its own clock. A response still in flight can only
-/// update the clock it captured at dispatch, even if the worker is reused.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct GenerationEvidence(Arc<AtomicU64>);
-
-impl GenerationEvidence {
-    pub(crate) fn last_generation_ts(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn note_generation_evidence(&self) {
-        self.0.fetch_max(
-            crate::core::generation_evidence::now_millis(),
-            Ordering::Release,
-        );
-    }
-}
-
 /// One registration's metric slot. Replacing a worker at the same URL keeps
 /// this gauge alive; removing the URL fences all its outstanding writers.
 #[derive(Debug)]
@@ -589,7 +552,7 @@ pub struct WorkerLoad {
 }
 
 impl WorkerLoad {
-    pub(crate) fn generation_evidence(&self) -> Option<GenerationEvidence> {
+    pub(super) fn generation_evidence(&self) -> Option<GenerationEvidence> {
         self.gauge
             .lock()
             .as_ref()
@@ -767,38 +730,67 @@ impl BasicWorker {
     }
 
     pub fn normalised_url(&self) -> WorkerResult<&str> {
-        if self.url().contains("@") {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let parts: Vec<&str> = self.url().split('@').collect();
-            if parts.len() != 2 {
-                return Err(WorkerError::InvalidUrl {
-                    url: self.url().to_string(),
-                });
-            }
-            // Ensure the second part (the dp_rank) can be parsed as an integer
-            match parts[1].parse::<usize>() {
-                Ok(_) => Ok(parts[0]),
-                Err(_) => Err(WorkerError::InvalidUrl {
-                    url: self.url().to_string(),
-                }),
-            }
-        } else {
-            Ok(self.url())
-        }
+        self.url_and_rank().map(|(url, _)| url)
     }
 
-    async fn check_health_with_rank(&self, rank: Option<usize>) -> WorkerResult<()> {
+    fn url_and_rank(&self) -> WorkerResult<(&str, Option<usize>)> {
+        match self.url().split_once('@') {
+            Some((base, rank)) => {
+                rank.parse()
+                    .map(|rank| (base, Some(rank)))
+                    .map_err(|_| WorkerError::InvalidUrl {
+                        url: self.url().to_string(),
+                    })
+            }
+            None => Ok((self.url(), None)),
+        }
+    }
+}
+
+#[async_trait]
+impl Worker for BasicWorker {
+    fn url(&self) -> &str {
+        &self.metadata.url
+    }
+
+    fn worker_type(&self) -> WorkerType {
+        self.metadata.worker_type.clone()
+    }
+
+    fn connection_mode(&self) -> ConnectionMode {
+        self.metadata.connection_mode.clone()
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire) && self.canary.healthy()
+    }
+
+    fn set_healthy(&self, healthy: bool) {
+        self.canary.update_passive_health(|| {
+            self.healthy.store(healthy, Ordering::Release);
+            publish_worker_health(self);
+        });
+    }
+
+    fn canary_state(&self) -> Option<&CanaryState> {
+        Some(&self.canary)
+    }
+
+    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        worker_http_auth(request, self.http_api_key.as_deref())
+    }
+
+    async fn check_health_async(&self) -> WorkerResult<()> {
         use std::time::Duration;
 
         let health_result: Result<(), String> = match &self.metadata.connection_mode {
             ConnectionMode::Http => {
                 // Perform HTTP health check
-                let url = self.normalised_url()?;
+                let (url, rank) = self.url_and_rank()?;
                 let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
                 let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-                let request =
-                    super::dp_headers::add_dp_rank_header(WORKER_CLIENT.get(&health_url), rank);
+                let request = add_dp_rank_header(WORKER_CLIENT.get(&health_url), rank);
                 match self
                     .authorize_http_probe(request)
                     .timeout(timeout)
@@ -857,44 +849,6 @@ impl BasicWorker {
                 })
             }
         }
-    }
-}
-
-#[async_trait]
-impl Worker for BasicWorker {
-    fn url(&self) -> &str {
-        &self.metadata.url
-    }
-
-    fn worker_type(&self) -> WorkerType {
-        self.metadata.worker_type.clone()
-    }
-
-    fn connection_mode(&self) -> ConnectionMode {
-        self.metadata.connection_mode.clone()
-    }
-
-    fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && self.canary.healthy()
-    }
-
-    fn set_healthy(&self, healthy: bool) {
-        self.canary.update_passive_health(|| {
-            self.healthy.store(healthy, Ordering::Release);
-            publish_worker_health(self);
-        });
-    }
-
-    fn canary_state(&self) -> Option<&CanaryState> {
-        Some(&self.canary)
-    }
-
-    fn authorize_http_probe(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        worker_http_auth(request, self.http_api_key.as_deref())
-    }
-
-    async fn check_health_async(&self) -> WorkerResult<()> {
-        self.check_health_with_rank(None).await
     }
 
     fn load(&self) -> usize {
@@ -1033,9 +987,8 @@ impl Worker for DPAwareWorker {
     }
 
     async fn check_health_async(&self) -> WorkerResult<()> {
-        self.base_worker
-            .check_health_with_rank(self.dp_rank())
-            .await
+        // Delegate to the base worker's health check logic
+        self.base_worker.check_health_async().await
     }
 
     fn load(&self) -> usize {
@@ -2616,161 +2569,6 @@ mod tests {
         assert_eq!(dp_worker.processed_requests(), 0);
         dp_worker.increment_processed();
         assert_eq!(dp_worker.processed_requests(), 1);
-    }
-
-    /// A DP-aware worker's health check must pin the logical rank it stands for.
-    ///
-    /// Without `X-data-parallel-rank` the probe lands on whichever engine the
-    /// worker happens to pick, so one bad rank can be reported as healthy (or a
-    /// good one as failing) and the health checker flips the wrong unit. The
-    /// threshold bookkeeping that acts on the probe is asserted alongside it,
-    /// because pinning the rank must not change when health flips.
-    #[tokio::test]
-    async fn test_dp_aware_health_check_pins_rank_and_applies_thresholds() {
-        use axum::response::IntoResponse;
-        use axum::{
-            extract::State,
-            http::{HeaderMap, StatusCode},
-            routing::get,
-            Router,
-        };
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-        use std::sync::Arc as StdArc;
-
-        /// Sentinel for "the probe carried no rank header at all".
-        const NO_RANK: usize = usize::MAX;
-
-        struct MockHealth {
-            healthy: AtomicBool,
-            rank_header: AtomicUsize,
-            hits: AtomicUsize,
-        }
-
-        async fn health_handler(
-            State(mock): State<StdArc<MockHealth>>,
-            headers: HeaderMap,
-        ) -> axum::response::Response {
-            mock.hits.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(headers["authorization"], "Bearer test-key");
-            let rank = headers
-                .get(crate::core::dp_headers::DP_RANK_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(NO_RANK);
-            mock.rank_header.store(rank, Ordering::SeqCst);
-
-            if mock.healthy.load(Ordering::SeqCst) {
-                StatusCode::OK.into_response()
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE.into_response()
-            }
-        }
-
-        let mock = StdArc::new(MockHealth {
-            healthy: AtomicBool::new(true),
-            rank_header: AtomicUsize::new(NO_RANK),
-            hits: AtomicUsize::new(0),
-        });
-        let app = Router::new()
-            .route("/health", get(health_handler))
-            .with_state(mock.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.ok();
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        const RANK: usize = 3;
-        let worker = DPAwareWorker::new(
-            format!("http://127.0.0.1:{}", port),
-            RANK,
-            4,
-            WorkerType::Regular,
-        )
-        .with_worker_api_key(Some(StdArc::from("test-key")))
-        .with_health_config(HealthConfig {
-            timeout_secs: 5,
-            check_interval_secs: 1,
-            endpoint: "/health".to_string(),
-            failure_threshold: 2,
-            success_threshold: 2,
-        });
-        assert!(worker.is_healthy(), "a worker starts healthy");
-
-        // (a) The probe reaches `/health` and carries this worker's rank.
-        assert!(worker.check_health_async().await.is_ok());
-        assert_eq!(
-            mock.rank_header.load(Ordering::SeqCst),
-            RANK,
-            "the DP-aware health probe must pin X-data-parallel-rank to its rank"
-        );
-
-        // (b) Threshold bookkeeping still flips health exactly at the
-        // configured thresholds.
-        mock.healthy.store(false, Ordering::SeqCst);
-        assert!(worker.check_health_async().await.is_err());
-        assert!(
-            worker.is_healthy(),
-            "one failure must not flip health at failure_threshold=2"
-        );
-        assert!(worker.check_health_async().await.is_err());
-        assert!(
-            !worker.is_healthy(),
-            "two consecutive failures must mark the worker unhealthy"
-        );
-
-        mock.healthy.store(true, Ordering::SeqCst);
-        assert!(worker.check_health_async().await.is_ok());
-        assert!(
-            !worker.is_healthy(),
-            "one success must not flip health at success_threshold=2"
-        );
-        assert!(worker.check_health_async().await.is_ok());
-        assert!(
-            worker.is_healthy(),
-            "two consecutive successes must mark the worker healthy again"
-        );
-        assert!(
-            mock.hits.load(Ordering::SeqCst) >= 5,
-            "every probe must reach /health"
-        );
-    }
-
-    /// The inference probe's skip rule depends on this contract: no evidence
-    /// until a real generation is noted, fresh evidence while inside the window,
-    /// and expiry once the window passes — that expiry is what lets a stalled
-    /// worker be probed again instead of being skipped forever.
-    #[tokio::test]
-    async fn test_generation_evidence_is_fresh_only_while_it_is_recent() {
-        let worker = Arc::new(BasicWorker::new(
-            "http://test:8080".to_string(),
-            WorkerType::Regular,
-        ));
-        let registry = super::super::WorkerRegistry::new();
-        registry.register(worker.clone());
-
-        assert_eq!(worker.last_generation_ts(), 0, "no generation seen yet");
-        assert!(
-            !worker.has_fresh_generation_evidence(60_000),
-            "a worker that never served must not be skipped by the probe"
-        );
-
-        worker.note_generation_evidence();
-        assert!(worker.last_generation_ts() > 0);
-        assert!(
-            worker.has_fresh_generation_evidence(60_000),
-            "evidence inside the window must qualify the worker for a skip"
-        );
-        assert!(
-            !worker.has_fresh_generation_evidence(0),
-            "a zero-length window must not count anything as fresh"
-        );
-
-        // Recording again must not move the evidence clock backwards.
-        let first = worker.last_generation_ts();
-        worker.note_generation_evidence();
-        assert!(worker.last_generation_ts() >= first);
     }
 
     // ===== Tests for WorkerFactory async methods =====

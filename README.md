@@ -269,8 +269,6 @@ For agent and harness integration with workflow-conditioned return-time TTL, see
 
 For Program-scoped PD scheduling (D-rank affinity, admission, bounded prefill permits) and warm remote KV reuse with automatic TTL, see [PD Program Scheduling](docs/program_scheduling/pd-program-scheduling.md).
 
-For worker health probe strategies — including the optional one-token inference probe that detects nodes which are up but cannot serve inference — see [Worker health checks](docs/health_checks.md).
-
 ## Advanced Features
 
 ### Kubernetes Service Discovery

@@ -203,12 +203,6 @@ pub fn expand_dp_ranks(worker_url: &str, dp_size: usize) -> Result<Vec<Option<us
 ///
 /// This is a utility function to standardize how DP rank headers are added to HTTP requests.
 ///
-/// The implementation lives in [`crate::core::dp_headers`] because the core
-/// probe paths (health check, observational inference probe) need the same
-/// header as the router proxy paths; re-exporting it here keeps every
-/// `dp_utils::add_dp_rank_header(...)` call site working without a
-/// `core → routers` dependency.
-///
 /// # Arguments
 /// * `request` - The reqwest RequestBuilder to add headers to
 /// * `dp_rank` - Optional DP rank to add as a header
@@ -225,7 +219,7 @@ pub fn expand_dp_ranks(worker_url: &str, dp_size: usize) -> Result<Vec<Option<us
 /// request = add_dp_rank_header(request, Some(3));
 /// // Request now has "X-data-parallel-rank: 3" header
 /// ```
-pub use crate::core::dp_headers::{add_dp_rank_header, DP_RANK_HEADER};
+pub use crate::core::worker::add_dp_rank_header;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
