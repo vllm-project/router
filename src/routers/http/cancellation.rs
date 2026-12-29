@@ -111,6 +111,7 @@ pub(crate) async fn limit(state: State<Arc<AppState>>, request: Request, next: N
             request.uri().path(),
             "/v1/chat/completions"
                 | "/v1/completions"
+                | "/v1/messages"
                 | "/v1/responses"
                 | "/generate"
                 | "/inference/v1/generate"

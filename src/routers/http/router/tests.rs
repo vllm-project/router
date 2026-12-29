@@ -9227,7 +9227,7 @@ async fn disconnect_after_grpc_to_http_replacement_counts_only_http() {
 }
 
 #[tokio::test]
-async fn epd_disconnect_counts_held_completions_and_chat() {
+async fn epd_disconnect_counts_held_generation_requests() {
     use crate::{
         config::{EpdConfig, RouterConfig},
         server::{build_app, AppState},
@@ -9264,6 +9264,11 @@ async fn epd_disconnect_counts_held_completions_and_chat() {
             "/v1/chat/completions",
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
             2,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            3,
         ),
     ] {
         let req = http::Request::post(path)

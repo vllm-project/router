@@ -17,7 +17,7 @@ A request queued with only gRPC workers is excluded. If an HTTP worker
 replaces them before dispatch, tracking starts at HTTP dispatch.
 
 A completed response, a reported upstream failure or a body error ends
-tracking. The counter covers HTTP Chat Completions, Completions, Responses
-and generation routes, including deployments with EPD enabled. Chat encoder
+tracking. The counter covers HTTP Chat Completions, Completions, Messages
+(`/v1/messages`), Responses and generation routes, including EPD. Chat encoder
 preparation counts as `routing` until the worker dispatch starts. Worker
 timeouts have their own error counters.
