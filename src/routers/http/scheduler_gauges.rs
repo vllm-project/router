@@ -143,11 +143,7 @@ pub(super) async fn monitor(
             let sample = match result {
                 Ok(load) => {
                     loads.insert(worker.url().to_string(), load);
-                    Some(SchedulerGaugeLoad {
-                        worker: Arc::downgrade(&worker),
-                        load,
-                        observed_at,
-                    })
+                    Some(SchedulerGaugeLoad::new(&worker, load, observed_at))
                 }
                 Err(error) => {
                     loads.remove(worker.url());

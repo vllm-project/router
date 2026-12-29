@@ -139,7 +139,7 @@ class RouterArgs:
     decode_session_affinity_ttl_secs: Optional[int] = None
     # JSON encoder orchestration. Appended so existing positional slots stay put.
     epd_config: Optional[str] = None
-    power_of_two_use_scheduler_gauges: bool = False
+    power_of_two_use_metrics: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -465,9 +465,9 @@ class RouterArgs:
             help="Interval in seconds between checks for worker startup",
         )
         parser.add_argument(
-            f"--{prefix}power-of-two-use-scheduler-gauges",
+            f"--{prefix}power-of-two-use-metrics",
             action="store_true",
-            help="Use bounded worker scheduler-gauge scrapes for regular HTTP power_of_two",
+            help="Use worker /metrics (running + waiting requests) as the load for regular HTTP power_of_two",
         )
         parser.add_argument(
             f"--{prefix}cache-threshold",

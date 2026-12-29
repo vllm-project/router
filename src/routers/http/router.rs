@@ -538,12 +538,12 @@ impl Router {
         let worker_loads = Arc::new(rx);
 
         // Check if default policy is power_of_two for load monitoring
-        let load_monitor_handle = if ctx.router_config.power_of_two_use_scheduler_gauges {
+        let load_monitor_handle = if ctx.router_config.power_of_two_use_metrics {
             let policy = default_policy
                 .as_any()
                 .downcast_ref::<crate::policies::PowerOfTwoPolicy>()
                 .ok_or("scheduler gauges require the power_of_two policy")?;
-            policy.update_scheduler_gauges(HashMap::new());
+            policy.enable_scheduler_gauges();
             let crate::config::PolicyConfig::PowerOfTwo {
                 load_check_interval_secs,
             } = &ctx.router_config.policy

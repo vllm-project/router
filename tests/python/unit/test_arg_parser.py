@@ -27,13 +27,13 @@ def test_scheduler_gauges_option_reaches_native_constructor(use_prefix):
         [
             f"--{prefix}policy",
             "power_of_two",
-            f"--{prefix}power-of-two-use-scheduler-gauges",
+            f"--{prefix}power-of-two-use-metrics",
         ]
     )
     args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
     with patch("vllm_router.router._Router") as native:
         Router.from_args(args)
-    assert native.call_args.kwargs["power_of_two_use_scheduler_gauges"] is True
+    assert native.call_args.kwargs["power_of_two_use_metrics"] is True
 
 
 class TestListenBacklogArg:
@@ -435,7 +435,7 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
-            "power_of_two_use_scheduler_gauges",
+            "power_of_two_use_metrics",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False

@@ -33,39 +33,6 @@ identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
 
 `--session-affinity` defaults to `off`. See [Session pin](#session-pin).
 
-### Optional scheduler-gauge load source
-
-For regular HTTP `power_of_two`, opt in to observing requests from other routers
-or clients that send requests directly to workers:
-
-```bash
-vllm-router --policy power_of_two --power-of-two-use-scheduler-gauges \
-  --worker-urls http://worker1:8000 http://worker2:8000
-```
-
-Both CLIs and the Python constructor accept `power_of_two_use_scheduler_gauges`.
-The default is false: no scheduler-gauge scrapes are added and existing load
-monitoring is unchanged. P/D, gRPC, IGW and Program scheduling configurations
-reject this option.
-
-The sampler uses the existing HTTP client and registered worker credentials.
-It reads `/metrics` every 5 seconds with CLI defaults, with a 2-second deadline
-covering headers and body, a 4 MiB decoded-body limit and at most eight concurrent
-scrapes. Each sample is used as soon as its scrape completes, so slow workers do
-not delay other workers' samples. Each response must contain exactly one nonnegative integer
-`vllm:num_requests_running` and one `vllm:num_requests_waiting` series with the
-same labels. Multiple engines or ambiguous series fall back to local accounting.
-All `@rank` workers retain local accounting; aggregate counts are never copied
-to individual ranks.
-
-The selection signal is `max(running + waiting, local_in_flight)`, not their sum.
-Worker gauges already include this router's traffic. The maximum avoids counting
-those requests twice and still observes local load above the sampled count.
-It is a conservative signal, not an exact queue size between polls. Missing,
-invalid or failed scrapes, samples at least 10 seconds old, and replaced workers
-use the local in-flight count. A valid zero remains distinct from an unavailable
-observation. Failed scrapes log a warning without logging the response body.
-
 ---
 
 ## Consistent Hash
@@ -237,7 +204,7 @@ vllm-router --policy power_of_two --worker-urls http://worker1:8000,http://worke
 3. Route to the worker with lower load
 4. With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds
 
-Worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
+By default, worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
 `{"server_load": 0}` unless each HTTP worker is started with
 `--enable-server-load-tracking`. The router discards an all-zero poll and
 uses its local in-flight counts. With tracking enabled, `server_load`
@@ -245,6 +212,41 @@ already includes this router's in-flight requests, so the score adds only
 the later local delta (not the full local counter). Ranked DP URLs still
 add the per-rank local counter to the node-wide sample. `grpc://` workers
 have no `/load`; they use local counts only.
+
+### Load from worker metrics
+
+`--power-of-two-use-metrics` reads the load from each worker's `/metrics`
+instead of `GET /load`:
+
+```bash
+vllm-router --policy power_of_two --power-of-two-use-metrics \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+Both sources can see requests from other routers and direct clients. The flag
+replaces the `/load` poll; the two are never combined.
+
+| | `GET /load` (default) | `--power-of-two-use-metrics` |
+|---|---|---|
+| Reported load | `server_load` | `vllm:num_requests_running` + `vllm:num_requests_waiting` |
+| Worker setup | `--enable-server-load-tracking` | Engine metrics enabled, the vLLM default |
+| Poll interval from either CLI | `--worker-startup-check-interval` (30 s) | 5 s |
+| `@rank` workers | Node-wide load plus the per-rank local count | Local counts only |
+
+Use the flag when workers run without load tracking or need fresher samples.
+Keep `GET /load` for `@rank` workers.
+
+The score is the same as above: the sample plus the net increase in this
+router's in-flight requests since it was taken, and never less than the local
+in-flight count. It is an estimate between polls, not an exact queue size. The
+router uses the local count alone when a scrape fails, the two series are
+missing or ambiguous (for example, several engines behind one URL), the sample
+is 10 seconds old, or the worker was replaced. A failed scrape logs a warning.
+
+Each scrape uses the worker's registered credentials and is limited to 2 seconds
+and 4 MiB, with at most eight running at once. A sample is used as soon as its
+scrape completes. The flag is rejected with P/D, gRPC, IGW or Program scheduling.
+In Python, pass `power_of_two_use_metrics=True`.
 
 ### Best For
 

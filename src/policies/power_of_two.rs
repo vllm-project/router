@@ -9,20 +9,44 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tracing::info;
 
-/// Sampled `GET /load` plus the local in-flight count at that sample.
+/// Worker-reported load plus the local in-flight count at that sample.
 #[derive(Clone, Copy, Debug)]
 struct SampledLoad {
     server_load: isize,
     local_at_sample: isize,
 }
 
+impl SampledLoad {
+    /// The sample already includes this router's in-flight requests. Add only
+    /// admissions since the sample, and never score below the live local
+    /// counter (tracking-off zeros, mixed pools, lagging samples).
+    fn score(self, local: isize) -> isize {
+        let delta = (local - self.local_at_sample).max(0);
+        self.server_load.saturating_add(delta).max(local)
+    }
+}
+
 pub(crate) const SCHEDULER_GAUGE_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub(crate) struct SchedulerGaugeLoad {
-    pub worker: Weak<dyn Worker>,
-    pub load: isize,
-    pub observed_at: Instant,
+    worker: Weak<dyn Worker>,
+    sample: SampledLoad,
+    observed_at: Instant,
+}
+
+impl SchedulerGaugeLoad {
+    /// Pair a completed scrape with the worker's current local in-flight count.
+    pub(crate) fn new(worker: &Arc<dyn Worker>, load: isize, observed_at: Instant) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            sample: SampledLoad {
+                server_load: load,
+                local_at_sample: worker.load() as isize,
+            },
+            observed_at,
+        }
+    }
 }
 
 /// Power-of-two choices policy
@@ -44,8 +68,12 @@ impl PowerOfTwoPolicy {
         }
     }
 
-    pub(crate) fn update_scheduler_gauges(&self, loads: HashMap<String, SchedulerGaugeLoad>) {
-        *self.scheduler_gauges.write().expect("scheduler gauge lock") = Some(loads);
+    /// Score with scheduler gauges instead of `GET /load` samples.
+    pub(crate) fn enable_scheduler_gauges(&self) {
+        self.scheduler_gauges
+            .write()
+            .expect("scheduler gauge lock")
+            .get_or_insert_default();
     }
 
     /// Replace one worker's sample, or drop it after a failed scrape.
@@ -84,16 +112,14 @@ impl PowerOfTwoPolicy {
         {
             return loads
                 .get(worker.url())
-                .filter(|sample| {
-                    sample.observed_at.elapsed() < SCHEDULER_GAUGE_MAX_AGE
-                        && sample
+                .filter(|gauge| {
+                    gauge.observed_at.elapsed() < SCHEDULER_GAUGE_MAX_AGE
+                        && gauge
                             .worker
                             .upgrade()
                             .is_some_and(|sampled| std::ptr::addr_eq(sampled.as_ref(), worker))
                 })
-                // The worker sample already includes this router's traffic.
-                // max is a conservative signal, not an exact live queue size.
-                .map_or(local, |sample| sample.load.max(local));
+                .map_or(local, |gauge| gauge.sample.score(local));
         }
 
         let Ok(loads) = self.cached_loads.read() else {
@@ -107,11 +133,7 @@ impl PowerOfTwoPolicy {
         if worker.url().contains('@') {
             return sample.server_load + local;
         }
-        // vLLM `server_load` already includes this router's in-flight
-        // requests. Add only admissions since the sample, and never score
-        // below the live local counter (tracking-off zeros, mixed pools).
-        let delta = (local - sample.local_at_sample).max(0);
-        (sample.server_load + delta).max(local)
+        sample.score(local)
     }
 
     fn select_from_two_choices(
@@ -234,43 +256,37 @@ mod tests {
         for _ in 0..3 {
             worker.increment_load();
         }
-        let sample = |load| {
-            HashMap::from([(
-                worker.url().to_string(),
-                SchedulerGaugeLoad {
-                    worker: Arc::downgrade(&worker),
-                    load,
-                    observed_at: Instant::now(),
-                },
-            )])
+        let set = |load| {
+            let sample = SchedulerGaugeLoad::new(&worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
         };
-        policy.update_scheduler_gauges(sample(8));
+        set(8);
         assert_eq!(
             policy.get_worker_load(worker.as_ref()),
             8,
             "sample already includes local requests"
         );
-        policy.update_scheduler_gauges(sample(0));
+        set(0);
         assert_eq!(
             policy.get_worker_load(worker.as_ref()),
             3,
-            "new local arrivals are visible"
+            "local load is a lower bound"
         );
-        policy.update_scheduler_gauges(sample(8));
+        set(8);
         tokio::time::advance(SCHEDULER_GAUGE_MAX_AGE).await;
         assert_eq!(
             policy.get_worker_load(worker.as_ref()),
             3,
             "stale sample must not persist"
         );
-        policy.update_scheduler_gauges(sample(8));
+        set(8);
         let replacement = BasicWorker::new(worker.url().to_string(), WorkerType::Regular);
         assert_eq!(
             policy.get_worker_load(&replacement),
             0,
             "a replacement cannot inherit a sample"
         );
-        policy.update_scheduler_gauges(HashMap::new());
+        policy.set_scheduler_gauge(worker.url(), None);
         assert_eq!(
             policy.get_worker_load(worker.as_ref()),
             3,
@@ -284,11 +300,7 @@ mod tests {
         let [a, b]: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
             .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
         let set = |worker: &Arc<dyn Worker>, load| {
-            let sample = SchedulerGaugeLoad {
-                worker: Arc::downgrade(worker),
-                load,
-                observed_at: Instant::now(),
-            };
+            let sample = SchedulerGaugeLoad::new(worker, load, Instant::now());
             policy.set_scheduler_gauge(worker.url(), Some(sample));
         };
         let loads = || [&a, &b].map(|worker| policy.get_worker_load(worker.as_ref()));
@@ -313,14 +325,8 @@ mod tests {
             WorkerType::Regular,
         ));
         let poll = |running_plus_waiting| {
-            policy.update_scheduler_gauges(HashMap::from([(
-                worker.url().to_string(),
-                SchedulerGaugeLoad {
-                    worker: Arc::downgrade(&worker),
-                    load: running_plus_waiting,
-                    observed_at: Instant::now(),
-                },
-            )]));
+            let sample = SchedulerGaugeLoad::new(&worker, running_plus_waiting, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
         };
         let load = || policy.get_worker_load(worker.as_ref());
 
@@ -337,17 +343,34 @@ mod tests {
         poll(2);
         assert_eq!(load(), 2, "next poll drops the completed request");
 
-        // A router arrival between polls is not added to the older sample.
+        // A router arrival between polls is added to the older sample.
         worker.increment_load();
-        assert_eq!(load(), 2, "local 1 is below the sample");
+        assert_eq!(load(), 3, "one admission since the sample");
         poll(3);
-        assert_eq!(load(), 3, "next poll includes the new request");
+        assert_eq!(load(), 3, "next poll does not count it twice");
 
         // Direct traffic drains; local accounting remains a lower bound.
         poll(1);
         assert_eq!(load(), 1);
         poll(0);
         assert_eq!(load(), 1, "local in-flight load exceeds a lagging zero");
+    }
+
+    #[test]
+    fn scheduler_gauges_balance_a_burst_between_polls() {
+        let policy = PowerOfTwoPolicy::new();
+        let workers: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        // All sampled load comes from other clients.
+        for (worker, load) in workers.iter().zip([20, 22]) {
+            let sample = SchedulerGaugeLoad::new(worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        }
+        for _ in 0..10 {
+            let selected = policy.select_worker(&workers, None).unwrap();
+            workers[selected].increment_load();
+        }
+        assert_eq!([workers[0].load(), workers[1].load()], [6, 4]);
     }
 
     #[test]

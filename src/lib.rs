@@ -93,7 +93,7 @@ struct Router {
     pd_pair: Vec<String>,
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval: u64,
-    power_of_two_use_scheduler_gauges: bool,
+    power_of_two_use_metrics: bool,
     cache_threshold: f32,
     balance_abs_threshold: usize,
     balance_rel_threshold: f32,
@@ -291,7 +291,7 @@ impl Router {
             sse_forward_stall_timeout_secs: self.sse_forward_stall_timeout_secs,
             worker_startup_timeout_secs: self.worker_startup_timeout_secs,
             worker_startup_check_interval_secs: self.worker_startup_check_interval,
-            power_of_two_use_scheduler_gauges: self.power_of_two_use_scheduler_gauges,
+            power_of_two_use_metrics: self.power_of_two_use_metrics,
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
             allow_plaintext_grpc_worker_auth: self.allow_plaintext_grpc_worker_auth,
@@ -485,7 +485,7 @@ impl Router {
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
         epd_config = None,
-        power_of_two_use_scheduler_gauges = false
+        power_of_two_use_metrics = false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -586,7 +586,7 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
-        power_of_two_use_scheduler_gauges: bool,
+        power_of_two_use_metrics: bool,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -661,7 +661,7 @@ impl Router {
             pd_pair,
             worker_startup_timeout_secs,
             worker_startup_check_interval,
-            power_of_two_use_scheduler_gauges,
+            power_of_two_use_metrics,
             cache_threshold,
             balance_abs_threshold,
             balance_rel_threshold,
@@ -825,16 +825,11 @@ mod tests {
     fn scheduler_gauges_python_option_reaches_native_config() {
         let router = Router {
             policy: PolicyType::PowerOfTwo,
-            power_of_two_use_scheduler_gauges: true,
+            power_of_two_use_metrics: true,
             kv_connector: "nixl".into(),
             ..Router::default()
         };
-        assert!(
-            router
-                .to_router_config()
-                .unwrap()
-                .power_of_two_use_scheduler_gauges
-        );
+        assert!(router.to_router_config().unwrap().power_of_two_use_metrics);
     }
 
     #[test]

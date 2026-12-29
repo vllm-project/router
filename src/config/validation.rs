@@ -941,7 +941,7 @@ impl ConfigValidator {
         let has_service_discovery =
             config.discovery.as_ref().is_some_and(|d| d.enabled) || has_vllm_discovery;
 
-        if config.power_of_two_use_scheduler_gauges
+        if config.power_of_two_use_metrics
             && (!matches!(config.mode, RoutingMode::Regular { .. })
                 || config.connection_mode != ConnectionMode::Http
                 || !matches!(config.policy, PolicyConfig::PowerOfTwo { .. })
@@ -951,7 +951,7 @@ impl ConfigValidator {
                     if worker_urls.iter().any(|url| crate::backend::is_grpc_url(url))))
         {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "power_of_two_use_scheduler_gauges requires regular HTTP power_of_two routing without IGW or Program scheduling".into(),
+                reason: "power_of_two_use_metrics requires regular HTTP power_of_two routing without IGW or Program scheduling".into(),
             });
         }
         if let Some(program) = &config.program_scheduling {
@@ -1323,7 +1323,7 @@ mod tests {
     #[test]
     fn scheduler_gauges_reject_unsupported_routing_modes() {
         let valid = RouterConfig {
-            power_of_two_use_scheduler_gauges: true,
+            power_of_two_use_metrics: true,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 5,
             },
@@ -1367,14 +1367,14 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("power_of_two_use_scheduler_gauges"));
+                .contains("power_of_two_use_metrics"));
         }
         let serialized = serde_json::to_value(&valid).unwrap();
         let mut legacy = serialized.as_object().unwrap().clone();
-        legacy.remove("power_of_two_use_scheduler_gauges");
+        legacy.remove("power_of_two_use_metrics");
         let legacy: RouterConfig =
             serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
-        assert!(!legacy.power_of_two_use_scheduler_gauges);
+        assert!(!legacy.power_of_two_use_metrics);
     }
 
     #[test]

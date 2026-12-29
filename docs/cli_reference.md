@@ -106,7 +106,7 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `cache_aware` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `cache_aware` | Request-level routing policy; also the fallback for both PD stages. |
 | `--prefill-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | Prefill policy for the PD router, including IGW mode. Defaults to `--policy`. |
 | `--decode-policy` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load, rendezvous_hash` | `unset` | `random, round_robin, cache_aware, kv_aware, power_of_two, consistent_hash, sticky_least_loaded, least_load` | `unset` | Decode policy for the PD router, including IGW mode. Defaults to `--policy`. |
-| `--power-of-two-use-scheduler-gauges` | `flag` | `false` | `flag` | `false` | Opt in to bounded `/metrics` scheduler-gauge sampling for regular HTTP `power_of_two`. Ranked workers retain local accounting. Not supported with P/D, IGW, gRPC or Program scheduling. |
+| `--power-of-two-use-metrics` | `flag` | `false` | `flag` | `false` | Use worker `/metrics` (running + waiting requests) instead of `GET /load` as the load for regular HTTP `power_of_two`. `@rank` workers use local counts. Not supported with P/D, IGW, gRPC or Program scheduling. |
 | `--router-temperature` | `f64` | `0.0` | `float` | `0.0` | KV-aware selection temperature for regular routing and PD prefill; zero selects the lowest-cost worker. |
 | `--kv-penalty-host` | `f64` | `0.8` | `float` | `0.8` | Host-tier KV transfer credit for kv_aware. |
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
@@ -138,9 +138,9 @@ is vLLM `GET /load`. Enable `--enable-server-load-tracking` on each HTTP
 worker; the default all-zero body is discarded. See
 [routing policies](load_balancing/README.md).
 
-With `--power-of-two-use-scheduler-gauges`, the new sampler instead uses the
-policy's `load_check_interval_secs` (5 seconds from either CLI). It does not
-change the legacy load-endpoint sampler or P/D polling interval.
+`--power-of-two-use-metrics` replaces this `GET /load` poll with a `/metrics`
+poll every `load_check_interval_secs` (5 seconds from either CLI). P/D polling
+is unaffected.
 
 Without service discovery, `power_of_two` requires at least two workers. A
 PD stage using an explicit power-of-two policy needs two workers for that stage.

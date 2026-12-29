@@ -10448,7 +10448,7 @@ async fn scheduler_gauges_route_external_load_and_recover_from_missing_metrics()
             policy: crate::config::PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 1,
             },
-            power_of_two_use_scheduler_gauges: enabled,
+            power_of_two_use_metrics: enabled,
             worker_startup_check_interval_secs: 1,
             ..Default::default()
         };
