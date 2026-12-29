@@ -22,6 +22,42 @@ fn default_session_affinity_ttl_secs() -> u64 {
     7200
 }
 
+/// What `least_load` ranks P/D prefill candidates by (`--least-load-signal`).
+/// `requests` is the current behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LeastLoadSignal {
+    /// In-flight requests, on every stage.
+    #[default]
+    Requests,
+    /// On the P/D prefill stage, in-flight prompt tokens; see
+    /// `policies::prefill_charge`. Other stages keep request counts.
+    Tokens,
+}
+
+impl LeastLoadSignal {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+        }
+    }
+}
+
+impl std::str::FromStr for LeastLoadSignal {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "requests" => Ok(Self::Requests),
+            "tokens" => Ok(Self::Tokens),
+            other => Err(format!(
+                "invalid least_load signal '{other}' (expected 'requests' or 'tokens')"
+            )),
+        }
+    }
+}
+
 /// Default maximum wait for downstream SSE queue capacity.
 pub const DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS: u64 = 120;
 
@@ -151,6 +187,10 @@ pub struct RouterConfig {
     /// [`Self::session_affinity_ttl_secs`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_session_affinity_ttl_secs: Option<u64>,
+    /// What `least_load` ranks P/D prefill candidates by. `tokens` needs vLLM
+    /// P/D mode with a `least_load` prefill policy.
+    #[serde(default)]
+    pub least_load_signal: LeastLoadSignal,
     /// Deadline, in milliseconds (1-60000), shared by one request's candidate
     /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
     /// cache-aware and KV-aware selection. A worker that has not answered by
@@ -1567,6 +1607,7 @@ impl Default for RouterConfig {
             decode_session_affinity: None,
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
+            least_load_signal: LeastLoadSignal::Requests,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2598,6 +2639,7 @@ mod tests {
             decode_session_affinity: None,
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
+            least_load_signal: LeastLoadSignal::Requests,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2683,6 +2725,7 @@ mod tests {
             decode_session_affinity: None,
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
+            least_load_signal: LeastLoadSignal::Requests,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
@@ -2765,6 +2808,7 @@ mod tests {
             decode_session_affinity: None,
             prefill_session_affinity_ttl_secs: None,
             decode_session_affinity_ttl_secs: None,
+            least_load_signal: LeastLoadSignal::Requests,
             prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,

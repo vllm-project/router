@@ -4,6 +4,7 @@ use super::types::{
 use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
+use crate::policies::prefill_charge::{self, prefill_token_load, SizedPrompt};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
 use crate::session_affinity::{AffinityOutcome, PinRequest};
 use std::sync::Arc;
@@ -59,12 +60,18 @@ pub(super) fn select_stage(
     // unknown work. Sample once for both the fallback and token paths.
     let unknown_work = samples.iter().any(|sample| sample.tokens.is_none());
     let decode_tokens_known = stage == Stage::Decode && kv_aware && !unknown_work;
+    // `least_load` with `--least-load-signal tokens` ranks Prefill by
+    // in-flight prompt tokens while every candidate's work is known, and
+    // charges each pick its prompt work (`policies::prefill_charge`).
+    let token_prefill = stage == Stage::Prefill && !kv_aware && policy.ranks_prefill_by_tokens();
     let projected: Vec<_> = indices
         .iter()
         .zip(&samples)
         .map(|(&index, sample)| {
             let load = if decode_tokens_known {
                 sample.tokens.unwrap_or_default() as usize
+            } else if token_prefill && !unknown_work {
+                prefill_token_load(sample.tokens.unwrap_or_default(), sample.requests)
             } else {
                 sample.requests
             };
@@ -178,6 +185,8 @@ pub(super) fn select_stage(
             session.hold.filter(|_| stage == Stage::Decode),
         ))
     });
+    // The session pin's raw outcome, for the token Prefill charge below.
+    let mut pin_outcome = None;
     let (picked, affinity_outcome, affinity_binding) = if let Some((key, pin, hold)) = pinned {
         let registered: Vec<_> = indices
             .iter()
@@ -191,11 +200,13 @@ pub(super) fn select_stage(
                 candidates: &projected,
                 excluded: &[],
                 stage: stage_label(stage),
+                rank_by_candidate_load: token_prefill,
                 hold,
             },
             |_| stateless_stage_pick(stage, &projected, policy, context),
             |_| context.stage_cache(stage),
         )?;
+        pin_outcome = Some((key, pin, outcome));
         (
             picked,
             (outcome == AffinityOutcome::StickyHit).then_some("sticky_hit"),
@@ -304,6 +315,43 @@ pub(super) fn select_stage(
     let selected_tokens = selected_input
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
+    let token_charge = token_prefill
+        .then(|| {
+            let text = context.legacy_policy_input;
+            let prompt = text.map(SizedPrompt::of);
+            // The pin keeps the session's last prompt on its worker: a sticky
+            // hit is sized against it, and every pinned pick records its own.
+            // A health probe records nothing.
+            let sticky = match (pin_outcome, &prompt) {
+                (Some((key, pin, outcome)), Some(prompt))
+                    if !context.probe
+                        && matches!(
+                            outcome,
+                            AffinityOutcome::StickyHit
+                                | AffinityOutcome::Bind
+                                | AffinityOutcome::Rebind
+                        ) =>
+                {
+                    let previous = pin.exchange_prompt(key, prompt.clone());
+                    (outcome == AffinityOutcome::StickyHit).then_some(previous)
+                }
+                (Some((_, _, AffinityOutcome::StickyHit)), _) => Some(None),
+                _ => None,
+            };
+            let placement = match &sticky {
+                Some(previous) => prefill_charge::Placement::StickyHit {
+                    previous: previous.as_ref(),
+                },
+                None => prefill_charge::Placement::Placed,
+            };
+            prefill_charge::charge(
+                selected_tokens,
+                prompt.as_ref(),
+                placement,
+                text.is_some_and(prefill_charge::text_skips_prefix_cache_read),
+            )
+        })
+        .flatten();
     // Preserve the existing StageDecision/metric fallback vocabulary. Receipts
     // separately describe why a complete pool estimate could not be used.
     let fallback_reason = if stage == Stage::Prefill && kv_aware {
@@ -335,7 +383,9 @@ pub(super) fn select_stage(
     Some((
         StageDecision {
             fallback_reason,
-            credited_prefix_tokens: selected_tokens.map(|_| 0),
+            credited_prefix_tokens: token_charge.map_or(selected_tokens.map(|_| 0), |charge| {
+                Some(charge.cached_tokens)
+            }),
             worker_index,
             endpoint: endpoints[worker_index].clone(),
             // Unknown P token work falls back to occupancy; Decode records the
@@ -355,7 +405,8 @@ pub(super) fn select_stage(
                     (worker.load() as u64).saturating_add(additional) as f64
                 }
             }),
-            new_prefill_tokens: selected_tokens,
+            new_prefill_tokens: token_charge
+                .map_or(selected_tokens, |charge| Some(charge.new_tokens)),
             affinity_outcome,
             affinity: affinity_binding,
         },

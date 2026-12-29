@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::Worker;
+use crate::policies::prefill_charge::SizedPrompt;
 use crate::policies::{get_healthy_worker_indices, LoadBalancingPolicy, PreparedCacheSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,10 @@ pub struct PinRequest<'a> {
     pub excluded: &'a [String],
     /// `stage` label of the prefix routing metric.
     pub stage: &'static str,
+    /// Place a new session by the candidates' own loads (the policy's signal)
+    /// instead of live pin counts. A P/D prefill stage that ranks by prompt
+    /// tokens sets it, so the tokens are not replaced by session counts.
+    pub rank_by_candidate_load: bool,
     /// Decode commit reuses the admission binder so `finish_session` cannot
     /// rebind this request through a new map entry.
     pub(crate) hold: Option<&'a SessionHold>,
@@ -104,6 +109,10 @@ fn instance(worker: &dyn Worker) -> usize {
 struct Pin {
     worker: Weak<dyn Worker>,
     last_access: Instant,
+    /// The session's last P/D prefill prompt on this worker, kept by a stage
+    /// that ranks by prompt tokens to size its next sticky hit. A new or
+    /// re-bound pin starts without one.
+    prompt: Option<SizedPrompt>,
 }
 
 impl Pin {
@@ -326,7 +335,7 @@ impl SessionAffinity {
             request.key,
             request.registered,
             request.excluded,
-            policy.ranks_by_load(),
+            policy.ranks_by_load() && !request.rank_by_candidate_load,
             request.hold,
             |counts| {
                 let excluded = retry_exclusions(request.candidates, request.excluded);
@@ -341,6 +350,17 @@ impl SessionAffinity {
             policy.record_sticky_hit(request.candidates[idx].as_ref(), prompt, request.stage);
         }
         Some((idx, outcome))
+    }
+
+    /// Record `prompt` as the session's latest prefill prompt on its pin and
+    /// return the one it replaces. Records nothing without a pin for `key`:
+    /// the module is off, or `finish_session` ended the session.
+    pub(crate) fn exchange_prompt(&self, key: &str, prompt: SizedPrompt) -> Option<SizedPrompt> {
+        if !self.enabled {
+            return None;
+        }
+        let mut store = self.store.lock().unwrap();
+        store.pins.get_mut(key)?.prompt.replace(prompt)
     }
 
     pub fn active_sessions(&self, worker: &dyn Worker) -> usize {
@@ -527,6 +547,7 @@ impl SessionAffinity {
             Pin {
                 worker: Arc::downgrade(worker),
                 last_access: now,
+                prompt: None,
             },
         );
         if previous.as_ref().map(Pin::instance) != Some(current) {
@@ -875,6 +896,7 @@ mod tests {
                         candidates: &candidates,
                         excluded,
                         stage: "regular",
+                        rank_by_candidate_load: false,
                         hold: None,
                     },
                     |_| panic!("a counted policy ranks by session counts"),
@@ -893,6 +915,86 @@ mod tests {
         assert_eq!(place("c", std::slice::from_ref(&w0)).0, 1);
         let all = [w0, "http://w1:8000".to_string()];
         assert_eq!(place("d", &all).0, 0);
+    }
+
+    #[test]
+    fn select_ranks_new_sessions_by_candidate_load_when_asked() {
+        let affinity = SessionAffinity::hard(7200);
+        let registered = pool(&["http://w0:8000", "http://w1:8000"]);
+        let policy = crate::policies::LeastLoadPolicy::new();
+        // w1 already holds a pin; session counts alone would pick w0.
+        affinity
+            .route(Some("held"), &registered, &[], false, |_| Some(1))
+            .unwrap();
+        let place = |key| {
+            affinity
+                .select(
+                    &policy,
+                    PinRequest {
+                        key: Some(key),
+                        registered: &registered,
+                        candidates: &registered,
+                        excluded: &[],
+                        stage: "prefill",
+                        rank_by_candidate_load: true,
+                        hold: None,
+                    },
+                    |excluded| {
+                        assert!(excluded.is_empty());
+                        Some(1)
+                    },
+                    |_| None,
+                )
+                .unwrap()
+        };
+        assert_eq!(place("new"), (1, AffinityOutcome::Bind));
+        assert_eq!(place("new"), (1, AffinityOutcome::StickyHit));
+        assert_eq!(affinity.active_sessions(registered[1].as_ref()), 2);
+    }
+
+    #[test]
+    fn a_pin_keeps_the_last_prompt_until_it_is_rebound_or_finished() {
+        use crate::policies::prefill_charge::SizedPrompt;
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000"]);
+        // No pin yet: nothing is recorded.
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("a"))
+            .is_none());
+        affinity
+            .route(Some("s"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("a"))
+            .is_none());
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("b"))
+            .is_some());
+        // A sticky hit keeps the prompt.
+        let (_, outcome) = affinity
+            .route(Some("s"), &workers, &[], false, |_| panic!("pinned"))
+            .unwrap();
+        assert_eq!(outcome, AffinityOutcome::StickyHit);
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("c"))
+            .is_some());
+        // Re-bound to another worker, the pin starts without one.
+        workers[0].set_healthy(false);
+        let (idx, outcome) = affinity
+            .route(Some("s"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::Rebind));
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("d"))
+            .is_none());
+        // Finishing the session drops the pin and its prompt.
+        affinity.finish_session("s");
+        assert!(affinity
+            .exchange_prompt("s", SizedPrompt::of("e"))
+            .is_none());
+        // A module that is off records nothing.
+        let off = SessionAffinity::off();
+        assert!(off.exchange_prompt("s", SizedPrompt::of("a")).is_none());
     }
 
     #[test]
@@ -1279,6 +1381,7 @@ mod tests {
                     candidates: &workers,
                     excluded: &[],
                     stage: "decode",
+                    rank_by_candidate_load: false,
                     hold: Some(&hold),
                 },
                 |_| Some(0),

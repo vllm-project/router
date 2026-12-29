@@ -98,6 +98,7 @@ impl RegularRequest<'_> {
                     candidates: available,
                     excluded,
                     stage: "regular",
+                    rank_by_candidate_load: false,
                     hold: None,
                 },
                 |skip| self.first_pick(available, skip, None, || legacy_input(LegacyText::Request)),

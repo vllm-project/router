@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `--least-load-signal tokens` makes a `least_load` P/D prefill stage rank by
+  in-flight prompt tokens and, with a prefill session pin, place new sessions by
+  them. The default, `requests`, keeps the current routing. See
+  [least_load token signal](docs/load_balancing/README.md#least_load-token-signal-pd-prefill).
 - `--session-affinity hard` now also pins P/D stages, where it used to be ignored.
   To keep the previous P/D routing, add `--prefill-session-affinity off
   --decode-session-affinity off`. See

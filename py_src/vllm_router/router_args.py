@@ -137,6 +137,8 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    # What least_load ranks P/D prefill candidates by: "requests" or "tokens".
+    least_load_signal: str = "requests"
 
     @staticmethod
     def add_cli_args(
@@ -338,6 +340,15 @@ class RouterArgs:
                 help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
                 "inherits --session-affinity-ttl-secs.",
             )
+        parser.add_argument(
+            f"--{prefix}least-load-signal",
+            type=str,
+            default=RouterArgs.least_load_signal,
+            choices=["requests", "tokens"],
+            help="What least_load ranks P/D prefill candidates by: in-flight "
+            "requests, or in-flight prompt tokens (tokens needs "
+            "--vllm-pd-disaggregation with a least_load prefill policy).",
+        )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,

@@ -82,6 +82,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         decode_session_affinity: None,
         prefill_session_affinity_ttl_secs: None,
         decode_session_affinity_ttl_secs: None,
+        least_load_signal: Default::default(),
         prefix_preparation_timeout_ms: 1000,
         health_check: vllm_router_rs::config::HealthCheckConfig::default(),
         enable_igw: false,

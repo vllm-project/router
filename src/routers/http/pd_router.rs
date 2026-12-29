@@ -4228,6 +4228,176 @@ mod admission_tests {
         }
     }
 
+    fn token_least_load() -> crate::policies::LeastLoadPolicy {
+        crate::policies::LeastLoadPolicy::with_prefill_signal(
+            crate::config::LeastLoadSignal::Tokens,
+        )
+    }
+
+    fn set_prefill_load(
+        loads: &mut Loads,
+        worker: &Arc<dyn Worker>,
+        requests: usize,
+        tokens: u64,
+        unknown: usize,
+    ) {
+        let sample = loads
+            .entry((Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())))
+            .or_default();
+        sample.prefill_requests = requests;
+        sample.active_prefill_tokens = tokens;
+        sample.unknown_prefill_requests = unknown;
+    }
+
+    /// `n` 1 KiB blocks of one character: `n * 256` estimated tokens.
+    fn blocks(chars: &str) -> String {
+        chars.chars().map(|c| c.to_string().repeat(1024)).collect()
+    }
+
+    #[test]
+    fn token_prefill_ranks_by_inflight_prompt_tokens() {
+        let p = pool("tp", 3);
+        let d = pool("td", 1);
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 1, 10_000, 0);
+        set_prefill_load(&mut loads, &p[1], 3, 100, 0);
+        set_prefill_load(&mut loads, &p[2], 2, 9_000, 0);
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let body = "x".repeat(400);
+        let request = PdRequestContext {
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        // 10000 + 512, 100 + 3 * 512, 9000 + 2 * 512 prompt tokens.
+        let picked = select_pair(
+            &loads,
+            &p,
+            &d,
+            &token_least_load(),
+            &decode,
+            &request,
+            false,
+        )
+        .unwrap()
+        .prefill;
+        assert_eq!(picked.worker_index, 1);
+        assert_eq!(picked.new_prefill_tokens, Some(100));
+        assert_eq!(picked.credited_prefix_tokens, Some(0));
+        // A health probe ranks the same way.
+        let probe = PdRequestContext {
+            probe: true,
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        let probed = select_pair(&loads, &p, &d, &token_least_load(), &decode, &probe, false);
+        assert_eq!(probed.unwrap().prefill.worker_index, 1);
+
+        // The request signal keeps ranking by requests and sizes nothing.
+        let picked = select_pair(&loads, &p, &d, &decode, &decode, &request, false)
+            .unwrap()
+            .prefill;
+        assert_eq!(picked.worker_index, 0);
+        assert_eq!(picked.new_prefill_tokens, None);
+    }
+
+    #[test]
+    fn token_prefill_compares_request_counts_while_a_size_is_unknown() {
+        let p = pool("tu", 2);
+        let d = pool("tud", 1);
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 1, 10_000, 0);
+        set_prefill_load(&mut loads, &p[1], 3, 100, 1);
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let body = "x".repeat(400);
+        let request = PdRequestContext {
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        let picked = select_pair(
+            &loads,
+            &p,
+            &d,
+            &token_least_load(),
+            &decode,
+            &request,
+            false,
+        )
+        .unwrap()
+        .prefill;
+        // One request against three, and the pick is still sized.
+        assert_eq!(picked.worker_index, 0);
+        assert_eq!(picked.new_prefill_tokens, Some(100));
+    }
+
+    #[test]
+    fn token_prefill_pins_sessions_and_charges_a_sticky_hit_its_growth() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let p = pool("ts", 2);
+        let d = pool("tsd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 0, 5_000, 0);
+        let select = |loads: &Loads, key: &str, body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key,
+                    pins: &pins,
+                    hold: None,
+                }),
+                ..context()
+            };
+            select_pair(loads, &p, &d, &policy, &decode, &context, false)
+                .unwrap()
+                .prefill
+        };
+        let charged = |pick: &crate::policies::pd::StageDecision| {
+            (pick.new_prefill_tokens, pick.credited_prefix_tokens)
+        };
+
+        // A new session goes to the fewest prompt tokens, charged whole.
+        let first = select(&loads, "s1", &blocks("ab"));
+        assert_eq!(first.worker_index, 1);
+        assert_eq!(charged(&first), (Some(512), Some(0)));
+
+        // Its worker gets busier; the pin keeps the session there, and the
+        // turn is charged only what it added.
+        set_prefill_load(&mut loads, &p[1], 0, 50_000, 0);
+        let hit = select(&loads, "s1", &blocks("abc"));
+        assert_eq!(hit.worker_index, 1);
+        assert_eq!(hit.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(charged(&hit), (Some(256), Some(512)));
+
+        // A rewritten history is credited only up to the change.
+        let rewritten = select(&loads, "s1", &blocks("axcd"));
+        assert_eq!(charged(&rewritten), (Some(768), Some(256)));
+
+        // A new session is placed by tokens, not by session counts: the
+        // busier worker holds a session but the other one has more tokens.
+        set_prefill_load(&mut loads, &p[0], 0, 90_000, 0);
+        let second = select(&loads, "s2", &blocks("z"));
+        assert_eq!(second.worker_index, 1);
+        assert_eq!(charged(&second), (Some(256), Some(0)));
+
+        // A turn that skips the prefix cache is charged its whole prompt.
+        let skip = format!(
+            r#"{{"skip_reading_prefix_cache":true,"prompt":"{}"}}"#,
+            blocks("abcd")
+        );
+        let skipped = select(&loads, "s1", &skip);
+        assert_eq!(skipped.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(skipped.credited_prefix_tokens, Some(0));
+        assert_eq!(
+            skipped.new_prefill_tokens,
+            Some((skip.len() as u64).div_ceil(4))
+        );
+    }
+
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn health_probes_skip_kv_decision_spans() {
