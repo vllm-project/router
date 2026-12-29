@@ -2,14 +2,12 @@
 
 ## Unreleased
 
-- vLLM HTTP P/D with NIXL pull, Mooncake, MooncakeV2 or MoRI-IO now runs a
-  `/v1/completions` request with more than one prompt on Decode alone, instead of
-  decoding every prompt after the first from the first prompt's KV (#820). NIXL
-  push still uses the two-stage handoff. Mooncake and MoRI-IO WRITE can pair
-  prompts by `transfer_id` on vLLM 0.36.0 and later; without a version check they
-  take Decode-only so older engines cannot share one `transfer_id`. Program turns
-  skip Prefill admission for that Decode-only path. A `prompt_embeds`-only body is
-  still rejected because `CompletionRequest.prompt` is required.
+- vLLM HTTP P/D now avoids sharing the first prompt's KV across a
+  `/v1/completions` batch (#820). NIXL pull, Mooncake, MooncakeV2 and compatible
+  MoRI-IO workers run the batch on Decode alone. Cached NIXL push still uses
+  both stages. If the [Decode compatibility checks](docs/backend/route_compatibility.md#batched-completions)
+  fail, the router returns HTTP 400. Send one prompt per request in that case.
+  Decode-only Program turns skip the Prefill permit and retain their queue deadline.
 - `--session-affinity hard` now also pins P/D stages, where it used to be ignored.
   To keep the previous P/D routing, add `--prefill-session-affinity off
   --decode-session-affinity off`. See

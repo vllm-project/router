@@ -140,6 +140,19 @@ fn eligible_request(path: &str, request: &Value) -> bool {
     }
 }
 
+async fn control_json(client: &reqwest::Client, url: &str, key: Option<&str>) -> Option<Value> {
+    let resp = worker_get(client, url, key)
+        .timeout(CONTROL_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    let resp = resp.status().is_success().then_some(resp)?;
+    let ResponseBody::Buffered(bytes) = read_response_body(resp, 1024 * 1024).await.ok()? else {
+        return None;
+    };
+    serde_json::from_slice(&bytes).ok()
+}
+
 // Both HTTP control endpoints share one deadline and the normal P/D body limit reader.
 async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>) -> Option<u64> {
     if is_grpc_url(base) {
@@ -150,13 +163,7 @@ async fn prefill_budget(client: &reqwest::Client, base: &str, key: Option<&str>)
     }
     let fetch = |path: &'static str| async move {
         let url = format!("{}/{path}", base.trim_end_matches('/'));
-        let resp = worker_get(client, &url, key).send().await.ok()?;
-        let resp = resp.status().is_success().then_some(resp)?;
-        let body = read_response_body(resp, 1024 * 1024).await.ok()?;
-        let ResponseBody::Buffered(bytes) = body else {
-            return None;
-        };
-        let info: Value = serde_json::from_slice(&bytes).ok()?;
+        let info = control_json(client, &url, key).await?;
         let budget = match path {
             "get_server_info" => info["max_num_batched_tokens"]
                 .as_u64()
@@ -415,13 +422,62 @@ impl PdRuntime {
         Some(super::super::producer_stream::own_grpc_producer(response))
     }
 
+    /// ZMQ registrations omit the engine version and connector name. Probe
+    /// the selected Decode endpoint without forwarding credentials.
+    pub(super) async fn supports_decode_only_batch(&self, decode: &dyn Worker) -> bool {
+        use super::MoriIOTransferMode;
+
+        let probe = |path: &'static str| async move {
+            control_json(&self.http_client, &decode.endpoint_url(path), None).await
+        };
+        match self.kv_connector {
+            // Older consumers assume remote KV even without transfer parameters.
+            KvConnector::MoriIO => {
+                let floor = match self.moriio_transfer_mode() {
+                    Some(MoriIOTransferMode::Write) => (0, 32, 0),
+                    Some(MoriIOTransferMode::Read) => (0, 33, 0),
+                    None => return false,
+                };
+                let Some(info) = probe("/version").await else {
+                    return false;
+                };
+                info["version"]
+                    .as_str()
+                    .and_then(|v| crate::backend::control::vllm_release_at_least(v, floor))
+                    == Some(true)
+            }
+            // P2pNccl also registers under the default setting and needs a P address.
+            KvConnector::Nixl if self.use_discovery => {
+                let Some(info) = probe("/server_info?config_format=json").await else {
+                    return false;
+                };
+                matches!(
+                    info["vllm_config"]["kv_transfer_config"]["kv_connector"].as_str(),
+                    Some("NixlConnector" | "NixlPullConnector" | "NixlPushConnector")
+                )
+            }
+            _ => true,
+        }
+    }
+
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
+        &self,
+        target: (&str, Option<usize>),
+        request_id: &str,
+        input: (&Value, &str, Option<&HeaderMap>),
+    ) -> reqwest::Result<reqwest::Response> {
+        self.prepare_http_decode(target, request_id, input)
+            .send()
+            .await
+    }
+
+    pub(super) fn prepare_http_decode(
         &self,
         (url, rank): (&str, Option<usize>),
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> otel_http::PreparedClientRequest {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
@@ -436,8 +492,6 @@ impl PdRuntime {
             },
         )
         .with_error_description(pd_error_description)
-        .send()
-        .await
     }
 
     pub(super) async fn try_prefill_bypass(

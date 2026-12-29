@@ -2649,7 +2649,7 @@ mod tests {
         VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
     }
 
-    async fn spawn_test_server(app: axum::Router) -> String {
+    pub(super) async fn spawn_test_server(app: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -7524,8 +7524,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mooncake_and_moriio_write_batches_skip_prefill_until_version_check() {
-        for connector in [KvConnector::Mooncake, KvConnector::MoriIO] {
+    async fn batches_skip_prefill_only_on_compatible_decode_workers() {
+        use axum::{routing::get, Json};
+        use KvConnector::{Mooncake, MoriIO, Nixl};
+        use MoriIOTransferMode::{Read, Write};
+
+        for (connector, mode, report, allowed) in [
+            (Mooncake, None, "", true),
+            (MoriIO, Some(Write), "0.31.0", false),
+            (MoriIO, Some(Write), "0.32.0", true),
+            (MoriIO, Some(Read), "0.32.0", false),
+            (MoriIO, Some(Read), "0.33.0rc1", false),
+            (MoriIO, Some(Read), "0.33.0+rocm", true),
+            (MoriIO, Some(Read), "unknown", false),
+            (Nixl, None, "P2pNcclConnector", false),
+            (Nixl, None, "NixlConnector", true),
+            (Nixl, None, "NixlPullConnector", true),
+            (Nixl, None, "NixlPushConnector", true),
+            (Nixl, None, "", false),
+        ] {
             let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let p_bodies = prefill_bodies.clone();
@@ -7541,7 +7558,7 @@ mod tests {
                 }),
             ))
             .await;
-            let decode_url = spawn_test_server(axum::Router::new().route(
+            let mut app = axum::Router::new().route(
                 "/v1/completions",
                 axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                     let bodies = d_bodies.clone();
@@ -7550,8 +7567,17 @@ mod tests {
                         axum::Json(json!({"object": "text_completion"}))
                     }
                 }),
-            ))
-            .await;
+            );
+            if connector == MoriIO {
+                app = app.route(
+                    "/version",
+                    get(move || async move { Json(json!({"version": report})) }),
+                );
+            } else if connector == Nixl && !report.is_empty() {
+                let info = json!({"vllm_config": {"kv_transfer_config": {"kv_connector": report}}});
+                app = app.route("/server_info", get(move || async move { Json(info) }));
+            }
+            let decode_url = spawn_test_server(app).await;
             let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
                 prefill_url,
                 WorkerType::Prefill {
@@ -7562,23 +7588,33 @@ mod tests {
                 Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
             let mut router = nixl_router().await;
             router.runtime.kv_connector = connector;
-            if connector == KvConnector::MoriIO {
-                assert!(router
-                    .runtime
-                    .service_registry
-                    .moriio_transfer_mode
-                    .set(MoriIOTransferMode::Write)
-                    .is_ok());
+            let services = &router.runtime.service_registry;
+            if let Some(mode) = mode {
+                services.moriio_transfer_mode.set(mode).unwrap();
             }
-            let registry = &router.runtime.pd_router.worker_registry;
-            registry.register(prefill.clone());
-            registry.register(decode.clone());
+            if connector == Mooncake {
+                let registry = &router.runtime.pd_router.worker_registry;
+                registry.register(prefill);
+                registry.register(decode);
+            } else {
+                router.runtime.use_discovery = true;
+                for (worker, role) in [
+                    (prefill, ServiceType::Prefill),
+                    (decode, ServiceType::Decode),
+                ] {
+                    services.register_service(
+                        worker.url().trim_start_matches("http://").into(),
+                        "tcp://mock:1".into(),
+                        role,
+                    );
+                }
+            }
 
             let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
             let request = serde_json::from_value(request).unwrap();
             let response = router.route_completion(None, &request, None).await;
-            assert_eq!(response.status(), StatusCode::OK, "{connector:?}");
-            axum::body::to_bytes(response.into_body(), 1 << 20)
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();
             assert!(
@@ -7586,6 +7622,13 @@ mod tests {
                 "Prefill must not run: {connector:?}"
             );
             let decode_bodies = decode_bodies.lock().unwrap();
+            if !allowed {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{mode:?} {report}");
+                assert!(String::from_utf8_lossy(&body).contains("one prompt"));
+                assert!(decode_bodies.is_empty());
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{mode:?} {report}");
             assert_eq!(decode_bodies.len(), 1, "{connector:?}");
             assert_eq!(
                 decode_bodies[0].get("kv_transfer_params"),
@@ -7772,7 +7815,7 @@ mod tests {
 
     // --- NIXL transfer_id tests ---
 
-    async fn nixl_router() -> VllmPDRouter {
+    pub(super) async fn nixl_router() -> VllmPDRouter {
         let config = crate::config::RouterConfig {
             kv_connector: KvConnector::Nixl,
             ..Default::default()
@@ -7793,7 +7836,7 @@ mod tests {
         ))
     }
 
-    fn nixl_push_prefill_response() -> Value {
+    pub(super) fn nixl_push_prefill_response() -> Value {
         json!({
             "kv_transfer_params": {
                 "do_remote_prefill": true,
