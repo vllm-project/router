@@ -6,6 +6,7 @@ use crate::policies::{
     AffinityKey, AffinityRecord, ObservedPrefillWork, PdWorkPrices, RequestHeaders,
     ValidatedWorkPrices,
 };
+use crate::session_affinity::RecordedPrompt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -179,4 +180,7 @@ pub(crate) struct ObservedPdSelection {
     pub decode: StageDecision,
     pub prefill_trace: Option<KvDecisionTrace>,
     pub decode_trace: Option<KvDecisionTrace>,
+    /// The prompt the prefill pick recorded on its session pin; admission
+    /// hands it to the attempt, which withdraws it if prefill never runs.
+    pub prefill_prompt: Option<Arc<RecordedPrompt>>,
 }

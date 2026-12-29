@@ -4559,6 +4559,54 @@ mod admission_tests {
         assert_eq!(charged(&hit), (Some(256), Some(768)));
     }
 
+    /// A request that goes to Decode without prefill, as a prefill bypass
+    /// sends it (or a Decode-only completion with several prompts), releases
+    /// P with `skip_prefill`. The session pin keeps the body P last computed,
+    /// so the next sticky hit is credited only what it shares with that one.
+    #[test]
+    fn token_prefill_skipped_prefill_keeps_the_session_prompt() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("tk", 1);
+        let d = pool("tkd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let admit = |body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key: "s1",
+                    pins: &pins,
+                    parent: None,
+                    hold: None,
+                }),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &decode, &context, true))
+                .unwrap()
+        };
+
+        // P computes "ab".
+        drop(admit(&blocks("ab")));
+        // "abcd" goes to Decode alone, in the order the bypass releases P.
+        let (_, skipped) = admit(&blocks("abcd"));
+        skipped.skip_prefill();
+        skipped.begin_decode();
+        drop(skipped);
+        // The next turn is credited only "ab", not "abcd".
+        let (next, _) = admit(&blocks("abcde"));
+        assert_eq!(next.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(next.prefill.credited_prefix_tokens, Some(512));
+        // P ran "abcde", so the turn after it is credited all of it.
+        let (after, _) = admit(&blocks("abcdef"));
+        assert_eq!(after.prefill.credited_prefix_tokens, Some(1280));
+    }
+
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn health_probes_skip_kv_decision_spans() {

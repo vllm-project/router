@@ -527,7 +527,7 @@ impl PdRuntime {
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
         debug!("vLLM P/D: several completion prompts cannot share one KV handoff; Decode only");
-        attempt.finish_prefill();
+        attempt.skip_prefill();
         if let Some(observation) = attempt.kv_observation() {
             observation.record_once(Err(UnavailableReason::PdUsageNotComparable));
         }

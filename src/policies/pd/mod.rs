@@ -15,7 +15,7 @@ pub(crate) use types::{
 };
 pub use types::{PdEndpoint, PdPrefillInput, PdRequestContext, PdSelection, StageDecision};
 
-use self::stage::select_stage;
+use self::stage::{select_stage, select_stage_recording};
 use self::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
@@ -127,7 +127,7 @@ pub(crate) fn select_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_receipt) = select_stage(
+    let ((prefill, prefill_receipt), prefill_prompt) = select_stage_recording(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -172,6 +172,7 @@ pub(crate) fn select_pair(
         decode,
         prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
         decode_trace: decode_receipt.map(KvDecisionTrace::new),
+        prefill_prompt,
     })
 }
 
