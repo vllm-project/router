@@ -100,7 +100,11 @@ impl RegularRequest<'_> {
                     stage: "regular",
                     hold: None,
                 },
-                |skip| self.first_pick(available, skip, None, || legacy_input(LegacyText::Request)),
+                |skip| {
+                    self.first_pick(available, skip, excluded, None, || {
+                        legacy_input(LegacyText::Request)
+                    })
+                },
                 |_| prepared.as_ref(),
             )?;
             index
@@ -163,43 +167,75 @@ impl RegularRequest<'_> {
     fn first_pick<'a>(
         &self,
         available: &[Arc<dyn Worker>],
-        excluded: &[String],
+        skip: &[String],
+        retry: &[String],
         counts: Option<&SessionCounts>,
         legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<usize> {
         // Once every healthy worker has failed this request, retry them all.
+        // Soft avoidance is not a retry failure: if it emptied the healthy
+        // set, rank again with only the retry list so a failed worker stays
+        // closed and the pin can still be chosen.
         let healthy = get_healthy_worker_indices(available);
         let every_healthy_failed = healthy
             .iter()
-            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
-        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
-        if let Some(counts) = counts.filter(|_| self.policy.ranks_by_load()) {
-            let loads: Vec<_> = healthy
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
+            .all(|&idx| retry.iter().any(|item| item == available[idx].url()));
+        // Cache-aware and load ranking never read legacy text. Soft avoidance
+        // can rank twice, so materialize that text only on the first plain pick.
+        let mut legacy_input = Some(legacy_input);
+        let mut legacy = None;
+        let mut rank = |skip: &[String]| {
+            let allowed = |url: &str| !skip.iter().any(|item| item == url);
+            if let Some(counts) = counts.filter(|_| self.policy.ranks_by_load()) {
+                let loads: Vec<_> = healthy
+                    .iter()
+                    .copied()
+                    .filter(|&idx| allowed(available[idx].url()))
+                    .map(|idx| (idx, counts.get(available[idx].as_ref())))
+                    .collect();
+                return self.policy.select_by_loads(available, &loads);
+            }
+            if cache_aware_policy(self.policy).is_none() && legacy.is_none() {
+                legacy = Some(legacy_input.take().expect("legacy input")());
+            }
+            let pick = |workers: &[Arc<dyn Worker>]| {
+                if let Some(cache) = cache_aware_policy(self.policy) {
+                    return cache.select_worker_with_inputs(
+                        workers,
+                        self.tokens,
+                        self.model_id,
+                        self.lora_name,
+                        self.cache_salt,
+                        "regular",
+                    );
+                }
+                let (text, headers) = legacy.as_ref().expect("legacy input");
+                self.policy
+                    .select_worker_with_headers(workers, text.as_deref(), headers.as_ref())
+            };
+            if skip.is_empty() {
+                return pick(available);
+            }
+            let candidates: Vec<_> = available
+                .iter()
+                .enumerate()
+                .filter(|(_, worker)| allowed(worker.url()))
+                .map(|(idx, _)| idx)
                 .collect();
-            return self.policy.select_by_loads(available, &loads);
+            if candidates.is_empty() {
+                return None;
+            }
+            let subset: Vec<_> = candidates
+                .iter()
+                .map(|&idx| Arc::clone(&available[idx]))
+                .collect();
+            let chosen = pick(&subset)?;
+            candidates.get(chosen).copied()
+        };
+        if every_healthy_failed {
+            return rank(&[]);
         }
-        if excluded.is_empty() {
-            return self.pick(available, legacy_input);
-        }
-        let candidates: Vec<_> = available
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| allowed(worker.url()))
-            .map(|(idx, _)| idx)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let subset: Vec<_> = candidates
-            .iter()
-            .map(|&idx| Arc::clone(&available[idx]))
-            .collect();
-        let chosen = self.pick(&subset, legacy_input)?;
-        candidates.get(chosen).copied()
+        rank(skip).or_else(|| (skip != retry).then(|| rank(retry)).flatten())
     }
 }
 
@@ -326,5 +362,123 @@ mod tests {
         assert_eq!(affinity.active_sessions(&*workers[0]), 1);
         assert_eq!(affinity.active_sessions(&*workers[1]), 0);
         assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
+
+    fn regular_workers(prefix: &str, count: usize) -> Vec<Arc<dyn Worker>> {
+        (0..count)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://{prefix}{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    fn regular_request<'a>(policy: &'a RoundRobinPolicy) -> RegularRequest<'a> {
+        RegularRequest {
+            history: None,
+            policy,
+            model_id: None,
+            tokens: KvRequestTokens::Shared(None),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            cache_read_fallback: None,
+        }
+    }
+
+    #[test]
+    fn soft_same_worker_records_one_policy_decision() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let policy = RoundRobinPolicy::new();
+        let workers = regular_workers("soft", 3);
+        let affinity = SessionAffinity::soft(7200);
+        let request = regular_request(&policy);
+        let decisions = |rendered: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap_or("0")
+                        .parse::<f64>()
+                        .unwrap_or(0.0) as u64
+                })
+                .sum()
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let pinned = request
+                .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
+                    (None, None)
+                })
+                .unwrap()
+                .worker;
+            for _ in 0..5 {
+                pinned.increment_load();
+            }
+            let failed = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url())
+                .unwrap();
+            let unhealthy = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+                .unwrap();
+            unhealthy.set_healthy(false);
+            let before = decisions(&recorder.handle().render());
+            let stayed = request
+                .select(
+                    &workers,
+                    None,
+                    &[failed.url().to_string()],
+                    Some(&affinity),
+                    Some("s"),
+                    |_| (None, None),
+                )
+                .unwrap()
+                .worker;
+            assert_eq!(stayed.url(), pinned.url());
+            assert_eq!(decisions(&recorder.handle().render()) - before, 1);
+        });
+    }
+
+    #[test]
+    fn soft_avoidance_does_not_reopen_a_failed_worker() {
+        let policy = RoundRobinPolicy::new();
+        let workers = regular_workers("retry", 3);
+        let affinity = SessionAffinity::soft(7200);
+        let request = regular_request(&policy);
+        let pinned = request
+            .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
+                (None, None)
+            })
+            .unwrap()
+            .worker;
+        for _ in 0..5 {
+            pinned.increment_load();
+        }
+        let failed = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.is_healthy())
+            .unwrap();
+        let unhealthy = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+            .unwrap();
+        unhealthy.set_healthy(false);
+        let stayed = request
+            .select(
+                &workers,
+                None,
+                &[failed.url().to_string()],
+                Some(&affinity),
+                Some("s"),
+                |_| (None, None),
+            )
+            .unwrap()
+            .worker;
+        assert_eq!(stayed.url(), pinned.url());
     }
 }

@@ -533,20 +533,18 @@ pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<
     Some(total)
 }
 
-fn completion_prompt_count(request: &Value, path: &str) -> usize {
-    if path != "/v1/completions" {
-        return 1;
-    }
-    match request.get("prompt").and_then(Value::as_array) {
-        Some(prompts)
-            if prompts
-                .first()
-                .is_some_and(|prompt| prompt.is_string() || prompt.is_array()) =>
-        {
-            prompts.len()
-        }
+/// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
+/// as its own engine request; a string or a flat token-id list is one prompt.
+/// Program admission and P/D dispatch both use this count. A body with only
+/// `prompt_embeds` never reaches this helper: HTTP `CompletionRequest.prompt`
+/// is required.
+pub(super) fn completion_prompt_count(request: &Value) -> usize {
+    let count = |prompts: &Value| match prompts {
+        Value::Null => 0,
+        Value::Array(items) if !items.first().is_some_and(Value::is_number) => items.len(),
         _ => 1,
-    }
+    };
+    count(&request["prompt_embeds"]) + count(&request["prompt"])
 }
 
 fn reserve_output_budget(
@@ -579,7 +577,14 @@ fn reserve_output_budget(
     // Saturate instead of wrapping: an impossible budget must fail closed at
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
-    let prompt_count = completion_prompt_count(request, path);
+    // Decode runs one engine request per prompt and per `prompt_embeds`
+    // entry, on the P/D and Decode-only paths alike, so reserve an output
+    // budget for each.
+    let prompt_count = if path == "/v1/completions" {
+        completion_prompt_count(request).max(1)
+    } else {
+        1
+    };
     if wire_limit.is_some() || choices > 1 || prompt_count > 1 {
         identity.reserve_pd_output(
             wire_limit
@@ -1152,6 +1157,21 @@ mod tests {
                 completions,
                 json!({"prompt":["first","second","third"]}),
                 Some(300),
+            ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":"AAAA","max_tokens":32}),
+                Some(64),
+            ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":["AAAA","BBBB"]}),
+                Some(300),
+            ),
+            (
+                completions,
+                json!({"prompt":[1,2],"max_tokens":32}),
+                Some(32),
             ),
             (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
             (chat, json!({"n":4}), Some(400)),

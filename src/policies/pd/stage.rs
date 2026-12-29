@@ -5,7 +5,7 @@ use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
-use crate::session_affinity::{AffinityOutcome, PinRequest};
+use crate::session_affinity::{PinRequest, RouteResult};
 use std::sync::Arc;
 use tracing::debug;
 
@@ -35,6 +35,36 @@ fn stateless_stage_pick(
             context.headers,
         ),
     }
+}
+
+/// Rank the stage pool after dropping URLs the pin asked to skip.
+/// Soft over-share appends the pinned worker to that list. The returned
+/// index is into `projected`, not into the filtered subset.
+fn stage_pick_excluding(
+    stage: Stage,
+    projected: &[Arc<dyn Worker>],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    skip: &[String],
+) -> Option<usize> {
+    if skip.is_empty() {
+        return stateless_stage_pick(stage, projected, policy, context);
+    }
+    let allowed: Vec<usize> = projected
+        .iter()
+        .enumerate()
+        .filter(|(_, worker)| !skip.iter().any(|url| url == worker.url()))
+        .map(|(idx, _)| idx)
+        .collect();
+    if allowed.is_empty() {
+        return None;
+    }
+    let subset: Vec<_> = allowed
+        .iter()
+        .map(|&idx| Arc::clone(&projected[idx]))
+        .collect();
+    let chosen = stateless_stage_pick(stage, &subset, policy, context)?;
+    allowed.get(chosen).copied()
 }
 
 pub(super) fn select_stage(
@@ -183,22 +213,31 @@ pub(super) fn select_stage(
             .iter()
             .map(|&index| workers[index].clone())
             .collect();
-        let (picked, outcome) = pin.select(
+        let retry: &[String] = &[];
+        let (picked, outcome) = pin.select_pin(
             policy,
             PinRequest {
                 key: Some(key),
                 registered: &registered,
                 candidates: &projected,
-                excluded: &[],
+                excluded: retry,
                 stage: stage_label(stage),
                 hold,
             },
-            |_| stateless_stage_pick(stage, &projected, policy, context),
+            |skip| {
+                stage_pick_excluding(stage, &projected, policy, context, skip).or_else(|| {
+                    // Soft avoidance can empty the healthy set after a worker
+                    // leaves. Rank again without that skip so the pin can stay.
+                    (!skip.is_empty())
+                        .then(|| stage_pick_excluding(stage, &projected, policy, context, retry))
+                        .flatten()
+                })
+            },
             |_| context.stage_cache(stage),
         )?;
         (
             picked,
-            (outcome == AffinityOutcome::StickyHit).then_some("sticky_hit"),
+            (outcome == RouteResult::StickyHit).then_some("sticky_hit"),
             None,
         )
     } else if stage == Stage::Decode && kv_aware {

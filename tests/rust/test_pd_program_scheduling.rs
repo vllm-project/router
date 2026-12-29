@@ -450,8 +450,11 @@ async fn token_id_batch_uses_token_count_and_reserves_each_completion() {
     let request = serde_json::from_value(value).unwrap();
     let response = router.route_completion(None, &request, Some("test")).await;
     assert_eq!(response.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(p.calls.lock().unwrap().len(), 1);
-    assert_eq!(d.calls.lock().unwrap().len(), 1);
+    // One KV handoff cannot serve two prompts, so the batch ran on Decode alone.
+    assert!(p.calls.lock().unwrap().is_empty());
+    let decode = d.calls.lock().unwrap();
+    assert_eq!(decode.len(), 1);
+    assert_eq!(decode[0].1.get("kv_transfer_params"), None);
 }
 
 #[tokio::test]
@@ -702,6 +705,128 @@ async fn cold_program_does_not_dispatch_after_queue_budget_expires_during_profil
         );
         drop(rejected);
     }
+}
+
+#[tokio::test]
+async fn decode_only_program_batch_does_not_dispatch_after_queue_budget_expires_during_profiling() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let p = mock(true).await;
+    let d = mock(false).await;
+    let mut config = router_config(&p, &d, true, 2, 100_000);
+    config.enable_profiling = true;
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.queue_timeout_seconds = 0.6;
+    program.force_resume_timeout_seconds = 0.35;
+    let router = router_from_config(&p, &d, config).await;
+
+    // A batch skips Prefill, so Decode profiling is its last wait before dispatch.
+    let blocked = Arc::new(ProfileGate {
+        entered: tokio::sync::Barrier::new(2),
+        release: tokio::sync::Notify::new(),
+    });
+    *d.next_profile.lock().unwrap() = Some(blocked.clone());
+    let mut value = serde_json::to_value(request(true)).unwrap();
+    value["prompt"] = json!([[100000, 100001], [100002, 100003]]);
+    let batch = serde_json::from_value(value).unwrap();
+    let mut turn = Box::pin(router.route_completion(None, &batch, Some("test")));
+    let mut response_deadline = Box::pin(tokio::time::sleep(Duration::from_millis(900)));
+    tokio::select! {
+        biased;
+        () = &mut response_deadline => panic!("the batch did not reach Decode profiling in time"),
+        _ = &mut turn => panic!("the batch must reach Decode profiling"),
+        _ = blocked.entered.wait() => {}
+    }
+    let rejected = tokio::select! {
+        biased;
+        () = &mut response_deadline => panic!("queue expiry must return while Decode profiling is blocked"),
+        response = &mut turn => response,
+    };
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(rejected.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(
+        body,
+        "Program request exceeded its admission queue timeout".as_bytes()
+    );
+    blocked.release.notify_one();
+    assert!(p.calls.lock().unwrap().is_empty());
+    assert!(
+        d.calls.lock().unwrap().is_empty(),
+        "Decode must not be called"
+    );
+    assert!(router
+        .worker_registry()
+        .get_all()
+        .iter()
+        .all(|worker| worker.load() == 0));
+    let following = router
+        .route_completion(None, &request(true), Some("test"))
+        .await;
+    assert_eq!(following.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn decode_only_program_batch_skips_exhausted_prefill_gate() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let p_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p = mock_with_options(true, Some(p_gate.clone()), false).await;
+    let d = mock(false).await;
+    let mut config = router_config(&p, &d, true, 1, 100_000);
+    config
+        .program_scheduling
+        .as_mut()
+        .unwrap()
+        .pd
+        .max_prefill_requests_per_target = 1;
+    let router = Arc::new(router_from_config(&p, &d, config).await);
+
+    let first_router = router.clone();
+    let first = tokio::spawn(async move {
+        first_router
+            .route_completion(None, &request(true), Some("test"))
+            .await
+    });
+    wait_calls(&p, 1).await;
+
+    let mut value = serde_json::to_value(request(true)).unwrap();
+    value["prompt"] = json!([[100000, 100001], [100002, 100003]]);
+    value["vllm_xargs"]["agentic_context"]["program_id"] = json!("batch-task");
+    let batch = serde_json::from_value(value).unwrap();
+    let batch_response = tokio::time::timeout(
+        Duration::from_secs(1),
+        router.route_completion(None, &batch, Some("test")),
+    )
+    .await
+    .expect("Decode-only batch must not wait for Prefill capacity");
+    assert_eq!(batch_response.status(), StatusCode::OK);
+    axum::body::to_bytes(batch_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.calls.lock().unwrap().len(),
+        1,
+        "batch must not call Prefill while the P gate is held"
+    );
+    {
+        let decode = d.calls.lock().unwrap();
+        assert_eq!(decode.len(), 1);
+        assert_eq!(decode[0].1.get("kv_transfer_params"), None);
+    }
+
+    p_gate.add_permits(1);
+    let first_response = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_response.status(), StatusCode::OK);
+    axum::body::to_bytes(first_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
