@@ -1485,7 +1485,13 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
             Ok(ChatTool {
                 name: tool.function.name.clone(),
                 description: tool.function.description.clone(),
-                parameters: tool.function.parameters.clone(),
+                // The upstream parser wants a schema object. An omitted
+                // OpenAI `parameters` is a zero-argument function.
+                parameters: tool
+                    .function
+                    .parameters
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({})),
                 strict: None,
                 defer_loading: None,
             })
@@ -2634,6 +2640,27 @@ mod tests {
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"
         ));
+    }
+
+    #[test]
+    fn zero_argument_tool_gets_an_empty_schema_on_the_grpc_adapter() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "time?"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "get_current_time"}
+            }]
+        }))
+        .unwrap();
+
+        assert!(request.tools.as_ref().unwrap()[0]
+            .function
+            .parameters
+            .is_none());
+        let tools = spec_tools_to_upstream(&request).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_current_time");
+        assert_eq!(tools[0].parameters, serde_json::json!({}));
     }
 
     #[tokio::test]

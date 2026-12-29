@@ -7406,6 +7406,294 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn completions_with_several_prompts_skip_a_prefill_handoff_decode_would_copy() {
+        let cases = [
+            (json!({"prompt": "the cat sat"}), false),
+            (json!({"prompt": ["the cat sat"]}), false),
+            (json!({"prompt": [1, 2, 3]}), false),
+            (json!({"prompt": [[1, 2, 3]]}), false),
+            (json!({"prompt": ["the cat sat", "two plus two"]}), true),
+            (json!({"prompt": [[1, 2, 3], [4, 5]]}), true),
+            (
+                json!({"prompt": "the cat sat", "prompt_embeds": "AAAA"}),
+                true,
+            ),
+            (
+                json!({"prompt": ["a", "b"], "kv_transfer_params": {"remote_request_id": "x"}}),
+                true,
+            ),
+            (json!({"prompt": ["a", "b"], "stream": true}), true),
+        ];
+        let usage = json!({"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 3}});
+        // NIXL pull copies the Prefill response into Decode; NIXL push pairs by
+        // transfer_id, which vLLM gives each prompt of a batch.
+        for push in [false, true] {
+            for (fields, several) in &cases {
+                let pair = Arc::new(std::sync::OnceLock::<[Arc<dyn Worker>; 2]>::new());
+                let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let p_bodies = prefill_bodies.clone();
+                let d_bodies = decode_bodies.clone();
+                let prefill_url = spawn_test_server(axum::Router::new().route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let bodies = p_bodies.clone();
+                        async move {
+                            bodies.lock().unwrap().push(body);
+                            axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+                        }
+                    }),
+                ))
+                .await;
+                let decode_response = json!({"object": "text_completion", "usage": usage});
+                let loads = pair.clone();
+                let decode_url = spawn_test_server(axum::Router::new().route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let bodies = d_bodies.clone();
+                        let response = decode_response.clone();
+                        let loads = loads.get().map(|pair| pair.each_ref().map(|w| w.load()));
+                        async move {
+                            bodies.lock().unwrap().push((body, loads));
+                            axum::Json(response)
+                        }
+                    }),
+                ))
+                .await;
+                let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                    prefill_url,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                let decode: Arc<dyn Worker> =
+                    Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+                let _ = pair.set([prefill.clone(), decode.clone()]);
+                let router = nixl_router().await;
+                if push {
+                    router.runtime.store_nixl_info(
+                        prefill.base_url(),
+                        None,
+                        nixl_push_prefill_response()["kv_transfer_params"].clone(),
+                    );
+                }
+                let registry = &router.runtime.pd_router.worker_registry;
+                registry.register(prefill.clone());
+                registry.register(decode.clone());
+
+                let mut body = json!({"model": "test", "max_tokens": 8});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let request = serde_json::from_value(body).unwrap();
+                let response = router.route_completion(None, &request, None).await;
+                let case = format!("{fields} push={push}");
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let client: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!((prefill.load(), decode.load()), (0, 0), "{case}");
+
+                let decode_only = *several && !push;
+                let prefill_bodies = prefill_bodies.lock().unwrap().clone();
+                let decode_bodies = decode_bodies.lock().unwrap().clone();
+                assert_eq!(prefill_bodies.len(), usize::from(!decode_only), "{case}");
+                assert_eq!(decode_bodies.len(), 1, "{case}");
+                let (decode, loads) = &decode_bodies[0];
+                assert_eq!(decode["prompt"], fields["prompt"], "{case}");
+                if decode_only {
+                    assert_eq!(decode.get("kv_transfer_params"), None, "{case}");
+                    assert_eq!(*loads, Some([0, 1]), "P released, D charged: {case}");
+                    assert_eq!(client["usage"], usage, "Decode usage stands: {case}");
+                } else {
+                    assert!(decode["kv_transfer_params"].is_object(), "{case}");
+                }
+                if push {
+                    let transfer_id = &prefill_bodies[0]["kv_transfer_params"]["transfer_id"];
+                    assert!(transfer_id.is_string(), "{case}");
+                    assert_eq!(
+                        &decode["kv_transfer_params"]["transfer_id"], transfer_id,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mooncake_and_moriio_write_batches_skip_prefill_until_version_check() {
+        for connector in [KvConnector::Mooncake, KvConnector::MoriIO] {
+            let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let p_bodies = prefill_bodies.clone();
+            let d_bodies = decode_bodies.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = p_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+                    }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = d_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"object": "text_completion"}))
+                    }
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let mut router = nixl_router().await;
+            router.runtime.kv_connector = connector;
+            if connector == KvConnector::MoriIO {
+                assert!(router
+                    .runtime
+                    .service_registry
+                    .moriio_transfer_mode
+                    .set(MoriIOTransferMode::Write)
+                    .is_ok());
+            }
+            let registry = &router.runtime.pd_router.worker_registry;
+            registry.register(prefill.clone());
+            registry.register(decode.clone());
+
+            let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
+            let request = serde_json::from_value(request).unwrap();
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{connector:?}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                prefill_bodies.lock().unwrap().is_empty(),
+                "Prefill must not run: {connector:?}"
+            );
+            let decode_bodies = decode_bodies.lock().unwrap();
+            assert_eq!(decode_bodies.len(), 1, "{connector:?}");
+            assert_eq!(
+                decode_bodies[0].get("kv_transfer_params"),
+                None,
+                "{connector:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completions_with_several_prompts_release_both_stages_on_decode_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A Decode error at the headers, and one after a buffered body started.
+        for (fails_mid_body, status) in [
+            (false, StatusCode::SERVICE_UNAVAILABLE),
+            (true, StatusCode::BAD_GATEWAY),
+        ] {
+            let prefill_calls = Arc::new(AtomicUsize::new(0));
+            let calls = prefill_calls.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { axum::Json(json!({"kv_transfer_params": {}})) }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move || async move {
+                    if !fails_mid_body {
+                        let error = json!({"error": {"message": "busy"}});
+                        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(error))
+                            .into_response();
+                    }
+                    let head = futures_util::stream::once(async {
+                        Ok(Bytes::from_static(b"{\"object\":"))
+                    });
+                    let failure = futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Err(std::io::Error::other("decode stopped"))
+                    });
+                    Body::from_stream(head.chain(failure)).into_response()
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let router = nixl_router().await;
+            let registry = &router.runtime.pd_router.worker_registry;
+            registry.register(prefill.clone());
+            registry.register(decode.clone());
+
+            let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
+            let request = serde_json::from_value(request).unwrap();
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), status, "fails_mid_body={fails_mid_body}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
+            assert_eq!((prefill.load(), decode.load()), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn several_prompts_skip_prefill_only_where_decode_copies_its_handoff() {
+        let prefill = nixl_prefill_worker();
+        let mut router = test_vllm_pd_router().await;
+        let runtime = &mut router.runtime;
+        for (connector, copied) in [
+            (KvConnector::Nixl, true),
+            (KvConnector::MooncakeV2, true),
+            (KvConnector::Mooncake, true),
+        ] {
+            runtime.kv_connector = connector;
+            let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
+            assert_eq!(copies, copied, "{connector:?}");
+        }
+        runtime.kv_connector = KvConnector::Nixl;
+        let identity = nixl_push_prefill_response()["kv_transfer_params"].clone();
+        runtime.store_nixl_info(prefill.base_url(), None, identity);
+        let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
+        assert!(!copies, "NIXL push");
+        // MoRI-IO WRITE also copies on older vLLM (one shared transfer_id);
+        // Decode-only until a version check can restore per-prompt pairing.
+        for (mode, copied) in [
+            (MoriIOTransferMode::Read, true),
+            (MoriIOTransferMode::Write, true),
+        ] {
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.kv_connector = KvConnector::MoriIO;
+            let registered = &router.runtime.service_registry.moriio_transfer_mode;
+            assert!(registered.set(mode).is_ok());
+            let copies = router
+                .runtime
+                .decode_copies_prefill_handoff(prefill.as_ref());
+            assert_eq!(copies, copied, "MoRI-IO {mode:?}");
+        }
+    }
+
     // --- Generate API endpoint tests (inference/v1/generate) ---
 
     #[test]
