@@ -296,6 +296,7 @@ impl VerifiedPair<'_> {
         Ok(permit)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn read(
         &self,
         dispatch: &ProgramDispatch,

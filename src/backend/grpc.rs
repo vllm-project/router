@@ -434,6 +434,7 @@ impl GrpcEngineBackend {
     /// Use `GenerateStream` for progress reports, otherwise unary `Generate`.
     /// Both return the KV transfer parameters for the decode leg, plus P's
     /// media features when P was sent raw media.
+    #[allow(clippy::result_large_err)]
     pub(crate) async fn prefill_prepared(
         &self,
         worker_url: &str,

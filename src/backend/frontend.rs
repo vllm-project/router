@@ -576,6 +576,7 @@ impl EngineFrontend {
     /// engine's `kv_transfer_params` for the decode leg, if it sent any, and
     /// the media D needs when P preprocessed it.
     /// Kept for callers of the unary API. The router uses [`Self::prefill_streaming`].
+    #[allow(clippy::result_large_err)]
     pub async fn prefill(
         &self,
         worker_url: &str,
@@ -595,6 +596,7 @@ impl EngineFrontend {
     }
 
     /// P/D prefill leg as a stream, reporting each prefill progress update.
+    #[allow(clippy::result_large_err)]
     pub async fn prefill_streaming(
         &self,
         worker_url: &str,
