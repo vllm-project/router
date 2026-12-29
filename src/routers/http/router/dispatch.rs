@@ -651,8 +651,13 @@ impl Router {
         if let Some(headers) = headers {
             let sanitized = header_utils::sanitize_request_headers(headers);
             for (name, value) in &sanitized {
+                // Re-encoding JSON can invalidate digests of the original body.
                 if name == CONTENT_LENGTH
                     || name == CONTENT_TYPE
+                    || matches!(
+                        name.as_str(),
+                        "content-digest" | "repr-digest" | "digest" | "content-md5"
+                    )
                     || (self.api_key.is_some() && name == http::header::AUTHORIZATION)
                     || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
                     || (observe_usage && name == http::header::ACCEPT_ENCODING)
@@ -876,6 +881,8 @@ impl Router {
         if response.status().is_success() {
             RouterMetrics::record_request(path);
             RouterMetrics::record_generate_duration(start.elapsed());
+        } else if response.status() == StatusCode::NOT_MODIFIED {
+            RouterMetrics::record_request(path);
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }

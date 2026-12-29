@@ -2764,16 +2764,30 @@ fn header_values<'a>(echoed: &'a HashMap<String, Vec<String>>, name: &str) -> Ve
 
 #[tokio::test]
 async fn test_route_transparent_forwards_client_headers_in_all_modes() {
+    let mut headers = client_request_headers();
+    let digests = ["content-digest", "repr-digest", "digest", "content-md5"];
+    for name in digests {
+        headers.insert(name, HeaderValue::from_static("original-body-digest"));
+    }
+    headers.insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
     for epd in [false, true] {
         let (router, server) = header_echo_router(None, epd, None).await;
         let paths: &[&str] = if epd {
             &["/v1/chat/completions"]
         } else {
-            &["/v1/responses", "/v1/messages", "/custom"]
+            &["/v1/responses", "/v1/messages/count_tokens", "/custom"]
         };
         for path in paths {
-            let echoed = transparent_echoed_headers(&router, path).await;
+            let echoed = transparent_echoed_headers_for(&router, path, &headers).await;
             let context = format!("epd={epd} {path}: {echoed:?}");
+            for name in digests {
+                assert!(!echoed.contains_key(name), "{name} forwarded; {context}");
+            }
+            assert_eq!(
+                header_values(&echoed, "want-content-digest"),
+                ["sha-256=1"],
+                "{context}"
+            );
             assert_eq!(
                 header_values(&echoed, "authorization"),
                 ["Bearer client-key"],
@@ -2818,7 +2832,7 @@ async fn test_route_transparent_router_api_key_overrides_client_authorization() 
         let path = if epd {
             "/v1/chat/completions"
         } else {
-            "/v1/messages"
+            "/v1/responses"
         };
         let echoed = transparent_echoed_headers(&router, path).await;
         let context = format!("epd={epd} {path}: {echoed:?}");
@@ -2859,7 +2873,7 @@ async fn test_route_transparent_drops_hop_by_hop_request_headers() {
             let paths: &[&str] = if epd {
                 &["/v1/chat/completions"]
             } else {
-                &["/v1/messages", "/custom"]
+                &["/v1/messages/count_tokens", "/custom"]
             };
             for path in paths {
                 let echoed = transparent_echoed_headers_for(&router, path, &headers).await;
@@ -2935,6 +2949,8 @@ async fn test_route_transparent_router_dp_rank_overrides_client_dp_rank() {
 
 #[tokio::test]
 async fn test_route_transparent_not_modified_keeps_worker_available() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
     let app = axum::Router::new().fallback(|headers: HeaderMap| async move {
         if headers.contains_key("if-none-match") {
             StatusCode::NOT_MODIFIED.into_response()
@@ -2963,6 +2979,10 @@ async fn test_route_transparent_not_modified_keeps_worker_available() {
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     }
     assert!(worker.is_available());
+    let exported = recorder.handle().render();
+    assert!(exported.contains("vllm_router_requests_total{route=\"unmatched\"} 10"));
+    assert!(!exported.contains("error_type=\"backend_error\""));
+    assert!(!exported.contains("vllm_router_generate_duration_seconds_count"));
     server.abort();
     let _ = server.await;
 }
@@ -9384,14 +9404,21 @@ async fn test_route_transparent_observes_program_usage_with_gzip() {
     let app = axum::Router::new()
         .fallback(
             |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
-                let usage = r#"{"usage":{"prompt_tokens":177,"completion_tokens":3}}"#;
+                let response = serde_json::json!({
+                    "object": "response",
+                    "status": "completed",
+                    "usage": {"input_tokens": 177, "output_tokens": 3}
+                });
                 let (kind, payload) = if body["stream"] == true {
                     (
                         "text/event-stream",
-                        format!("data: {usage}\n\ndata: [DONE]\n\n"),
+                        format!(
+                            "event: response.completed\ndata: {}\n\n",
+                            serde_json::json!({"type": "response.completed", "response": response})
+                        ),
                     )
                 } else {
-                    ("application/json", usage.to_owned())
+                    ("application/json", response.to_string())
                 };
                 let encodings = headers
                     .get_all(http::header::ACCEPT_ENCODING)
