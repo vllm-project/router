@@ -28,7 +28,7 @@ from tests.python.helpers.process import (
 )
 
 if TYPE_CHECKING:
-    from case_loader import BackendCaseFile
+    from tests.python.e2e.perf.grpc.case_loader import BackendCaseFile
 
 
 def _progress(msg: str) -> None:

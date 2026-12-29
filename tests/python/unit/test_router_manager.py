@@ -51,6 +51,28 @@ def test_start_router_selects_distinct_prometheus_port(
     wait_health.assert_called_once_with(handle.url, timeout, proc=popen.return_value)
 
 
+def test_start_router_forwards_session_affinity_flags(monkeypatch):
+    manager = router_manager.RouterManager()
+    popen = Mock()
+    popen.return_value.stdout = io.StringIO()
+    monkeypatch.setattr(router_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(manager, "_wait_health", Mock())
+    extra = {
+        "session_affinity": "hard",
+        "session_affinity_ttl_secs": 900,
+        "prefill_session_affinity": "off",
+        "decode_session_affinity": "hard",
+        "prefill_session_affinity_ttl_secs": 60,
+        "decode_session_affinity_ttl_secs": 90,
+    }
+
+    manager.start_router(router_bin="test-router", extra=extra)
+
+    cmd = popen.call_args.args[0]
+    for name, value in extra.items():
+        assert cmd[cmd.index(f"--{name.replace('_', '-')}") + 1] == str(value)
+
+
 def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     procs = iter(Mock(returncode=1, stdout=io.StringIO(out)) for out in outputs)
     cmds = []
@@ -66,6 +88,25 @@ def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     monkeypatch.setattr(router_manager.subprocess, "Popen", popen)
     monkeypatch.setattr(manager, "_wait_health", Mock(side_effect=health))
     return cmds
+
+
+def test_start_router_forwards_prefill_bypass_limits(monkeypatch):
+    manager = router_manager.RouterManager()
+    cmds = _patch_start(monkeypatch, manager, [53000, 53001], [None], [""])
+
+    manager.start_router(
+        router_bin="test-router",
+        extra={
+            "pd_bypass_policy": "short_suffix",
+            "pd_bypass_d_max_tokens": 4096,
+            "pd_bypass_d_max_ratio": 0.5,
+        },
+    )
+
+    (cmd,) = cmds
+    assert cmd[cmd.index("--pd-bypass-policy") + 1] == "short_suffix"
+    assert cmd[cmd.index("--pd-bypass-d-max-tokens") + 1] == "4096"
+    assert cmd[cmd.index("--pd-bypass-d-max-ratio") + 1] == "0.5"
 
 
 def _ports(cmd):
@@ -209,7 +250,10 @@ def _fake_router(tmp_path, body):
     return str(path)
 
 
-def test_start_router_retries_when_reserved_port_is_taken(monkeypatch, tmp_path):
+@pytest.mark.parametrize("capture_logs", [False, True])
+def test_start_router_retries_when_reserved_port_is_taken(
+    monkeypatch, tmp_path, capture_logs
+):
     release = router_manager.release_all_port_holders
     taken = []
 
@@ -224,14 +268,30 @@ def test_start_router_retries_when_reserved_port_is_taken(monkeypatch, tmp_path)
         router_manager, "release_all_port_holders", release_then_take_api_port
     )
     manager = router_manager.RouterManager()
+    log_path = tmp_path / "router.log" if capture_logs else None
+    body = SERVE.replace(
+        "server.serve_forever()",
+        'print("router ready", flush=True)\nserver.serve_forever()',
+    )
     try:
         handle = manager.start_router(
-            router_bin=_fake_router(tmp_path, SERVE), timeout=10
+            router_bin=_fake_router(tmp_path, body), timeout=10, log_path=log_path
         )
         taken_port = taken[0].getsockname()[1]
         assert handle.url != f"http://127.0.0.1:{taken_port}"
         assert requests.get(f"{handle.url}/health", timeout=2).status_code == 200
         assert manager._children == [handle.process]
+        if log_path:
+            # Logs must be available while the router runs, and retry must
+            # preserve the failed attempt instead of truncating it.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                output = log_path.read_text()
+                if "router ready" in output:
+                    break
+                time.sleep(0.01)
+            assert "AddrInUse" in output
+            assert "router ready" in output
     finally:
         manager.stop_all()
         for sock in taken:

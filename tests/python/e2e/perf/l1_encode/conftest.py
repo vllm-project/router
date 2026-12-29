@@ -37,18 +37,16 @@ def load_bench_module():
 def pytest_generate_tests(metafunc):
     if metafunc.definition.name != "test_l1_encode":
         return
-    if "hit_rate" not in metafunc.fixturenames:
+    if "wave" not in metafunc.fixturenames:
         return
     case = getattr(metafunc.cls, "l1_case", None)
     if case is None:
         return
-    params = []
-    ids = []
-    for hit_rate in case.hit_rates:
-        for wave in case.waves:
-            params.append((hit_rate, wave.concurrency, wave.requests))
-            ids.append(f"hit{hit_tag(hit_rate)}-c{wave.concurrency}-r{wave.requests}")
-    metafunc.parametrize("hit_rate,concurrency,requests", params, ids=ids)
+    ids = [
+        f"hit{hit_tag(wave.hit_rate)}-c{wave.concurrency}-r{wave.requests}"
+        for wave in case.waves
+    ]
+    metafunc.parametrize("wave", case.waves, ids=ids)
 
 
 @pytest.fixture(scope="session")
@@ -88,7 +86,9 @@ def l1_stack(l1_case, l1_output_dir):  # noqa: ARG001
     stack = L1Stack(l1_case, l1_case.model)
     stack.prepare()
     try:
-        stack.start()
-        yield stack
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("MODEL_DIR", stack.tokenizer_dir)
+            stack.start()
+            yield stack
     finally:
         stack.stop()

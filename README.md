@@ -8,12 +8,16 @@ A high-performance and light-weight request forwarding system for vLLM large sca
 ### Key Features
 
 - **Core Architecture**: Request routing framework and async processing patterns
-- **Load Balancing**: Multiple algorithms (`kv_aware`, cache-aware, power of two, consistent hashing, random, round robin)
+- **Load Balancing**: Multiple algorithms (kv-aware, cache-aware, power of two, consistent hashing, random, round robin)
 - **Program Scheduling**: Optional Program identity, RequestPool admission, Progress-TTL, and Global Queue placement for agent workloads
 - **Prefill-Decode Disaggregation**: Specialized routing for separated processing phases
 - **Service Discovery**: Kubernetes-native worker management and health monitoring
 - **Enterprise Features**: Circuit breakers, retry logic, metrics collection
 - **gRPC workers**: Route to vLLM Rust Inference workers via `grpc://` URLs
+
+## Architecture
+
+![vLLM Router runtime architecture. Clients reach the Axum HTTP API over HTTP. Inside the vLLM Router process: HTTP API (Axum :30000), Router (RouterTrait), service discovery (K8s / ZMQ), policies agent-aware and kv-aware, worker registry, and KV index. Regular, prefill, and decode worker boxes have no protocol caption. Edges: HTTP into the API, route_chat, HTTP or gRPC to regular workers, Stage 1 HTTP or gRPC to prefill workers, Stage 2 HTTP or gRPC to decode workers, and a dashed KV transfer from prefill to decode.](docs/assets/vllm-router-runtime-architecture.png)
 
 ## Quick Start
 
@@ -33,7 +37,7 @@ cargo --version
 
 ```
 
-**Python with pip installed**
+**Python with pip installed:**
 
 ### Installation & Basic Usage
 
@@ -44,11 +48,14 @@ cargo build --release
 ```
 
 #### Python Package
-Install from PyPI
-```bash
-pip install vllm-router                                                                                                                                                        ```
 
-To build from source:
+Install from PyPI:
+
+```bash
+pip install vllm-router
+```
+
+Build from source:
 ```bash
 pip install setuptools-rust wheel build
 python -m build
@@ -106,6 +113,10 @@ v0.1 resource / fail-closed defaults on attached routes (not configurable via CL
 Prometheus metrics for the WASM runtime are deferred to a later revision.
 
 #### Prefill-Decode Disaggregation
+
+See [Handling HTTP P/D errors](docs/pd_error_handling.md) for what each error
+status means and when to retry.
+
 ```bash
 # When vLLM runs the NIXL connector, prefill/decode URLs are required.
 # See a working example in scripts/llama3.1/ folder.
@@ -170,6 +181,10 @@ vllm-router --api-key-validation-urls https://codebase.helmholtz.cloud/api/v4/us
 
 Prometheus metrics endpoint available at `127.0.0.1:29000` by default.
 
+Request and retry metrics group custom transparent-proxy paths under
+`route="unmatched"`. Built-in inference routes such as `/v1/completions` keep
+their own labels.
+
 ```bash
 # Custom metrics configuration
 vllm-router \
@@ -209,6 +224,9 @@ vllm-router \
 - `Closed` → `Open` after N consecutive failures (failure-threshold)
 - `Open` → `HalfOpen` after timeout (timeout-duration-secs)
 - `HalfOpen` → `Closed` after M consecutive successes (success-threshold)
+
+On the regular HTTP router, a 2xx response counts once its body ends: a worker
+that breaks a stream partway counts as a failure, a client that disconnects does not.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 
@@ -291,12 +309,20 @@ chat-completion responses.
 
 See [gRPC backend details](docs/backend/grpc.md) for module boundaries,
 capability limits, vLLM 0.29 launch notes, tests, and troubleshooting.
+Rust gRPC EPD with `Prompt.Media` is documented in [EPD routing](docs/epd.md)
+and needs vLLM 0.36.0 or later plus `--epd-config`.
+
+See [Route compatibility](docs/backend/route_compatibility.md) for how each
+inference route, including `/v1/messages`, is handled per backend.
 
 Quick local launch:
 
 ```bash
 ./scripts/backend/check_vllm_rs.sh
 # then: export VLLM_RS=...
+# `vllm-rs serve --grpc-port` is the Rust Inference worker.
+# On v0.36, `vllm serve --grpc-port` starts that same server.
+# `vllm serve --grpc` is the Python SMG server and is a different API.
 "$VLLM_RS" serve "$MODEL" \
   --host 127.0.0.1 \
   --port 8000 \

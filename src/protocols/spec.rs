@@ -1971,7 +1971,10 @@ pub struct Function {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub parameters: Value, // JSON Schema
+    /// JSON Schema. Optional per the OpenAI API: a function that takes no
+    /// arguments may omit it entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2666,9 +2669,17 @@ pub trait GenerationRequest: Send + Sync {
     fn cache_identity(&self) -> (Option<&str>, Option<&str>) {
         (None, None)
     }
+
+    /// Body level key for header keyed session affinity policies, used only
+    /// when no session header is present (for example Anthropic
+    /// `metadata.user_id`). KV-aware and Program identity use
+    /// [`Self::affinity_identity`] instead.
+    fn session_affinity_key(&self) -> Option<&str> {
+        None
+    }
 }
 
-fn passthrough_string<'a>(
+pub(crate) fn passthrough_string<'a>(
     other: &'a serde_json::Map<String, serde_json::Value>,
     name: &str,
 ) -> Option<&'a str> {
@@ -2678,7 +2689,7 @@ fn passthrough_string<'a>(
         .filter(|value| !value.is_empty())
 }
 
-fn program_identity_payload(
+pub(crate) fn program_identity_payload(
     other: Option<&serde_json::Map<String, serde_json::Value>>,
     user: Option<&str>,
 ) -> Option<serde_json::Value> {
@@ -3318,6 +3329,163 @@ pub(crate) mod cache_routing {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_sampling_reserves_one_token_after_applying_both_limits() {
+        let mut request: ResponsesRequest =
+            serde_json::from_value(serde_json::json!({"input": "hello"})).unwrap();
+        for (requested, available, expected) in [
+            (None, 32, 31),
+            (Some(8), 32, 7),
+            (Some(64), 32, 31),
+            (Some(1), 32, 0),
+            (None, 0, 0),
+        ] {
+            request.max_output_tokens = requested;
+            let params = request.to_sampling_params(available, None);
+            assert_eq!(
+                params["max_new_tokens"], expected,
+                "{requested:?}, {available}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_sampling_fills_unset_options_without_overriding_the_request() {
+        use serde_json::json;
+
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hello", "temperature": 0.0, "top_k": 4,
+            "stop": ["END", "STOP"], "max_output_tokens": 16
+        }))
+        .unwrap();
+        let defaults = serde_json::from_value(json!({
+            "temperature": 0.5, "top_p": 0.75, "top_k": 12,
+            "stop": "default", "max_new_tokens": 400, "seed": 42
+        }))
+        .unwrap();
+        let params = request.to_sampling_params(32, Some(defaults));
+        assert_eq!(params["temperature"], 0.0);
+        assert_eq!(params["top_p"], 0.75);
+        assert_eq!(params["top_k"], 4);
+        assert_eq!(params["stop"], json!(["END", "STOP"]));
+        assert_eq!(params["max_new_tokens"], 15);
+        assert_eq!(params["seed"], 42);
+    }
+
+    #[test]
+    fn responses_routing_skips_empty_items_and_preserves_content_order() {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "input": [
+                {"type":"message", "id":"m1", "role":"user", "content":[
+                    {"type":"output_text", "text":"find", "annotations":[]},
+                    {"type":"output_text", "text":"北京", "annotations":[]}
+                ]},
+                {"type":"reasoning", "id":"r1", "summary":[], "content":[]},
+                {"type":"message", "id":"m2", "role":"assistant", "content":[]},
+                {"type":"reasoning", "id":"r2", "summary":["ignore"], "content":[
+                    {"type":"reasoning_text", "text":"lookup"},
+                    {"type":"reasoning_text", "text":"weather"}
+                ]},
+                {"type":"function_tool_call", "id":"c1", "name":"weather",
+                 "arguments":r#"{"city":"北京"}"#, "output":"sunny"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            request.extract_text_for_routing(),
+            r#"find 北京 lookup weather {"city":"北京"}"#
+        );
+    }
+
+    #[test]
+    fn responses_output_keeps_request_identity_and_tool_policy() {
+        use serde_json::json;
+
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "run", "request_id": "resp_42", "parallel_tool_calls": false,
+            "tool_choice": "required", "tools": [{"type": "code_interpreter"}]
+        }))
+        .unwrap();
+        let mut response = ResponsesResponse::from_request(
+            &request,
+            &HashMap::new(),
+            "model-a".into(),
+            123,
+            vec![],
+            ResponseStatus::Queued,
+            None,
+        );
+        assert!(response.is_queued());
+        assert!(!response
+            .to_response_format()
+            .as_object()
+            .unwrap()
+            .contains_key("usage"));
+
+        response.add_output(ResponseOutputItem::new_function_tool_call(
+            "call_1".into(),
+            "run".into(),
+            "{}".into(),
+            None,
+            "completed".into(),
+        ));
+        response.set_status(ResponseStatus::Completed);
+        response.set_usage(UsageInfo::new_with_cached(12, 5, Some(2), 8));
+        assert_eq!(
+            response.to_response_format(),
+            json!({
+                "id": "resp_42", "object": "response", "created_at": 123,
+                "model": "model-a", "parallel_tool_calls": false, "tool_choice": "required",
+                "tools": [{"type": "code_interpreter"}], "status": "completed",
+                "output": [{"type":"function_tool_call", "id":"call_1", "name":"run",
+                            "arguments":"{}", "status":"completed"}],
+                "usage": {
+                    "input_tokens":12, "output_tokens":5, "total_tokens":17,
+                    "input_tokens_details":{"cached_tokens":8},
+                    "output_tokens_details":{"reasoning_tokens":2}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn responses_serialize_reasoning_before_text_and_omit_unknown_usage_details() {
+        use serde_json::json;
+
+        let mut response = ResponsesResponse::new(
+            "resp_1".into(),
+            "model-a".into(),
+            ResponseStatus::InProgress,
+        );
+        response.add_output(ResponseOutputItem::new_reasoning(
+            "r1".into(),
+            vec![],
+            vec![ResponseReasoningContent::new_reasoning_text("plan".into())],
+            None,
+        ));
+        response.add_output(ResponseOutputItem::new_message(
+            "m1".into(),
+            "assistant".into(),
+            vec![ResponseContentPart::new_text("done".into(), vec![], None)],
+            "completed".into(),
+        ));
+        response.set_usage(UsageInfo::new(8, 4, None));
+        response.set_status(ResponseStatus::Completed);
+        let body = response.to_response_format();
+        assert_eq!(
+            body["output"],
+            json!([
+                {"type":"reasoning", "id":"r1", "content":[{"type":"reasoning_text", "text":"plan"}]},
+                {"type":"message", "id":"m1", "role":"assistant", "status":"completed",
+                 "content":[{"type":"output_text", "text":"done"}]}
+            ])
+        );
+        assert_eq!(
+            body["usage"],
+            json!({"input_tokens":8, "output_tokens":4, "total_tokens":12})
+        );
+    }
 
     #[test]
     fn settlement_observes_usage_only_when_the_wire_reports_it() {
@@ -4497,7 +4665,8 @@ mod tests {
         let param_keys: Vec<&String> = tool
             .function
             .parameters
-            .as_object()
+            .as_ref()
+            .and_then(|parameters| parameters.as_object())
             .unwrap()
             .keys()
             .collect();
@@ -5349,5 +5518,74 @@ mod tests {
                 _ => panic!("Expected Assistant message"),
             }
         }
+    }
+
+    #[test]
+    fn test_tool_function_without_parameters() {
+        let json = r#"{
+            "type": "function",
+            "function": {
+                "name": "get_current_time",
+                "description": "Returns the current time"
+            }
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        assert_eq!(tool.function.name, "get_current_time");
+        assert!(tool.function.parameters.is_none());
+    }
+
+    #[test]
+    fn test_tool_function_with_parameters() {
+        let json = r#"{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}}
+                }
+            }
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        let expected = serde_json::json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}}
+        });
+        assert_eq!(tool.function.parameters, Some(expected));
+    }
+
+    #[test]
+    fn test_tool_function_absent_parameters_not_reserialized() {
+        let json = r#"{
+            "type": "function",
+            "function": {"name": "ping"}
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&tool).unwrap(),
+            serde_json::json!({"type": "function", "function": {"name": "ping"}})
+        );
+    }
+
+    #[test]
+    fn test_chat_completion_request_with_zero_arg_tool() {
+        let json = r#"{
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "no_args"}}
+            ]
+        }"#;
+
+        let request: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+
+        let tools = request.tools.expect("tools should deserialize");
+        assert_eq!(tools.len(), 1);
+        assert!(tools[0].function.parameters.is_none());
     }
 }

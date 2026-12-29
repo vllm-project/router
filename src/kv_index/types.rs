@@ -21,6 +21,33 @@ pub struct RoutableTarget {
     pub dp_rank: u32,
 }
 
+/// Multi-prompt usage cannot carry a comparable aggregate count under the
+/// current backend usage contract. Unknown/untrusted predictions use `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KvRoutePrediction {
+    Single {
+        target: RoutableTarget,
+        cached_tokens: u64,
+    },
+    MultiPrompt {
+        target: RoutableTarget,
+    },
+}
+
+impl KvRoutePrediction {
+    pub fn target(&self) -> &RoutableTarget {
+        match self {
+            Self::Single { target, .. } | Self::MultiPrompt { target } => target,
+        }
+    }
+    pub fn cached_tokens(&self) -> Option<u64> {
+        match self {
+            Self::Single { cached_tokens, .. } => Some(*cached_tokens),
+            Self::MultiPrompt { .. } => None,
+        }
+    }
+}
+
 /// A worker rank's cache, scoped to one publisher incarnation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResidencyOwner {
