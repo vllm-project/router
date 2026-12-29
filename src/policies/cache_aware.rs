@@ -1349,7 +1349,10 @@ mod tests {
             policy.evaluate_prepared(&fresh, &[0, 1]).worker_index(),
             Some(1)
         );
-        assert_eq!(policy.select_prepared(&workers, None, "prefill"), Some(1));
+        assert_eq!(
+            policy.select_prepared(&workers, None, "prefill", false),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1504,11 +1507,11 @@ mod tests {
         let handle = recorder.handle();
         let _metrics = metrics::set_default_local_recorder(&recorder);
         assert_eq!(
-            policy.select_prepared(&[], Some(&prepared), "prefill"),
+            policy.select_prepared(&[], Some(&prepared), "prefill", false),
             None
         );
         assert!(handle.render().is_empty());
-        assert_eq!(policy.select_prepared(&[], None, "prefill"), None);
+        assert_eq!(policy.select_prepared(&[], None, "prefill", false), None);
         let rendered = handle.render();
         assert!(
             rendered.lines().any(|line| {
