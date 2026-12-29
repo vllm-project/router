@@ -1645,53 +1645,35 @@ impl PdRouterBase {
         let prefill_workers = self.worker_registry.get_prefill_workers();
         let decode_workers = self.worker_registry.get_decode_workers();
 
-        let healthy_prefill_count = prefill_workers.iter().filter(|w| w.is_healthy()).count();
-
-        let healthy_decode_count = decode_workers.iter().filter(|w| w.is_healthy()).count();
-
-        let total_prefill = prefill_workers.len();
-        let total_decode = decode_workers.len();
-
-        if healthy_prefill_count > 0 && healthy_decode_count > 0 {
-            Json(json!({
-                "status": "ready",
-                "prefill": {
-                    "healthy": healthy_prefill_count,
-                    "total": total_prefill
-                },
-                "decode": {
-                    "healthy": healthy_decode_count,
-                    "total": total_decode
-                }
-            }))
-            .into_response()
-        } else {
-            let mut reasons = Vec::new();
-            if healthy_prefill_count == 0 {
-                reasons.push("no healthy prefill workers");
-            }
-            if healthy_decode_count == 0 {
-                reasons.push("no healthy decode workers");
-            }
-
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "status": "not_ready",
-                    "reason": reasons.join(", "),
-                    "prefill": {
-                        "healthy": healthy_prefill_count,
-                        "total": total_prefill
-                    },
-                    "decode": {
-                        "healthy": healthy_decode_count,
-                        "total": total_decode
-                    }
-                })),
-            )
-                .into_response()
-        }
+        let healthy =
+            |workers: &[Arc<dyn Worker>]| workers.iter().filter(|w| w.is_healthy()).count();
+        readiness_response(
+            (healthy(&prefill_workers), prefill_workers.len()),
+            (healthy(&decode_workers), decode_workers.len()),
+        )
     }
+}
+
+/// Builds the P/D readiness response from `(healthy, total)` counts per role.
+pub(super) fn readiness_response(prefill: (usize, usize), decode: (usize, usize)) -> Response {
+    let mut reasons = Vec::new();
+    if prefill.0 == 0 {
+        reasons.push("no healthy prefill workers");
+    }
+    if decode.0 == 0 {
+        reasons.push("no healthy decode workers");
+    }
+    let mut body = json!({
+        "status": "ready",
+        "prefill": { "healthy": prefill.0, "total": prefill.1 },
+        "decode": { "healthy": decode.0, "total": decode.1 },
+    });
+    if reasons.is_empty() {
+        return Json(body).into_response();
+    }
+    body["status"] = json!("not_ready");
+    body["reason"] = json!(reasons.join(", "));
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

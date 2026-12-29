@@ -2526,6 +2526,12 @@ impl RouterTrait for VllmPDRouter {
     }
 
     fn readiness(&self) -> Response {
+        if self.runtime.use_discovery {
+            // Discovered workers are not health-checked. As in `health`, a live
+            // registration is what makes one available.
+            let (prefill, decode) = self.runtime.service_registry.get_instance_counts();
+            return super::pd_router::readiness_response((prefill, prefill), (decode, decode));
+        }
         self.runtime.pd_router.readiness()
     }
 
@@ -6274,6 +6280,50 @@ mod tests {
         assert!(!discovery_is_ready(0, 1));
         assert!(discovery_is_ready(1, 1));
         assert!(discovery_is_ready(2, 3));
+    }
+
+    #[tokio::test]
+    async fn discovery_readiness_counts_registered_workers() {
+        let no_workers = "no healthy prefill workers, no healthy decode workers";
+        for (prefill, decode, reason) in [
+            (0, 0, Some(no_workers)),
+            (1, 0, Some("no healthy decode workers")),
+            (0, 1, Some("no healthy prefill workers")),
+            (2, 1, None),
+        ] {
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.use_discovery = true;
+            for (role, count) in [
+                (ServiceType::Prefill, prefill),
+                (ServiceType::Decode, decode),
+            ] {
+                for i in 0..count {
+                    router.runtime.service_registry.register_service(
+                        format!("{role:?}-{i}:8000"),
+                        "zmq".into(),
+                        role.clone(),
+                    );
+                }
+            }
+
+            let response = router.readiness();
+            let (code, status) = match reason {
+                Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "not_ready"),
+                None => (StatusCode::OK, "ready"),
+            };
+            assert_eq!(response.status(), code);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["status"], status);
+            assert_eq!(body.get("reason").and_then(Value::as_str), reason);
+            assert_eq!(
+                body["prefill"],
+                json!({"healthy": prefill, "total": prefill})
+            );
+            assert_eq!(body["decode"], json!({"healthy": decode, "total": decode}));
+        }
     }
 
     /// The pin is only useful if it survives the whole dispatch path: a push

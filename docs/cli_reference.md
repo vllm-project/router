@@ -161,8 +161,8 @@ PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
 discovery. When `--api-key` is set, initial and periodic HTTP health probes
 send the shared bearer token to static and Kubernetes-registered P/D workers.
 Restrict the Kubernetes namespace and pod selectors to trusted workers.
-With native vLLM ZMQ discovery, `/health` checks the counts of registered
-prefill and decode workers.
+With native vLLM ZMQ discovery, `/health` and `/readiness` check the counts of
+registered prefill and decode workers.
 
 For static configuration, provide both prefill and decode workers:
 
