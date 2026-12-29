@@ -1,10 +1,11 @@
 //! HTTP and gRPC response adaptation for Program lifecycle and token observations.
 //!
-//! This module understands transport envelopes only. Identity parsing and all
-//! scheduling decisions remain in `program_scheduling`.
+//! This module handles transport envelopes. Identity parsing and admission
+//! decisions happen before dispatch.
 
 use crate::backend::EngineOutcomeObserver;
-use crate::program_scheduling::{ProgramDispatch, ProgramScheduler, ProgramUsageObservation};
+use crate::program_core::{ProgramDispatch, ProgramUsageObservation};
+use crate::routers::program::ProgramScheduler;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateCalibration};
 use axum::{
     body::{Body, Bytes},
@@ -22,6 +23,23 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 pub(super) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+/// A scrape and its cached result belong to one registration, not the URL.
+pub(super) fn guard_registered_samples(
+    epoch: &mut crate::admission::BackendObservationEpoch,
+    registry: &Arc<crate::core::WorkerRegistry>,
+    role: crate::core::WorkerType,
+) {
+    epoch.guard_sources(|id| {
+        let worker = registry.get_by_url(id)?;
+        if worker.worker_type() != role {
+            return None;
+        }
+        let owner = Arc::downgrade(&worker);
+        let registry = registry.clone();
+        Some(move || owner.upgrade().is_some_and(|w| registry.is_current(&w)))
+    });
+}
 
 /// Terminal marker required to count an HTTP stream as successful.
 #[derive(Clone, Copy)]
@@ -102,8 +120,17 @@ impl ProgramCompletion {
 
     pub(super) fn restart_pd_attempt(&self) -> Option<ProgramDispatch> {
         let mut replacement = self.inner.replacement_dispatch.lock();
-        let current = replacement.as_ref().unwrap_or(&self.inner.dispatch);
-        let next = self.inner.scheduler.restart_pd_attempt(current)?;
+        // All copies of a response own the same single pre-output retry.
+        if replacement.is_some()
+            || self.inner.finished.load(Ordering::Acquire)
+            || self.inner.first_stream_output_at.get().is_some()
+        {
+            return None;
+        }
+        let next = self
+            .inner
+            .scheduler
+            .restart_pd_attempt(&self.inner.dispatch)?;
         *replacement = Some(next.clone());
         Some(next)
     }
@@ -365,11 +392,6 @@ impl ProgramCompletionInner {
         if wire_error || !saw_end {
             success = false;
         }
-        self.finished_success.store(success, Ordering::Release);
-        if success {
-            self.token_estimator
-                .observe_feedback(&self.token_estimate_calibration, usage.prompt_tokens);
-        }
         let decode_seconds = self.first_stream_output_at.get().map(|first_output| {
             Instant::now()
                 .saturating_duration_since(*first_output)
@@ -380,14 +402,24 @@ impl ProgramCompletionInner {
         // V0 no-return labeling depends on upstream honoring the existing contract:
         // `expected_resume=false` means no later model request is expected after this round.
         let terminate = !dispatch.expected_resume();
-        self.scheduler.complete_with_pd_ttl(
+        let pd_ttl = *self.pd_ttl.lock();
+        let accepted = self.scheduler.settle_attempt(
             dispatch,
             success,
             terminate,
             usage,
             decode_seconds,
-            *self.pd_ttl.lock(),
+            pd_ttl,
         );
+        drop(replacement);
+        if !accepted {
+            return;
+        }
+        self.finished_success.store(success, Ordering::Release);
+        if success {
+            self.token_estimator
+                .observe_feedback(&self.token_estimate_calibration, usage.prompt_tokens);
+        }
     }
 }
 
@@ -617,6 +649,53 @@ mod tests {
     use crate::backend::outcome::EngineUsage;
 
     #[test]
+    fn regular_samples_follow_the_registration_even_when_the_url_is_reused() {
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+        use crate::program_scheduling::BackendObservation;
+        let registry = Arc::new(WorkerRegistry::new());
+        let scheduler = ProgramScheduler::new(ProgramSchedulerConfig::default());
+        let url = "http://a";
+        let replace =
+            || registry.register(Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)));
+        replace();
+        let ranks = [ProgramTarget {
+            id: url.into(),
+            base_url: url.into(),
+            dp_rank: None,
+        }];
+        scheduler.sync_targets("m", &ranks);
+        let begin = || {
+            let mut epoch = scheduler.begin_observation(&ranks);
+            guard_registered_samples(&mut epoch, &registry, WorkerType::Regular);
+            epoch
+        };
+        let apply = |epoch| {
+            scheduler.apply_observations(
+                epoch,
+                [BackendObservation {
+                    target_id: url.into(),
+                    base_url: url.into(),
+                    dp_rank: None,
+                    kv_cache_usage: Some(0.9),
+                    running_requests: Some(1),
+                    waiting_requests: Some(4),
+                    observed_at: Instant::now(),
+                }],
+            )
+        };
+        let fresh = || scheduler.diagnostics().ranks[0].observation_fresh;
+        apply(begin());
+        assert!(fresh());
+        let pending = begin();
+        replace();
+        assert!(!fresh());
+        apply(pending);
+        assert!(!fresh());
+        apply(begin());
+        assert!(fresh());
+    }
+
+    #[test]
     fn sse_usage_stripper_only_drops_the_final_usage_only_frame() {
         let mut stripper = SseUsageStripper::default();
         let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
@@ -693,7 +772,7 @@ mod tests {
             serde_json::Value::Bool(true)
         );
     }
-    use crate::program_scheduling::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
+    use crate::program_core::{ProgramIdentity, ProgramSchedulerConfig, ProgramTarget};
     use crate::token_estimator::TokenEstimateScope;
 
     #[test]
@@ -945,8 +1024,7 @@ mod tests {
             ProgramCompletion::new(scheduler.clone(), dispatch, estimator, calibration);
         completion.finish(true);
 
-        let state = scheduler.state.lock();
-        let (_, snapshot) = state.prediction_profiles.snapshot().unwrap();
+        let snapshot = scheduler.prediction_snapshot().unwrap();
         assert!(snapshot
             .return_time_profiles
             .iter()
@@ -1135,6 +1213,139 @@ mod tests {
         assert!(completion.finished_success());
     }
 
+    #[tokio::test]
+    async fn a_stale_completion_cannot_teach_the_estimator_after_target_reuse() {
+        let (scheduler, stale) = settlement_fixture("old request").await;
+        let target = scheduler.targets("model");
+        assert_eq!(target.len(), 1);
+        scheduler.sync_targets("model", &[]);
+        scheduler.sync_targets("model", &target);
+        assert!(!scheduler.dispatch_is_current(stale.dispatch()));
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"observer","expected_resume":true
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap();
+        let current = scheduler
+            .acquire(identity, 110, &target, None)
+            .await
+            .unwrap();
+        let estimator = stale.inner.token_estimator.clone();
+        assert!(estimator.diagnostics().is_empty());
+        stale.observe_json(br#"{"usage":{"prompt_tokens":4096,"completion_tokens":1}}"#);
+        stale.finish(true);
+        assert!(
+            estimator.diagnostics().is_empty(),
+            "retired dispatch calibrated a live pool"
+        );
+        assert!(!stale.finished_success());
+        assert!(scheduler.dispatch_is_current(&current));
+        scheduler.complete(&current, true, true, None, None);
+    }
+
+    #[tokio::test]
+    async fn accepted_completion_updates_feedback_exactly_once() {
+        let (_, completion) = settlement_fixture("accepted").await;
+        let estimator = completion.inner.token_estimator.clone();
+        completion.observe_json(br#"{"usage":{"prompt_tokens":9}}"#);
+        completion.finish(true);
+        assert!(completion.finished_success());
+        let sample = || {
+            estimator
+                .estimate(
+                    TokenEstimateScope::new("model", "/v1/chat/completions"),
+                    &"x".repeat(4000),
+                )
+                .0
+        };
+        let before = sample();
+        assert!(before > 1000);
+        completion.finish(true);
+        assert_eq!(sample(), before);
+    }
+
+    #[tokio::test]
+    async fn only_one_pd_restart_is_allowed_before_output_or_finish() {
+        use crate::program_core::BackendObservation;
+        use std::time::Duration;
+        let mut config = ProgramSchedulerConfig {
+            pd_mode: true,
+            metrics_interval: Duration::from_secs(30),
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(10000);
+        config.progress_ttl.enable_batch_gain_admission = false;
+        let scheduler = Arc::new(ProgramScheduler::new(config));
+        let targets = [ProgramTarget {
+            id: "d".into(),
+            base_url: "http://d".into(),
+            dp_rank: None,
+        }];
+        scheduler.sync_targets("model", &targets);
+        scheduler.apply_observations(
+            scheduler.begin_observation(&targets),
+            [BackendObservation {
+                target_id: "d".into(),
+                base_url: "http://d".into(),
+                dp_rank: None,
+                kv_cache_usage: Some(0.0),
+                running_requests: Some(0),
+                waiting_requests: Some(0),
+                observed_at: Instant::now(),
+            }],
+        );
+        for id in ["retry", "stream", "finished"] {
+            let identity = ProgramIdentity::from_request(
+                None,
+                Some(&serde_json::json!({"vllm_xargs":{"agentic_context":{
+                    "program_id":id,"expected_resume":false
+                }}})),
+                Some("model"),
+            )
+            .unwrap()
+            .unwrap();
+            let d = scheduler
+                .acquire(identity, 100, &targets, None)
+                .await
+                .unwrap();
+            let estimator = Arc::new(MomentumTokenEstimator::default());
+            let (_, calibration) =
+                estimator.estimate(TokenEstimateScope::new("model", "/v1/completions"), "a");
+            let turn = ProgramCompletion::new(scheduler.clone(), d, estimator, calibration);
+            match id {
+                "retry" => {
+                    let retry = turn.restart_pd_attempt().expect("explicit local refusal");
+                    assert_eq!(
+                        retry.request_arrived_at(),
+                        turn.dispatch().request_arrived_at()
+                    );
+                    assert!(!scheduler.dispatch_is_current(turn.dispatch()));
+                    assert!(scheduler.dispatch_is_current(&retry));
+                    assert!(turn.clone().restart_pd_attempt().is_none());
+                    assert!(scheduler.dispatch_is_current(&retry));
+                }
+                "stream" => {
+                    turn.observe_sse_chunk(b"data: first output\n\n");
+                    assert!(turn.restart_pd_attempt().is_none());
+                    assert!(scheduler.dispatch_is_current(turn.dispatch()));
+                }
+                _ => {
+                    turn.finish(false);
+                    assert!(turn.restart_pd_attempt().is_none());
+                }
+            }
+            turn.finish(false);
+            assert_eq!(
+                scheduler.diagnostics().ranks[0].router_in_flight_requests,
+                0
+            );
+        }
+    }
+
     async fn settlement_fixture(input: &str) -> (Arc<ProgramScheduler>, ProgramCompletion) {
         let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
         let target = ProgramTarget {
@@ -1154,7 +1365,7 @@ mod tests {
         let dispatch = scheduler
             .acquire(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(100),
+                crate::program_core::ContextTokens::estimated(100),
                 std::slice::from_ref(&target),
                 None,
             )

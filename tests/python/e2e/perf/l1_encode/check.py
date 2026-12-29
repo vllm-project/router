@@ -132,7 +132,7 @@ def format_scenario_result(
     lines = [f"[perf] {scenario_id}"]
     lines.extend(
         f"[perf] {key} {_fmt_summary_block(summary.get(key))}"
-        for key in ("ttft_ms", "e2e_ms", "encode_ms", "frontend_ms")
+        for key in ("ttft_ms", "e2e_ms", "encode_ms", "frontend_ms", "encode_reuse")
     )
     lines.append(f"[perf] result path: {artifact or '(not saved)'}")
     return "\n".join(lines)

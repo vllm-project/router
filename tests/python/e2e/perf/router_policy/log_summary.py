@@ -254,16 +254,22 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
 
 
 def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
-    """Check index/affinity activity from the final snapshot of this cell's router."""
+    """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    if run.case.policy not in {"kv_aware", "kv_aware_aff"}:
+    if run.case.policy not in {"kv_aware", "kv_aware_aff", "kv_aware_bypass"}:
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
         "hit": (placement_metric, {"result": "hit"}),
         "miss": (placement_metric, {"result": "miss"}),
     }
+    if run.case.policy == "kv_aware_bypass":
+        selectors["accepted"] = (
+            "vllm_router_pd_prefill_bypass_total",
+            {"result": "accepted"},
+        )
+        selectors["skipped"] = ("vllm_router_pd_prefill_bypass_skipped_total", {})
     if run.case.policy == "kv_aware_aff":
         affinity_metric = "vllm_router_prefix_routing_decisions_total"
         affinity_labels = {"policy": "kv_aware", "stage": "regular"}
@@ -316,6 +322,12 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             "subscriptions and the engine publishes the sha256_cbor contract "
             f"(see #493); snapshot={snapshot}"
         )
+    if run.case.policy == "kv_aware_bypass":
+        checks["bypass"] = {key: counters[key] for key in ("accepted", "skipped")}
+        if not active(("accepted", "skipped")):
+            checks["errors"].append(f"Missing or invalid bypass activity in {snapshot}")
+        elif counters["accepted"] == 0:
+            print("DIAGNOSTIC no accepted bypass during replay", flush=True)
     if run.case.policy == "kv_aware_aff":
         checks["affinity"] = {
             "metric": affinity_metric,

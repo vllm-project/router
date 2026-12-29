@@ -77,10 +77,37 @@ struct PoolProjection {
     _index_pin: Option<StoreIndexPin>,
 }
 
-#[derive(Default)]
 struct AdapterState {
     sources: Vec<PoolProjection>,
     reported_coverage: [usize; 2],
+    idle_ttl: Duration,
+}
+
+impl Default for AdapterState {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            reported_coverage: [0; 2],
+            idle_ttl: PROJECTION_IDLE_TTL,
+        }
+    }
+}
+
+// Debug binaries can shorten process-level acceptance tests. Release builds
+// never read this environment variable and retain the production TTL.
+#[cfg(debug_assertions)]
+fn test_idle_ttl(value: Option<&str>) -> Result<Duration, String> {
+    match value {
+        None => Ok(PROJECTION_IDLE_TTL),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| (1..=PROJECTION_IDLE_TTL.as_secs()).contains(seconds))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                "VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS must be an integer from 1 to 60".into()
+            }),
+    }
 }
 
 impl AdapterState {
@@ -93,7 +120,7 @@ impl AdapterState {
                 return true;
             }
             let since = *projection.idle_since.get_or_insert(now);
-            if now.duration_since(since) < PROJECTION_IDLE_TTL {
+            if now.duration_since(since) < self.idle_ttl {
                 return true;
             }
             source
@@ -138,7 +165,20 @@ impl MooncakeKvEventAdapter {
     pub(crate) fn start(endpoint: &str, context: Arc<zmq::Context>) -> Result<Arc<Self>, String> {
         let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", Some(STORE_RECEIVE_HWM))
             .map_err(|error| error.to_string())?;
-        let adapter = Arc::new(Self::default());
+        #[cfg(debug_assertions)]
+        let idle_ttl = test_idle_ttl(
+            std::env::var("VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS")
+                .ok()
+                .as_deref(),
+        )?;
+        #[cfg(not(debug_assertions))]
+        let idle_ttl = PROJECTION_IDLE_TTL;
+        let adapter = Arc::new(Self {
+            state: Mutex::new(AdapterState {
+                idle_ttl,
+                ..AdapterState::default()
+            }),
+        });
         tokio::spawn(Self::subscribe(
             Arc::downgrade(&adapter),
             context,
@@ -940,6 +980,40 @@ mod tests {
         assert!(query().is_empty());
         adapter.apply(6, [store(), clear(), store()]);
         assert_eq!(query()[0].segments, [(0, 1)]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn acceptance_idle_ttl_override_is_bounded_and_default_is_unchanged() {
+        assert_eq!(test_idle_ttl(None).unwrap(), Duration::from_secs(60));
+        assert_eq!(test_idle_ttl(Some("5")).unwrap(), Duration::from_secs(5));
+        for invalid in ["", "0", "61", "-1", "5ms"] {
+            assert!(test_idle_ttl(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn configured_idle_ttl_controls_retirement_boundary() {
+        let index = Arc::new(KvBlockIndexer::new());
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            state: Mutex::new(AdapterState {
+                idle_ttl: Duration::from_secs(5),
+                ..AdapterState::default()
+            }),
+        });
+        let pool = adapter
+            .register(access(16), index.clone(), None, 32, None)
+            .unwrap();
+        adapter.apply(1, [event(Stored, "a", [7; 32], "cpu")]);
+        let target = pool.owner.target();
+        drop(pool);
+        let now = tokio::time::Instant::now();
+        let mut state = adapter.state.lock();
+        state.expire_idle(now);
+        state.expire_idle(now + Duration::from_secs(4));
+        assert!(index.with_source_snapshot(&target, |_| ()).is_some());
+        state.expire_idle(now + Duration::from_secs(5));
+        assert!(index.with_source_snapshot(&target, |_| ()).is_none());
     }
 
     #[test]
