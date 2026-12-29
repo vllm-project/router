@@ -19,8 +19,10 @@ pub(super) struct AuthorizedTurn<'a> {
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.
+/// Decode-only completion batches skip the Prefill semaphore, so `permit` is
+/// absent then; the deadline still covers Decode preparation.
 pub(super) struct ProgramPrefill {
-    permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
 }
 
