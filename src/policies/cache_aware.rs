@@ -26,7 +26,8 @@
     Process:
     a. For each request, find the worker with the highest prefix match
     b. If match rate > cache_threshold:
-    Route to the worker with highest match (likely has relevant data cached)
+    Prefer the worker with the highest match. Regular requests can redistribute
+    long prefixes to workers with substantially less recorded history.
     c. If match rate ≤ cache_threshold:
     Route to the worker with the lowest load
     d. Background maintenance:
@@ -74,6 +75,7 @@ use crate::tree::{PrefixMatchResult, Tree};
 use dashmap::DashMap;
 use rand::Rng;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -93,13 +95,51 @@ pub struct CacheAwarePlacement {
     pub match_rate: f32,
 }
 
+// Avoid cold placements for short shared openings. Count matched tokens,
+// not encoded bytes, the request suffix, or the sum of prompts in a batch.
+const MIN_REBALANCE_TOKENS: usize = 1024;
+
 /// Prefix matching prepared before PD admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
+    prefix_hash: Option<u64>,
 }
 
 impl PreparedCacheSelection {
+    /// A new worker wins only its share of prefixes. Once it has the same
+    /// match, prefer it over the old holder even when their loads differ
+    /// slightly. The normal imbalance guard still takes precedence.
+    fn rebalance(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        holder: usize,
+    ) -> Option<usize> {
+        let prefix = self.prefix_hash?;
+        let url = |i: usize| workers[healthy[i]].url();
+        let home = (0..healthy.len()).max_by_key(|&i| {
+            let mut score = DefaultHasher::new();
+            (prefix, url(i)).hash(&mut score);
+            score.finish()
+        })?;
+        if home == holder {
+            return None;
+        }
+        let (keys, rate) = self.candidates.get(url(holder))?;
+        if self.candidates.get(url(home))?.1 == *rate {
+            return Some(home);
+        }
+
+        // Character counts are approximate routing history, not KV capacity.
+        // Only pay a cold prefill if the difference exceeds a whole key.
+        let key_size = keys.first()?.len(); // Token keys are ASCII.
+        let credit = |i| self.tree.tenant_char_count.get(url(i)).map_or(0, |n| *n);
+        (workers[healthy[home]].load() <= workers[healthy[holder]].load()
+            && credit(holder).saturating_sub(credit(home)) > key_size)
+            .then_some(home)
+    }
+
     /// Insert the keys already prepared for one rank. The candidate map is
     /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
     /// used `Worker::base_url()` when those keys were built.
@@ -348,6 +388,7 @@ impl CacheAwarePolicy {
         // for every candidate.
         let mut encoded: HashMap<&[u32], Arc<str>> = HashMap::new();
         let mut candidates = HashMap::new();
+        let mut longest_match = 0;
         for index in healthy {
             let worker = &workers[index];
             let prompts = tokens.prompts_for(worker.as_ref());
@@ -378,6 +419,9 @@ impl CacheAwarePolicy {
                 matched += hit_tokens;
                 input += input_tokens;
             }
+            if keys.len() == 1 {
+                longest_match = longest_match.max(matched);
+            }
             let rate = if input == 0 {
                 0.0
             } else {
@@ -385,7 +429,28 @@ impl CacheAwarePolicy {
             };
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        Some(PreparedCacheSelection { tree, candidates })
+        // Only a single common effective prompt has a comparable prefix
+        // across workers. Use complete 1K-token chunks so varying suffixes
+        // and incidental short overlaps do not change its rendezvous score.
+        let prefix_hash = if longest_match >= MIN_REBALANCE_TOKENS
+            && candidates.len() > 1
+            && encoded.len() == 1
+            && candidates.values().all(|(keys, _)| keys.len() == 1)
+        {
+            let ids = encoded.keys().next()?;
+            let end = longest_match - longest_match % MIN_REBALANCE_TOKENS;
+            let mut hasher = DefaultHasher::new();
+            scope_prefix.hash(&mut hasher);
+            ids.get(..end)?.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
+        Some(PreparedCacheSelection {
+            tree,
+            candidates,
+            prefix_hash,
+        })
     }
 
     pub(crate) fn select_prepared(
@@ -396,6 +461,7 @@ impl CacheAwarePolicy {
         probe: bool,
     ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
+        healthy.first()?;
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
         if imbalanced && !probe {
@@ -428,6 +494,13 @@ impl CacheAwarePolicy {
                 .filter(|&i| !use_prefix || matches[i].1 == best_rate)
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
+        let position = if use_prefix && stage == "regular" && !probe {
+            prepared
+                .rebalance(workers, &healthy, position)
+                .unwrap_or(position)
+        } else {
+            position
+        };
         let index = healthy[position];
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
@@ -438,7 +511,7 @@ impl CacheAwarePolicy {
                 stage,
                 if imbalanced {
                     "load_imbalance"
-                } else if use_prefix {
+                } else if matches[position].1 > self.config.cache_threshold as f64 {
                     "prefix_hit"
                 } else {
                     "prefix_miss"
@@ -1330,6 +1403,131 @@ mod tests {
                 _ => select_tokens(&policy, &workers, &[7; 8]),
             });
             assert_eq!(seen, [true, true, false], "{path}");
+        }
+    }
+
+    #[test]
+    fn no_worker_available_after_preparing_a_prefix() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        let prepared = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&[42; 1024])),
+                Some("model"),
+                None,
+                None,
+            )
+            .unwrap();
+        for worker in &workers {
+            worker.set_healthy(false);
+        }
+        assert_eq!(
+            policy.select_prepared(&workers, Some(&prepared), "regular", false),
+            None
+        );
+    }
+
+    #[test]
+    fn scale_out_reuses_long_prefixes_across_windows() {
+        let (policy, mut workers) = cache_fixture(2, CacheAwareConfig::default());
+        let prompt = |prefix, suffix| {
+            let mut ids = vec![prefix; 1024];
+            ids.push(suffix);
+            ids
+        };
+        for prefix in 0..40 {
+            select_tokens(
+                &policy,
+                std::slice::from_ref(&workers[prefix % 2]),
+                &prompt(prefix as u32, 0),
+            );
+        }
+        for index in 2..4 {
+            let worker = Arc::new(BasicWorker::new(
+                format!("http://w{index}:8000"),
+                WorkerType::Regular,
+            ));
+            policy.add_worker(worker.as_ref());
+            workers.push(worker);
+        }
+        let window = |suffix| {
+            (0..40)
+                .map(|prefix| select_tokens(&policy, &workers, &prompt(prefix, suffix)))
+                .collect::<Vec<_>>()
+        };
+        let owners = window(1);
+        for index in 0..4 {
+            assert!(
+                owners.contains(&index),
+                "no prefixes assigned to worker {index}"
+            );
+        }
+
+        // Both copies have a match, and the old workers are slightly less
+        // loaded. Neither should steal the moved prefixes back.
+        workers[2].increment_load();
+        workers[3].increment_load();
+        assert_eq!(window(2), owners);
+        assert_eq!(window(3), owners);
+
+        // A large load gap still overrides a previously moved prefix.
+        let moved = owners.iter().position(|&owner| owner == 2).unwrap();
+        for _ in 0..policy.config.balance_abs_threshold {
+            workers[2].increment_load();
+        }
+        assert_ne!(
+            select_tokens(&policy, &workers, &prompt(moved as u32, 4)),
+            2
+        );
+    }
+
+    #[test]
+    fn only_common_single_long_matches_can_move() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        for id in 0..16 {
+            select_tokens(&policy, &workers[..1], &[id; 1024]);
+        }
+        let select = |tokens: KvRequestTokens<'_>, stage| {
+            policy.select_worker_with_inputs(&workers, tokens, Some("model"), None, None, stage)
+        };
+        for id in 0..16 {
+            // Two short matches cannot be combined into one movable prefix.
+            let batch: WorkerTokenInputs = workers
+                .iter()
+                .map(|w| (w.base_url().to_owned(), Arc::from(vec![vec![id; 512]; 2])))
+                .collect();
+            assert_eq!(
+                select(KvRequestTokens::PerWorker(&batch), "regular"),
+                Some(0)
+            );
+
+            let different: WorkerTokenInputs = workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    (
+                        w.base_url().to_owned(),
+                        Arc::from(vec![vec![id + i as u32; 1024]]),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                select(KvRequestTokens::PerWorker(&different), "regular"),
+                Some(0)
+            );
+
+            let mut ids = [id; 1024];
+            assert_eq!(
+                select(KvRequestTokens::Shared(Some(&ids)), "prefill"),
+                Some(0)
+            );
+            ids[1023] = 999;
+            assert_eq!(select_tokens(&policy, &workers, &ids), 0);
+        }
+        // A busier candidate cannot take over a cold prefix.
+        workers[1].increment_load();
+        for id in 0..16 {
+            assert_eq!(select_tokens(&policy, &workers, &[id; 1024]), 0);
         }
     }
 

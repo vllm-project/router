@@ -254,14 +254,18 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 1. **Balanced mode** (when load is even):
    - Find worker with highest prefix match for the request
-   - If match rate > `cache_threshold`: route to that worker (cache hit)
+   - If match rate > `cache_threshold`: prefer the best match, subject to the scale-out rule below
    - Otherwise: route to worker with lowest load
 
 2. **Imbalanced mode** (when load is skewed):
    - Route to worker with lowest load (shortest queue)
    - Still updates the tree to maintain cache state
 
-If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
+For regular requests, a worker with little routing history can take over a long prefix. This helps new workers receive traffic and also applies to uneven history in a fixed pool. The tree records past placements and cannot tell whether a worker has evicted a prefix.
+
+This rule requires one identical token sequence across candidates and at least 1,024 matched tokens. Rendezvous hashing selects a candidate using the matched prefix in whole 1,024-token chunks and each worker's URL. The candidate can take over if it is no busier than the best match and the gap in recorded history exceeds the size of the prompt key. The first placement can cost a cold prefill. When both workers match equally, the hash winner keeps the prefix.
+
+For other ties at the lowest load, the policy picks a candidate uniformly at random.
 
 With `--session-affinity hard`, a returning session stays on the worker that first served it, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
