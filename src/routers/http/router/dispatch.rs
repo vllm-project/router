@@ -224,6 +224,7 @@ impl Router {
         // stage split reports worker header wait and first SSE byte only.
         let stages_on = crate::backend::stages_enabled();
 
+        let evidence = self.worker_registry.generation_evidence(worker.as_ref());
         let t_send = Instant::now();
         let res = match otel_http::send_client_request(
             request_builder,
@@ -279,7 +280,7 @@ impl Router {
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
         let evidence =
-            generation_evidence::for_response(&self.worker_registry, worker, route, echo, &res);
+            generation_evidence::for_response(evidence, worker.as_ref(), route, echo, &res);
 
         if strip_usage
             && res
@@ -645,6 +646,7 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let evidence = self.worker_registry.generation_evidence(worker.as_ref());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -692,8 +694,8 @@ impl Router {
                 }
 
                 let evidence = generation_evidence::for_response(
-                    &self.worker_registry,
-                    &worker,
+                    evidence,
+                    worker.as_ref(),
                     path,
                     body.get("echo").and_then(serde_json::Value::as_bool) == Some(true),
                     &response,

@@ -120,7 +120,8 @@ stalled batch delays the batches behind it and their gauges go stale. Being
 bounded also keeps a sweep from firing thousands of simultaneous generations at
 a cluster that is already struggling.
 
-The first sweep happens one full interval after startup, not immediately, so a
+When the probe is enabled, startup rejects intervals that would overflow the
+monotonic clock. The first sweep happens one full interval after startup, so a
 rollout does not stamp `inference_ok = 0` on workers that are still loading.
 
 ### Continuous traffic: a worker may be skipped
@@ -149,6 +150,8 @@ Only the first qualifying event of a stream refreshes the evidence clock.
 A long stream can therefore receive a probe on a later sweep. The router skips
 inspection of JSON documents larger than 64 KiB and encoded responses.
 In P/D mode the decode response can qualify the decode worker only.
+Each worker registration starts without evidence. Responses to requests
+dispatched before re-registration cannot refresh the new registration.
 Evidence expires after one interval, so a stalled stream cannot suppress
 probes indefinitely.
 

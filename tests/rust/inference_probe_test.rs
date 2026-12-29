@@ -18,6 +18,28 @@ use std::sync::Arc;
 use vllm_router_rs::core::inference_probe::probe_inference;
 use vllm_router_rs::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
 
+#[tokio::test]
+async fn inference_probe_cli_rejects_an_interval_outside_the_clock_range() {
+    let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_vllm-router"));
+    router.kill_on_drop(true).args([
+        "--worker-urls",
+        "http://127.0.0.1:1",
+        "--inference-probe",
+        "--inference-probe-interval-secs",
+        &u64::MAX.to_string(),
+    ]);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), router.output())
+        .await
+        .expect("invalid configuration should fail before worker startup")
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("--inference-probe-interval-secs is too large"),
+        "{error}"
+    );
+}
+
 /// A worker whose `/health` answers 200 while every inference request fails.
 ///
 /// This is exactly the shape of #158: the liveness signal says healthy, the
@@ -109,7 +131,7 @@ async fn periodic_sweep_never_mutates_worker_health() {
         WorkerType::Regular,
     )));
 
-    let handle = registry.start_inference_probe(1, 5, 32);
+    let handle = registry.start_inference_probe(1, 5, 32).unwrap();
 
     // Let at least one sweep run, twice over, to catch a mutating probe.
     tokio::time::sleep(tokio::time::Duration::from_millis(2500)).await;
@@ -181,7 +203,7 @@ async fn periodic_sweep_probes_with_bounded_concurrency() {
         )) as Arc<dyn Worker>);
     }
 
-    let handle = registry.start_inference_probe(1, 5, CONCURRENCY);
+    let handle = registry.start_inference_probe(1, 5, CONCURRENCY).unwrap();
 
     tokio::time::sleep(tokio::time::Duration::from_millis(2500)).await;
     handle.stop();

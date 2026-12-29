@@ -214,13 +214,19 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Used by the observational inference probe to skip a worker that is
     /// demonstrably serving (see [`crate::core::generation_evidence`]).
     fn last_generation_ts(&self) -> u64 {
-        0
+        self.load_state()
+            .and_then(WorkerLoad::generation_evidence)
+            .map_or(0, |evidence| evidence.last_generation_ts())
     }
 
     /// Record that this worker just returned generated tokens for a real
     /// request. This is evidence for the inference probe's skip rule; it is not
     /// a circuit-breaker outcome, a health change, or load accounting.
-    fn note_generation_evidence(&self) {}
+    fn note_generation_evidence(&self) {
+        if let Some(evidence) = self.load_state().and_then(WorkerLoad::generation_evidence) {
+            evidence.note_generation_evidence();
+        }
+    }
 
     /// Whether this worker produced real output within the last `window_ms`.
     ///
@@ -504,6 +510,25 @@ struct WorkerMetricBinding {
     gauge: Arc<WorkerLoadGauge>,
     generation: u64,
     breaker: CircuitBreaker,
+    evidence: GenerationEvidence,
+}
+
+/// Each registration owns its own clock. A response still in flight can only
+/// update the clock it captured at dispatch, even if the worker is reused.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GenerationEvidence(Arc<AtomicU64>);
+
+impl GenerationEvidence {
+    pub(crate) fn last_generation_ts(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_generation_evidence(&self) {
+        self.0.fetch_max(
+            crate::core::generation_evidence::now_millis(),
+            Ordering::Release,
+        );
+    }
 }
 
 /// One registration's metric slot. Replacing a worker at the same URL keeps
@@ -564,6 +589,13 @@ pub struct WorkerLoad {
 }
 
 impl WorkerLoad {
+    pub(crate) fn generation_evidence(&self) -> Option<GenerationEvidence> {
+        self.gauge
+            .lock()
+            .as_ref()
+            .map(|binding| binding.evidence.clone())
+    }
+
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -605,6 +637,7 @@ impl WorkerLoad {
             gauge: gauge.clone(),
             generation: *generation,
             breaker: breaker.clone(),
+            evidence: GenerationEvidence::default(),
         }));
     }
 
@@ -641,10 +674,6 @@ pub struct BasicWorker {
     consecutive_failures: Arc<AtomicUsize>,
     consecutive_successes: Arc<AtomicUsize>,
     circuit_breaker: CircuitBreaker,
-    /// Monotonic timestamp (millis since process start) of the last proxied
-    /// request this worker answered with generated tokens; `0` = never seen.
-    /// Consulted by the observational inference probe, never by routing.
-    last_generation_ts: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for BasicWorker {
@@ -689,7 +718,6 @@ impl BasicWorker {
             consecutive_failures: Arc::new(AtomicUsize::new(0)),
             consecutive_successes: Arc::new(AtomicUsize::new(0)),
             circuit_breaker: CircuitBreaker::new(),
-            last_generation_ts: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -865,17 +893,6 @@ impl Worker for BasicWorker {
         worker_http_auth(request, self.http_api_key.as_deref())
     }
 
-    fn last_generation_ts(&self) -> u64 {
-        self.last_generation_ts.load(Ordering::Acquire)
-    }
-
-    fn note_generation_evidence(&self) {
-        self.last_generation_ts.store(
-            crate::core::generation_evidence::now_millis(),
-            Ordering::Release,
-        );
-    }
-
     async fn check_health_async(&self) -> WorkerResult<()> {
         self.check_health_with_rank(None).await
     }
@@ -1005,14 +1022,6 @@ impl Worker for DPAwareWorker {
 
     fn set_healthy(&self, healthy: bool) {
         self.base_worker.set_healthy(healthy);
-    }
-
-    fn last_generation_ts(&self) -> u64 {
-        self.base_worker.last_generation_ts()
-    }
-
-    fn note_generation_evidence(&self) {
-        self.base_worker.note_generation_evidence();
     }
 
     fn canary_state(&self) -> Option<&CanaryState> {
@@ -2734,7 +2743,12 @@ mod tests {
     /// worker be probed again instead of being skipped forever.
     #[tokio::test]
     async fn test_generation_evidence_is_fresh_only_while_it_is_recent() {
-        let worker = BasicWorker::new("http://test:8080".to_string(), WorkerType::Regular);
+        let worker = Arc::new(BasicWorker::new(
+            "http://test:8080".to_string(),
+            WorkerType::Regular,
+        ));
+        let registry = super::super::WorkerRegistry::new();
+        registry.register(worker.clone());
 
         assert_eq!(worker.last_generation_ts(), 0, "no generation seen yet");
         assert!(

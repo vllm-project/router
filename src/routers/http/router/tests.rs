@@ -2585,7 +2585,10 @@ async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
         router.worker_registry = Arc::new(WorkerRegistry::new());
         let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
         router.worker_registry.register(worker.clone());
-        let probe = router.worker_registry.start_inference_probe(60, 5, 1);
+        let probe = router
+            .worker_registry
+            .start_inference_probe(60, 5, 1)
+            .unwrap();
         for echo in [true, false] {
             let response = if chat {
                 let request = serde_json::from_value(serde_json::json!({
@@ -2621,7 +2624,8 @@ async fn redirected_response_preserves_body_without_crediting_the_selected_worke
     let probe = fixture
         .router
         .worker_registry
-        .start_inference_probe(60, 5, 1);
+        .start_inference_probe(60, 5, 1)
+        .unwrap();
     let redirect = axum::response::Redirect::temporary(&format!("{url}/v1/completions"));
     fixture.responses.send(redirect.into_response()).unwrap();
     let response = fixture
@@ -2642,6 +2646,41 @@ async fn redirected_response_preserves_body_without_crediting_the_selected_worke
 }
 
 #[tokio::test]
+async fn delayed_generation_cannot_credit_a_reregistered_worker() {
+    let mut fixture = completion_response_fixture().await;
+    let registry = &fixture.router.worker_registry;
+    let probe = registry.start_inference_probe(60, 5, 1).unwrap();
+    for reregister in [true, false] {
+        let response = fixture.router.route_transparent(
+            None,
+            "/v1/completions",
+            &Method::POST,
+            serde_json::json!({"prompt":[1]}),
+        );
+        let reply = async {
+            fixture.requests.recv().await.unwrap();
+            if reregister {
+                let worker = registry.remove_by_url(fixture.worker.url()).unwrap();
+                registry.register(worker);
+            }
+            fixture
+                .responses
+                .send(r#"{"choices":[{"text":"hi"}]}"#.into_response())
+                .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(response, reply)
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(fixture.worker.last_generation_ts() > 0, !reregister);
+    }
+    probe.stop();
+}
+
+#[tokio::test]
 async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
     use bytes::Bytes;
 
@@ -2649,7 +2688,8 @@ async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
     let probe = fixture
         .router
         .worker_registry
-        .start_inference_probe(60, 5, 1);
+        .start_inference_probe(60, 5, 1)
+        .unwrap();
     for count in [0, 1] {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
         let prefix = Bytes::from_static(br#"{"choices":[{"text":".","finish_reason":"length"}]"#);

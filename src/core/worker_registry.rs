@@ -728,8 +728,18 @@ impl WorkerRegistry {
         crate::core::HealthChecker::new(handle, shutdown)
     }
 
-    pub(crate) fn inference_probe_enabled(&self) -> bool {
+    fn inference_probe_enabled(&self) -> bool {
         self.inference_probe_enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn generation_evidence(
+        &self,
+        worker: &dyn Worker,
+    ) -> Option<super::worker::GenerationEvidence> {
+        if !self.inference_probe_enabled() {
+            return None;
+        }
+        worker.load_state()?.generation_evidence()
     }
 
     fn retire_inference_probe(&self, slots: &WorkerLoadSlots, url: &str) {
@@ -747,7 +757,8 @@ impl WorkerRegistry {
         interval_secs: u64,
         timeout_secs: u64,
         concurrency: usize,
-    ) -> crate::core::InferenceProbeHandle {
+    ) -> std::io::Result<crate::core::InferenceProbeHandle> {
+        let first = crate::core::inference_probe::first_deadline(interval_secs)?;
         self.inference_probe_enabled.store(true, Ordering::Relaxed);
         let registry = Arc::downgrade(self);
         let (shutdown, handle) = crate::core::inference_probe::probe_handle();
@@ -764,8 +775,7 @@ impl WorkerRegistry {
             // `interval(period)` would sweep every worker at t≈0 while engines
             // are still loading and stamp a fresh `inference_ok=0` on every
             // rollout. Start one full period out instead.
-            let mut interval =
-                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            let mut interval = tokio::time::interval_at(first, period);
             // A sweep that overruns its interval must not queue back-to-back
             // catch-up sweeps. A missed interval is harmless for a diagnostic,
             // whereas a burst of real generations is not.
@@ -793,7 +803,7 @@ impl WorkerRegistry {
             }
         });
 
-        handle
+        Ok(handle)
     }
 
     async fn probe_worker(
@@ -999,6 +1009,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inference_probe_rejects_overflow_before_enabling_observation() {
+        let registry = Arc::new(WorkerRegistry::new());
+        let error = registry
+            .start_inference_probe(u64::MAX, 5, 1)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!registry.inference_probe_enabled());
+    }
+
+    #[tokio::test]
     async fn inference_probe_discards_retired_results_and_fresh_traffic() {
         use axum::{http::StatusCode, routing::post, Router};
 
@@ -1011,7 +1032,7 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
             let id = registry.register(worker.clone());
-            let probe = registry.start_inference_probe(60, 5, 1);
+            let probe = registry.start_inference_probe(60, 5, 1).unwrap();
             worker.note_generation_evidence();
             registry.probe_worker(&id, &worker, 5, 60_000).await;
             assert!(handle.render().contains("result=\"fresh_traffic\""));
@@ -1032,8 +1053,7 @@ mod tests {
                                 worker.url().into(),
                                 WorkerType::Regular,
                             )));
-                        } else {
-                            registry.remove(&id);
+                        } else if registry.remove(&id).is_some() {
                             registry.register(worker);
                         }
                         StatusCode::SERVICE_UNAVAILABLE
@@ -1056,6 +1076,14 @@ mod tests {
                 ],
             );
             assert!(!handle.render().contains("result=\"http_error\""));
+            if !replace {
+                // The new ID must be probed even though it reuses the same worker.
+                let (new_id, current) = registry.get_all_with_ids().pop().unwrap();
+                assert_ne!(id, new_id);
+                registry.probe_worker(&new_id, &current, 5, 60_000).await;
+                assert_eq!(requests.load(Ordering::Relaxed), 2);
+                assert!(handle.render().contains("result=\"http_error\""));
+            }
             probe.stop();
             server.abort();
         }

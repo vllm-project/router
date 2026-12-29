@@ -23,7 +23,7 @@ use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
 use crate::config::KvConnector;
-use crate::core::{Worker, WorkerType};
+use crate::core::{worker::GenerationEvidence, Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
@@ -85,6 +85,7 @@ struct DecodeResponseContext<'a> {
     prefill_http: &'a str,
     decode_http: &'a str,
     decode_worker: Arc<dyn Worker>,
+    evidence: Option<GenerationEvidence>,
     profiling: &'a mut Option<Uuid>,
     request: &'a Value,
 }
@@ -541,7 +542,7 @@ fn finalize_decode_stream(
     prefill_response_json: Option<&Value>,
     path: &str,
     observation: Option<&Arc<KvRouteAttempt>>,
-    evidence_worker: Option<Arc<dyn Worker>>,
+    evidence: Option<GenerationEvidence>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
     let is_encoded = response_is_encoded(decode_response.headers());
@@ -554,7 +555,7 @@ fn finalize_decode_stream(
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
     let stream = decode_stream(super::generation_evidence::observe_stream(
         decode_response.bytes_stream(),
-        evidence_worker,
+        evidence,
         is_sse,
     ));
     let body =
@@ -4146,6 +4147,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_worker: decode.clone(),
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },
@@ -4232,6 +4234,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_worker: decode_workers[0].clone(),
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },
@@ -4304,6 +4307,7 @@ mod tests {
                         prefill_http: "prefill",
                         decode_http: "decode",
                         decode_worker: decode_workers[0].clone(),
+                        evidence: None,
                         profiling: &mut None,
                         request: &request,
                     },

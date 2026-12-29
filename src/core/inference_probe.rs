@@ -23,6 +23,18 @@ use std::time::{Duration, Instant};
 
 use crate::core::worker::{Worker, UNLABELED_WORKER_MODEL_ID};
 
+/// Check the clock's range before enabling observation or spawning a sweep.
+pub(crate) fn first_deadline(interval_secs: u64) -> std::io::Result<tokio::time::Instant> {
+    tokio::time::Instant::now()
+        .checked_add(Duration::from_secs(interval_secs.max(1)))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--inference-probe-interval-secs is too large for the monotonic clock",
+            )
+        })
+}
+
 // A redirect could credit another endpoint's generation to the probed worker.
 static PROBE_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()

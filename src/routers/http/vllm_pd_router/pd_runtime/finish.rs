@@ -87,6 +87,7 @@ impl PdRuntime {
             prefill_http,
             decode_http,
             decode_worker,
+            evidence,
             profiling,
             request,
         } = context;
@@ -112,11 +113,9 @@ impl PdRuntime {
         // for this worker's profiling lock.
         self.profiler
             .stop_detached(decode_worker.base_url(), profiling.take());
-        // Credit the worker that actually served Decode, even if the registry
-        // has since replaced it at the same URL.
         let evidence = generation_evidence::for_response(
-            &self.pd_router.worker_registry,
-            &decode_worker,
+            evidence,
+            decode_worker.as_ref(),
             path,
             request.get("echo").and_then(Value::as_bool) == Some(true),
             &decode_response,
