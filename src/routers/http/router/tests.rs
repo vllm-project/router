@@ -2570,17 +2570,22 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
     server.abort();
 }
 
-fn has_recent_generation(router: &Router, worker: &dyn Worker) -> bool {
-    router
-        .worker_registry
-        .generation_evidence(worker)
-        .unwrap()
-        .is_fresh(60_000)
+fn start_probe(router: &Router) -> tokio::task::JoinHandle<()> {
+    let registry = &router.worker_registry;
+    registry.start_inference_probe(60, 5, 1).unwrap()
+}
+
+fn has_recent_generation(router: &Router) -> bool {
+    let registry = &router.worker_registry;
+    let [worker]: [_; 1] = registry.get_all().try_into().unwrap();
+    let evidence = registry.generation_evidence(worker.as_ref()).unwrap();
+    evidence.is_fresh(60_000)
 }
 
 #[tokio::test]
 async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
     use axum::routing::post;
+    use serde_json::{from_value, json};
 
     const TEXT: &str = "data: {\"choices\":[{\"text\":\"hi\"}]}\n\ndata: [DONE]\n\n";
     const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
@@ -2588,60 +2593,41 @@ async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
         .route("/v1/completions", post(|| async { TEXT }))
         .route("/v1/chat/completions", post(|| async { CHAT }));
     let (url, server) = spawn_mock_http_worker(app).await;
-    for chat in [false, true] {
+    for (chat, expected) in [(false, TEXT), (true, CHAT)] {
         let mut router = create_test_regular_router();
         router.worker_registry = Arc::new(WorkerRegistry::new());
         let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
-        router.worker_registry.register(worker.clone());
-        let probe = router
-            .worker_registry
-            .start_inference_probe(60, 5, 1)
-            .unwrap();
+        router.worker_registry.register(worker);
+        let probe = start_probe(&router);
         for echo in [true, false] {
+            let mut input = json!({"model": "m", "stream": true, "echo": echo});
             let response = if chat {
-                let request = serde_json::from_value(serde_json::json!({
-                    "model": "m", "stream": true, "echo": echo,
-                    "messages": [{"role": "assistant", "content": "hi"}]
-                }))
-                .unwrap();
+                input["messages"] = json!([{"role": "assistant", "content": "hi"}]);
+                let request = from_value(input).unwrap();
                 router.route_chat(None, &request, None).await
             } else {
-                let request = serde_json::from_value(serde_json::json!({
-                    "model": "m", "stream": true, "echo": echo,
-                    "prompt": "hi", "max_tokens": if echo { 0 } else { 1 }
-                }))
-                .unwrap();
+                input["prompt"] = json!("hi");
+                input["max_tokens"] = json!(if echo { 0 } else { 1 });
+                let request = from_value(input).unwrap();
                 router.route_completion(None, &request, None).await
             };
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert!(body.ends_with(if chat { CHAT } else { TEXT }.as_bytes()));
-            assert_eq!(
-                has_recent_generation(&router, worker.as_ref()),
-                !echo,
-                "chat={chat}"
-            );
+            assert!(body.ends_with(expected.as_bytes()));
+            assert_eq!(has_recent_generation(&router), !echo, "chat={chat}");
         }
         probe.abort();
     }
     server.abort();
 }
 
-impl CompletionResponseFixture {
-    fn has_recent_generation(&self) -> bool {
-        has_recent_generation(&self.router, self.worker.as_ref())
-    }
-}
-
-async fn transparent_completion(router: &Router) -> Response {
-    router
-        .route_transparent(
-            None,
-            "/v1/completions",
-            &Method::POST,
-            serde_json::json!({"prompt":[1]}),
-        )
-        .await
+async fn transparent_completion(router: &Router) -> Body {
+    let input = serde_json::json!({"prompt":[1]});
+    let response = router
+        .route_transparent(None, "/v1/completions", &Method::POST, input)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body()
 }
 
 #[tokio::test]
@@ -2650,18 +2636,13 @@ async fn redirected_response_preserves_body_without_crediting_the_selected_worke
     let app = axum::Router::new().route("/v1/completions", axum::routing::post(|| async { BODY }));
     let (url, server) = spawn_mock_http_worker(app).await;
     let fixture = completion_response_fixture().await;
-    let probe = fixture
-        .router
-        .worker_registry
-        .start_inference_probe(60, 5, 1)
-        .unwrap();
+    let probe = start_probe(&fixture.router);
     let redirect = axum::response::Redirect::temporary(&format!("{url}/v1/completions"));
     fixture.responses.send(redirect.into_response()).unwrap();
-    let response = transparent_completion(&fixture.router).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    assert_eq!(body.as_ref(), BODY.as_bytes());
-    assert!(!fixture.has_recent_generation());
+    let body = transparent_completion(&fixture.router).await;
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    assert_eq!(bytes, BODY);
+    assert!(!has_recent_generation(&fixture.router));
     probe.abort();
     server.abort();
 }
@@ -2670,28 +2651,22 @@ async fn redirected_response_preserves_body_without_crediting_the_selected_worke
 async fn delayed_generation_cannot_credit_a_reregistered_worker() {
     let mut fixture = completion_response_fixture().await;
     let registry = &fixture.router.worker_registry;
-    let probe = registry.start_inference_probe(60, 5, 1).unwrap();
+    let probe = start_probe(&fixture.router);
     for reregister in [true, false] {
-        let response = transparent_completion(&fixture.router);
         let reply = async {
             fixture.requests.recv().await.unwrap();
             if reregister {
                 let worker = registry.remove_by_url(fixture.worker.url()).unwrap();
                 registry.register(worker);
             }
-            fixture
-                .responses
-                .send(r#"{"choices":[{"text":"hi"}]}"#.into_response())
-                .unwrap();
+            let body = r#"{"choices":[{"text":"hi"}]}"#;
+            fixture.responses.send(body.into_response()).unwrap();
         };
-        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(response, reply)
-        })
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(fixture.has_recent_generation(), !reregister);
+        let (body, ()) =
+            history_timeout(async { tokio::join!(transparent_completion(&fixture.router), reply) })
+                .await;
+        to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(has_recent_generation(&fixture.router), !reregister);
     }
     probe.abort();
 }
@@ -2701,37 +2676,27 @@ async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
     use bytes::Bytes;
 
     let fixture = completion_response_fixture().await;
-    let probe = fixture
-        .router
-        .worker_registry
-        .start_inference_probe(60, 5, 1)
-        .unwrap();
+    let probe = start_probe(&fixture.router);
     for count in [0, 1] {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
         let prefix = Bytes::from_static(br#"{"choices":[{"text":".","finish_reason":"length"}]"#);
         tx.send(Ok(prefix.clone())).unwrap();
-        fixture
-            .responses
-            .send(Response::new(Body::from_stream(
-                UnboundedReceiverStream::new(rx),
-            )))
-            .unwrap();
-        let response = transparent_completion(&fixture.router).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut body = response.into_body().into_data_stream();
+        let stream = Body::from_stream(UnboundedReceiverStream::new(rx));
+        fixture.responses.send(Response::new(stream)).unwrap();
+        let mut body = transparent_completion(&fixture.router)
+            .await
+            .into_data_stream();
         let first = tokio::time::timeout(Duration::from_secs(2), body.next())
             .await
-            .unwrap()
-            .unwrap()
             .unwrap();
-        assert_eq!(first, prefix);
-        assert!(!fixture.has_recent_generation());
+        assert_eq!(first.unwrap().unwrap(), prefix);
+        assert!(!has_recent_generation(&fixture.router));
         let tail = Bytes::from(format!(r#","usage":{{"completion_tokens":{count}}}}}"#));
         tx.send(Ok(tail.clone())).unwrap();
         drop(tx);
         assert_eq!(body.next().await.unwrap().unwrap(), tail);
         assert!(body.next().await.is_none());
-        assert_eq!(fixture.has_recent_generation(), count == 1);
+        assert_eq!(has_recent_generation(&fixture.router), count == 1);
     }
     probe.abort();
 }

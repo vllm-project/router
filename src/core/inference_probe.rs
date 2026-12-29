@@ -1,5 +1,6 @@
 //! One-token checks and registration-scoped evidence from proxied requests.
 use super::worker::{add_dp_rank_header, Worker, UNLABELED_WORKER_MODEL_ID};
+use axum::body::{to_bytes, Body};
 use std::ops::ControlFlow;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -99,7 +100,12 @@ impl Generation {
 }
 
 /// Inspect a complete JSON response or one complete SSE event.
-pub(crate) fn inspect_generation(body: &[u8]) -> ControlFlow<bool> {
+pub(crate) fn inspect_generation(event: Option<&[u8]>, body: &[u8]) -> ControlFlow<bool> {
+    if matches!(event, Some(b"error" | b"abort" | b"response.failed"))
+        || body.trim_ascii() == b"[DONE]"
+    {
+        return ControlFlow::Break(false);
+    }
     if body.len() > MAX_SCAN_BYTES {
         return ControlFlow::Continue(());
     }
@@ -109,22 +115,15 @@ pub(crate) fn inspect_generation(body: &[u8]) -> ControlFlow<bool> {
     if frame.failed() {
         return ControlFlow::Break(false);
     }
-    if frame.choices.as_ref().is_some_and(Vec::is_empty) {
-        return ControlFlow::Continue(());
-    }
     let generated = frame.generated_tokens().unwrap_or_else(|| {
         frame.choices.iter().flatten().any(|c| {
-            [
-                c.text.as_ref(),
-                c.message.as_ref().and_then(|m| m.content.as_ref()),
-                c.delta.as_ref().and_then(|m| m.content.as_ref()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|s| !s.is_empty())
+            let content = |m: &Message| m.content.as_deref().is_some_and(|s| !s.is_empty());
+            c.text.as_deref().is_some_and(|s| !s.is_empty())
+                || c.message.as_ref().is_some_and(content)
+                || c.delta.as_ref().is_some_and(content)
         })
     });
-    if generated {
+    if generated && !frame.choices.as_ref().is_some_and(Vec::is_empty) {
         ControlFlow::Break(true)
     } else {
         ControlFlow::Continue(())
@@ -151,7 +150,7 @@ pub(super) async fn probe_inference(
         .timeout(Duration::from_secs(timeout_secs))
         .json(&body);
     let request = add_dp_rank_header(request, worker.dp_rank());
-    let mut response = worker
+    let response = worker
         .authorize_http_probe(request)
         .send()
         .await
@@ -159,17 +158,9 @@ pub(super) async fn probe_inference(
     if !response.status().is_success() {
         return Err(("http_error", response.status().to_string()));
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    let bytes = to_bytes(Body::from_stream(response.bytes_stream()), MAX_SCAN_BYTES)
         .await
-        .map_err(|e| ("unreadable_body", e.to_string()))?
-    {
-        if chunk.len() > MAX_SCAN_BYTES - bytes.len() {
-            return Err(("unreadable_body", "probe response too large".into()));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|e| ("unreadable_body", e.to_string()))?;
     let frame: Generation =
         serde_json::from_slice(&bytes).map_err(|e| ("unreadable_body", e.to_string()))?;
     let choice = frame
@@ -198,7 +189,7 @@ mod tests {
 
     #[test]
     fn traffic_requires_generation_without_failure_markers() {
-        let credited = |b: &[u8]| inspect_generation(b) == ControlFlow::Break(true);
+        let credited = |b: &[u8]| inspect_generation(None, b) == ControlFlow::Break(true);
         for body in [
             r#"{"usage":{"completion_tokens" : 1}}"#,
             r#"{"choices":[{"text":""}],"usage":{"completion_tokens":1}}"#,

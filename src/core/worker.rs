@@ -553,10 +553,7 @@ pub struct WorkerLoad {
 
 impl WorkerLoad {
     pub(super) fn generation_evidence(&self) -> Option<GenerationEvidence> {
-        self.gauge
-            .lock()
-            .as_ref()
-            .map(|binding| binding.evidence.clone())
+        Some(self.gauge.lock().as_ref()?.evidence.clone())
     }
 
     fn current(&self) -> usize {

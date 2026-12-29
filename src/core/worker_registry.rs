@@ -730,19 +730,15 @@ impl WorkerRegistry {
         crate::core::HealthChecker::new(handle, shutdown)
     }
 
-    fn inference_probe_enabled(&self) -> bool {
-        self.inference_probe_enabled.load(Ordering::Relaxed)
-    }
-
     pub(crate) fn generation_evidence(&self, worker: &dyn Worker) -> Option<GenerationEvidence> {
-        if !self.inference_probe_enabled() {
+        if !self.inference_probe_enabled.load(Ordering::Relaxed) {
             return None;
         }
         worker.load_state()?.generation_evidence()
     }
 
     fn retire_inference_probe(&self, slots: &WorkerLoadSlots, url: &str) {
-        if self.inference_probe_enabled() {
+        if self.inference_probe_enabled.load(Ordering::Relaxed) {
             if let Some(gauge) = slots.by_url.get(url) {
                 RouterMetrics::retire_inference_probe(&gauge.label);
             }
@@ -984,12 +980,9 @@ mod tests {
     #[tokio::test]
     async fn inference_probe_rejects_overflow_before_enabling_observation() {
         let registry = Arc::new(WorkerRegistry::new());
-        let error = registry
-            .start_inference_probe(u64::MAX, 5, 1)
-            .err()
-            .unwrap();
+        let error = registry.start_inference_probe(u64::MAX, 5, 1).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(!registry.inference_probe_enabled());
+        assert!(!registry.inference_probe_enabled.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
@@ -1006,10 +999,8 @@ mod tests {
             let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
             let id = registry.register(worker.clone());
             let probe = registry.start_inference_probe(60, 5, 1).unwrap();
-            registry
-                .generation_evidence(worker.as_ref())
-                .unwrap()
-                .record();
+            let evidence = registry.generation_evidence(worker.as_ref()).unwrap();
+            evidence.record();
             registry.probe_worker(&id, &worker, 5, 60_000).await;
             assert!(handle.render().contains("result=\"fresh_traffic\""));
 
@@ -1017,23 +1008,19 @@ mod tests {
             // Replacement reuses the ID, removal and re-registration reuse the Arc.
             let requests = Arc::new(AtomicU64::new(0));
             let hits = requests.clone();
-            let state = (registry.clone(), id.clone(), worker.clone());
+            let replacement = Arc::new(BasicWorker::new(worker.url().into(), WorkerType::Regular));
+            let current = registry.clone();
+            let old_id = id.clone();
             let app = Router::new().route(
                 "/v1/completions",
-                post(move || {
+                post(move || async move {
                     hits.fetch_add(1, Ordering::Relaxed);
-                    let (registry, id, worker) = state.clone();
-                    async move {
-                        if replace {
-                            registry.register(Arc::new(BasicWorker::new(
-                                worker.url().into(),
-                                WorkerType::Regular,
-                            )));
-                        } else if registry.remove(&id).is_some() {
-                            registry.register(worker);
-                        }
-                        StatusCode::SERVICE_UNAVAILABLE
+                    if replace {
+                        current.register(replacement);
+                    } else if let Some(old) = current.remove(&old_id) {
+                        current.register(old);
                     }
+                    StatusCode::SERVICE_UNAVAILABLE
                 }),
             );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

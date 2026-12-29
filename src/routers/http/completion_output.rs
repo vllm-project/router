@@ -215,10 +215,8 @@ pub(super) fn probe_evidence(
 }
 
 pub(super) fn observe_generation_body(evidence: Option<GenerationEvidence>, body: &[u8]) {
-    if let Some(evidence) = evidence {
-        if inspect_generation(body) == ControlFlow::Break(true) {
-            evidence.record();
-        }
+    if let Some(evidence) = evidence.filter(|_| observe_body_with(body, inspect_generation)) {
+        evidence.record();
     }
 }
 
@@ -233,40 +231,26 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
 {
     let mut json = Vec::new();
-    let mut sse = is_sse.then(|| CompletionOutputObserver::new(false));
+    let mut sse = CompletionOutputObserver::new(false);
     stream::poll_fn(move |cx| {
         let item = ready!(source.poll_next_unpin(cx));
         if let Some(selected) = &evidence {
-            let chunk = match &item {
-                Some(Ok(bytes)) => Some(bytes.as_ref()),
-                Some(Err(_)) => {
-                    evidence = None;
-                    return Poll::Ready(item);
-                }
-                None => None,
-            };
-            if let Some(sse) = &mut sse {
-                if sse.observe_with(chunk, |event, data| {
-                    if matches!(event, Some(b"error" | b"abort" | b"response.failed"))
-                        || data.trim_ascii() == b"[DONE]"
-                    {
-                        ControlFlow::Break(false)
-                    } else {
-                        inspect_generation(data)
+            match item.as_ref().map(Result::as_deref).transpose() {
+                Err(_) => evidence = None,
+                Ok(chunk) if is_sse => {
+                    if sse.observe_with(chunk, inspect_generation) {
+                        selected.record();
+                        evidence = None;
                     }
-                }) {
-                    selected.record();
-                    evidence = None;
                 }
-            } else if let Some(bytes) = chunk {
-                if bytes.len() > MAX_SCAN_BYTES - json.len() {
+                Ok(Some(bytes)) if bytes.len() <= MAX_SCAN_BYTES - json.len() => {
+                    json.extend_from_slice(bytes)
+                }
+                Ok(Some(_)) => {
                     evidence = None;
                     json = Vec::new();
-                } else {
-                    json.extend_from_slice(bytes);
                 }
-            } else {
-                observe_generation_body(evidence.take(), &json);
+                Ok(None) => observe_generation_body(evidence.take(), &json),
             }
         }
         Poll::Ready(item)
@@ -301,33 +285,33 @@ mod tests {
         }
     }
 
+    async fn assert_sse_chunks(chunks: &[&'static [u8]], generated: bool) {
+        let evidence = GenerationEvidence::default();
+        let source = stream::iter(chunks.iter().map(|b| Ok::<_, ()>(Bytes::from_static(b))));
+        let mut stream = observe_generation_stream(source, Some(evidence.clone()), true);
+        for &chunk in chunks {
+            assert!(!evidence.is_fresh(60_000));
+            assert_eq!(stream.next().await.unwrap().unwrap(), chunk);
+        }
+        assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
+        assert!(stream.next().await.is_none());
+        assert_eq!(evidence.is_fresh(60_000), generated);
+    }
+
     #[tokio::test]
     async fn failed_sse_events_stop_observation_without_changing_the_stream() {
+        let late = b"data: {\"choices\":[{\"text\":\"late\"}]}\n\n";
         for event in [
             "event: abort\ndata: {\"choices\":[{\"text\":\"echo\"}]}\n\n",
             "data: {\"object\":\"error\",\"choices\":[{\"text\":\"echo\"}]}\n\n",
             "data: {\"type\":\"response.failed\"}\n\n",
         ] {
-            let evidence = GenerationEvidence::default();
-            let chunks = [
-                Ok::<_, ()>(Bytes::from_static(event.as_bytes())),
-                Ok(Bytes::from_static(
-                    b"data: {\"choices\":[{\"text\":\"late\"}]}\n\n",
-                )),
-            ];
-            let stream = observe_generation_stream(
-                stream::iter(chunks.clone()),
-                Some(evidence.clone()),
-                true,
-            );
-            assert_eq!(stream.collect::<Vec<_>>().await, chunks);
-            assert!(!evidence.is_fresh(60_000), "{event}");
+            assert_sse_chunks(&[event.as_bytes(), late], false).await;
         }
     }
 
     #[tokio::test]
     async fn sse_observes_complete_events_across_transport_chunks() {
-        let evidence = GenerationEvidence::default();
         let chunks: &[&[u8]] = &[
             br#"data: {"choices":[{"text":"."}]"#,
             b",\"usage\":{\"completion_tokens\":0}}\r\n\r",
@@ -335,17 +319,7 @@ mod tests {
             b"tent\":\"hi\"}}]}\n",
             b"\ndata: [DONE]\n\n",
         ];
-        let source = stream::iter(
-            chunks
-                .iter()
-                .map(|bytes| Ok::<_, ()>(Bytes::from_static(bytes))),
-        );
-        let mut stream = observe_generation_stream(source, Some(evidence.clone()), true);
-        for &chunk in chunks {
-            assert!(!evidence.is_fresh(60_000));
-            assert_eq!(stream.next().await.unwrap().unwrap(), chunk);
-        }
-        assert!(evidence.is_fresh(60_000));
+        assert_sse_chunks(chunks, true).await;
     }
 
     fn assert_output_at(event: &[u8], complete_at: usize) {

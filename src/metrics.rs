@@ -961,11 +961,7 @@ impl RouterMetrics {
             "worker" => label.to_owned(), "result" => result
         )
         .increment(1);
-        gauge!("vllm_router_worker_inference_ok", "worker" => label.to_owned()).set(if ok {
-            1.0
-        } else {
-            0.0
-        });
+        gauge!("vllm_router_worker_inference_ok", "worker" => label.to_owned()).set(f64::from(ok));
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
