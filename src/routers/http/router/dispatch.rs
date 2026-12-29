@@ -4,7 +4,7 @@ use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
         dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame,
-        settle_probe_at_grpc_stream_end, ProbeStream, WorkerAttempt,
+        settle_probe_at_grpc_stream_end, OutcomeStream, WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
@@ -29,6 +29,8 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use futures_util::TryStreamExt;
 use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -60,10 +62,8 @@ impl Router {
             history,
             request_body,
             traffic,
-            probe,
+            outcome,
         } = dispatch;
-        // Only a stream takes the probe over from the caller.
-        let mut probe = probe.filter(|_| is_stream);
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
             // endpoints. Treat all other routes as client errors so they do not
@@ -138,16 +138,12 @@ impl Router {
                 on_progress,
                 engine_observer,
             );
-            let mut response = match probe.as_mut() {
-                Some((worker, admission)) => {
-                    self.await_stream_start(worker, admission, request).await
-                }
-                None => request.await,
+            let mut response = if is_stream {
+                let response = self.await_stream_start(outcome, request).await;
+                settle_probe_at_grpc_stream_end(response, outcome)
+            } else {
+                request.await
             };
-            if let Some((worker, admission)) = probe {
-                let probe = self.take_stream_probe(worker, response.status(), admission);
-                response = settle_probe_at_grpc_stream_end(response, probe);
-            }
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
                 // and cancellation, instead of the response header.
@@ -276,9 +272,10 @@ impl Router {
                 request_phase: Some("inference"),
             },
         );
-        let sent = match probe.as_mut() {
-            Some((worker, admission)) => self.await_stream_start(worker, admission, request).await,
-            None => request.await,
+        let sent = if is_stream {
+            self.await_stream_start(outcome, request).await
+        } else {
+            request.await
         };
         let res = match sent {
             Ok(res) => res,
@@ -425,12 +422,11 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
-            let stream = ProbeStream::new(
-                stream,
-                probe.and_then(|(worker, admission)| {
-                    self.take_stream_probe(worker, status, admission)
-                }),
+            let outcome = outcome.take_if(|_| status.is_success());
+            let stream = usage_stream::observe_sse_stream(
+                OutcomeStream::new(res.bytes_stream(), outcome),
+                kv_attempt,
+                status,
             );
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
@@ -590,7 +586,6 @@ impl Router {
         admission: CircuitAdmission,
         program_completion: Option<ProgramCompletion>,
     ) -> Response {
-        let mut admission = Some(admission);
         let TransparentDispatch {
             headers,
             path,
@@ -693,6 +688,7 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let mut outcome = Some(self.worker_outcome(worker.clone(), admission));
         let mut streaming_producer = None;
         let request = otel_http::send_client_request(
             request_builder,
@@ -706,8 +702,7 @@ impl Router {
         )
         .instrument(dispatch_span(decision_trace.as_ref()));
         let sent = if is_stream {
-            self.await_stream_start(&worker, &mut admission, request)
-                .await
+            self.await_stream_start(&mut outcome, request).await
         } else {
             request.await
         };
@@ -722,12 +717,16 @@ impl Router {
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
                 // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure. A streaming
-                // probe is judged when its stream ends.
-                let stream_probe = is_stream
-                    .then(|| self.take_stream_probe(&worker, status, &mut admission))
-                    .flatten();
-                self.record_worker_outcome(worker.as_ref(), status, admission.take());
+                // 4xx counts as success, 5xx as worker failure, and 2xx is
+                // decided by whether the body reaches its end.
+                let outcome = if status.is_success() {
+                    outcome.take()
+                } else {
+                    if let Some(outcome) = outcome.take() {
+                        outcome.record_status(status);
+                    }
+                    None
+                };
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -751,7 +750,7 @@ impl Router {
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
                 if program_completion.is_none() {
-                    let stream = ProbeStream::new(response.bytes_stream(), stream_probe);
+                    let stream = OutcomeStream::new(response.bytes_stream(), outcome);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -774,8 +773,17 @@ impl Router {
                             .into_response()
                     })
                 } else if !is_stream {
-                    match response.bytes().await {
-                        Ok(bytes) => {
+                    // Read through `OutcomeStream`, which also records an
+                    // outcome if this request is cancelled partway.
+                    let body = OutcomeStream::new(response.bytes_stream(), outcome)
+                        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                            body.extend_from_slice(&chunk);
+                            Ok(body)
+                        })
+                        .await;
+                    match body {
+                        Ok(body) => {
+                            let bytes = body.freeze();
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -817,7 +825,7 @@ impl Router {
                     }
                 } else {
                     let stream = usage_stream::observe_sse_stream(
-                        ProbeStream::new(response.bytes_stream(), stream_probe),
+                        OutcomeStream::new(response.bytes_stream(), outcome),
                         kv_attempt,
                         status,
                     );
@@ -879,11 +887,9 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(
-                    worker.as_ref(),
-                    StatusCode::BAD_GATEWAY,
-                    admission.take(),
-                );
+                if let Some(outcome) = outcome {
+                    outcome.record(false);
+                }
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),

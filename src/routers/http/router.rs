@@ -20,8 +20,8 @@ use crate::core::worker::{
 };
 use crate::core::worker_canary::UserTraffic;
 use crate::core::{
-    is_retryable_status, BasicWorker, CircuitAdmission, CircuitBreakerConfig, DPAwareWorker,
-    HealthConfig, RetryExecutor, Worker, WorkerRegistry, WorkerType,
+    is_retryable_status, BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig,
+    RetryExecutor, Worker, WorkerRegistry, WorkerType,
 };
 use crate::kv_index::{discovery::inferred_lora_name, KvIndexSupervisor};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -350,9 +350,9 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
-    /// The worker and its admission. A half-open probe's stream takes the
-    /// admission, so its outcome is recorded when the stream ends.
-    probe: Option<(&'a Arc<dyn Worker>, &'a mut Option<CircuitAdmission>)>,
+    /// Taken when the response body will report the outcome; otherwise the
+    /// caller records it from the status.
+    outcome: &'a mut Option<runtime::WorkerOutcome>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -2109,8 +2109,8 @@ impl Router {
                 // may have taken the slot since selection; this attempt then
                 // gets a retryable 503, and the retry skips the worker. The
                 // admission is held until the outcome is recorded (for a
-                // probe's stream, when it ends), and freed on any early
-                // return or cancellation.
+                // 2xx, when its body ends), and freed on any early return
+                // or cancellation.
                 let (admission, load) = match self.admit_dispatch(&worker, route, load) {
                     Ok(admitted) => admitted,
                     Err(refusal) => {
@@ -2119,7 +2119,6 @@ impl Router {
                         return *refusal;
                     }
                 };
-                let mut admission = Some(admission);
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -2128,6 +2127,7 @@ impl Router {
                         worker.url(),
                     )
                 });
+                let mut outcome = Some(self.worker_outcome(worker.clone(), admission));
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -2143,7 +2143,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
-                            probe: Some((&worker, &mut admission)),
+                            outcome: &mut outcome,
                         },
                         program_completion,
                     )
@@ -2162,7 +2162,9 @@ impl Router {
                     // frees a half-open probe slot without an outcome.
                     return response;
                 }
-                self.record_worker_outcome(worker.as_ref(), status, admission);
+                if let Some(outcome) = outcome {
+                    outcome.record_status(status);
+                }
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {
@@ -3254,8 +3256,8 @@ impl RouterTrait for Router {
                 .is_some_and(|pin| pin.needs_request_load(policy.name())),
         );
         // A half-open worker admits one probe at a time. The admission is
-        // freed when the outcome is recorded (for a probe's stream, when it
-        // ends), or on any early return or cancellation.
+        // freed when the outcome is recorded (for a 2xx, when its body ends),
+        // or on any early return or cancellation.
         let (admission, load) = match self.admit_dispatch(&worker, path, load) {
             Ok(admitted) => admitted,
             Err(refusal) => {

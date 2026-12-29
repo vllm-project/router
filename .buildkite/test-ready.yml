@@ -65,7 +65,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
-        timeout_in_minutes: 25
+        timeout_in_minutes: 30
         env:
           KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
@@ -102,6 +102,16 @@ steps:
                     tests/python/e2e/reliability tests/python/e2e/function/observability -v \
                     -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
                     --junitxml=/tmp/kv-reliability/gdb/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v -n 4 \
+                    -m "ready and cpu" -k "not test_last_worker_detach_retains_only_within_idle_ttl" \
+                    --basetemp=/tmp/kv-reliability/mooncake \
+                    --junitxml=/tmp/kv-reliability/mooncake/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v \
+                    -m "ready and cpu" -k "test_last_worker_detach_retains_only_within_idle_ttl" \
+                    --basetemp=/tmp/kv-reliability/mooncake-timing \
+                    --junitxml=/tmp/kv-reliability/mooncake-timing/junit.xml
         artifact_paths:
           - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
@@ -195,6 +205,51 @@ steps:
       - "/tmp/kv-aware-hybrid/**/*.log"
       - "/tmp/kv-aware-hybrid/results.xml"
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
+
+  - label: ":satellite: Mooncake Store smoke (2 L4 GPUs)"
+    key: "mooncake-store-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 45
+    source_file_dependencies:
+      - .buildkite/test-ready.yml
+      - .buildkite/ci_mirror_hardwares.yml
+      - .buildkite/scripts/upload_pipeline.py
+      - src/
+      - wit/
+      - Cargo.toml
+      - Cargo.lock
+      - py_src/
+      - docker/Dockerfile.ci
+      - .buildkite/ci_apt_packages.conf
+      - .buildkite/scripts/install_packages.sh
+      - tests/python/e2e/function/mooncake_store/
+      - tests/python/e2e/function/helpers/
+      - tests/python/e2e/helpers/
+      - tests/python/helpers/
+      - pytest.ini
+      - pyproject.toml
+      - setup.py
+    mirror_hardwares: l4_2
+    command: |
+      bash <<'BASH'
+      set -euo pipefail
+      VLLM_ROUTER_BUILD_NO_RUST=1 python -m pip install --force-reinstall --no-deps --no-build-isolation .
+      export ROUTER_BIN=/usr/local/bin/vllm-router
+      mkdir -p /tmp/mooncake-store
+      python -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/mooncake_store \
+        -m 'ready and L4 and cuda and cards_2' \
+        --basetemp=/tmp/mooncake-store/pytest \
+        --junitxml=/tmp/mooncake-store/results.xml --durations=10 \
+        tests/python/e2e/function/mooncake_store/test_mooncake_store_real.py
+      BASH
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/mooncake-store/**/*.log"
+      - "/tmp/mooncake-store/**/*.json"
+      - "/tmp/mooncake-store/results.xml"
 
   # Probe both completion endpoints after the standard gRPC chat smoke.
   - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"

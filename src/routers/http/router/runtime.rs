@@ -72,41 +72,16 @@ impl WorkerAttempt {
 }
 
 impl Router {
-    /// A client error leaves a healthy worker available. Records the outcome
-    /// on the worker's circuit breaker against the attempt's admission, which
-    /// it then frees: an attempt admitted before the breaker's last transition
-    /// is counted but cannot close or reopen it. Does nothing when a
-    /// [`ProbeStream`] took the admission and records the outcome itself.
-    pub(super) fn record_worker_outcome(
+    pub(super) fn worker_outcome(
         &self,
-        worker: &dyn Worker,
-        status: StatusCode,
-        admission: Option<CircuitAdmission>,
-    ) {
-        if let Some(admission) = admission {
-            let success = status.is_success() || status.is_client_error();
-            record_admitted_outcome(worker, &self.worker_registry, admission, success);
-        }
-    }
-
-    /// Take over the outcome of a half-open probe whose stream started, so
-    /// that a [`ProbeStream`] judges it by how the stream ends. Leaves any
-    /// other admission in place, to be recorded by status.
-    pub(super) fn take_stream_probe(
-        &self,
-        worker: &Arc<dyn Worker>,
-        status: StatusCode,
-        admission: &mut Option<CircuitAdmission>,
-    ) -> Option<StreamProbe> {
-        let admission =
-            admission.take_if(|admission| status.is_success() && admission.is_probe())?;
-        let limit = worker.circuit_breaker().probe_limit(&admission)?;
-        Some(StreamProbe {
-            admission,
-            limit,
-            worker: worker.clone(),
+        worker: Arc<dyn Worker>,
+        admission: CircuitAdmission,
+    ) -> WorkerOutcome {
+        WorkerOutcome {
+            worker,
             registry: self.worker_registry.clone(),
-        })
+            admission,
+        }
     }
 
     /// Wait for the response to a streaming request, for a half-open probe no
@@ -114,17 +89,30 @@ impl Router {
     /// [`CircuitBreaker::await_stream_start`](crate::core::CircuitBreaker::await_stream_start).
     pub(super) async fn await_stream_start<F: Future>(
         &self,
-        worker: &Arc<dyn Worker>,
-        admission: &mut Option<CircuitAdmission>,
+        outcome: &mut Option<WorkerOutcome>,
         response: F,
     ) -> F::Output {
-        let fail = |admission| {
-            record_admitted_outcome(worker.as_ref(), &self.worker_registry, admission, false);
+        let Some(WorkerOutcome {
+            worker,
+            registry,
+            admission,
+        }) = outcome.take()
+        else {
+            return response.await;
         };
-        worker
+        let mut admission = Some(admission);
+        let response = worker
             .circuit_breaker()
-            .await_stream_start(admission, response, fail)
-            .await
+            .await_stream_start(&mut admission, response, |admission| {
+                record_admitted_outcome(worker.as_ref(), &registry, admission, false);
+            })
+            .await;
+        *outcome = admission.map(|admission| WorkerOutcome {
+            worker,
+            registry,
+            admission,
+        });
+        response
     }
 
     /// Admit a request to the worker it was routed to, after `load` (the
@@ -201,47 +189,175 @@ fn record_admitted_outcome(
     }
 }
 
-pub(super) struct StreamProbe {
-    admission: CircuitAdmission,
-    limit: ProbeLimit,
+/// Reports one attempt to the worker's circuit breaker. Consumed on use, so an
+/// attempt is counted once. Dropping it reports nothing and frees the probe slot
+/// it may hold.
+pub(super) struct WorkerOutcome {
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
+    admission: CircuitAdmission,
 }
 
-/// Worker stream that settles a half-open probe. A clean end is a success; a
-/// read error or a failed gRPC producer is a failure. A stream that outlives
-/// the [`ProbeLimit`] is settled early: a success if chunks still arrive, a
-/// failure if none has for that long. The client's stream goes on either way.
-/// A client that stops reading for that long leaves the probe undecided.
-/// Dropping it first (the client left or stopped reading) says nothing about
-/// the worker, so it frees the probe slot with no outcome.
-pub(super) struct ProbeStream<S> {
-    inner: S,
-    probe: Option<StreamProbe>,
-    /// Set for gRPC, whose errors reach the body as an ordinary SSE frame.
-    grpc_task: Option<crate::backend::grpc::GrpcStreamTask>,
+impl WorkerOutcome {
+    /// A client error leaves a healthy worker available.
+    pub(super) fn record_status(self, status: StatusCode) {
+        self.record(status.is_success() || status.is_client_error());
+    }
+
+    pub(super) fn record(self, success: bool) {
+        record_admitted_outcome(
+            self.worker.as_ref(),
+            &self.registry,
+            self.admission,
+            success,
+        );
+    }
+
+    /// Start the limit for a half-open probe whose body has begun. `None` for any
+    /// other attempt.
+    fn probe_limit(&self) -> Option<ProbeLimit> {
+        self.worker.circuit_breaker().probe_limit(&self.admission)
+    }
 }
 
-impl<S> ProbeStream<S> {
-    pub(super) fn new(inner: S, probe: Option<StreamProbe>) -> Self {
+/// How a half-open probe's body settles it.
+enum ProbeVerdict {
+    Undecided,
+    Outcome(bool),
+    /// The body says nothing about the worker: free the slot with no outcome.
+    Unknown,
+}
+
+/// Apply the [`ProbeLimit`] to a poll that did not end the body: a success if
+/// chunks still arrive after it, a failure if none has for that long.
+fn poll_probe_limit<T>(
+    limit: &mut ProbeLimit,
+    item: &Poll<T>,
+    cx: &mut Context<'_>,
+) -> ProbeVerdict {
+    if item.is_pending() {
+        return match limit.poll_silent(cx) {
+            Poll::Ready(()) => ProbeVerdict::Outcome(false),
+            Poll::Pending => ProbeVerdict::Undecided,
+        };
+    }
+    match limit.on_chunk() {
+        ProbeChunk::Undecided => ProbeVerdict::Undecided,
+        ProbeChunk::Passed => ProbeVerdict::Outcome(true),
+        ProbeChunk::Unknown => ProbeVerdict::Unknown,
+    }
+}
+
+/// Reports the outcome of a 2xx response when its body ends. A success resets
+/// the breaker's failure count, so recording one at the headers would hide a
+/// worker that breaks every body. This wraps the bytes read from the worker, so
+/// the only error a client can cause is the request timeout, which keeps running
+/// while a slow client holds up the reads.
+///
+/// A half-open probe needs evidence that the worker recovered, so a body that
+/// the client left or held up frees its slot with no outcome, and a body that
+/// outlives the [`ProbeLimit`] is settled early. The client's response goes on
+/// either way.
+pub(super) struct OutcomeStream<S> {
+    body: S,
+    outcome: Option<WorkerOutcome>,
+    /// Set for a half-open probe.
+    limit: Option<ProbeLimit>,
+    /// The last poll had to wait, so everything the worker sent has been read.
+    /// A slow client can't hold up the next poll: readers stop only after a chunk
+    /// they can't pass on yet.
+    waiting_for_worker: bool,
+}
+
+impl<S> OutcomeStream<S> {
+    pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
         Self {
-            inner,
-            probe,
-            grpc_task: None,
+            body,
+            limit: outcome.as_ref().and_then(WorkerOutcome::probe_limit),
+            outcome,
+            waiting_for_worker: false,
         }
     }
 }
 
+impl<S, T> futures_util::Stream for OutcomeStream<S>
+where
+    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+{
+    type Item = reqwest::Result<T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.body).poll_next(cx);
+        let was_waiting_for_worker =
+            std::mem::replace(&mut self.waiting_for_worker, item.is_pending());
+        if self.outcome.is_none() {
+            return item;
+        }
+        let verdict = match (&item, self.limit.as_mut()) {
+            (Poll::Ready(None), _) => ProbeVerdict::Outcome(true),
+            // The timeout is the worker's fault if it expired while waiting for the
+            // worker. Otherwise it expired while a slow client held up the reads.
+            (Poll::Ready(Some(Err(error))), limit) => {
+                match (error.is_timeout() && !was_waiting_for_worker, limit) {
+                    (true, Some(_)) => ProbeVerdict::Unknown,
+                    (slow_client, _) => ProbeVerdict::Outcome(slow_client),
+                }
+            }
+            (item, Some(limit)) => poll_probe_limit(limit, item, cx),
+            (_, None) => ProbeVerdict::Undecided,
+        };
+        match verdict {
+            ProbeVerdict::Undecided => {}
+            ProbeVerdict::Outcome(success) => {
+                if let Some(outcome) = self.outcome.take() {
+                    outcome.record(success);
+                }
+            }
+            ProbeVerdict::Unknown => self.outcome = None,
+        }
+        item
+    }
+}
+
+impl<S> Drop for OutcomeStream<S> {
+    /// The body was dropped before it ended: the client left or stalled. That is
+    /// not a worker failure, and clients may close right after `[DONE]`. It does
+    /// not show that a worker recovered either, so a probe only frees its slot.
+    fn drop(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            if self.limit.is_none() {
+                outcome.record(true);
+            }
+        }
+    }
+}
+
+/// gRPC worker stream that settles a half-open probe as [`OutcomeStream`] does
+/// for HTTP. A read error or a failed producer is a failure. Dropping it first
+/// frees the probe slot with no outcome.
+struct GrpcProbeStream<S> {
+    inner: S,
+    probe: Option<(WorkerOutcome, ProbeLimit)>,
+    /// gRPC errors reach the body as an ordinary SSE frame.
+    grpc_task: Option<crate::backend::grpc::GrpcStreamTask>,
+}
+
+/// Take over the outcome of a half-open probe whose gRPC stream started, so that
+/// it is judged by how the stream ends. Leaves any other outcome in place, to be
+/// recorded by status.
 pub(super) fn settle_probe_at_grpc_stream_end(
     response: Response,
-    probe: Option<StreamProbe>,
+    outcome: &mut Option<WorkerOutcome>,
 ) -> Response {
+    let probe = outcome
+        .take_if(|outcome| response.status().is_success() && outcome.admission.is_probe())
+        .and_then(|outcome| outcome.probe_limit().map(|limit| (outcome, limit)));
     if probe.is_none() {
         return response;
     }
     let grpc_task = response.extensions().get().cloned();
     let (parts, body) = response.into_parts();
-    let stream = ProbeStream {
+    let stream = GrpcProbeStream {
         inner: body.into_data_stream(),
         probe,
         grpc_task,
@@ -249,7 +365,7 @@ pub(super) fn settle_probe_at_grpc_stream_end(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-impl<S, T, E> futures_util::Stream for ProbeStream<S>
+impl<S, T, E> futures_util::Stream for GrpcProbeStream<S>
 where
     S: futures_util::Stream<Item = Result<T, E>> + Unpin,
 {
@@ -257,34 +373,26 @@ where
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = Pin::new(&mut self.inner).poll_next(cx);
-        let Some(probe) = self.probe.as_mut() else {
+        let Some((_, limit)) = self.probe.as_mut() else {
             return item;
         };
-        // `None`: the stream says nothing about the worker.
-        let success = match &item {
-            Poll::Ready(None) => Some(true),
-            Poll::Ready(Some(Err(_))) => Some(false),
-            Poll::Ready(Some(Ok(_))) => match probe.limit.on_chunk() {
-                ProbeChunk::Undecided => return item,
-                ProbeChunk::Passed => Some(true),
-                ProbeChunk::Unknown => None,
-            },
-            Poll::Pending if probe.limit.poll_silent(cx).is_ready() => Some(false),
-            _ => return item,
+        let verdict = match &item {
+            Poll::Ready(None) => ProbeVerdict::Outcome(true),
+            Poll::Ready(Some(Err(_))) => ProbeVerdict::Outcome(false),
+            item => poll_probe_limit(limit, item, cx),
         };
-        if let Some(probe) = self.probe.take() {
-            let grpc_failed = self
-                .grpc_task
-                .as_ref()
-                .is_some_and(|task| task.has_failed());
-            let success = if grpc_failed { Some(false) } else { success };
-            if let Some(success) = success {
-                record_admitted_outcome(
-                    probe.worker.as_ref(),
-                    &probe.registry,
-                    probe.admission,
-                    success,
-                );
+        if matches!(verdict, ProbeVerdict::Undecided) {
+            return item;
+        }
+        let failed = self
+            .grpc_task
+            .as_ref()
+            .is_some_and(|task| task.has_failed());
+        if let Some((outcome, _)) = self.probe.take() {
+            match verdict {
+                _ if failed => outcome.record(false),
+                ProbeVerdict::Outcome(success) => outcome.record(success),
+                _ => {}
             }
         }
         item
@@ -513,6 +621,64 @@ mod tests {
     use crate::policies::{
         regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
     };
+
+    type TestBody =
+        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<()>>>>;
+
+    /// A worker whose open circuit becomes half-open at once.
+    fn worker_with_breaker(failure_threshold: u32) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
+                .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                    failure_threshold,
+                    success_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        )
+    }
+
+    fn start_body(worker: &Arc<dyn Worker>, broken: bool) -> TestBody {
+        let outcome = WorkerOutcome {
+            worker: worker.clone(),
+            registry: Arc::new(WorkerRegistry::new()),
+            admission: worker.circuit_breaker().try_admit().expect("admitted"),
+        };
+        let error = || reqwest::Client::new().get("https://").build().unwrap_err();
+        let items = if broken { vec![Err(error())] } else { vec![] };
+        OutcomeStream::new(futures_util::stream::iter(items), Some(outcome))
+    }
+
+    async fn finish_body(body: TestBody) {
+        futures_util::StreamExt::count(body).await;
+    }
+
+    /// Streams that started before the circuit opened must not decide whether the
+    /// worker has recovered.
+    #[tokio::test]
+    async fn late_stream_outcomes_do_not_drive_recovery() {
+        use crate::core::CircuitState;
+        let worker = worker_with_breaker(1);
+        let breaker = worker.circuit_breaker();
+
+        let complete = start_body(&worker, false);
+        let abandoned = start_body(&worker, false);
+        let broken = start_body(&worker, true);
+        worker.record_outcome(false);
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+
+        finish_body(complete).await;
+        drop(abandoned);
+        finish_body(broken).await;
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert_eq!(
+            (breaker.total_successes(), breaker.total_failures()),
+            (2, 2)
+        );
+
+        finish_body(start_body(&worker, false)).await;
+        assert_eq!(breaker.state(), CircuitState::Closed);
+    }
 
     #[test]
     fn program_adopts_kv_receipt_and_cancellation_frees_only_its_slot() {

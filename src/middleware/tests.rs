@@ -1,4 +1,166 @@
 use super::*;
+use crate::{routers::RouterFactory, server::AppContext};
+use axum::{body::Body, middleware::from_fn_with_state, Extension, Router};
+use futures::FutureExt;
+use tower::ServiceExt;
+
+async fn echoed_request_id(request: Request) -> String {
+    let app = Router::new()
+        .fallback(
+            |Extension(RequestId(id)): Extension<RequestId>| async move {
+                (StatusCode::BAD_GATEWAY, [("x-request-id", "upstream")], id)
+            },
+        )
+        .layer(RequestIdLayer::new(vec![
+            "x-correlation-id".into(),
+            "x-request-id".into(),
+        ]));
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), id.as_bytes());
+    id
+}
+
+#[tokio::test]
+async fn request_id_uses_the_first_text_header_even_on_error_responses() {
+    for (primary, expected) in [
+        (HeaderValue::from_static("preferred"), "preferred"),
+        (HeaderValue::from_bytes(b"\xff").unwrap(), "fallback"),
+    ] {
+        let request = Request::post("/v1/chat/completions")
+            .header("x-request-id", "fallback")
+            .header("x-correlation-id", primary)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(echoed_request_id(request).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn generated_request_id_matches_the_endpoint_and_ignores_the_query() {
+    for (path, prefix) in [
+        ("/v1/chat/completions", "chatcmpl-"),
+        ("/v1/completions", "cmpl-"),
+        ("/inference/v1/generate", "gnt-"),
+        ("/v1/embeddings?next=/generate", "req-"),
+    ] {
+        let request = Request::post(path).body(Body::empty()).unwrap();
+        let id = echoed_request_id(request).await;
+        let suffix = id
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("{path}: {id}"));
+        assert_eq!(suffix.len(), 24);
+        assert!(suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    }
+}
+
+async fn limited_app(
+    capacity: usize,
+    queue_size: usize,
+) -> (Router, Arc<TokenBucket>, Option<QueueProcessor>) {
+    let context = Arc::new(
+        AppContext::new(
+            Default::default(),
+            reqwest::Client::new(),
+            capacity,
+            None,
+            vec![],
+        )
+        .unwrap(),
+    );
+    let bucket = context.rate_limiter.clone();
+    let (limiter, processor) =
+        ConcurrencyLimiter::new(bucket.clone(), queue_size, Duration::from_secs(5));
+    let state = Arc::new(AppState {
+        router: Arc::from(RouterFactory::create_router(&context).await.unwrap()),
+        context,
+        concurrency_queue_tx: limiter.queue_tx,
+        router_manager: None,
+    });
+    let app = Router::new()
+        .fallback(|| async { StatusCode::BAD_GATEWAY })
+        .layer(from_fn_with_state(state, concurrency_limit_middleware));
+    (app, bucket, processor)
+}
+
+#[tokio::test]
+async fn immediate_admission_returns_the_token_even_when_the_handler_fails() {
+    let (app, bucket, _) = limited_app(1, 0).await;
+    let request = Request::post("/v1/completions")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(bucket.try_acquire(1.0).await.is_ok());
+}
+
+#[tokio::test]
+async fn disabled_or_full_queue_rejects_with_retry_after() {
+    let request = || {
+        Request::post("/v1/completions")
+            .body(Body::empty())
+            .unwrap()
+    };
+    // Zero capacity keeps the bucket empty regardless of wall-clock refills.
+    let (disabled, _, _) = limited_app(0, 0).await;
+    let (enabled, _, _processor) = limited_app(0, 1).await;
+    let mut waiting = Box::pin(enabled.clone().oneshot(request()));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    for app in [disabled, enabled] {
+        let response = app
+            .oneshot(request())
+            .now_or_never()
+            .expect("overload must reject without waiting for a permit")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    }
+}
+
+#[tokio::test]
+async fn embeddings_queue_gauge_balances_on_permit_timeout_and_channel_close() {
+    let (app, _, processor) = limited_app(0, 1).await;
+    let mut processor = processor.unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+
+    for (permit, expected) in [
+        (Some(Ok(())), StatusCode::BAD_GATEWAY),
+        (
+            Some(Err(StatusCode::REQUEST_TIMEOUT)),
+            StatusCode::REQUEST_TIMEOUT,
+        ),
+        (None, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let request = Request::post("/v1/embeddings").body(Body::empty()).unwrap();
+        let mut response = Box::pin(app.clone().oneshot(request));
+        assert!(futures::poll!(&mut response).is_pending());
+        assert!(handle
+            .render()
+            .contains("vllm_router_embeddings_queue_size 1\n"));
+
+        // Drive the permit channel directly instead of racing a background worker.
+        let queued = processor.queue_rx.try_recv().unwrap();
+        match permit {
+            Some(result) => queued.permit_tx.send(result).unwrap(),
+            None => drop(queued.permit_tx),
+        }
+        let response = response.now_or_never().expect("permit resolved").unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(handle
+            .render()
+            .contains("vllm_router_embeddings_queue_size 0\n"));
+    }
+}
 
 async fn queue_results(queue_timeout: Duration, age: Duration) -> [Result<(), StatusCode>; 2] {
     let now = Instant::now();
