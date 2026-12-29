@@ -387,10 +387,10 @@ where
         }
         let task = self.grpc_task.as_ref();
         let failed = task.is_some_and(|task| task.has_failed());
-        let client_stalled = task.is_some_and(|task| task.client_stalled());
+        let client_ended = task.is_some_and(|task| task.client_ended());
         if let Some((outcome, _)) = self.probe.take() {
             match verdict {
-                _ if failed && client_stalled => {}
+                _ if failed && client_ended => {}
                 _ if failed => outcome.record(false),
                 ProbeVerdict::Outcome(success) => outcome.record(success),
                 _ => {}

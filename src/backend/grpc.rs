@@ -4,6 +4,7 @@
 //! Channel cache is per connect URI.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,7 @@ const GRPC_SSE_QUEUE_CHUNKS: usize = 8;
 /// Emitted after the chunks that already fit, when the client stays connected
 /// and does not read within `request_timeout`. Not a normal token frame, and
 /// not `data: [DONE]`.
-pub(crate) const GRPC_SSE_STALL_ERROR: &str =
+const GRPC_SSE_STALL_ERROR: &str =
     "data: {\"error\":\"gRPC stream stalled because the client stopped reading\"}\n\n";
 
 #[derive(Clone, Copy)]
@@ -213,8 +214,7 @@ pub struct GrpcStreamTask {
     handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     output_frame: Option<OutputFrameConsumer>,
     failed: Option<watch::Receiver<bool>>,
-    /// The line that ends the body, if the stream did not finish.
-    terminal: Option<watch::Receiver<Option<String>>>,
+    client_ended: Arc<AtomicBool>,
 }
 
 impl GrpcStreamTask {
@@ -225,7 +225,7 @@ impl GrpcStreamTask {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: None,
             failed: None,
-            terminal: None,
+            client_ended: Arc::default(),
         }
     }
 
@@ -237,7 +237,7 @@ impl GrpcStreamTask {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: Some(output_frame),
             failed: None,
-            terminal: None,
+            client_ended: Arc::default(),
         }
     }
 
@@ -246,8 +246,8 @@ impl GrpcStreamTask {
         self
     }
 
-    pub(crate) fn with_terminal(mut self, terminal: watch::Receiver<Option<String>>) -> Self {
-        self.terminal = Some(terminal);
+    pub(crate) fn with_client_ended(mut self, client_ended: Arc<AtomicBool>) -> Self {
+        self.client_ended = client_ended;
         self
     }
 
@@ -280,12 +280,10 @@ impl GrpcStreamTask {
         self.failed.as_ref().is_some_and(|failed| *failed.borrow())
     }
 
-    /// Whether the stream ended because the client stopped reading, which says
-    /// nothing about the worker. Set before [`Self::has_failed`].
-    pub(crate) fn client_stalled(&self) -> bool {
-        self.terminal
-            .as_ref()
-            .is_some_and(|line| line.borrow().as_deref() == Some(GRPC_SSE_STALL_ERROR))
+    /// Whether a failed stream ended because the client stopped reading or
+    /// left, which says nothing about the worker. Set before [`Self::has_failed`].
+    pub(crate) fn client_ended(&self) -> bool {
+        self.client_ended.load(Ordering::Acquire)
     }
 
     pub fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -978,6 +976,8 @@ where
     // Set before the frame that reports the failure is queued, so a reader of
     // that frame already sees it.
     let (failed_tx, failed_rx) = watch::channel(false);
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let producer_client_ended = client_ended.clone();
     let (stall_arm_tx, stall_arm_rx) = watch::channel(false);
     let producer = tokio::spawn(async move {
         let mut stall_arm = stall_arm_rx;
@@ -1205,13 +1205,17 @@ where
         if finished {
             abort.disarm();
         } else {
+            // A worker failure is already set at this point.
+            if !*failed_tx.borrow() {
+                producer_client_ended.store(true, Ordering::Release);
+            }
             failed_tx.send_replace(true);
         }
     });
 
     let body = Body::from_stream(GrpcSseBody {
         rx,
-        terminal: terminal_rx.clone(),
+        terminal: terminal_rx,
         finished: false,
         stall_arm: Some(stall_arm_tx),
     });
@@ -1228,7 +1232,7 @@ where
     response.extensions_mut().insert(
         GrpcStreamTask::with_output_frame(producer, output_frame)
             .with_failure(failed_rx)
-            .with_terminal(terminal_rx),
+            .with_client_ended(client_ended),
     );
     response
 }
@@ -2011,34 +2015,38 @@ mod tests {
         assert!(pulled.load(Ordering::Relaxed) > GRPC_SSE_QUEUE_CHUNKS);
     }
 
-    /// Both end the body with an error line; only the upstream error is the
-    /// worker's failure.
+    /// A client that stops reading ends the stream, unless the worker had
+    /// already failed: a stall after an abort does not hide the abort.
     #[tokio::test]
-    async fn a_client_stall_is_told_apart_from_an_upstream_error() {
-        for stall in [true, false] {
-            let pulled = Arc::new(AtomicUsize::new(0));
-            let timeout = Duration::from_millis(200);
-            let response = if stall {
-                let (left, total) = (100, 100);
-                let frames = ReadyFrames {
-                    left,
-                    total,
-                    pulled,
-                };
-                stream_ready(frames, timeout).await
-            } else {
-                let left = GRPC_SSE_QUEUE_CHUNKS;
-                stream_ready(FramesThenPending { left, pulled }, timeout).await
-            };
+    async fn a_client_stall_is_told_apart_from_a_worker_failure() {
+        for (case, frames, client_ended) in [
+            ("stall", GRPC_SSE_QUEUE_CHUNKS + 2, true),
+            ("upstream timeout", GRPC_SSE_QUEUE_CHUNKS, false),
+            ("abort, then stall", GRPC_SSE_QUEUE_CHUNKS + 1, false),
+        ] {
+            let aborts = case.starts_with("abort");
+            let stream = futures_util::stream::iter((0..frames).map(move |index| {
+                let last = aborts && index + 1 == frames;
+                let mut frame = token_frame(index, last);
+                if let Some(info) = frame.outputs.as_mut().unwrap().finish_info.as_mut() {
+                    info.finish_reason =
+                        crate::backend::pb::finish_info::FinishReason::Aborted as i32;
+                }
+                Ok(frame)
+            }))
+            .chain(futures_util::stream::pending());
+            let response = stream_ready(stream, Duration::from_millis(200)).await;
             let task = response.extensions().get::<GrpcStreamTask>().cloned();
             let task = task.expect("stream task");
             let mut body = response.into_body().into_data_stream();
             body.next().await.expect("handoff").expect("chunk");
-            tokio::time::timeout(Duration::from_secs(10), task.failure())
+            let producer = task.take().expect("producer");
+            tokio::time::timeout(Duration::from_secs(10), producer)
                 .await
-                .expect("the stream ends while the body stays unread");
-            assert!(task.has_failed());
-            assert_eq!(task.client_stalled(), stall);
+                .expect("the stream ends while the body stays unread")
+                .unwrap();
+            assert!(task.has_failed(), "{case}");
+            assert_eq!(task.client_ended(), client_ended, "{case}");
         }
     }
 

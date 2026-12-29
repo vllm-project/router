@@ -9938,7 +9938,7 @@ async fn grpc_error_frame_at_the_limit_fails_the_probe() {
 #[tokio::test(start_paused = true)]
 async fn grpc_client_stall_does_not_fail_the_probe() {
     use super::runtime::settle_probe_at_grpc_stream_end;
-    use crate::backend::grpc::{GrpcStreamTask, GRPC_SSE_STALL_ERROR};
+    use crate::backend::grpc::GrpcStreamTask;
     use crate::core::CircuitState;
 
     let router = create_test_regular_router();
@@ -9949,12 +9949,6 @@ async fn grpc_client_stall_does_not_fail_the_probe() {
         let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
         let (upstream, body) =
             tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
-        let last = if stalled {
-            GRPC_SSE_STALL_ERROR
-        } else {
-            "data: {\"error\":\"x\"}\n\n"
-        };
-        let (_terminal, line) = tokio::sync::watch::channel(Some(last.to_string()));
         let (_failed, failed) = tokio::sync::watch::channel(true);
         let mut response = Response::new(Body::from_stream(
             tokio_stream::wrappers::UnboundedReceiverStream::new(body),
@@ -9962,14 +9956,14 @@ async fn grpc_client_stall_does_not_fail_the_probe() {
         response.extensions_mut().insert(
             GrpcStreamTask::new(tokio::spawn(async {}))
                 .with_failure(failed)
-                .with_terminal(line),
+                .with_client_ended(Arc::new(stalled.into())),
         );
         let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
             .into_body()
             .into_data_stream();
         tokio::time::sleep(Duration::from_secs(paused)).await;
         upstream.send(Ok("data: {}\n\n")).unwrap();
-        upstream.send(Ok(last)).unwrap();
+        upstream.send(Ok("data: {\"error\":\"x\"}\n\n")).unwrap();
         drop(upstream);
         while let Some(chunk) = stream.next().await {
             chunk.unwrap();
