@@ -232,12 +232,12 @@ impl PrefillBypass {
 
 impl PdRuntime {
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
-    pub(super) async fn send_http_decode(
+    pub(super) fn prepare_http_decode(
         &self,
         (url, rank): (&str, Option<usize>),
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> otel_http::PreparedClientRequest {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
@@ -252,8 +252,6 @@ impl PdRuntime {
             },
         )
         .with_error_description(pd_error_description)
-        .send()
-        .await
     }
 
     pub(super) async fn try_prefill_bypass(
@@ -390,8 +388,9 @@ impl PdRuntime {
             let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
-            let sent = self.send_http_decode(target, &id, (request, path, headers));
-            let response = sent.instrument(dispatch).await;
+            let prepared = dispatch
+                .in_scope(|| self.prepare_http_decode(target, &id, (request, path, headers)));
+            let response = prepared.send().instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
             let local = local_http_response(response, request["stream"] == true, attempt, base);

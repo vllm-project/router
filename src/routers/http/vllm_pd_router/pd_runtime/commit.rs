@@ -22,10 +22,11 @@ impl PdRuntime {
         request: &Value,
         headers: Option<&HeaderMap>,
         pin_to_provisional: bool,
+        lease_deadline: Option<tokio::time::Instant>,
     ) -> Result<Arc<dyn Worker>, DecodeCommitError> {
         let mut refresh = DecodeCommitRefresh {
             tokens: input.decode_tokens.clone(),
-            deadline: None,
+            deadline: lease_deadline,
         };
         match self
             .try_commit_decode(
@@ -41,13 +42,18 @@ impl PdRuntime {
             Err(DecodeCommitError::NoEligibleWorker) => {}
             result => return result,
         }
-        if !self.pd_decode_commit_wait.is_zero() {
+        let now = tokio::time::Instant::now();
+        let wait = lease_deadline.map_or(self.pd_decode_commit_wait, |deadline| {
+            self.pd_decode_commit_wait
+                .min(deadline.saturating_duration_since(now))
+        });
+        if !wait.is_zero() {
             let _wait = HeldKvWait(Instant::now());
-            let deadline = tokio::time::Instant::now()
-                .checked_add(self.pd_decode_commit_wait)
+            let deadline = now
+                .checked_add(wait)
                 .ok_or(DecodeCommitError::InvalidDeadline)?;
             refresh.deadline = Some(deadline);
-            let mut retry_delay = Duration::from_millis(10).min(self.pd_decode_commit_wait / 2);
+            let mut retry_delay = Duration::from_millis(10).min(wait / 2);
             let timer_resolution = Duration::from_millis(1);
             loop {
                 if retry_delay < timer_resolution {

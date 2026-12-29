@@ -86,7 +86,13 @@ pub(crate) struct KvHandoff {
     /// Engine `GenerateRequest.request_id`; the OpenAI response id is separate.
     pub engine_request_id: Option<String>,
     pub kv_transfer_params: Option<serde_json::Value>,
+    /// Latest time to start GenerateStream, independent of the response timeout.
+    pub dispatch_by: Option<tokio::time::Instant>,
 }
+
+/// Distinguish a local refusal before GenerateStream from a worker's 503.
+#[derive(Clone, Copy)]
+pub(crate) struct KvHandoffExpired;
 
 tokio::task_local! {
     static LEG_DONE: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>>;
@@ -274,7 +280,7 @@ async fn collect_prefill<S>(
     open: impl std::future::Future<Output = Result<S, tonic::Status>>,
     mut on_progress: impl FnMut(u64),
     deadline: tokio::time::Instant,
-) -> Result<FinishInfo, tonic::Status>
+) -> Result<(FinishInfo, tokio::time::Instant), tonic::Status>
 where
     S: Stream<Item = Result<GenerateResponse, tonic::Status>> + Unpin,
 {
@@ -283,11 +289,13 @@ where
         let mut stream = open.await?;
         let mut finish = None;
         while let Some(message) = stream.try_next().await? {
+            // Preserve the arrival time of the handoff we return. Waiting
+            // for the rest of the stream must not restart a KV lease.
+            if let Some(info) = message.outputs.and_then(|output| output.finish_info) {
+                finish = Some((info, tokio::time::Instant::now()));
+            }
             if let Some(progress) = message.prefill_progress {
                 on_progress(progress.remaining_prefill_tokens);
-            }
-            if let Some(info) = message.outputs.and_then(|output| output.finish_info) {
-                finish = Some(info);
             }
         }
         finish.ok_or_else(|| tonic::Status::internal("prefill stream ended without a finish frame"))
@@ -383,7 +391,7 @@ impl GrpcEngineBackend {
         engine_request_id: String,
         kv_transfer_params: &serde_json::Value,
         on_progress: Option<impl FnMut(u64)>,
-    ) -> Result<Option<serde_json::Value>, Response> {
+    ) -> Result<(Option<serde_json::Value>, tokio::time::Instant), Response> {
         let mut proto = chat_to_generate_request(
             prepared.request.as_ref(),
             prepared.tokenized.token_ids.as_ref().to_vec(),
@@ -421,16 +429,21 @@ impl GrpcEngineBackend {
                 abort.answered();
                 Ok(stream)
             };
-            collect_prefill(open, report, deadline).await.map(Some)
+            collect_prefill(open, report, deadline)
+                .await
+                .map(|(finish, received)| (Some(finish), received))
         } else {
             match tokio::time::timeout_at(deadline, client.generate(tonic_req)).await {
-                Ok(response) => {
-                    response.map(|r| r.into_inner().outputs.and_then(|o| o.finish_info))
-                }
+                Ok(response) => response.map(|r| {
+                    (
+                        r.into_inner().outputs.and_then(|o| o.finish_info),
+                        tokio::time::Instant::now(),
+                    )
+                }),
                 Err(_) => Err(tonic::Status::deadline_exceeded("prefill timeout")),
             }
         };
-        let finish = match result {
+        let (finish, received) = match result {
             Ok(finish) => {
                 abort.disarm();
                 finish
@@ -462,9 +475,10 @@ impl GrpcEngineBackend {
             warn!(%engine_request_id, "prefill Generate finished aborted");
             return Err((StatusCode::BAD_GATEWAY, "grpc Generate: prefill aborted").into_response());
         }
-        Ok(finish
+        let params = finish
             .and_then(|finish| finish.kv_transfer_params)
-            .map(|params| proto_struct_to_json(&params)))
+            .map(|params| proto_struct_to_json(&params));
+        Ok((params, received))
     }
 
     pub(crate) async fn dispatch_prepared(
@@ -521,7 +535,23 @@ impl GrpcEngineBackend {
         }
 
         let t_connect = Instant::now();
-        let channel = match self.channel_for(worker_url).await {
+        let connect = self.channel_for(worker_url);
+        let connected = match handoff.dispatch_by {
+            Some(deadline) => match tokio::time::timeout_at(deadline, connect).await {
+                Ok(result) if tokio::time::Instant::now() < deadline => result,
+                // Do not arm Control.Abort for a request we never sent.
+                _ => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Extension(KvHandoffExpired),
+                        (),
+                    )
+                        .into_response()
+                }
+            },
+            None => connect.await,
+        };
+        let channel = match connected {
             Ok(c) => c,
             Err(e) => {
                 error!(error = %e, "grpc backend connect failed");
@@ -1311,9 +1341,12 @@ mod tests {
         assert_eq!(reports, [8]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn prefill_keeps_the_last_finish_and_requires_one() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        use tokio_stream::StreamExt;
+
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(10);
         let collect = |counts: Vec<u32>| {
             let frames = counts.into_iter().map(|num_output_tokens| {
                 Ok(GenerateResponse {
@@ -1327,13 +1360,16 @@ mod tests {
                     ..Default::default()
                 })
             });
-            collect_prefill(
-                async move { Ok(tokio_stream::iter(frames)) },
-                |_| {},
-                deadline,
-            )
+            // A trailing frame delays EOF without replacing the handoff.
+            let stream = tokio_stream::iter(frames)
+                .chain(tokio_stream::once(Ok(GenerateResponse::default())))
+                .throttle(Duration::from_secs(1));
+            collect_prefill(async move { Ok(Box::pin(stream)) }, |_| {}, deadline)
         };
-        assert_eq!(collect(vec![1, 2]).await.unwrap().num_output_tokens, 2);
+        let (finish, received) = collect(vec![1, 2]).await.unwrap();
+        assert_eq!(finish.num_output_tokens, 2);
+        assert!(received >= start + Duration::from_secs(1));
+        assert!(received.elapsed() >= Duration::from_secs(1));
         assert!(collect(vec![]).await.is_err());
     }
 

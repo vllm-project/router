@@ -161,7 +161,7 @@ impl PdRuntime {
 
         let prefill_result = self
             .grpc_frontend
-            .prefill_streaming(
+            .prefill_streaming_with_arrival(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
@@ -171,10 +171,10 @@ impl PdRuntime {
             .instrument(attempt.dispatch_span(KvDecisionStage::Prefill))
             .await;
         attempt.finish_prefill();
-        let prefill_kv = match prefill_result {
-            Ok(kv) => {
+        let (prefill_kv, received) = match prefill_result {
+            Ok(handoff) => {
                 attempt.prefill_completed(self.pd_held_kv_mode);
-                kv
+                handoff
             }
             Err(response) => {
                 attempt.release();
@@ -189,10 +189,10 @@ impl PdRuntime {
             Some(kv) => json!({ "kv_transfer_params": kv }),
             None => json!({}),
         };
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+        let Ok(dispatch_by) = self.decode_lease_deadline(&prefill_response_json, received) else {
             attempt.release();
             return Self::invalid_grpc_mooncake_v2_handoff(&prefill_base_url, path, start_time);
-        }
+        };
 
         // Prefill is done, so the decode pool can be read live. The committed
         // worker replaces the admission-time pick for dispatch and metrics;
@@ -205,10 +205,10 @@ impl PdRuntime {
                     Some(&prefill_response_json),
                 );
                 match self
-                    .select_and_commit_decode(attempt, input, request, headers, pinned)
+                    .select_and_commit_decode(attempt, input, request, headers, pinned, dispatch_by)
                     .await
                 {
-                    Ok(worker) => worker,
+                    Ok(selected) => selected,
                     Err(error) => {
                         RouterMetrics::record_pd_error("server_selection");
                         RouterMetrics::record_pd_request(path);
@@ -237,9 +237,24 @@ impl PdRuntime {
         attempt.begin_decode();
         let response = self
             .grpc_frontend
-            .dispatch_decode(decode_worker.url(), prepared, request_id, decode_params)
+            .dispatch_decode_before(
+                decode_worker.url(),
+                prepared,
+                request_id,
+                decode_params,
+                dispatch_by,
+            )
             .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
             .await;
+        if response
+            .extensions()
+            .get::<crate::backend::grpc::KvHandoffExpired>()
+            .is_some()
+        {
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            return DecodeCommitError::NoEligibleWorker.response(attempt);
+        }
         let decode_outcome = grpc_decode_outcome(&response);
         let response = own_grpc_decode(response, attempt);
 

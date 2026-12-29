@@ -360,6 +360,7 @@ impl EngineFrontend {
                 None::<fn(u64)>,
             )
             .await
+            .map(|(params, _)| params)
     }
 
     /// P/D prefill leg as a stream, reporting each prefill progress update.
@@ -371,6 +372,26 @@ impl EngineFrontend {
         kv_transfer_params: &serde_json::Value,
         on_progress: impl FnMut(u64),
     ) -> Result<Option<serde_json::Value>, Response> {
+        self.prefill_streaming_with_arrival(
+            worker_url,
+            prepared,
+            engine_request_id,
+            kv_transfer_params,
+            on_progress,
+        )
+        .await
+        .map(|(params, _)| params)
+    }
+
+    /// Sequential P/D needs the finish frame's arrival time to bound Decode retries.
+    pub(crate) async fn prefill_streaming_with_arrival(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: impl FnMut(u64),
+    ) -> Result<(Option<serde_json::Value>, tokio::time::Instant), Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
@@ -391,9 +412,28 @@ impl EngineFrontend {
         engine_request_id: String,
         kv_transfer_params: Option<serde_json::Value>,
     ) -> Response {
+        self.dispatch_decode_before(
+            worker_url,
+            prepared,
+            engine_request_id,
+            kv_transfer_params,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_decode_before(
+        &self,
+        worker_url: &str,
+        prepared: PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: Option<serde_json::Value>,
+        dispatch_by: Option<tokio::time::Instant>,
+    ) -> Response {
         let handoff = KvHandoff {
             engine_request_id: Some(engine_request_id),
             kv_transfer_params,
+            dispatch_by,
         };
         self.grpc
             .dispatch_prepared(worker_url, prepared, None, None, handoff, None)
