@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -128,6 +130,45 @@ pub struct MockVllmRs {
     pub progress: Vec<u64>,
     /// Hold the output until the test has observed the progress frames.
     pub progress_gate: Option<HoldGate>,
+    /// When set, answer as a gRPC EPD encoder / PD / P / D. `None` keeps the
+    /// stock Generate reply used by L1 and the in-process router tests.
+    pub epd_role: Option<EpdMockRole>,
+    /// Encoder: mark every handle `unavailable` and omit kwargs.
+    pub epd_unavailable: bool,
+    /// Prefill / PD: omit `FinishInfo.kv_transfer_params`.
+    pub epd_no_kv: bool,
+    /// Append one JSONL capture row per Generate. `None` writes nothing.
+    pub capture_path: Option<PathBuf>,
+}
+
+/// Standalone EPD mock role. Unset on the default worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpdMockRole {
+    Encoder,
+    Pd,
+    Prefill,
+    Decode,
+}
+
+impl EpdMockRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "encoder" => Some(Self::Encoder),
+            "pd" => Some(Self::Pd),
+            "prefill" => Some(Self::Prefill),
+            "decode" => Some(Self::Decode),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Encoder => "encoder",
+            Self::Pd => "pd",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
 }
 
 /// Blocks requests after the first `hold_after` ones until [`HoldGate::release`].
@@ -205,6 +246,10 @@ impl Default for MockVllmRs {
             supports_token_ids_input: true,
             next_generate: Default::default(),
             repeat_generate: false,
+            epd_role: None,
+            epd_unavailable: false,
+            epd_no_kv: false,
+            capture_path: None,
         }
     }
 }
@@ -414,6 +459,7 @@ impl Inference for MockVllmRs {
             .map(str::to_string);
         self.authorization.verify(&request)?;
         let req = request.into_inner();
+        // Keep a full copy for CapturedGrpcGenerate, JSONL capture, and EPD replies.
         let request = req.clone();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
@@ -425,7 +471,7 @@ impl Inference for MockVllmRs {
             if captured.len() < self.capture_limit {
                 let stopping = req.stopping.unwrap_or_default();
                 captured.push(CapturedGrpcGenerate {
-                    request,
+                    request: request.clone(),
                     token_ids: token_ids.clone(),
                     had_text_prompt,
                     model: req.model,
@@ -450,6 +496,7 @@ impl Inference for MockVllmRs {
                 });
             }
         }
+        self.write_capture(&request, &token_ids);
 
         if self
             .failures_remaining
@@ -471,6 +518,14 @@ impl Inference for MockVllmRs {
         }
         if let Some(hold) = &self.hold {
             hold.wait().await;
+        }
+
+        if let Some(role) = self.epd_role {
+            return Ok(Response::new(Box::pin(tokio_stream::iter(
+                self.epd_frames(role, &request, &token_ids)
+                    .into_iter()
+                    .map(Ok),
+            ))));
         }
 
         let (tx, rx) = mpsc::channel(4);
@@ -572,7 +627,204 @@ impl Inference for MockVllmRs {
     }
 }
 
+const EPD_FEATURE_LEN: usize = 16;
+
 impl MockVllmRs {
+    fn write_capture(&self, request: &GenerateRequest, token_ids: &[u32]) {
+        let Some(path) = &self.capture_path else {
+            return;
+        };
+        let mut sources = Vec::new();
+        let mut n_features = 0usize;
+        let mut n_raw = 0usize;
+        for item in &request.media {
+            match &item.source {
+                Some(pb::media_item::Source::Features(_)) => {
+                    sources.push("features");
+                    n_features += 1;
+                }
+                Some(pb::media_item::Source::Url(_)) => {
+                    sources.push("url");
+                    n_raw += 1;
+                }
+                Some(pb::media_item::Source::DataUri(_)) => {
+                    sources.push("data_uri");
+                    n_raw += 1;
+                }
+                Some(pb::media_item::Source::RawBytes(_)) => {
+                    sources.push("raw_bytes");
+                    n_raw += 1;
+                }
+                None => sources.push(""),
+            }
+        }
+        let ec = request
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.ec_transfer_params_encoding.as_ref())
+            .map(|params| match params {
+                pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams(s) => {
+                    proto_struct_to_json(s)
+                }
+                pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(s) => {
+                    serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+                }
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let kv = request
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.kv_transfer_params_encoding.as_ref())
+            .map(|params| match params {
+                KvTransferParams(s) => proto_struct_to_json(s),
+                KvTransferParamsJson(s) => {
+                    serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+                }
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let row = serde_json::json!({
+            "role": self.epd_role.map(EpdMockRole::as_str),
+            "n_media": request.media.len(),
+            "n_raw": n_raw,
+            "n_features": n_features,
+            "sources": sources,
+            "n_token_ids": token_ids.len(),
+            "token_ids": token_ids,
+            "prompt_media": request.response.as_ref().is_some_and(|r| r.prompt_media),
+            "has_consumer_zmq": ec.get("consumer_zmq").is_some(),
+            "consumer_zmq": ec.get("consumer_zmq"),
+            "has_ec_items": ec.get("ec_items").is_some(),
+            "has_ec_transfer_params": !ec.is_null() && ec.as_object().is_some_and(|o| !o.is_empty()),
+            "has_kv": !kv.is_null() && kv.as_object().is_some_and(|o| !o.is_empty()),
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{row}");
+        }
+    }
+
+    fn epd_frames(
+        &self,
+        role: EpdMockRole,
+        request: &GenerateRequest,
+        token_ids: &[u32],
+    ) -> Vec<GenerateResponse> {
+        if role == EpdMockRole::Encoder {
+            return vec![self.encoder_reply(request)];
+        }
+        let ids = if token_ids.is_empty() {
+            vec![1, 2, 3]
+        } else {
+            token_ids.to_vec()
+        };
+        let finish_kv = if matches!(role, EpdMockRole::Prefill | EpdMockRole::Pd) && !self.epd_no_kv
+        {
+            json_to_proto_struct(&serde_json::json!({
+                "do_remote_prefill": true,
+                "do_remote_decode": false,
+                "remote_engine_id": "P",
+                "remote_host": "127.0.0.1",
+                "remote_port": 9100,
+            }))
+            .ok()
+        } else {
+            None
+        };
+        vec![
+            GenerateResponse {
+                prompt_info: Some(PromptInfo {
+                    num_prompt_tokens: ids.len() as u32,
+                    token_ids: ids,
+                    media: request.media.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            GenerateResponse {
+                outputs: Some(SequenceOutput {
+                    text: self.reply_text.clone(),
+                    num_tokens: 3,
+                    token_ids: vec![7, 8, 9],
+                    finish_info: Some(FinishInfo {
+                        num_output_tokens: 3,
+                        finish_reason: finish_info::FinishReason::Stop as i32,
+                        kv_transfer_params: finish_kv,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]
+    }
+
+    fn encoder_reply(&self, request: &GenerateRequest) -> GenerateResponse {
+        let mut token_ids = Vec::new();
+        let mut media = Vec::new();
+        let mut params = serde_json::Map::new();
+        for (index, item) in request.media.iter().enumerate() {
+            let identifier = if item.uuid.is_empty() {
+                match &item.source {
+                    Some(pb::media_item::Source::Url(url)) => format!("hash-{url}"),
+                    Some(pb::media_item::Source::DataUri(_)) => format!("hash-data-{index}"),
+                    _ => format!("mm-{index}"),
+                }
+            } else {
+                item.uuid.clone()
+            };
+            let offset = token_ids.len() as u64;
+            token_ids.extend(std::iter::repeat_n(900_000 + index as u32, EPD_FEATURE_LEN));
+            media.push(pb::MediaItem {
+                modality: item.modality,
+                uuid: identifier.clone(),
+                source: Some(pb::media_item::Source::Features(
+                    pb::PreprocessedMediaFeatures {
+                        kwargs: (!self.epd_unavailable).then(|| b"grid".to_vec()),
+                        identifier: identifier.clone(),
+                        offset,
+                        length: EPD_FEATURE_LEN as u64,
+                        mm_hash: Some(format!("mm-{identifier}")),
+                        is_embed: vec![true; EPD_FEATURE_LEN],
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            });
+            params.insert(
+                identifier,
+                serde_json::json!({
+                    "metadata": {"image_grid_thw": [1, 2, 6]},
+                    "item_indices": [index],
+                    "unavailable": self.epd_unavailable,
+                }),
+            );
+        }
+        GenerateResponse {
+            prompt_info: Some(PromptInfo {
+                num_prompt_tokens: token_ids.len() as u32,
+                token_ids,
+                media,
+                ..Default::default()
+            }),
+            outputs: Some(SequenceOutput {
+                num_tokens: 1,
+                token_ids: vec![7],
+                finish_info: Some(FinishInfo {
+                    num_output_tokens: 1,
+                    finish_reason: finish_info::FinishReason::Stop as i32,
+                    ec_transfer_params: json_to_proto_struct(&serde_json::Value::Object(params))
+                        .ok(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     fn verify_control<T>(&self, method: &'static str, request: &Request<T>) -> Result<(), Status> {
         let result = self.authorization.verify(request);
         self.control_calls
