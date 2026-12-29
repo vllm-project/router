@@ -7,10 +7,31 @@ use std::net::{IpAddr, SocketAddr};
 use k8s_openapi::api::{core::v1::Service, discovery::v1::EndpointSlice};
 
 pub const MODEL_ID_ANNOTATION: &str = "router.vllm.ai/model-id";
+pub const ROLE_ANNOTATION: &str = "router.vllm.ai/role";
 pub const INFERENCE_PORT_ANNOTATION: &str = "router.vllm.ai/inference-port";
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const MANAGED_BY_LABEL: &str = "endpointslice.kubernetes.io/managed-by";
 const ENDPOINTSLICE_CONTROLLER: &str = "endpointslice-controller.k8s.io";
+
+/// Stage role declared by the `router.vllm.ai/role` annotation. An absent
+/// annotation is `None` on the binding; how that is interpreted (regular
+/// worker vs. pending) is decided by the consumer, not here. An
+/// unrecognized value is an error, never normalized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Prefill,
+    Decode,
+}
+
+impl Role {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "prefill" => Some(Role::Prefill),
+            "decode" => Some(Role::Decode),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceBinding {
@@ -19,6 +40,11 @@ pub struct ServiceBinding {
     pub uid: String,
     pub model_id: String,
     pub port_name: String,
+    /// Stage role from `router.vllm.ai/role`, or `None` when the annotation is
+    /// absent. A regular-mode consumer treats `None` as a regular worker but
+    /// must skip or reject stage roles; a P/D-only consumer keeps `None`
+    /// pending instead of admitting it to a stage pool.
+    pub role: Option<Role>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +138,36 @@ pub fn parse_service(service: &Service) -> Result<ServiceBinding, DiscoveryError
         }
         Ok(value)
     };
+    let optional_annotation = |key| {
+        let field = format!("metadata.annotations[{key}]");
+        let value = metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(key))
+            .map(String::as_str);
+        match value {
+            None => Ok(None),
+            Some(value) if value != value.trim() => Err(DiscoveryError::new(
+                &resource,
+                &field,
+                "must not contain leading or trailing whitespace",
+            )),
+            Some(value) => Ok(Some(value)),
+        }
+    };
+
     let model_id = annotation(MODEL_ID_ANNOTATION)?;
     let port_name = annotation(INFERENCE_PORT_ANNOTATION)?;
+    let role = match optional_annotation(ROLE_ANNOTATION)? {
+        None => None,
+        Some(value) => Role::parse(value).map(Some).ok_or_else(|| {
+            DiscoveryError::new(
+                &resource,
+                &format!("metadata.annotations[{ROLE_ANNOTATION}]"),
+                "must be prefill or decode",
+            )
+        })?,
+    };
     let spec = service
         .spec
         .as_ref()
@@ -155,6 +209,7 @@ pub fn parse_service(service: &Service) -> Result<ServiceBinding, DiscoveryError
         uid: uid.into(),
         model_id: model_id.into(),
         port_name: port_name.into(),
+        role,
     })
 }
 

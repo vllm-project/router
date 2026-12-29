@@ -11,6 +11,7 @@ use super::{
     ContextTokens, ProgramRef, ProgramRuntime, ProgramSchedulerConfig, ProgramTarget,
     ProgressTtlFactors, TokenizerFingerprint,
 };
+use crate::program_core::binding::ProgramTargetEligibility;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,9 +56,14 @@ pub(crate) struct ProgramDecisionState {
     pub(crate) step_id: u64,
     pub(crate) home_target: Option<String>,
     pub(crate) last_target: Option<String>,
+    pub(super) target_eligibility: Option<Arc<dyn ProgramTargetEligibility>>,
+    /// Decode registration that authorized the serial PD turn and its retries.
+    pub(super) dispatch_source: Option<ObservationSource>,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
+    /// Remains true through the last attempt of a concurrent group.
+    pub(super) overlapping_turns: bool,
     pub(crate) context_shrink_observations: u8,
     pub(crate) completed_requests: usize,
     pub(crate) segment_served_rounds: usize,
@@ -94,6 +100,12 @@ pub(crate) struct ProgramDecisionState {
 }
 
 impl ProgramDecisionState {
+    pub(super) fn target_is_eligible(&self, target: &str) -> bool {
+        self.target_eligibility
+            .as_ref()
+            .is_none_or(|eligibility| eligibility.allows(target))
+    }
+
     pub(crate) fn new(
         placement_key: String,
         placement_hash_key: String,
@@ -116,9 +128,12 @@ impl ProgramDecisionState {
             profile_version: None,
             step_id: 0,
             last_target: home_target.clone(),
+            target_eligibility: None,
+            dispatch_source: None,
             home_target,
             context,
             output_token_reservation: None,
+            overlapping_turns: false,
             context_shrink_observations: 0,
             completed_requests: 0,
             segment_served_rounds: 0,
@@ -156,22 +171,11 @@ impl ProgramDecisionState {
     }
 
     pub(crate) fn private_tokens(&self, decode_buffer_tokens: usize) -> f64 {
-        self.private_tokens_with_output(decode_buffer_tokens, None)
-    }
-
-    pub(crate) fn private_tokens_with_output(
-        &self,
-        decode_buffer_tokens: usize,
-        expected_output_tokens: Option<usize>,
-    ) -> f64 {
-        self.context
-            .tokens()
-            .saturating_sub(self.shared_prefix_tokens)
-            .saturating_add(
-                expected_output_tokens
-                    .or(self.output_token_reservation)
-                    .unwrap_or(decode_buffer_tokens),
-            ) as f64
+        self.private_tokens_from_context(
+            self.context.tokens(),
+            decode_buffer_tokens,
+            self.output_token_reservation,
+        )
     }
 
     /// Private KV footprint for an explicit request-scoped context estimate.
@@ -186,11 +190,7 @@ impl ProgramDecisionState {
     ) -> f64 {
         context_tokens
             .saturating_sub(self.shared_prefix_tokens)
-            .saturating_add(
-                expected_output_tokens
-                    .or(self.output_token_reservation)
-                    .unwrap_or(decode_buffer_tokens),
-            ) as f64
+            .saturating_add(expected_output_tokens.unwrap_or(decode_buffer_tokens)) as f64
     }
 
     /// Update the ledger size while retaining the arrival's token provenance.
@@ -225,9 +225,21 @@ impl ProgramDecisionState {
     }
 }
 
+/// A backend can be replaced without changing a target ID or the topology.
+/// The transport supplies a synchronous check that retains no worker or permit.
+#[derive(Clone)]
+pub(super) struct ObservationSource(pub(super) Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ObservationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObservationSource")
+    }
+}
+
 /// Most recent raw backend observation plus Router epoch accounting.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankObservationState {
+    pub(super) source: Option<ObservationSource>,
     pub(crate) kv_cache_usage: Option<f64>,
     pub(crate) running_requests: Option<usize>,
     pub(crate) waiting_requests: Option<usize>,
@@ -237,7 +249,29 @@ pub(crate) struct RankObservationState {
     pub(crate) estimated_active_program_tokens: Option<f64>,
     pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
+    pub(super) reserved_at_sample: f64,
+    pub(super) reservation_revision: u64,
     pub(crate) reported_capacity_source: Option<CapacityAccountingSource>,
+}
+
+impl RankObservationState {
+    pub(super) fn current_sample_at(&self) -> Option<Instant> {
+        self.observed_at
+            .filter(|_| self.source.as_ref().is_none_or(|source| (source.0)()))
+    }
+
+    // A successor or overlap replaces a logical reservation, even when
+    // only part of it appears in measured KV. Fence pending scrapes too.
+    pub(super) fn mark_reservation_change(&mut self) {
+        self.reservation_revision = self.reservation_revision.wrapping_add(1);
+        self.protect_reservations();
+    }
+
+    pub(super) fn protect_reservations(&mut self) {
+        if let Some(estimate) = &mut self.estimated_active_program_tokens {
+            *estimate = estimate.max(self.reserved_at_sample);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +304,9 @@ pub(super) struct ProgramSchedulerState {
     pub(super) model_target_snapshots: HashMap<String, Arc<[ProgramTarget]>>,
     /// Monotonic fence for target topology or target-attribute changes.
     pub(super) target_snapshot_revision: u64,
+    pub(super) target_pool_revisions: HashMap<String, u64>,
+    /// FIFO heads waiting for a new seat or for room to grow on their seat.
+    pub(super) capacity_waiters: std::collections::HashSet<ProgramRef>,
     pub(super) rank_queues: HashMap<String, VecDeque<ProgramRef>>,
     pub(super) global_queues: HashMap<String, VecDeque<ProgramRef>>,
     pub(super) observations: HashMap<String, RankObservationState>,
@@ -323,6 +360,27 @@ pub(crate) struct PrefillTargetObservation {
 }
 
 impl ProgramSchedulerState {
+    /// A fresh sample from a replacement cannot authorize an older dispatch.
+    /// Settlement still uses the live attempt alone to release its resources.
+    pub(super) fn dispatch_is_current(&self, dispatch: &super::ProgramDispatch) -> bool {
+        self.runtime.is_live_attempt(dispatch)
+            && self
+                .decisions
+                .get(dispatch.program())
+                .and_then(|decision| decision.dispatch_source.as_ref())
+                .is_none_or(|source| (source.0)())
+    }
+
+    pub(super) fn dequeue_bound(&mut self, program: &ProgramRef) {
+        for queue in self
+            .rank_queues
+            .values_mut()
+            .chain(self.global_queues.values_mut())
+        {
+            queue.retain(|queued| queued != program);
+        }
+    }
+
     pub(crate) fn new(config: &ProgramSchedulerConfig) -> Self {
         Self {
             runtime: ProgramRuntime::default(),
@@ -332,6 +390,8 @@ impl ProgramSchedulerState {
             model_targets: HashMap::new(),
             model_target_snapshots: HashMap::new(),
             target_snapshot_revision: 0,
+            target_pool_revisions: HashMap::new(),
+            capacity_waiters: Default::default(),
             rank_queues: HashMap::new(),
             global_queues: HashMap::new(),
             observations: HashMap::new(),

@@ -29,7 +29,7 @@ use crate::protocols::spec::{
 };
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatTool, ChatToolChoice,
-    ReasoningEffort as VllmReasoningEffort,
+    EffortValue as VllmReasoningEffort,
 };
 
 /// HTTP routing uses the worker's own render contract, not the gRPC model
@@ -392,6 +392,13 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'static str> {
+    match body.as_object() {
+        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
+        None => Ok(()),
+    }
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -399,11 +406,7 @@ pub(crate) fn router_token_inputs(
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
-    let checked = match body.as_object() {
-        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
-        None => Ok(()),
-    };
-    let input = checked.map(|()| HttpTokenInput {
+    let input = router_cache_identity(body).map(|()| HttpTokenInput {
         prompts: prompts.clone(),
         image: None,
         source: "prepared",
@@ -1413,6 +1416,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                 description: tool.function.description.clone(),
                 parameters: tool.function.parameters.clone(),
                 strict: None,
+                defer_loading: None,
             })
         })
         .collect()
@@ -2498,8 +2502,8 @@ mod tests {
             session_id: None,
         })
         .unwrap();
-        assert_eq!(chat.tools().len(), 1);
-        assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.initial_tools().len(), 1);
+        assert_eq!(chat.initial_tools()[0].name, "weather");
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"

@@ -4,10 +4,12 @@
 //! dispatch and rollback. Scoring may advance policy state and emit policy
 //! metrics even for a stage pick that admission later discards. Run each
 //! actual decision once.
+mod program;
 mod stage;
 mod types;
 mod worker;
 
+pub(crate) use program::{recommend_program_decode, ProgramPick, ProgramPrefillInput};
 pub(crate) use types::{
     ObservedPdSelection, ObservedStageDecision, PdReadLoad, Stage, StageLoad, StagePricing,
 };
@@ -20,6 +22,13 @@ use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::policies::{kv_aware_ops, LoadBalancingPolicy, RequestHeaders};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Test view of a registration whose [`Worker::load`] is the stage sample.
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn with_sampled_load_for_test(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
+    with_sampled_load(inner, load, false)
+}
 
 /// Whether a decode policy can be re-run at dispatch and still produce a
 /// meaningful answer.
@@ -221,7 +230,10 @@ pub(crate) fn select_decode(
 /// does not depend on live load. Selection and pricing both use it, so a worker that cannot
 /// be chosen cannot deny credit to the ones that can.
 pub(crate) fn model_eligible(worker: &dyn Worker, model_id: Option<&str>) -> bool {
-    model_id.is_none_or(|model| worker.model_id() == "unknown" || worker.model_id() == model)
+    model_id.is_none_or(|model| {
+        worker.model_id() == crate::core::worker::UNLABELED_WORKER_MODEL_ID
+            || worker.model_id() == model
+    })
 }
 
 /// Keep only workers the commitment may dispatch to: live, available,
