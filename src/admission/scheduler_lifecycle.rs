@@ -185,6 +185,7 @@ impl Admission {
         let Some(decision_before) = state.decisions.get(dispatch.program()) else {
             return false;
         };
+        let per_turn_id_budget = decision_before.per_turn_id_budget;
         let accounted_tokens_before =
             decision_before.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
         let shared_prefix_for_cost = decision_before
@@ -237,7 +238,7 @@ impl Admission {
         // Finishing a short overlap must not shrink either part of another
         // live turn's reservation, even after repeated smaller observations.
         let (live_prompt, next_output_reservation) =
-            if !self.capacity_first() && !self.config.pd_mode {
+            if !self.capacity_first() && !self.config.pd_mode && !per_turn_id_budget {
                 (0, None)
             } else if still_executing {
                 state

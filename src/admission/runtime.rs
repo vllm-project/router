@@ -438,6 +438,27 @@ impl ProgramRuntime {
         self.request_pool.front_context(program)
     }
 
+    /// Refresh only queued or unclaimed work. An active turn still owns
+    /// its reservation even if the retained queue changes underneath it.
+    pub(super) fn refresh_unclaimed_budget(
+        &mut self,
+        reference: &ProgramRef,
+    ) -> Option<(ContextTokens, Option<usize>)> {
+        let program = self.programs.get_mut(&RuntimeKey::from(reference))?;
+        if &program.reference != reference
+            || (program.state != ProgramState::Paused && !program.placement_start_request_pending)
+            || program.in_flight_requests != 0
+        {
+            return None;
+        }
+        program.context = self.request_pool.front_context(reference)?;
+        let output = self
+            .request_pool
+            .front_hints(reference)?
+            .expected_output_tokens;
+        Some((program.context, output))
+    }
+
     pub(crate) fn update_retained_contexts(
         &mut self,
         update: impl FnMut(&ProgramRef, ContextTokens) -> ContextTokens,

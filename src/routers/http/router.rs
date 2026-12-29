@@ -33,7 +33,7 @@ use crate::policies::KvRequestTokens;
 use crate::policies::{kv_aware_ops, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry};
 use crate::program_core::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
-    ProgramTarget, ScheduleError, TokenFacts, VllmMetricsObservationProvider,
+    ProgramTarget, ScheduleError, TokenFactSource, TokenFacts, VllmMetricsObservationProvider,
 };
 use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
@@ -1307,7 +1307,11 @@ impl Router {
                     prepared.request.as_ref(),
                     prepared.tokenized.encode_backend,
                 );
-                return Some(TokenFacts::prepared_token_ids(tokens, fingerprint));
+                return Some(if typed_exact_tokens.is_some() {
+                    TokenFacts::client_token_ids(tokens, fingerprint)
+                } else {
+                    TokenFacts::prepared_token_ids(tokens, fingerprint)
+                });
             }
         }
         let tokens = typed_exact_tokens?;
@@ -1331,13 +1335,20 @@ impl Router {
         if scheduler.uses_kv_aware_binding() && scorer.is_none() {
             return Err(ScheduleError::NoTargets);
         }
-        let (estimated_context_tokens, calibration) = self.program_token_estimator.estimate(
+        let (estimated_context_tokens, mut calibration) = self.program_token_estimator.estimate(
             TokenEstimateScope::new(&model_pool.scheduler_key, endpoint),
             input_text,
         );
         let arrival = ArrivalTokenFacts::new(estimated_context_tokens, tokens.prepared)
             .with_observability(tokens.observable);
         let context = scheduler.resolve_arrival_tokens(&model_pool.scheduler_key, arrival);
+        if context.fingerprint().is_some()
+            && tokens
+                .prepared
+                .is_some_and(|fact| fact.source() == TokenFactSource::ClientTokenIds)
+        {
+            calibration.skip_byte_feedback();
+        }
         RouterMetrics::record_agent_aware_context_token_fact(
             &model_pool.scheduler_key,
             endpoint,
@@ -1944,8 +1955,18 @@ impl Router {
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
         // failed optional preparation must leave the HTTP stream untouched.
+        // gRPC forwards client IDs directly after frontend truncation, even
+        // when add_special_tokens is unspecified. Keep HTTP's stricter gate.
+        let client_tokens = match (typed_req.grpc_request(), prepared.as_ref()) {
+            (Some(GrpcRequestRef::Completion(request)), Some(prepared))
+                if request.prompt.is_token_based() =>
+            {
+                Some(prepared.tokenized.token_ids.len())
+            }
+            _ => typed_req.exact_input_token_count(),
+        };
         let prepared_facts = self.prepared_token_facts(
-            typed_req.exact_input_token_count(),
+            client_tokens,
             prepared.as_ref(),
             program_model,
             &model_pool.scheduler_key,

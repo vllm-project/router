@@ -121,9 +121,14 @@ impl Admission {
             let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {
                 let before = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
-                // Preserve larger historical/in-flight demand. On a tie the
-                // fallback must replace the old provenance after revocation.
-                if context.tokens() >= decision.context.tokens() {
+                if decision.per_turn_id_budget {
+                    if let Some((front, output)) = state.runtime.refresh_unclaimed_budget(&program)
+                    {
+                        decision.context = front;
+                        decision.output_token_reservation = output;
+                        decision.context_shrink_observations = 0;
+                    }
+                } else if context.tokens() >= decision.context.tokens() {
                     decision.context = context;
                     decision.context_shrink_observations = 0;
                 }
@@ -482,6 +487,499 @@ mod tests {
         };
         config.progress_ttl.token_capacity = Some(capacity);
         config
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_releases_the_revoked_reservation() {
+        for history in [None, Some(4), Some(8_000)] {
+            let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+                max_active_programs_per_target: 1,
+                ..config(TokenCountMode::Exact, 100_000)
+            });
+            let targets = [target()];
+            if let Some(tokens) = history {
+                let warm = scheduler
+                    .acquire(
+                        identity("waiting"),
+                        ContextTokens::estimated(tokens),
+                        &targets,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                scheduler.complete(&warm, true, false, Some(tokens), None);
+            }
+            let fp = TokenizerFingerprint::from_parts(&["queued-client-ids"]);
+            let pending = scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+            );
+            assert_eq!(pending.tokens(), 42_000);
+            let first = tokio::time::timeout(
+                Duration::from_secs(1),
+                scheduler.acquire(identity("first"), pending, &targets, None),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let waiting = scheduler.acquire(identity("waiting"), pending, &targets, None);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+                    .await
+                    .is_err()
+            );
+
+            // A mismatch invalidates the provisional count while the second
+            // Program awaits a new placement.
+            scheduler.complete(&first, true, true, Some(41_999), None);
+            let second = tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(second.context_tokens(), 4);
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[second.program()];
+                assert_eq!(decision.last_context_tokens, history);
+                assert_eq!(decision.context.tokens(), 4);
+            }
+            scheduler.complete(&second, true, true, None, None);
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(state.observations["rank-0"].active_program_token_delta, 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_releases_only_the_committed_turn() {
+        for (long_first, cancel_after_commit, revoke) in [
+            (true, false, false),
+            (true, true, false),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let mut cfg = config(TokenCountMode::Exact, 100_000);
+            cfg.max_active_programs_per_target = 1;
+            cfg.progress_ttl.decode_buffer_tokens = 10;
+            let scheduler = ProgramScheduler::new(cfg);
+            let fp = TokenizerFingerprint::from_parts(&["cancel-client-ids"]);
+            let ids = |tokens| {
+                scheduler.resolve_arrival_tokens(
+                    "model",
+                    ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(tokens, fp))),
+                )
+            };
+            let first = scheduler
+                .acquire(identity("first"), ids(42_000), &[target()], None)
+                .await
+                .unwrap();
+            let enqueue = |n| {
+                scheduler
+                    .register(identity("waiting"), ids(n), None, None)
+                    .unwrap()
+            };
+            let (short, long) = if long_first {
+                let long = enqueue(42_000);
+                (enqueue(4), long)
+            } else {
+                (enqueue(4), enqueue(42_000))
+            };
+            let ledger = scheduler.test_ledger();
+            let charge = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+            let release = || scheduler.complete(&first, true, true, Some(42_000), None);
+            if cancel_after_commit {
+                release();
+                assert_eq!(charge(), if long_first { 42_010.0 } else { 14.0 });
+                if revoke {
+                    ledger.reconcile_observed_prompt_tokens(
+                        &mut ledger.state.lock(),
+                        "model",
+                        TokenFactSource::ClientTokenIds,
+                        Some(fp),
+                        Some(42_000),
+                        Some(41_999),
+                    );
+                    assert_eq!(charge(), 0.0);
+                }
+                drop(long);
+            } else {
+                drop(long);
+                release();
+            }
+            let second =
+                tokio::time::timeout(Duration::from_secs(1), scheduler.wait_dispatch(short, None))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(second.context_tokens(), 4);
+            assert_eq!(
+                ledger.state.lock().decisions[second.program()]
+                    .context
+                    .tokens(),
+                4
+            );
+            assert_eq!(charge(), 14.0);
+            scheduler.complete(&second, true, true, None, None);
+            assert_eq!(charge(), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_charges_concurrent_tail_growth_once() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.max_active_programs_per_target = 1;
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let first = scheduler
+            .acquire(
+                identity("first"),
+                ContextTokens::estimated(4),
+                &[target()],
+                None,
+            )
+            .await
+            .unwrap();
+        let fp = TokenizerFingerprint::from_parts(&["concurrent-client-ids"]);
+        let enqueue = |n| {
+            let ctx = scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(n, fp))),
+            );
+            scheduler
+                .register(identity("waiting"), ctx, None, None)
+                .unwrap()
+        };
+        let short = enqueue(4);
+        let long = enqueue(42_000);
+        scheduler.complete(&first, true, true, Some(4), None);
+        let charge = || {
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
+        };
+        let short = scheduler.wait_dispatch(short, None).await.unwrap();
+        assert_eq!(charge(), 14.0);
+        let long = scheduler.wait_dispatch(long, None).await.unwrap();
+        assert_eq!(charge(), 42_010.0);
+        scheduler.complete(&short, true, false, Some(4), None);
+        assert_eq!(charge(), 42_010.0);
+        scheduler.complete(&long, true, true, Some(42_000), None);
+        assert_eq!(charge(), 0.0);
+    }
+
+    fn with_output(name: &str, output: usize) -> super::super::ProgramIdentity {
+        super::super::ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs": {"agentic_context": {
+                "program_id": name, "expected_resume": true, "expected_output_length": output
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_tracks_the_successors_output_budget() {
+        for cancel in [false, true] {
+            let mut cfg = config(TokenCountMode::Exact, 100_000);
+            cfg.max_active_programs_per_target = 1;
+            let scheduler = ProgramScheduler::new(cfg);
+            let first = scheduler
+                .acquire(identity("first"), 4, &[target()], None)
+                .await
+                .unwrap();
+            let fp = TokenizerFingerprint::from_parts(&["output-hints"]);
+            let ctx = scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(4, fp))),
+            );
+            let enqueue = |output| {
+                scheduler
+                    .register(with_output("waiting", output), ctx, None, None)
+                    .unwrap()
+            };
+            let head = enqueue(1);
+            let tail = enqueue(50_000);
+            let charge = || {
+                scheduler.test_ledger().state.lock().observations["rank-0"]
+                    .active_program_token_delta
+            };
+            scheduler.complete(&first, true, true, Some(4), None);
+            assert_eq!(charge(), 5.0);
+            let active = if cancel {
+                drop(head);
+                None
+            } else {
+                Some(scheduler.wait_dispatch(head, None).await.unwrap())
+            };
+            let next = scheduler.wait_dispatch(tail, None).await.unwrap();
+            assert_eq!(charge(), 50_004.0);
+            if let Some(active) = active {
+                scheduler.complete(&active, true, false, Some(4), None);
+                assert_eq!(charge(), 50_004.0);
+            }
+            scheduler.complete(&next, true, true, Some(4), None);
+            assert_eq!(charge(), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_counts_growth_during_deferred_pause() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let first = scheduler
+            .acquire(identity("live"), 100, &[target()], None)
+            .await
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        ledger
+            .state
+            .lock()
+            .decisions
+            .get_mut(first.program())
+            .unwrap()
+            .pause_when_idle = true;
+        let fp = TokenizerFingerprint::from_parts(&["deferred-pause"]);
+        let ctx = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+        );
+        let second = scheduler
+            .acquire(identity("live"), ctx, &[target()], None)
+            .await
+            .unwrap();
+        let charge = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+        assert_eq!(charge(), 42_010.0);
+        scheduler.complete(&first, true, false, Some(100), None);
+        scheduler.complete(&second, true, true, Some(42_000), None);
+        assert_eq!(charge(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_revocation_preserves_the_resident_context() {
+        let mut cfg = config(TokenCountMode::Exact, 60_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let fp = TokenizerFingerprint::from_parts(&["resident-client-ids"]);
+        let request =
+            || {
+                super::super::ProgramIdentity::from_request(
+            None, Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"resident", "expected_resume":true, "kv_retention_ttl_seconds":5.0
+            }}})), Some("model")).unwrap().unwrap()
+            };
+        let context = || {
+            scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+            )
+        };
+        let first = scheduler
+            .acquire(request(), context(), &[target()], None)
+            .await
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(42_001), None);
+        let charge = || {
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
+        };
+        assert_eq!(charge(), 42_011.0);
+
+        // Revocation changes the arriving estimate, not the previous turn's
+        // observed KV footprint while its placement is still active.
+        let next = scheduler
+            .acquire(request(), context(), &[target()], None)
+            .await
+            .unwrap();
+        assert_eq!(first.placement_epoch(), next.placement_epoch());
+        assert_eq!(next.context_tokens(), 4);
+        assert_eq!(charge(), 42_011.0);
+        scheduler.complete(&next, true, true, Some(42_001), None);
+        assert_eq!(charge(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_revalidates_ids_queued_behind_text() {
+        check_mixed_queue(4, None).await;
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_reprices_ids_after_a_larger_text_turn() {
+        check_mixed_queue(43_000, None).await;
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_reprices_output_on_requeue() {
+        check_mixed_queue(4, Some(50_000)).await;
+        check_mixed_queue(43_000, Some(50_000)).await;
+    }
+
+    async fn check_mixed_queue(text: usize, output: Option<usize>) {
+        let mut cfg = config(TokenCountMode::Exact, 200_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let fp = TokenizerFingerprint::from_parts(&["mixed-inputs"]);
+        let ctx = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+        );
+        let other = scheduler
+            .acquire(identity("other"), ctx, &[target()], None)
+            .await
+            .unwrap();
+        let first = scheduler
+            .acquire(identity("mixed"), text, &[target()], None)
+            .await
+            .unwrap();
+        let id = output.map_or_else(|| identity("mixed"), |n| with_output("mixed", n));
+        let tail = scheduler.register(id, ctx, None, None).unwrap();
+        scheduler.complete(&first, true, false, Some(text), None);
+        let ledger = scheduler.test_ledger();
+        scheduler.complete(&other, true, true, Some(41_999), None);
+        let next = scheduler.wait_dispatch(tail, None).await.unwrap();
+        assert_eq!(next.context_tokens(), 4);
+        {
+            let state = ledger.state.lock();
+            let decision = &state.decisions[next.program()];
+            let expected = (4 + output.unwrap_or(10)) as f64;
+            assert_eq!(decision.context.tokens(), 4);
+            assert_eq!(decision.private_tokens(10), expected);
+            assert_eq!(
+                state.observations["rank-0"].active_program_token_delta,
+                expected
+            );
+        }
+        scheduler.complete(&next, true, true, Some(4), None);
+        assert_eq!(
+            ledger.state.lock().observations["rank-0"].active_program_token_delta,
+            0.0
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_tracks_output_after_both_requests_fall_back() {
+        for cancel in [false, true] {
+            let mut cfg = config(TokenCountMode::Exact, 100_000);
+            cfg.max_active_programs_per_target = 1;
+            cfg.progress_ttl.decode_buffer_tokens = 10;
+            let scheduler = ProgramScheduler::new(cfg);
+            let fp = TokenizerFingerprint::from_parts(&["revoked-queue"]);
+            let ids = scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+            );
+            let first = scheduler
+                .acquire(identity("first"), ids, &[target()], None)
+                .await
+                .unwrap();
+            let head = scheduler
+                .register(identity("waiting"), ids, None, None)
+                .unwrap();
+            let tail = scheduler
+                .register(with_output("waiting", 50_000), ids, None, None)
+                .unwrap();
+            let charge = || {
+                scheduler.test_ledger().state.lock().observations["rank-0"]
+                    .active_program_token_delta
+            };
+            scheduler.complete(&first, true, true, Some(41_999), None);
+            assert_eq!(charge(), 14.0);
+            let active = if cancel {
+                drop(head);
+                None
+            } else {
+                Some(scheduler.wait_dispatch(head, None).await.unwrap())
+            };
+            let next = scheduler.wait_dispatch(tail, None).await.unwrap();
+            assert_eq!(next.context_tokens(), 4);
+            assert_eq!(charge(), 50_004.0);
+            if let Some(active) = active {
+                scheduler.complete(&active, true, false, Some(4), None);
+                assert_eq!(charge(), 50_004.0);
+            }
+            scheduler.complete(&next, true, true, Some(4), None);
+            assert_eq!(charge(), 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_cancelling_after_handoff_preserves_the_paid_context() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let fp = TokenizerFingerprint::from_parts(&["middle-turn"]);
+        let ids = |n| {
+            scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(n, fp))),
+            )
+        };
+        let first = scheduler
+            .acquire(identity("mixed"), ids(4), &[target()], None)
+            .await
+            .unwrap();
+        let middle = scheduler
+            .register(identity("mixed"), ids(42_000), None, None)
+            .unwrap();
+        let last = scheduler
+            .register(identity("mixed"), ids(4), None, None)
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(4), None);
+        drop(middle);
+        let next = scheduler.wait_dispatch(last, None).await.unwrap();
+        let charge = || {
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta
+        };
+        assert_eq!(charge(), 14.0);
+        scheduler.complete(&next, true, true, Some(4), None);
+        assert_eq!(charge(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_cancelled_return_does_not_price_a_later_visit() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.max_active_programs_per_target = 1;
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        let scheduler = ProgramScheduler::new(cfg);
+        let targets = [target()];
+        let acquire = |name, tokens| {
+            scheduler.acquire(
+                identity(name),
+                ContextTokens::estimated(tokens),
+                &targets,
+                None,
+            )
+        };
+        let warm = acquire("waiting", 4).await.unwrap();
+        scheduler.complete(&warm, true, false, Some(4), None);
+        let first = acquire("first", 4).await.unwrap();
+        let fp = TokenizerFingerprint::from_parts(&["cancel-return"]);
+        let pending = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+        );
+        drop(
+            scheduler
+                .register(identity("waiting"), pending, None, None)
+                .unwrap(),
+        );
+        scheduler.complete(&first, true, true, Some(4), None);
+        let second = acquire("waiting", 4).await.unwrap();
+        let ledger = scheduler.test_ledger();
+        {
+            let state = ledger.state.lock();
+            let decision = &state.decisions[second.program()];
+            assert_eq!(decision.last_context_tokens, Some(4));
+            assert_eq!(decision.context.tokens(), 4);
+            assert_eq!(
+                state.observations["rank-0"].active_program_token_delta,
+                14.0
+            );
+        }
+        scheduler.complete(&second, true, true, Some(4), None);
+        assert_eq!(
+            ledger.state.lock().observations["rank-0"].active_program_token_delta,
+            0.0
+        );
     }
 
     #[tokio::test]

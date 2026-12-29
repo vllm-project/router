@@ -540,14 +540,22 @@ impl Admission {
             identity.parent_program_id(),
             identity.root_program_id(),
         );
-        let request_scoped = self.config.pd_mode || self.capacity_first();
+        // Retained requests can lose the original ID facts on revocation.
+        // Their prompt and output budgets still belong to individual turns.
+        let per_turn_id_budget = context.is_provisional_id_count()
+            || state
+                .decisions
+                .get(&reference)
+                .is_some_and(|d| d.per_turn_id_budget);
+        let protect_seat = self.capacity_first() || (!self.config.pd_mode && per_turn_id_budget);
+        let request_scoped = self.config.pd_mode || protect_seat;
         let runtime = state.runtime.view(&reference);
         // Keep the paid budget until the returning head passes its growth check.
         let preserve_budget = request_scoped
             && runtime.is_some_and(|p| {
                 p.waiting_requests > 1
                     || p.in_flight_requests > 0
-                    || (self.capacity_first() && p.state == ProgramState::Active)
+                    || (protect_seat && p.state == ProgramState::Active)
             });
         if let Some(target) = home_target.as_deref() {
             state.bindings.commit(identity, target);
@@ -590,6 +598,7 @@ impl Admission {
                 entry.insert(decision)
             }
         };
+        decision.per_turn_id_budget = per_turn_id_budget;
         decision.task_id = identity.task_id().map(str::to_string);
         decision.session_id = identity.session_id().map(str::to_string);
         decision.agent_id = identity.agent_id().map(str::to_string);

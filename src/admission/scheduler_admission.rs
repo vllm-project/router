@@ -573,6 +573,35 @@ impl Admission {
                 self.adopt_front_context(&mut state, program);
             }
         }
+        if was_front
+            && !self.capacity_first()
+            && !self.config.pd_mode
+            && state
+                .decisions
+                .get(program)
+                .is_some_and(|d| d.per_turn_id_budget)
+        {
+            // Recheck the replacement's prompt and output together. It may
+            // require more than the seat reserved for the cancelled turn.
+            if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
+                let now = Instant::now();
+                let paused = self.pause_idle(
+                    &mut state,
+                    program,
+                    ProgramPauseReason::RequestCancelled,
+                    now,
+                );
+                let decision = state.decisions.get_mut(program).unwrap();
+                decision.context = context;
+                decision.context_shrink_observations = 0;
+                decision.output_token_reservation = output;
+                if paused {
+                    self.queue_head(&mut state, program, now);
+                    self.reschedule_waiters(&mut state, now);
+                    return;
+                }
+            }
+        }
         if self.capacity_first()
             && !self.config.pd_mode
             && was_front
@@ -943,11 +972,12 @@ impl Admission {
             .runtime
             .front_request_hints(program)
             .and_then(|hints| hints.expected_output_tokens);
-        let expected_output_tokens = if self.capacity_first() {
-            expected_output_tokens
-        } else {
-            expected_output_tokens.or(decision.output_token_reservation)
-        };
+        let expected_output_tokens =
+            if self.capacity_first() || (!self.config.pd_mode && decision.per_turn_id_budget) {
+                expected_output_tokens
+            } else {
+                expected_output_tokens.or(decision.output_token_reservation)
+            };
         let context_tokens = context_override.unwrap_or_else(|| {
             state
                 .runtime
@@ -1123,7 +1153,11 @@ impl Admission {
             state.runtime.front_request_context(program),
             state.decisions.get_mut(program),
         ) {
-            if self.config.pd_mode || tokens > decision.context.tokens() {
+            // A queued successor can still be cancelled. Keep the resident
+            // context until dispatch, when we can charge the actual turn.
+            if self.config.pd_mode
+                || (!decision.per_turn_id_budget && tokens > decision.context.tokens())
+            {
                 decision.set_context_tokens(tokens);
             }
         }
@@ -1145,13 +1179,15 @@ impl Admission {
         }
         self.adopt_front_context(state, program);
         let decision = state.decisions.get_mut(program).unwrap();
-        if self.capacity_first() {
+        let charge_head =
+            self.capacity_first() || (!self.config.pd_mode && decision.per_turn_id_budget);
+        if charge_head {
             if let Some(context) = state.runtime.front_context(program) {
                 decision.context = context;
                 decision.context_shrink_observations = 0;
             }
         }
-        if self.capacity_first() || self.config.pd_mode {
+        if charge_head || self.config.pd_mode {
             decision.output_token_reservation = state
                 .runtime
                 .front_request_hints(program)
@@ -1434,7 +1470,30 @@ impl AdmissionTransaction<'_> {
             }
             decision.overlapping_turns = live;
             if !ledger.capacity_first() {
-                if dispatch.context_tokens() > decision.context.tokens() {
+                if !config.pd_mode && decision.per_turn_id_budget {
+                    // Unlike a pending tail, this turn now owns a live budget.
+                    // Account even when capacity repair will pause it at idle.
+                    let buffer = ledger.decode_buffer_tokens();
+                    let before = decision.private_tokens(buffer);
+                    // The same placement can retain a larger observed prompt
+                    // through its TTL, even with no other turn in flight.
+                    if dispatch.context_tokens() > decision.context.tokens() {
+                        decision.context = dispatch.context_facts();
+                        decision.context_shrink_observations = 0;
+                    }
+                    let output = dispatch.request_hints().expected_output_tokens;
+                    decision.output_token_reservation = if live {
+                        Some(
+                            output
+                                .unwrap_or(buffer)
+                                .max(decision.output_token_reservation.unwrap_or(buffer)),
+                        )
+                    } else {
+                        output
+                    };
+                    let delta = decision.private_tokens(buffer) - before;
+                    Admission::adjust_usage(state, &dispatch.target_id, delta);
+                } else if dispatch.context_tokens() > decision.context.tokens() {
                     decision.set_context_tokens(dispatch.context_tokens());
                 }
             } else if config.pd_mode || dispatch.context_tokens() > decision.context.tokens() {

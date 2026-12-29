@@ -30,7 +30,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenFactSource {
-    /// Byte-count estimator with usage feedback (legacy path).
+    /// Byte estimate, or the client ID count during exact-mode probation.
     Estimated,
     /// Token IDs supplied by the client and forwarded to the Engine verbatim.
     ClientTokenIds,
@@ -358,8 +358,13 @@ impl ContextTokens {
         self.fallback
     }
 
+    pub(crate) fn is_provisional_id_count(&self) -> bool {
+        self.source == TokenFactSource::Estimated && self.fingerprint.is_some()
+    }
+
     pub(crate) fn fallback_if_revoked(self, revoked: bool) -> Self {
-        if revoked && self.source.is_prepared() {
+        // Client ID estimates also depend on the fingerprint during probation.
+        if revoked && self.fingerprint.is_some() {
             Self::estimated(self.estimated_tokens)
                 .with_fallback(TokenFactFallback::FingerprintRevoked)
         } else {
@@ -449,8 +454,15 @@ pub fn resolve_context_tokens(
                 return estimated.with_fallback(TokenFactFallback::FingerprintRevoked);
             }
             if !verified {
-                // Probation: carry the prepared fact as the counterfactual so
-                // settlement can verify it, but keep the estimate for now.
+                // A token-ID prompt has no text to estimate from. Its routing
+                // label (e.g. "token_ids:48640") would cost only a few tokens.
+                // Size admission by the forwarded IDs, retaining the byte
+                // estimate for revocation and the witness for verification.
+                let mut estimated = estimated;
+                if prepared.source() == TokenFactSource::ClientTokenIds {
+                    estimated.tokens = prepared.tokens();
+                    estimated.fingerprint = prepared.fingerprint();
+                }
                 return estimated
                     .with_shadow(Some(prepared))
                     .with_fallback(TokenFactFallback::FingerprintUnverified);
@@ -500,6 +512,35 @@ mod tests {
         let verified = resolve_context_tokens(Exact, arrival, true, false, true);
         assert_eq!(verified.tokens(), 98_304);
         assert_eq!(verified.fallback(), None);
+    }
+
+    #[test]
+    fn cold_program_admission_can_revoke_a_client_id_estimate() {
+        let prepared = TokenFacts::client_token_ids(48_640, fingerprint());
+        let arrival = ArrivalTokenFacts::new(4, Some(prepared));
+        let pending = resolve_context_tokens(Exact, arrival, true, false, false);
+        assert_eq!(pending.tokens(), 48_640);
+        assert_eq!(pending.fingerprint(), prepared.fingerprint());
+        assert_eq!(pending.shadow_facts(), Some(prepared));
+        let revoked = pending.fallback_if_revoked(true);
+        assert_eq!(revoked.tokens(), 4);
+        assert_eq!(
+            revoked.fallback(),
+            Some(TokenFactFallback::FingerprintRevoked)
+        );
+        assert_eq!(revoked.shadow_facts(), None);
+        assert_eq!(pending.fallback_if_usage_unavailable(true).tokens(), 4);
+        for mode in [Estimated, Shadow] {
+            assert_eq!(
+                resolve_context_tokens(mode, arrival, true, false, false).tokens(),
+                4
+            );
+        }
+        let unobservable = arrival.with_observability(false);
+        assert_eq!(
+            resolve_context_tokens(Exact, unobservable, true, false, false).tokens(),
+            4
+        );
     }
 
     #[test]
