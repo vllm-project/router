@@ -14,7 +14,8 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::routers::header_utils;
 use crate::routers::http::{
-    completion_output, dp_utils,
+    completion_output::{observe_generation_body, observe_generation_stream, probe_evidence},
+    dp_utils,
     program_adapter::{settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd},
     response_usage::{observe_json_response, observe_json_stream, observe_unavailable},
     usage_stream,
@@ -279,8 +280,7 @@ impl Router {
                 .map(|c| c.dispatch().target_id.as_str()),
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
-        let evidence =
-            completion_output::probe_evidence(evidence, worker.as_ref(), route, echo, &res);
+        let evidence = probe_evidence(evidence, &request_url, echo, &res);
 
         if strip_usage
             && res
@@ -320,7 +320,7 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
-                    completion_output::observe_generation_body(evidence, &body);
+                    observe_generation_body(evidence, &body);
                     if let Some(attempt) = &kv_attempt {
                         observe_json_response(attempt, status, &body);
                     }
@@ -385,8 +385,7 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream =
-                completion_output::observe_generation_stream(res.bytes_stream(), evidence, true);
+            let stream = observe_generation_stream(res.bytes_stream(), evidence, true);
             let stream = usage_stream::observe_sse_stream(stream, kv_attempt, status);
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
@@ -694,21 +693,12 @@ impl Router {
                     }
                 }
 
-                let evidence = completion_output::probe_evidence(
-                    evidence,
-                    worker.as_ref(),
-                    path,
-                    body.get("echo").and_then(serde_json::Value::as_bool) == Some(true),
-                    &response,
-                );
+                let evidence = probe_evidence(evidence, &url, body["echo"] == true, &response);
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // and probe observation use bounded copies while forwarding.
                 if program_completion.is_none() {
-                    let stream = completion_output::observe_generation_stream(
-                        response.bytes_stream(),
-                        evidence,
-                        is_stream,
-                    );
+                    let stream =
+                        observe_generation_stream(response.bytes_stream(), evidence, is_stream);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -733,7 +723,7 @@ impl Router {
                 } else if !is_stream {
                     match response.bytes().await {
                         Ok(bytes) => {
-                            completion_output::observe_generation_body(evidence, &bytes);
+                            observe_generation_body(evidence, &bytes);
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -774,11 +764,7 @@ impl Router {
                         }
                     }
                 } else {
-                    let stream = completion_output::observe_generation_stream(
-                        response.bytes_stream(),
-                        evidence,
-                        true,
-                    );
+                    let stream = observe_generation_stream(response.bytes_stream(), evidence, true);
                     let stream = usage_stream::observe_sse_stream(stream, kv_attempt, status);
                     let (forward, body_stream) =
                         sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);

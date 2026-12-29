@@ -1,7 +1,8 @@
 //! One-token checks and registration-scoped evidence from proxied requests.
 use super::worker::{add_dp_rank_header, Worker, UNLABELED_WORKER_MODEL_ID};
 use axum::body::{to_bytes, Body};
-use std::ops::ControlFlow;
+use serde_json::Value;
+use std::io;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, LazyLock,
@@ -31,103 +32,63 @@ impl GenerationEvidence {
     }
 }
 
-pub(crate) fn first_deadline(interval_secs: u64) -> std::io::Result<tokio::time::Instant> {
+pub(crate) fn first_deadline(interval: u64, timeout: u64) -> io::Result<tokio::time::Instant> {
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    if timeout == 0 {
+        return Err(invalid(
+            "--inference-probe-timeout-secs must be greater than 0",
+        ));
+    }
     tokio::time::Instant::now()
-        .checked_add(Duration::from_secs(interval_secs.max(1)))
+        .checked_add(Duration::from_secs(interval.max(1)))
         .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--inference-probe-interval-secs is too large for the monotonic clock",
-            )
+            invalid("--inference-probe-interval-secs is too large for the monotonic clock")
         })
 }
 
-// Ignore metadata and logprobs. Only generation fields can qualify a worker.
-#[derive(serde::Deserialize)]
-struct Generation {
-    choices: Option<Vec<Choice>>,
-    usage: Option<serde_json::Value>,
-    error: Option<serde::de::IgnoredAny>,
-    object: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    status: Option<String>,
-    response: Option<ResponseStatus>,
+fn failed(frame: &Value) -> bool {
+    let mut choices = frame["choices"].as_array().into_iter().flatten();
+    crate::protocols::spec::is_failed_response(frame)
+        || choices.any(|c| {
+            !c.is_object()
+                || c["finish_reason"] == "error"
+                || c["finish_reason"] == "content_filter"
+        })
 }
 
-#[derive(serde::Deserialize)]
-struct ResponseStatus {
-    status: Option<String>,
+// Missing usage permits a text fallback. An explicit invalid count vetoes it.
+fn generated_tokens(frame: &Value) -> Option<bool> {
+    frame["usage"]
+        .get("completion_tokens")
+        .map(|n| n.as_u64().is_some_and(|n| n > 0))
 }
 
-#[derive(serde::Deserialize)]
-struct Choice {
-    finish_reason: Option<String>,
-    text: Option<String>,
-    message: Option<Message>,
-    delta: Option<Message>,
-}
-
-#[derive(serde::Deserialize)]
-struct Message {
-    content: Option<String>,
-}
-
-impl Generation {
-    fn failed(&self) -> bool {
-        self.error.is_some()
-            || crate::protocols::spec::has_failure_marker(
-                self.object.as_deref(),
-                self.kind.as_deref(),
-                self.status.as_deref(),
-                self.response.as_ref().and_then(|r| r.status.as_deref()),
-            )
-            || self.choices.iter().flatten().any(|c| {
-                matches!(
-                    c.finish_reason.as_deref(),
-                    Some("error" | "abort" | "content_filter")
-                )
-            })
-    }
-
-    // Missing usage permits a text fallback for traffic. Invalid counts veto it.
-    fn generated_tokens(&self) -> Option<bool> {
-        self.usage
-            .as_ref()?
-            .get("completion_tokens")
-            .map(|n| n.as_u64().is_some_and(|n| n > 0))
-    }
-}
-
-/// Inspect a complete JSON response or one complete SSE event.
-pub(crate) fn inspect_generation(event: Option<&[u8]>, body: &[u8]) -> ControlFlow<bool> {
-    if matches!(event, Some(b"error" | b"abort" | b"response.failed"))
-        || body.trim_ascii() == b"[DONE]"
-    {
-        return ControlFlow::Break(false);
-    }
+/// A trailing token count can override earlier SSE text. JSON starts with no prior output.
+pub(crate) fn inspect_generation(body: &[u8], prior: bool) -> Option<(bool, bool)> {
     if body.len() > MAX_SCAN_BYTES {
-        return ControlFlow::Continue(());
+        return None;
     }
-    let Ok(frame) = serde_json::from_slice::<Generation>(body) else {
-        return ControlFlow::Continue(());
+    let frame: Value = serde_json::from_slice(body).ok()?;
+    if failed(&frame) {
+        return None;
+    }
+    let choices = frame["choices"].as_array().map_or(&[][..], Vec::as_slice);
+    let generated = match generated_tokens(&frame) {
+        Some(false) => false,
+        Some(true) => prior || !choices.is_empty(),
+        None => {
+            prior
+                || choices.iter().any(|c| {
+                    [&c["text"], &c["message"]["content"], &c["delta"]["content"]]
+                        .into_iter()
+                        .any(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+                })
+        }
     };
-    if frame.failed() {
-        return ControlFlow::Break(false);
-    }
-    let generated = frame.generated_tokens().unwrap_or_else(|| {
-        frame.choices.iter().flatten().any(|c| {
-            let content = |m: &Message| m.content.as_deref().is_some_and(|s| !s.is_empty());
-            c.text.as_deref().is_some_and(|s| !s.is_empty())
-                || c.message.as_ref().is_some_and(content)
-                || c.delta.as_ref().is_some_and(content)
-        })
-    });
-    if generated && !frame.choices.as_ref().is_some_and(Vec::is_empty) {
-        ControlFlow::Break(true)
-    } else {
-        ControlFlow::Continue(())
-    }
+    let finished = choices
+        .iter()
+        .any(|c| matches!(c["finish_reason"].as_str(), Some("stop" | "length")));
+    Some((generated, finished))
 }
 
 pub(super) async fn probe_inference(
@@ -138,6 +99,7 @@ pub(super) async fn probe_inference(
     static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .build()
             .expect("inference probe HTTP client")
     });
@@ -161,21 +123,19 @@ pub(super) async fn probe_inference(
     let bytes = to_bytes(Body::from_stream(response.bytes_stream()), MAX_SCAN_BYTES)
         .await
         .map_err(|e| ("unreadable_body", e.to_string()))?;
-    let frame: Generation =
+    let frame: Value =
         serde_json::from_slice(&bytes).map_err(|e| ("unreadable_body", e.to_string()))?;
-    let choice = frame
-        .choices
-        .as_deref()
-        .and_then(|choices| choices.first())
-        .filter(|c| c.text.is_some() || c.message.as_ref().is_some_and(|m| m.content.is_some()))
-        .ok_or_else(|| ("no_choice", "missing completion choice".to_owned()))?;
-    if frame.failed() || !matches!(choice.finish_reason.as_deref(), Some("stop" | "length")) {
+    let choice = &frame["choices"][0];
+    if !choice["text"].is_string() && !choice["message"]["content"].is_string() {
+        return Err(("no_choice", "missing completion choice".into()));
+    }
+    if failed(&frame) || !matches!(choice["finish_reason"].as_str(), Some("stop" | "length")) {
         return Err((
             "abnormal_finish",
             "completion did not finish normally".into(),
         ));
     }
-    if frame.generated_tokens() != Some(true) {
+    if generated_tokens(&frame) != Some(true) {
         return Err(("zero_tokens", "no generated tokens".into()));
     }
     Ok(())
@@ -185,13 +145,11 @@ pub(super) async fn probe_inference(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{inspect_generation, GenerationEvidence, MAX_SCAN_BYTES};
-    use std::ops::ControlFlow;
 
     #[test]
     fn traffic_requires_generation_without_failure_markers() {
-        let credited = |b: &[u8]| inspect_generation(None, b) == ControlFlow::Break(true);
+        let credited = |b: &[u8]| matches!(inspect_generation(b, false), Some((true, _)));
         for body in [
-            r#"{"usage":{"completion_tokens" : 1}}"#,
             r#"{"choices":[{"text":""}],"usage":{"completion_tokens":1}}"#,
             r#"{"choices":[{"text":"x"}]}"#,
             r#"{"choices":[{"message":{"content":"hi"}}]}"#,
@@ -201,6 +159,9 @@ mod tests {
         }
         for body in [
             r#"{}"#,
+            r#"{"usage":{"completion_tokens" : 1}}"#,
+            r#"{"choices":null,"usage":{"completion_tokens":1}}"#,
+            r#"{"choices":[null],"usage":{"completion_tokens":1}}"#,
             r#"{"choices":[],"usage":{"completion_tokens":1}}"#,
             r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":0},"metadata":{"completion_tokens":1}}"#,
             r#"{"choices":[{"text":"x"}],"usage":{"completion_tokens":null}}"#,
@@ -208,10 +169,10 @@ mod tests {
             r#"{"choices":[{"text":"x","finish_reason":"error"}],"usage":{"completion_tokens":1}}"#,
             r#"{"choices":[{"text":"x"}],"error":{"message":"abort"}}"#,
             r#"{"object":"error","choices":[{"text":"x"}]}"#,
-            r#"{"type":"error","usage":{"completion_tokens":1}}"#,
-            r#"{"type":"response.failed","usage":{"completion_tokens":1}}"#,
-            r#"{"status":"failed","usage":{"completion_tokens":1}}"#,
-            r#"{"response":{"status":"cancelled"},"usage":{"completion_tokens":1}}"#,
+            r#"{"type":"error","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"type":"response.failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"status":"failed","choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
+            r#"{"response":{"status":"cancelled"},"choices":[{"text":"x"}],"usage":{"completion_tokens":1}}"#,
         ] {
             assert!(!credited(body.as_bytes()), "{body}");
         }

@@ -1,5 +1,8 @@
 //! Native HTTP and gRPC prefill bypass. Both paths use the same P/D admission.
 
+use super::super::completion_output::{
+    observe_generation_body, observe_generation_stream, probe_evidence,
+};
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, ProgramWork, Stage};
 use super::{
@@ -570,11 +573,19 @@ impl PdRuntime {
             let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
+            let worker = decode.as_ref();
+            let evidence = self.pd_router.worker_registry.generation_evidence(worker);
             let sent = self.send_http_decode(target, &id, (request, path, headers));
             let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
-            let local = local_http_response(response, request["stream"] == true, attempt, base);
+            let echo = request["echo"] == true;
+            let evidence = response
+                .as_ref()
+                .ok()
+                .and_then(|r| probe_evidence(evidence, &url, echo, r));
+            let local =
+                local_http_response(response, request["stream"] == true, attempt, base, evidence);
             let result = if success {
                 self.profiler.stop_detached(base, profiling);
                 duration = start.elapsed();
@@ -621,6 +632,7 @@ async fn local_http_response(
     streaming: bool,
     attempt: &PdAttempt,
     base: &str,
+    evidence: Option<super::GenerationEvidence>,
 ) -> reqwest::Result<Response> {
     let response = result?;
     RouterMetrics::record_pd_decode_request(base);
@@ -640,11 +652,13 @@ async fn local_http_response(
     let body = match body {
         ResponseBody::Buffered(bytes) => {
             attempt.finish_decode();
+            observe_generation_body(evidence, &bytes);
             RouterMetrics::pd_bypass("accepted").increment(1);
             Body::from(bytes)
         }
         ResponseBody::Passthrough(body) => {
-            let state = (body.into_data_stream(), base.to_owned());
+            let source = observe_generation_stream(body.into_data_stream(), evidence, streaming);
+            let state = (source, base.to_owned());
             Body::from_stream(stream::try_unfold(state, |(mut source, base)| async move {
                 let Some(chunk) = source.next().await else {
                     RouterMetrics::pd_bypass("accepted").increment(1);

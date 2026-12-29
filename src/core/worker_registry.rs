@@ -754,7 +754,7 @@ impl WorkerRegistry {
         concurrency: usize,
     ) -> std::io::Result<tokio::task::JoinHandle<()>> {
         let interval_secs = interval_secs.max(1);
-        let first = inference_probe::first_deadline(interval_secs)?;
+        let first = inference_probe::first_deadline(interval_secs, timeout_secs)?;
         let period = tokio::time::Duration::from_secs(interval_secs);
         let window_ms = interval_secs.saturating_mul(1000);
         let registry = Arc::downgrade(self);
@@ -980,9 +980,13 @@ mod tests {
     #[tokio::test]
     async fn inference_probe_rejects_overflow_before_enabling_observation() {
         let registry = Arc::new(WorkerRegistry::new());
-        let error = registry.start_inference_probe(u64::MAX, 5, 1).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(!registry.inference_probe_enabled.load(Ordering::Relaxed));
+        for (interval, timeout) in [(u64::MAX, 5), (60, 0)] {
+            let error = registry
+                .start_inference_probe(interval, timeout, 1)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!registry.inference_probe_enabled.load(Ordering::Relaxed));
+        }
     }
 
     #[tokio::test]

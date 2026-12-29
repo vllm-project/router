@@ -86,7 +86,7 @@ impl PdRuntime {
             path,
             prefill_http,
             decode_http,
-            decode_worker,
+            decode_base_url,
             evidence,
             profiling,
             request,
@@ -112,14 +112,7 @@ impl PdRuntime {
         // Detached so the upstream timeout cannot expire while the body waits
         // for this worker's profiling lock.
         self.profiler
-            .stop_detached(decode_worker.base_url(), profiling.take());
-        let evidence = completion_output::probe_evidence(
-            evidence,
-            decode_worker.as_ref(),
-            path,
-            request.get("echo").and_then(Value::as_bool) == Some(true),
-            &decode_response,
-        );
+            .stop_detached(decode_base_url, profiling.take());
         let is_streaming = request
             .get("stream")
             .and_then(Value::as_bool)

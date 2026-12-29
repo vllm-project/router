@@ -200,25 +200,31 @@ async fn check_health_thresholds(rank: Option<usize>) {
 }
 
 #[tokio::test]
-async fn inference_probe_cli_rejects_an_interval_outside_the_clock_range() {
-    let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_vllm-router"));
-    router.kill_on_drop(true).args([
-        "--worker-urls",
-        "http://127.0.0.1:1",
-        "--inference-probe",
-        "--inference-probe-interval-secs",
-        &u64::MAX.to_string(),
-    ]);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), router.output())
-        .await
-        .expect("invalid configuration should fail before worker startup")
-        .unwrap();
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        error.contains("--inference-probe-interval-secs is too large"),
-        "{error}"
-    );
+async fn inference_probe_cli_rejects_invalid_timing_before_startup() {
+    for (flag, value, message) in [
+        ("--inference-probe-interval-secs", u64::MAX, "is too large"),
+        (
+            "--inference-probe-timeout-secs",
+            0,
+            "must be greater than 0",
+        ),
+    ] {
+        let mut router = tokio::process::Command::new(env!("CARGO_BIN_EXE_vllm-router"));
+        router.kill_on_drop(true).args([
+            "--worker-urls",
+            "http://127.0.0.1:1",
+            "--inference-probe",
+            flag,
+            &value.to_string(),
+        ]);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), router.output())
+            .await
+            .expect("invalid configuration should fail before worker startup")
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(error.contains(&format!("{flag} {message}")), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -370,4 +376,65 @@ async fn periodic_inference_probe_limits_concurrency_and_preserves_health() {
         assert_eq!(worker.load(), 0);
     }
     server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn inference_probe_closes_idle_connections_between_sweeps() {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        time::{timeout, Duration},
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::new(BasicWorker::new(url, WorkerType::Regular)));
+    let probe = registry.start_inference_probe(1, 5, 1).unwrap();
+    let body =
+        r#"{"choices":[{"text":".","finish_reason":"stop"}],"usage":{"completion_tokens":1}}"#;
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+
+    timeout(Duration::from_secs(10), async {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let len = headers
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap();
+            stream.read_exact(&mut vec![0; len]).await.unwrap();
+            stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            // The worker's idle timeout is shorter than the one-second probe interval.
+            let read = timeout(Duration::from_millis(500), stream.read(&mut [0]))
+                .await
+                .expect("probe left its connection open until the worker's idle timeout")
+                .unwrap();
+            assert_eq!(read, 0, "probe reused the idle connection");
+        }
+        while !metrics.render().lines().any(|line| {
+            line.starts_with("vllm_router_worker_inference_probe_total{")
+                && line.contains(r#"result="ok""#)
+                && line.ends_with(" 2")
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both sweeps should complete successfully on fresh connections");
+    probe.abort();
 }

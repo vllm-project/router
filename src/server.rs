@@ -1214,7 +1214,7 @@ pub async fn startup_with_prefill_bypass(
     crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
     let probe = &config.router_config.inference_probe;
     if probe.enabled {
-        crate::core::inference_probe::first_deadline(probe.interval_secs)?;
+        crate::core::inference_probe::first_deadline(probe.interval_secs, probe.timeout_secs)?;
     }
 
     println!("DEBUG: Server startup function called");

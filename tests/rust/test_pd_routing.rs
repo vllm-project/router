@@ -168,6 +168,9 @@ mod test_pd_routing {
         uri: Uri,
         Json(body): Json<Value>,
     ) -> Response {
+        if body["prompt"] == "hi" {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         if body["kv_transfer_params"]["remote_engine_id"] == "P" {
             let bound = uri.path().starts_with("/bound/");
             calls.stages.lock().push(if bound { "bound" } else { "D" });
@@ -180,6 +183,13 @@ mod test_pd_routing {
         assert_eq!(body["max_tokens"], 8);
         calls.stages.lock().push("local");
         match user {
+            "generated" => Json(json!({"choices":[{"text":"x","finish_reason":"stop"}]}))
+                .into_response(),
+            "streamed" => (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"text\":\"x\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+                .into_response(),
             "limited" => Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header("retry-after", "7")
@@ -222,6 +232,7 @@ mod test_pd_routing {
         Affinity,
         Errors,
         LiveBody,
+        Evidence(&'static str),
         Replacement(u16),
         Load(&'static [&'static str]),
     }
@@ -365,6 +376,46 @@ mod test_pd_routing {
                     assert_eq!(send(request).await.status(), StatusCode::OK);
                 }
                 assert_eq!(take(), ["P", "bound", "P", "bound", "local"]);
+            } else if let Case::Evidence(user) = case {
+                wait_for("warm", &["local"]).await;
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let _guard = metrics::set_default_local_recorder(&recorder);
+                let probe = registry.start_inference_probe(60, 5, 2).unwrap();
+                let mut request = completion(user);
+                request["stream"] = json!(user != "generated");
+                let response = send(request).await;
+                assert_eq!(take(), ["local"]);
+                calls.release.notify_one();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                assert_eq!(body.ends_with(b"data: [DONE]\n\n"), user != "generated");
+                assert_eq!(decode.load(), 0);
+
+                // Sweep only Decode, after consuming the entire bypass response.
+                registry.remove_by_url(&format!("{base}/p")).unwrap();
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(61)).await;
+                tokio::time::resume();
+                let handle = recorder.handle();
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while !handle
+                        .render()
+                        .contains("vllm_router_worker_inference_probe_total{")
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let metrics = handle.render();
+                assert_eq!(
+                    metrics.contains("result=\"fresh_traffic\""),
+                    user != "live",
+                    "{user}: {metrics}"
+                );
+                probe.abort();
             } else if matches!(case, Case::Errors) {
                 let mut multi = completion("warm");
                 multi["extra_body"] = json!({"n": 2});
@@ -437,6 +488,13 @@ mod test_pd_routing {
         check_bypass(Policy::ShortSuffix, Case::Replacement(port)).await;
         check_bypass(Policy::BusyPrefill, Case::Load(&["P", "D"])).await;
         check_bypass(Policy::ShortSuffixOrBusyPrefill, Case::Load(&["local"])).await;
+    }
+
+    #[tokio::test]
+    async fn http_pd_bypass_credits_only_generated_decode_output() {
+        for user in ["generated", "streamed", "live"] {
+            check_bypass(Policy::ShortSuffix, Case::Evidence(user)).await;
+        }
     }
 
     #[tokio::test]

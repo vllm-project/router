@@ -256,7 +256,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 | `--inference-probe` | `flag` | `false` | `flag` | `false` | [Check whether HTTP workers can generate a token](#monitor-worker-inference) without changing routing. |
 | `--inference-probe-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between checks. The first check runs after one interval. |
-| `--inference-probe-timeout-secs` | `u64` | `30` | `integer` | `30` | Timeout in seconds for one inference probe request. |
+| `--inference-probe-timeout-secs` | `u64` | `30` | `integer` | `30` | Timeout in seconds for one inference probe request. Must be at least 1 when probes are enabled. |
 | `--inference-probe-concurrency` | `usize` | `32` | `integer` | `32` | Maximum simultaneous inference probe requests. |
 
 ### Monitor worker inference

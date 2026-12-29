@@ -3,10 +3,7 @@
 use std::ops::ControlFlow;
 use std::task::{ready, Poll};
 
-use crate::core::{
-    inference_probe::{inspect_generation, GenerationEvidence, MAX_SCAN_BYTES},
-    Worker,
-};
+use crate::core::inference_probe::{inspect_generation, GenerationEvidence, MAX_SCAN_BYTES};
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 
@@ -194,8 +191,7 @@ pub(super) fn inspect_output(
 
 pub(super) fn probe_evidence(
     evidence: Option<GenerationEvidence>,
-    worker: &dyn Worker,
-    path: &str,
+    request_url: &str,
     echo: bool,
     response: &reqwest::Response,
 ) -> Option<GenerationEvidence> {
@@ -204,8 +200,7 @@ pub(super) fn probe_evidence(
     evidence.filter(|_| {
         !echo
             && response.status().is_success()
-            && reqwest::Url::parse(&worker.endpoint_url(path))
-                .is_ok_and(|url| url == *response.url())
+            && reqwest::Url::parse(request_url).is_ok_and(|url| url == *response.url())
             && response
                 .headers()
                 .get_all(http::header::CONTENT_ENCODING)
@@ -215,7 +210,9 @@ pub(super) fn probe_evidence(
 }
 
 pub(super) fn observe_generation_body(evidence: Option<GenerationEvidence>, body: &[u8]) {
-    if let Some(evidence) = evidence.filter(|_| observe_body_with(body, inspect_generation)) {
+    if let Some(evidence) =
+        evidence.filter(|_| matches!(inspect_generation(body, false), Some((true, _))))
+    {
         evidence.record();
     }
 }
@@ -232,14 +229,34 @@ where
 {
     let mut json = Vec::new();
     let mut sse = CompletionOutputObserver::new(false);
+    let (mut generated, mut finished) = (false, false);
     stream::poll_fn(move |cx| {
         let item = ready!(source.poll_next_unpin(cx));
         if let Some(selected) = &evidence {
             match item.as_ref().map(Result::as_deref).transpose() {
                 Err(_) => evidence = None,
                 Ok(chunk) if is_sse => {
-                    if sse.observe_with(chunk, inspect_generation) {
+                    // A later abort can invalidate text, even after one choice has finished.
+                    let done = sse.observe_with(chunk, |event, data| {
+                        if matches!(event, Some(b"error" | b"abort" | b"response.failed")) {
+                            return ControlFlow::Break(false);
+                        }
+                        if data.trim_ascii() == b"[DONE]" {
+                            return ControlFlow::Break(generated);
+                        }
+                        if !data.is_empty() {
+                            let Some((output, normal)) = inspect_generation(data, generated) else {
+                                return ControlFlow::Break(false);
+                            };
+                            generated = output;
+                            finished = output && (finished || normal);
+                        }
+                        ControlFlow::Continue(())
+                    });
+                    if done || (chunk.is_none() && finished) {
                         selected.record();
+                    }
+                    if sse.stopped {
                         evidence = None;
                     }
                 }
@@ -293,9 +310,11 @@ mod tests {
             assert!(!evidence.is_fresh(60_000));
             assert_eq!(stream.next().await.unwrap().unwrap(), chunk);
         }
-        assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
+        if chunks.last().unwrap().ends_with(b"[DONE]\n\n") {
+            assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
+        }
         assert!(stream.next().await.is_none());
-        assert_eq!(evidence.is_fresh(60_000), generated);
+        assert_eq!(evidence.is_fresh(60_000), generated, "{chunks:?}");
     }
 
     #[tokio::test]
@@ -306,7 +325,38 @@ mod tests {
             "data: {\"object\":\"error\",\"choices\":[{\"text\":\"echo\"}]}\n\n",
             "data: {\"type\":\"response.failed\"}\n\n",
         ] {
-            assert_sse_chunks(&[event.as_bytes(), late], false).await;
+            assert_sse_chunks(&[event.as_bytes(), late, b"data: [DONE]\n\n"], false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_requires_a_normal_end_after_generated_text() {
+        let text = b"data: {\"choices\":[{\"text\":\"x\"}]}\n\n";
+        let done = b"data: [DONE]\n\n";
+        for failure in [
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":0}}\n\n",
+            "data: {\"usage\":{\"completion_tokens\":null}}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"abort\"}]}\n\n",
+            "event: abort\ndata: {}\n\n",
+            "event: error\ndata: {}\n\n",
+            "event: response.failed\ndata: {}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            assert_sse_chunks(&[text, failure.as_bytes(), done], false).await;
+        }
+        let stop = b"data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":0}}\n\n";
+        assert_sse_chunks(&[text, stop], false).await;
+        assert_sse_chunks(&[text], false).await;
+        assert_sse_chunks(&[text, done], true).await;
+        let usage = b"data: {\"usage\":{\"completion_tokens\":1}}\n\n";
+        assert_sse_chunks(&[usage, done], false).await;
+        for finish in [
+            "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+        ] {
+            assert_sse_chunks(&[text, finish.as_bytes()], true).await;
+            let abort = b"event: abort\ndata: {}\n\n";
+            assert_sse_chunks(&[text, finish.as_bytes(), abort, done], false).await;
         }
     }
 
