@@ -310,6 +310,11 @@ impl ValidatedWorkPrices<'_> {
         Some(self.candidates.get(worker_url)?.work)
     }
 
+    pub(crate) fn verified_prefill_tokens(&self, worker_url: &str) -> Option<u64> {
+        let work = self.prefill_work(worker_url)?;
+        work.placement_verified.then_some(work.new_prefill_tokens)
+    }
+
     pub(crate) fn prefill_prediction(&self, worker_url: &str) -> Option<KvRoutePrediction> {
         let candidate = self.candidates.get(worker_url)?;
         Some(KvRoutePrediction::Single {
@@ -2511,6 +2516,62 @@ impl KvAwarePolicy {
         )
     }
 
+    /// Score an immutable Program snapshot without taking execution load,
+    /// learning affinity, or emitting an actual worker-selection metric.
+    pub(crate) fn recommend_program(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        input: QualifiedKvInput<'_>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+        running: &[usize],
+    ) -> Option<usize> {
+        let identity = SelectionIdentity {
+            lora_name,
+            cache_salt,
+            affinity_key: None,
+        };
+        let mut plan = self.prepare_selection(workers, input, &identity, true, false, false)?;
+        plan.discard_revoked_credit();
+        let mut views = self.candidate_views(workers, &plan);
+        let mut pins = Vec::new();
+        let mut has_credit = false;
+        for (position, view) in views.iter_mut().enumerate() {
+            // The prepared plan can exclude workers. Reports use original worker indices.
+            view.load.active_requests = view
+                .load
+                .active_requests
+                .max(*running.get(plan.healthy[position])?);
+            let params = CostParams {
+                block_size: plan.bindings[position].block_size,
+                ..self.params
+            };
+            if request_prefill_tokens(view, &params) >= view.input_tokens as u64 {
+                continue;
+            }
+            // Use the same lookup evidence as dispatch. HTTP load is keyed by
+            // origin, but the publisher's instance ID and rank own the KV proof.
+            if let Some((guards, _)) = pin_credit(plan.placement_for(position)) {
+                pins.extend(guards);
+                has_credit = true;
+            } else {
+                view.matches = &[];
+                view.prefill_tokens = None;
+            }
+        }
+        let position = if has_credit {
+            let (costs, components) = self.score_candidates(&plan, &views)?;
+            self.pick_among(plan.has_tokens, &costs, &components)?
+        } else {
+            // A cold Program may stay on this rank for many turns.
+            (0..views.len()).min_by_key(|&i| {
+                let load = views[i].load;
+                (load.active_requests, load.active_prefill_tokens)
+            })?
+        };
+        Some(plan.healthy[position])
+    }
+
     pub(crate) fn select_worker_with_qualified_inputs(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -3392,6 +3453,36 @@ impl KvAwarePolicy {
         }
     }
 
+    pub(crate) fn pick_prefill_tied(
+        &self,
+        costs: &[f64],
+        occupancy: &[usize],
+        pick: impl FnOnce(&[usize]) -> Option<usize>,
+    ) -> Option<usize> {
+        if costs.len() != occupancy.len() || costs.iter().any(|cost| !cost.is_finite()) {
+            return None;
+        }
+        if self.params.router_temperature <= 0.0 {
+            let (best_index, best_cost) = costs
+                .iter()
+                .enumerate()
+                .min_by(|(li, left), (ri, right)| {
+                    left.total_cmp(right)
+                        .then_with(|| occupancy[*li].cmp(&occupancy[*ri]))
+                })
+                .map(|(index, cost)| (index, *cost))?;
+            // The caller can resolve ties only after both ranking signals agree.
+            let tied: Vec<usize> = (0..costs.len())
+                .filter(|&index| {
+                    costs[index] == best_cost && occupancy[index] == occupancy[best_index]
+                })
+                .collect();
+            pick(&tied)
+        } else {
+            self.picker.pick(costs)
+        }
+    }
+
     fn pick_decode_tied(
         &self,
         loads: &[usize],
@@ -3586,29 +3677,7 @@ impl KvAwareOps for KvAwarePolicy {
     }
 
     fn pick_prefill(&self, costs: &[f64], occupancy: &[usize]) -> Option<usize> {
-        if costs.len() != occupancy.len() || costs.iter().any(|cost| !cost.is_finite()) {
-            return None;
-        }
-        if self.params.router_temperature <= 0.0 {
-            let (best_index, best_cost) = costs
-                .iter()
-                .enumerate()
-                .min_by(|(li, left), (ri, right)| {
-                    left.total_cmp(right)
-                        .then_with(|| occupancy[*li].cmp(&occupancy[*ri]))
-                })
-                .map(|(index, cost)| (index, *cost))?;
-            // Occupancy is the last ranking signal. Candidates that also match
-            // it are equally good, so spread them instead of taking the first.
-            let tied: Vec<usize> = (0..costs.len())
-                .filter(|&index| {
-                    costs[index] == best_cost && occupancy[index] == occupancy[best_index]
-                })
-                .collect();
-            pick_tied(&tied)
-        } else {
-            self.picker.pick(costs)
-        }
+        self.pick_prefill_tied(costs, occupancy, pick_tied)
     }
 
     fn pick_decode(&self, loads: &[usize], additional: &[u64]) -> Option<usize> {
@@ -5813,6 +5882,45 @@ mod tests {
             .score(&[candidate], &CostParams::default(), &mut costs)
             .unwrap();
         assert!(costs[0] > 0.0);
+    }
+
+    #[test]
+    fn program_recommendation_uses_prepared_ids_without_reserving_the_worker() {
+        let policy = KvAwarePolicy::default();
+        let warm = register_full(&policy, "grpc://warm", target("grpc://warm", 0), "model", 2);
+        policy.register_target("grpc://cold", target("grpc://cold", 0));
+        let ids = [1_u32, 2, 3, 4, 5, 6];
+        warm_full(&warm, 0, &ids[..4]);
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(BasicWorker::new("grpc://cold".into(), WorkerType::Regular)),
+            Arc::new(BasicWorker::new("grpc://warm".into(), WorkerType::Regular)),
+        ];
+        workers[1].increment_load();
+        let reported = |prompt: &[u32], running: &[usize]| {
+            let input = QualifiedKvInput {
+                tokens: KvRequestTokens::Shared(Some(prompt)),
+                eligibility: None,
+                cache_read_fallback: None,
+            };
+            policy.recommend_program(&workers, input, None, None, running)
+        };
+        let recommend = |prompt: &[u32]| reported(prompt, &[0, 0]);
+        assert_eq!(reported(&ids, &[0, 20]), Some(0));
+        assert_eq!(reported(&ids[2..], &[20, 1]), Some(1));
+        assert_eq!(recommend(&ids), Some(1));
+        let miss = &ids[2..];
+        assert_eq!(recommend(miss), Some(0));
+        assert_eq!(workers[0].load(), 0);
+        assert_eq!(workers[1].load(), 1);
+
+        // With no reusable prefix, prefill work only breaks request-count ties.
+        let slots = policy.slot_manager().unwrap();
+        slots.begin_prefill(&policy.target_for_worker(workers[0].as_ref()), 1000);
+        assert_eq!(recommend(miss), Some(1));
+        workers[1].increment_load();
+        assert_eq!(recommend(miss), Some(0));
+        // A single matched final block must still be recomputed for logits.
+        assert_eq!(recommend(&ids[..2]), Some(0));
     }
 
     #[test]

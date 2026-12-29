@@ -116,27 +116,7 @@ impl Admission {
             if !self.config.binding_only
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
-                if let Some(target) = state
-                    .decisions
-                    .get(&program)
-                    .and_then(|decision| decision.last_target.clone())
-                {
-                    let queue = if self.config.global_queue {
-                        state
-                            .global_queues
-                            .entry(program.model_pool().to_string())
-                            .or_default()
-                    } else {
-                        state.rank_queues.entry(target.clone()).or_default()
-                    };
-                    if !queue.contains(&program) {
-                        queue.push_back(program.clone());
-                    }
-                    if let Some(decision) = state.decisions.get_mut(&program) {
-                        decision.queued_at.get_or_insert(now);
-                    }
-                    self.set_force_resume_deadline(state, &target, &program, now);
-                }
+                self.queue_head(state, &program, now);
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {
