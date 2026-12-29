@@ -137,6 +137,8 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    # Placement-index document for kv_aware; appended to preserve positional slots.
+    kv_index_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -249,6 +251,14 @@ class RouterArgs:
             type=float,
             default=RouterArgs.router_temperature,
             help="Softmax temperature for kv_aware in regular mode (0 selects minimum cost)",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-index-config",
+            type=str,
+            default=RouterArgs.kv_index_config,
+            help="JSON document selecting the kv_aware placement index: "
+            "{backend: local|conductor, conductor: {url, hash, ...}}. "
+            "Adding a second external index means a new document, not new flags.",
         )
         parser.add_argument(
             f"--{prefix}kv-penalty-host",

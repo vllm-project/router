@@ -43,6 +43,10 @@ impl KvIndexSupervisor {
             ..Default::default()
         };
         let Some(block_size) = info.block_size else {
+            tracing::warn!(
+                worker_url,
+                "kv discovery: server_info carried no block size; this worker gets no cache identity and cannot be priced"
+            );
             return Ok(info);
         };
         let source: SourceId = Arc::from(format!(
@@ -52,6 +56,11 @@ impl KvIndexSupervisor {
         ));
         let mut sources = event_sources_for_worker(worker_url, &source, &sources, false)?;
         if sources.is_empty() {
+            tracing::warn!(
+                worker_url,
+                block_size,
+                "kv discovery: no event sources resolved for this worker; it gets no cache identity and cannot be priced"
+            );
             return Ok(info);
         }
         sources.sort_unstable_by_key(|entry| entry.dp_rank);

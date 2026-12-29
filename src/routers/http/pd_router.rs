@@ -1040,6 +1040,7 @@ impl PdRouterBase {
                         .is_some()
                         .then(|| decode_policy.clone()),
                     &ctx.router_config,
+                    super::router::conductor_runtime(&ctx.router_config)?,
                 )
                 .await,
             )
@@ -2152,6 +2153,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             mooncake_store_events: Some("tcp://127.0.0.1:5556".into()),
             ..Default::default()

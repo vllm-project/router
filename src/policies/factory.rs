@@ -137,6 +137,7 @@ mod tests {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                kv_index: None,
             },
             None,
         );
@@ -168,6 +169,7 @@ mod tests {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.3,
             static_kv_event_sources: Default::default(),
+            kv_index: None,
         };
 
         // Without a shared table the factory-built policy must NOT report
