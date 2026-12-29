@@ -21,8 +21,10 @@ use super::l1_encode_cache::{L1Cache, L1CacheConfig, L1CacheStats};
 use crate::tokenizer::{TokenizerCacheConfig, TokenizerCacheStats};
 
 use super::vllm_frontend::{
-    chat_request_from_openai, system_text, tool_text, user_text, OpenAiChatRequest, VllmFrontend,
+    chat_request_from_openai, system_text, tool_text, user_parts, user_text, MediaPartSource,
+    OpenAiChatRequest, UpstreamContentPart, VllmFrontend,
 };
+use crate::protocols::media::{media_part_kind, MediaModality, MediaPartKind};
 use crate::protocols::spec::{
     ChatCompletionRequest, ChatMessage as SpecChatMessage, CompletionRequest, LoRAPath,
     PromptInput, ToolChoice as SpecToolChoice, ToolChoiceValue, UserMessageContent,
@@ -392,6 +394,29 @@ pub(crate) struct HttpTokenInput {
     pub source: &'static str,
 }
 
+/// Adapter and embedding fields still have no cache identity. Multimodal
+/// parts are already in the supplied token ids, so they stay scoreable.
+pub(crate) fn router_cache_identity(body: &serde_json::Value) -> Result<(), &'static str> {
+    let Some(fields) = body.as_object() else {
+        return Ok(());
+    };
+    for field in [
+        "features",
+        "prompt_embeds",
+        "input_embeds",
+        "input_embeddings",
+        "multi_modal_data",
+    ]
+    .into_iter()
+    .chain(ADAPTER_FIELDS)
+    {
+        if fields.get(field).is_some_and(|value| !value.is_null()) {
+            return Err("unsupported_cache_identity");
+        }
+    }
+    Ok(())
+}
+
 /// The router's own token ids for `grpc://` pools, which take token ids and
 /// serve no `/tokenize`. Every backend gets the same ids it will be sent.
 pub(crate) fn router_token_inputs(
@@ -399,11 +424,7 @@ pub(crate) fn router_token_inputs(
     body: &serde_json::Value,
     prompts: &Arc<[Vec<u32>]>,
 ) -> std::collections::HashMap<String, Result<HttpTokenInput, &'static str>> {
-    let checked = match body.as_object() {
-        Some(fields) => http_cache_identity(fields, "/v1/chat/completions"),
-        None => Ok(()),
-    };
-    let input = checked.map(|()| HttpTokenInput {
+    let input = router_cache_identity(body).map(|()| HttpTokenInput {
         prompts: prompts.clone(),
         image: None,
         source: "prepared",
@@ -837,6 +858,19 @@ fn http_rendered_image(body: &serde_json::Value) -> Result<(Vec<u32>, ImagePrefi
     Ok((tokens, image))
 }
 
+/// Even explicit IDs need the Worker's render when it applies a suffix or truncation.
+pub(crate) fn completion_ids_need_render(request: &CompletionRequest) -> bool {
+    let suffix_is_null = request
+        .other
+        .get("suffix")
+        .map_or(request.suffix.is_none(), serde_json::Value::is_null);
+    !suffix_is_null
+        || request
+            .other
+            .get("truncate_prompt_tokens")
+            .is_some_and(|value| !value.is_null())
+}
+
 /// Prepare request-local token evidence without serializing the completion.
 /// A non-Direct plan returns no evidence and must not complete a preparation
 /// OnceCell: a later retry may need the ordinary Worker preparation path.
@@ -845,17 +879,7 @@ pub(crate) fn prepare_completion_direct_inputs(
     workers: &[Arc<dyn Worker>],
 ) -> Option<WorkerTokenInputs> {
     http_cache_identity(&request.other, "/v1/completions").ok()?;
-    let suffix_is_null = request
-        .other
-        .get("suffix")
-        .map_or(request.suffix.is_none(), serde_json::Value::is_null);
-    if !completion_lora_is_null(request)
-        || !suffix_is_null
-        || request
-            .other
-            .get("truncate_prompt_tokens")
-            .is_some_and(|value| !value.is_null())
-    {
+    if !completion_lora_is_null(request) || completion_ids_need_render(request) {
         return None;
     }
     let prompts = if let Some(prompt) = request.other.get("prompt") {
@@ -1004,17 +1028,17 @@ impl TokenizerCache {
 
     pub async fn resolve(&self, model: Option<&str>) -> Result<FrontendHandle> {
         if let Some(pinned) = self.pinned.read().clone() {
-            return Ok(FrontendHandle(pinned));
+            return Ok(FrontendHandle::new(pinned));
         }
         let (key, source) = model_resolution(model)?;
         if let Some(hit) = self.by_model.get(&key) {
-            return Ok(FrontendHandle(Frontend::Vllm(hit.clone())));
+            return Ok(FrontendHandle::new(Frontend::Vllm(hit.clone())));
         }
         // Loading a tokenizer is expensive. Re-check under a single-flight
         // lock so a cold burst does not load the same model N times.
         let _load_guard = self.load_lock.lock().await;
         if let Some(hit) = self.by_model.get(&key) {
-            return Ok(FrontendHandle(Frontend::Vllm(hit.clone())));
+            return Ok(FrontendHandle::new(Frontend::Vllm(hit.clone())));
         }
         let frontend = Arc::new(
             VllmFrontend::load(
@@ -1027,7 +1051,7 @@ impl TokenizerCache {
             .map_err(|e| anyhow!("vllm-chat load {source} for key {key}: {e}"))?,
         );
         self.by_model.insert(key, frontend.clone());
-        Ok(FrontendHandle(Frontend::Vllm(frontend)))
+        Ok(FrontendHandle::new(Frontend::Vllm(frontend)))
     }
 }
 
@@ -1072,18 +1096,37 @@ fn model_resolution(request_model: Option<&str>) -> Result<(String, String)> {
 }
 
 #[derive(Clone)]
-pub struct FrontendHandle(Frontend);
+pub struct FrontendHandle {
+    frontend: Frontend,
+    // Only `frontend` is cached. Each resolve creates a fresh handle for
+    // request-local state, preserving the public PreparedRequest fields.
+    pub(crate) media: Option<super::frontend::MediaState>,
+    pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    pub(crate) engine_reasoning_gate: Option<Arc<super::pb::EngineReasoningGate>>,
+    // Only set on the attempt-local copy for a statically selected pair.
+    pub(crate) checked_pair: Option<Arc<[(String, tonic::transport::Channel); 2]>>,
+}
 
 impl FrontendHandle {
+    fn new(frontend: Frontend) -> Self {
+        Self {
+            frontend,
+            media: None,
+            output_chat: None,
+            engine_reasoning_gate: None,
+            checked_pair: None,
+        }
+    }
+
     pub fn tokenizer(&self) -> Option<super::vllm_frontend::DynTokenizer> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => Some(frontend.tokenizer()),
             Frontend::TestIds(_) => None,
         }
     }
 
     pub(crate) fn reasoning_parser_name(&self) -> Option<&str> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => frontend.reasoning_parser_name(),
             Frontend::TestIds(_) => None,
         }
@@ -1094,7 +1137,7 @@ impl FrontendHandle {
         mut request: vllm_chat::ChatRequest,
         prompt_token_ids: &[u32],
     ) -> Result<vllm_chat::DynChatOutputProcessor> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => {
                 let mut processor = frontend.chat_output_processor(&mut request)?;
                 processor.initialize(prompt_token_ids)?;
@@ -1121,7 +1164,7 @@ impl FrontendHandle {
         if let Some(answer) = answer {
             // Without active tools the worker applies the original constraint
             // after reasoning. Only auto tools need a composed grammar.
-            if chat.tools().is_empty() || matches!(chat.tool_choice(), ChatToolChoice::None) {
+            if !chat.tool_context.parsing_enabled() {
                 return Ok(None);
             }
             if !matches!(chat.tool_choice(), ChatToolChoice::Auto) {
@@ -1145,12 +1188,14 @@ impl FrontendHandle {
                     "this parser cannot combine tools and an answer constraint"
                 ));
             }
-            let required = !chat.tools().is_empty()
-                && !matches!(chat.tool_choice(), ChatToolChoice::None)
+            let required = chat.tool_context.parsing_enabled()
                 && (matches!(
                     chat.tool_choice(),
                     ChatToolChoice::Required | ChatToolChoice::Function { .. }
-                ) || chat.tools().iter().any(|tool| tool.strict == Some(true)));
+                ) || chat
+                    .callable_tools()
+                    .iter()
+                    .any(|tool| tool.strict == Some(true)));
             if required {
                 return Err(anyhow!(
                     "this model's gRPC parser cannot enforce required, named or strict tool calls"
@@ -1177,9 +1222,22 @@ impl FrontendHandle {
     }
 
     pub fn default_temperature(&self) -> Result<Option<f32>> {
-        match &self.0 {
+        match &self.frontend {
             Frontend::Vllm(frontend) => frontend.default_temperature(),
             Frontend::TestIds(_) => Ok(None),
+        }
+    }
+
+    /// See [`VllmFrontend::media_marker`].
+    pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
+        match &self.frontend {
+            Frontend::Vllm(frontend) => frontend.media_marker(modality),
+            // Pinned test prompts use 1 for an image pad and 2 for a video pad.
+            Frontend::TestIds(_) => match modality {
+                MediaModality::Image => Some(vec![1]),
+                MediaModality::Video => Some(vec![2]),
+                MediaModality::Audio => None,
+            },
         }
     }
 }
@@ -1215,7 +1273,7 @@ pub(crate) fn needs_chat_output(request: &ChatCompletionRequest) -> bool {
 }
 
 fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>> {
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(ids) => Some(if ids.is_empty() {
             Err(anyhow!("pinned test token_ids are empty"))
         } else {
@@ -1238,12 +1296,32 @@ pub fn tokenize_chat_request_timed(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
 ) -> Result<TokenizeOut> {
-    if needs_chat_output(request) && !matches!(frontend.0, Frontend::TestIds(_)) {
+    if needs_chat_output(request) && !matches!(frontend.frontend, Frontend::TestIds(_)) {
         return Err(anyhow!(
             "active tools or reasoning_effort require EngineFrontend::prepare"
         ));
     }
     tokenize_chat_request_for_count_timed(request, frontend)
+}
+
+/// gRPC EPD only: user media parts render as template markers. Also returns
+/// the renderer's media order (`None` = request order).
+pub fn tokenize_chat_request_with_media(
+    request: &ChatCompletionRequest,
+    frontend: &FrontendHandle,
+) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
+    if let Some(pinned) = pinned_test_tokenize(frontend) {
+        return pinned.map(|out| (out, None));
+    }
+    if needs_chat_output(request) {
+        return Err(anyhow!(
+            "active tools or reasoning_effort require EngineFrontend::prepare_with_media"
+        ));
+    }
+    match &frontend.frontend {
+        Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
+        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, true),
+    }
 }
 
 type TemplateKwargs = std::collections::HashMap<String, serde_json::Value>;
@@ -1253,28 +1331,39 @@ pub(crate) struct ChatPreparation {
     pub tokenized: TokenizeOut,
     pub output_chat: Option<Arc<vllm_chat::ChatRequest>>,
     pub template_kwargs: TemplateKwargs,
+    pub media_order: Option<Vec<MediaPartSource>>,
 }
 
 /// Prepare structured parsing before rendering, retaining the existing encoder caches.
 pub(crate) fn prepare_chat_request_timed(
     request: &mut ChatCompletionRequest,
     frontend: &FrontendHandle,
+    allow_media: bool,
 ) -> Result<ChatPreparation> {
     if !needs_chat_output(request) {
+        let (tokenized, media_order) = if allow_media {
+            tokenize_chat_request_with_media(request, frontend)?
+        } else {
+            (
+                tokenize_chat_request_for_count_timed(request, frontend)?,
+                None,
+            )
+        };
         return Ok(ChatPreparation {
-            tokenized: tokenize_chat_request_for_count_timed(request, frontend)?,
+            tokenized,
             output_chat: None,
             template_kwargs: TemplateKwargs::default(),
+            media_order,
         });
     }
-    let Frontend::Vllm(vllm) = &frontend.0 else {
+    let Frontend::Vllm(vllm) = &frontend.frontend else {
         return Err(anyhow!(
             "structured gRPC chat requires model frontend assets"
         ));
     };
     let started = Instant::now();
     let answer = super::convert::structured_output(request).map_err(|e| anyhow!(e))?;
-    let mut upstream = upstream_chat_request(request, answer)?;
+    let mut upstream = upstream_chat_request(request, allow_media, answer)?;
     upstream.decode_options.skip_special_tokens = Some(request.skip_special_tokens);
     // Validate before dispatch; recreate state per generation attempt (including retries).
     let original = Arc::new(upstream.clone());
@@ -1283,13 +1372,12 @@ pub(crate) fn prepare_chat_request_timed(
         .decode_options
         .skip_special_tokens
         .unwrap_or(request.skip_special_tokens);
-    let (tokenized, template_kwargs) =
-        tokenize_upstream(&upstream, vllm, started.elapsed().as_secs_f64() * 1000.0)?;
-    Ok(ChatPreparation {
-        tokenized,
-        output_chat: Some(original),
-        template_kwargs,
-    })
+    tokenize_upstream(
+        &upstream,
+        vllm,
+        started.elapsed().as_secs_f64() * 1000.0,
+        Some(original),
+    )
 }
 
 /// Tokenize only, for an exact input-token count.
@@ -1305,9 +1393,9 @@ pub fn tokenize_chat_request_for_count_timed(
     if let Some(pinned) = pinned_test_tokenize(frontend) {
         return pinned;
     }
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
-        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm),
+        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
     }
 }
 
@@ -1324,7 +1412,7 @@ pub fn tokenize_completion_text(
     add_special_tokens: bool,
     cache_salt: Option<&str>,
 ) -> anyhow::Result<TokenizeOut> {
-    match &frontend.0 {
+    match &frontend.frontend {
         Frontend::TestIds(ids) => {
             if ids.is_empty() {
                 return Err(anyhow!("pinned test token_ids are empty"));
@@ -1356,6 +1444,7 @@ pub fn tokenize_completion_text(
 
 fn upstream_chat_request(
     request: &ChatCompletionRequest,
+    allow_media: bool,
     structured_outputs: Option<
         vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams,
     >,
@@ -1396,7 +1485,7 @@ fn upstream_chat_request(
         .map(str::to_string);
     let upstream = chat_request_from_openai(OpenAiChatRequest {
         request_id: format!("router-{}", request.model.as_deref().unwrap_or("model")),
-        messages: spec_messages_to_upstream(&request.messages)?,
+        messages: spec_messages_to_upstream(&request.messages, allow_media)?,
         add_generation_prompt: request.add_generation_prompt,
         continue_final_message: request.continue_final_message,
         template_kwargs: kwargs,
@@ -1428,32 +1517,38 @@ fn upstream_chat_request(
     Ok(upstream)
 }
 
-fn tokenize_vllm(request: &ChatCompletionRequest, frontend: &VllmFrontend) -> Result<TokenizeOut> {
+fn tokenize_vllm(
+    request: &ChatCompletionRequest,
+    frontend: &VllmFrontend,
+    allow_media: bool,
+) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
     let started = Instant::now();
     // Prompt-only rendering also serves HTTP token counts. It must not
     // validate or compose the worker's output constraints.
-    let upstream = upstream_chat_request(request, None)?;
+    let upstream = upstream_chat_request(request, allow_media, None)?;
     tokenize_upstream(
         &upstream,
         frontend,
         started.elapsed().as_secs_f64() * 1000.0,
+        None,
     )
-    .map(|(tokens, _)| tokens)
+    .map(|chat| (chat.tokenized, chat.media_order))
 }
 
 fn tokenize_upstream(
     upstream: &vllm_chat::ChatRequest,
     frontend: &VllmFrontend,
     adapt_ms: f64,
-) -> Result<(TokenizeOut, TemplateKwargs)> {
+    output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+) -> Result<ChatPreparation> {
     let encoded = frontend
         .chat_tokenize_timed(upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
     if encoded.token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
     }
-    Ok((
-        TokenizeOut {
+    Ok(ChatPreparation {
+        tokenized: TokenizeOut {
             token_ids: encoded.token_ids,
             adapt_ms,
             template_ms: encoded.template_ms,
@@ -1461,18 +1556,25 @@ fn tokenize_upstream(
             encode_backend: "vllm-tokenizer",
             cached_tokens: encoded.cached_tokens,
         },
-        encoded.effective_template_kwargs,
-    ))
+        template_kwargs: encoded.effective_template_kwargs,
+        media_order: encoded.media_order,
+        output_chat,
+    })
 }
 
 fn spec_messages_to_upstream(
     messages: &[SpecChatMessage],
+    allow_media: bool,
 ) -> Result<Vec<super::vllm_frontend::UpstreamChatMessage>> {
     messages
         .iter()
         .map(|message| {
             Ok(match message {
                 SpecChatMessage::System { content, .. } => system_text(user_content_text(content)?),
+                SpecChatMessage::User {
+                    content: UserMessageContent::Parts(parts),
+                    ..
+                } if allow_media => user_parts(user_content_parts(parts)?),
                 SpecChatMessage::User { content, .. } => user_text(user_content_text(content)?),
                 SpecChatMessage::Assistant {
                     content,
@@ -1560,7 +1662,13 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
             Ok(ChatTool {
                 name: tool.function.name.clone(),
                 description: tool.function.description.clone(),
-                parameters: tool.function.parameters.clone(),
+                // The upstream parser wants a schema object. An omitted
+                // OpenAI `parameters` is a zero-argument function.
+                parameters: tool
+                    .function
+                    .parameters
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({})),
                 strict: tool.function.strict,
                 defer_loading: None,
             })
@@ -1600,6 +1708,59 @@ fn spec_reasoning_effort(request: &ChatCompletionRequest) -> Result<Option<VllmR
             serde_json::from_value(value).map_err(Into::into)
         })
         .transpose()
+}
+
+/// Template view of user media for gRPC EPD; the payload itself travels as
+/// `MediaItem`s (see `backend::encoder`).
+fn user_content_parts(parts: &[serde_json::Value]) -> Result<Vec<UpstreamContentPart>> {
+    let url = |part: &serde_json::Value, kind: &str| -> Result<String> {
+        part.get(kind)
+            .and_then(|value| value.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("{kind} content part is missing `{kind}.url`"))
+    };
+    parts
+        .iter()
+        .map(|part| {
+            if let Some(kind) = media_part_kind(part) {
+                let name = kind.type_name();
+                return Ok(match kind {
+                    MediaPartKind::ImageUrl => UpstreamContentPart::image_url(url(part, name)?),
+                    MediaPartKind::VideoUrl => UpstreamContentPart::video_url(url(part, name)?),
+                    MediaPartKind::AudioUrl => UpstreamContentPart::audio_url(url(part, name)?),
+                    MediaPartKind::InputAudio => UpstreamContentPart::input_audio(
+                        part.pointer("/input_audio/data")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| anyhow!("input_audio content part is missing data"))?,
+                        None,
+                    ),
+                    MediaPartKind::ImageEmbeds
+                    | MediaPartKind::VideoEmbeds
+                    | MediaPartKind::AudioEmbeds => {
+                        return Err(anyhow!(
+                            "content part `{name}` is not supported by experimental gRPC EPD"
+                        ))
+                    }
+                });
+            }
+            Ok(match part.get("type").and_then(serde_json::Value::as_str) {
+                Some("text") => UpstreamContentPart::text(
+                    part.get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow!("text content part is missing a string `text` field")
+                        })?,
+                ),
+                Some(other) => {
+                    return Err(anyhow!(
+                        "content part `{other}` is not supported by experimental gRPC EPD"
+                    ))
+                }
+                None => return Err(anyhow!("content part is missing type")),
+            })
+        })
+        .collect()
 }
 
 fn user_content_text(content: &UserMessageContent) -> Result<String> {
@@ -1655,7 +1816,8 @@ mod tests {
         let mut image = base;
         image["messages"][0]["content"] = json!([{"type": "image_url"}]);
         for input in router_token_inputs(urls(), &image, &prompts).values() {
-            assert_eq!(input.as_ref().err(), Some(&"multimodal_input"));
+            let input = input.as_ref().unwrap();
+            assert_eq!((&*input.prompts, input.source), (&*prompts, "prepared"));
         }
     }
 
@@ -2542,8 +2704,9 @@ mod tests {
             "add_generation_prompt": true
         }))
         .unwrap();
-        tokenize_vllm(&req, &frontend)
+        tokenize_vllm(&req, &frontend, false)
             .expect("vllm-chat tokenize")
+            .0
             .token_ids
             .to_vec()
     }
@@ -2567,7 +2730,7 @@ mod tests {
         }))
         .unwrap();
 
-        let messages = spec_messages_to_upstream(&request.messages).unwrap();
+        let messages = spec_messages_to_upstream(&request.messages, false).unwrap();
         let vllm_chat::ChatMessage::Assistant { content } = &messages[0] else {
             panic!("expected assistant message");
         };
@@ -2599,7 +2762,7 @@ mod tests {
             }))
             .unwrap();
 
-            let error = spec_messages_to_upstream(&request.messages).unwrap_err();
+            let error = spec_messages_to_upstream(&request.messages, false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("chat message role `{role}` is not supported by the router gRPC frontend")
@@ -2626,7 +2789,7 @@ mod tests {
         }))
         .unwrap();
 
-        let messages = spec_messages_to_upstream(&request.messages).unwrap();
+        let messages = spec_messages_to_upstream(&request.messages, false).unwrap();
         let tools = spec_tools_to_upstream(&request).unwrap();
         let choice = spec_tool_choice_to_upstream(request.tool_choice.as_ref()).unwrap();
         let chat = chat_request_from_openai(OpenAiChatRequest {
@@ -2649,12 +2812,34 @@ mod tests {
             session_id: None,
         })
         .unwrap();
-        assert_eq!(chat.tools().len(), 1);
-        assert_eq!(chat.tools()[0].name, "weather");
+        assert_eq!(chat.initial_tools().len(), 1);
+        assert_eq!(chat.initial_tools()[0].name, "weather");
         assert!(matches!(
             chat.tool_choice(),
             ChatToolChoice::Function { name } if name == "weather"
         ));
+    }
+
+    #[test]
+    fn zero_argument_tool_gets_an_empty_schema_on_the_grpc_adapter() {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "time?"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "get_current_time", "strict": true}
+            }]
+        }))
+        .unwrap();
+
+        assert!(request.tools.as_ref().unwrap()[0]
+            .function
+            .parameters
+            .is_none());
+        let tools = spec_tools_to_upstream(&request).unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_current_time");
+        assert_eq!(tools[0].parameters, serde_json::json!({}));
+        assert_eq!(tools[0].strict, Some(true));
     }
 
     #[tokio::test]
@@ -2741,7 +2926,7 @@ mod tests {
             "documents": [{"title":"Fact", "text":"北京"}]
         }))
         .unwrap();
-        let documents = upstream_chat_request(&request, None)
+        let documents = upstream_chat_request(&request, false, None)
             .unwrap()
             .documents
             .unwrap();
@@ -2750,7 +2935,7 @@ mod tests {
         request
             .other
             .insert("documents".into(), serde_json::json!([{"text": 4}]));
-        let error = upstream_chat_request(&request, None)
+        let error = upstream_chat_request(&request, false, None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid documents"), "{error}");

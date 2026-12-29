@@ -7,9 +7,10 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 use serde_json::Value;
 use vllm_chat::{
-    load_model_backends, ChatContent, ChatMessage, ChatOptions, ChatRequest, ChatRole, ChatTool,
-    ChatToolChoice, EffortValue, GenerationPromptMode, LoadModelBackendsOptions,
-    LoadedModelBackends, ResolvedToolContext, SamplingParams,
+    load_model_backends, register_builtin_models, ChatContent, ChatMessage, ChatOptions,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, EffortValue, GenerationPromptMode,
+    LoadModelBackendsOptions, LoadedModelBackends, ModelRegistry, ResolvedToolContext,
+    SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
@@ -20,9 +21,22 @@ use super::l1_encode_cache::{load_boundary_matcher, L1Cache, L1Encoder};
 use super::tokenizer_determinism::deterministic_model;
 use vllm_tokenizer::{IncrementalDecoder, Tokenizer};
 
+pub use vllm_chat::ChatContentPart as UpstreamContentPart;
 pub use vllm_chat::ChatMessage as UpstreamChatMessage;
+pub use vllm_chat::MediaPartSource;
 pub use vllm_tokenizer::DynTokenizer;
 pub use vllm_tokenizer::IncrementalDecoder as IncrementalDecoderTrait;
+
+use crate::protocols::media::MediaModality;
+
+/// The smg `Modality` stays inside this adapter.
+fn upstream_modality(modality: MediaModality) -> llm_multimodal::Modality {
+    match modality {
+        MediaModality::Image => llm_multimodal::Modality::Image,
+        MediaModality::Audio => llm_multimodal::Modality::Audio,
+        MediaModality::Video => llm_multimodal::Modality::Video,
+    }
+}
 
 /// Encoded prompt and metadata from the same upstream rendering.
 pub struct TokenizedChat {
@@ -31,6 +45,7 @@ pub struct TokenizedChat {
     pub template_ms: f64,
     pub encode_ms: f64,
     pub effective_template_kwargs: HashMap<String, Value>,
+    pub media_order: Option<Vec<MediaPartSource>>,
 }
 
 #[derive(Clone)]
@@ -47,18 +62,36 @@ impl VllmFrontend {
         cache: Option<Arc<FrontendCache>>,
         l1_cache: Option<Arc<L1Cache>>,
     ) -> vllm_chat::Result<Self> {
-        let mut registry = vllm_chat::ModelRegistry::new();
-        registry.register(vllm_chat::register_builtin_models);
-        let backends = load_model_backends(
+        // Media parts render through the template only when the model's
+        // multimodal config loads; otherwise keep the text-only backend.
+        let mut registry = ModelRegistry::new();
+        registry.register(register_builtin_models);
+        let backends = match load_model_backends(
             model_id,
             LoadModelBackendsOptions {
-                language_model_only: true,
-                default_chat_template_kwargs,
+                language_model_only: false,
+                default_chat_template_kwargs: default_chat_template_kwargs.clone(),
                 ..Default::default()
             },
             &registry,
         )
-        .await?;
+        .await
+        {
+            Ok(backends) => backends,
+            Err(error) => {
+                tracing::info!(model_id, %error, "multimodal chat unavailable; loading text-only");
+                load_model_backends(
+                    model_id,
+                    LoadModelBackendsOptions {
+                        language_model_only: true,
+                        default_chat_template_kwargs,
+                        ..Default::default()
+                    },
+                    &registry,
+                )
+                .await?
+            }
+        };
         // The trait-object backend does not expose its parser mode. Read the
         // cached config once, using the same resolver as the upstream backend.
         let files = ResolvedModelFiles::new(model_id, None).await?;
@@ -108,6 +141,24 @@ impl VllmFrontend {
 
     pub fn tokenizer(&self) -> DynTokenizer {
         self.backends.text_backend.tokenizer()
+    }
+
+    /// The token ids the chat template renders for one `modality` item, which
+    /// the worker expands in place; `None` when the model has no such input.
+    pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
+        let token = self
+            .backends
+            .chat_backend
+            .multimodal_model_info()?
+            .placeholder_token(upstream_modality(modality))?;
+        let tokenizer = self.tokenizer();
+        match tokenizer.token_to_id(token) {
+            Some(id) => Some(vec![id]),
+            None => tokenizer
+                .encode(token, false)
+                .ok()
+                .filter(|ids| !ids.is_empty()),
+        }
     }
 
     pub fn default_temperature(&self) -> Result<Option<f32>> {
@@ -169,6 +220,7 @@ impl VllmFrontend {
             cached_tokens: encoded.cached_tokens,
             template_ms,
             encode_ms,
+            media_order: rendered.media_order,
             effective_template_kwargs: rendered.effective_template_kwargs,
         })
     }
@@ -216,7 +268,7 @@ pub struct OpenAiChatRequest {
 }
 
 pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest> {
-    // Keep this lowering aligned with vLLM 0.35
+    // Keep this lowering aligned with vLLM 0.36
     // server/routes/openai/chat_completions/convert.rs::prepare_chat_request.
     // That function is pub(super) and route-owned, so importing it would
     // require vllm-server. Replace this adapter if upstream exposes a public,
@@ -258,7 +310,6 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         tool_context,
         decode_options: TextDecodeOptions::default(),
         intermediate: true,
-        return_prompt_text: false,
         prompt_truncation: None,
         priority: input.priority,
         documents: input.documents,
@@ -267,6 +318,7 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         data_parallel_rank: input.data_parallel_rank,
         session_id: input.session_id,
         lora_request: None,
+        return_prompt_text: false,
     };
     request.validate()?;
     Ok(request)
@@ -274,6 +326,10 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
 
 pub fn user_text(text: impl Into<String>) -> ChatMessage {
     ChatMessage::user(ChatContent::Text(text.into()))
+}
+
+pub fn user_parts(parts: Vec<UpstreamContentPart>) -> ChatMessage {
+    ChatMessage::user(ChatContent::Parts(parts))
 }
 
 pub fn system_text(text: impl Into<String>) -> ChatMessage {

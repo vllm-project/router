@@ -134,7 +134,7 @@ impl Connection {
         limit: Duration,
         authorization: Option<&AsciiMetadataValue>,
     ) -> Result<(), Response> {
-        let Some(gate) = &request.engine_reasoning_gate else {
+        let Some(gate) = &request.handle.engine_reasoning_gate else {
             return Ok(());
         };
         let schema = timeout(

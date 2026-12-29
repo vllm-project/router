@@ -86,6 +86,10 @@ impl Tokenizer for CountingTokenizer {
             .encode_with(text, add_special_tokens, added_tokens)
     }
 
+    fn encode_ordinary(&self, _text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
+        panic!("completion preparation must preserve added-token matching")
+    }
+
     fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> vllm_tokenizer::Result<String> {
         self.inner.decode(ids, skip_special_tokens)
     }

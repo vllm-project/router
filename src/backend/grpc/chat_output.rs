@@ -2,9 +2,9 @@
 //! Transport, P/D handoff and cancellation remain owned by the gRPC backend.
 
 use super::{
-    decode_stream, final_response, grpc_status_code, notify_first_output, output_frame_tracking,
-    progress_only, read_generation, sse_usage_chunk, stages_header, ChatReply, EngineUsage,
-    FinishReason, GrpcStreamTask, PrefillProgressCallback, ResponseShape, Usage, SSE_DONE,
+    decode_stream, final_response, grpc_status_code, has_generated_output, notify_first_output,
+    output_frame_tracking, progress_only, read_generation, sse_usage_chunk, stages_header,
+    ChatReply, EngineUsage, FinishReason, GrpcStreamTask, ResponseShape, Usage, SSE_DONE,
 };
 use crate::backend::sse::{HandOff, SseForward, SseForwardBody};
 use axum::{
@@ -54,8 +54,7 @@ fn decoded_events(
         + Send
         + Unpin
         + 'static,
-    reply: &ChatReply,
-    on_progress: Option<PrefillProgressCallback>,
+    reply: &mut ChatReply,
     error_status: ReadFailure,
 ) -> BoxStream<'static, vllm_chat::Result<DecodedTextEvent>> {
     let tok = reply.tok.clone();
@@ -64,14 +63,16 @@ fn decoded_events(
     let prefer_worker_text = reply.prefer_worker_text;
     let timeout = reply.request_timeout;
     let deadline = reply.deadline;
-    let on_first_output = reply.on_first_output.clone();
+    // Output-frame tracking drives streaming load accounting. This separate
+    // callback commits routing history and releases EPD transfers on generation.
+    let mut on_first_output = reply.on_first_output.take();
+    let on_progress = reply.on_progress.take();
     let observer = reply.observer.clone();
     async_stream::try_stream! {
         let mut detok = tok.as_ref().map(|t| decode_stream(&**t, &prompt_ids, skip_special));
         let mut prompt_tokens = prompt_ids.len();
         let mut engine_prompt_tokens = None;
         let mut output_tokens = 0;
-        let mut first = false;
         let mut pending_decoded = DecodedText::default();
         let mut pending_visible = String::new();
         yield DecodedTextEvent::Start { prompt_token_ids: prompt_ids.clone(), prompt_logprobs: None, prompt_token_id_logprobs: None, prompt_cache_usage: Default::default() };
@@ -112,7 +113,9 @@ fn decoded_events(
             } else {
                 decoded.text = output.text.clone();
             }
-            notify_first_output(&msg, &decoded.text, &mut first, on_first_output.as_ref());
+            if on_first_output.is_some() {
+                notify_first_output(&msg, has_generated_output(&msg, &decoded.text), &mut on_first_output);
+            }
             let finished = if let Some(info) = terminal {
                 let finish_reason = match FinishReason::try_from(info.finish_reason) {
                     Ok(FinishReason::Stop) => vllm_chat::FinishReason::stop_eos(),
@@ -161,23 +164,16 @@ fn usage(value: &vllm_chat::ChatTokenUsage) -> Usage {
 
 pub(super) async fn respond(
     stream: tonic::Streaming<super::super::pb::GenerateResponse>,
+    opening: Option<super::super::pb::GenerateResponse>,
     mut reply: ChatReply,
     processor: DynChatOutputProcessor,
     forward: Option<(SseForward, SseForwardBody)>,
 ) -> Response {
-    // Streaming P/D commitment is recorded when the response frame is consumed,
-    // through GrpcStreamTask; the raw engine callback is for collected replies.
-    if forward.is_some() {
-        reply.on_first_output = None;
-    }
+    // A guarded Decode has already read one frame to detect a refusal.
+    // It may contain actual output, including the only finish frame.
+    let stream = futures_util::stream::iter(opening.map(Ok)).chain(stream);
     let error_status = ReadFailure::default();
-    let on_progress = reply.on_progress.take();
-    let events = match processor.process(decoded_events(
-        stream,
-        &reply,
-        on_progress,
-        error_status.clone(),
-    )) {
+    let events = match processor.process(decoded_events(stream, &mut reply, error_status.clone())) {
         Ok(events) => events,
         Err(error) => {
             if let Some(observer) = &reply.observer {
@@ -295,6 +291,7 @@ async fn stream_events(
         let mut failure = "chat output stream closed before Done".to_string();
         loop {
             let event = tokio::select! {
+                biased;
                 _ = tx.closed() => return,
                 event = events.next() => match event {
                     Some(event) => event,
@@ -509,7 +506,7 @@ mod tests {
             (false, StatusCode::BAD_GATEWAY),
             (true, StatusCode::GATEWAY_TIMEOUT),
         ] {
-            let reply = test_reply(None);
+            let mut reply = test_reply(None);
             let deadline = reply.deadline;
             let stream = async_stream::stream! {
                 tokio::time::sleep_until(deadline - Duration::from_millis(500)).await;
@@ -523,7 +520,7 @@ mod tests {
                 yield Err(tonic::Status::cancelled("stream reset"));
             };
             let failure = ReadFailure::default();
-            let mut events = decoded_events(stream.boxed(), &reply, None, failure.clone());
+            let mut events = decoded_events(stream.boxed(), &mut reply, failure.clone());
             while let Some(Ok(_)) = events.next().await {}
             assert_eq!(failure.get(), Some(&expected));
         }
@@ -718,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn parsed_progress_reaches_the_stage_without_creating_an_output_event() {
-        let reply = test_reply(None);
+        let mut reply = test_reply(None);
         let (tx, mut rx) = mpsc::unbounded_channel();
         let stream = futures_util::stream::iter([
             Ok(GenerateResponse {
@@ -729,14 +726,10 @@ mod tests {
             }),
             Err(tonic::Status::unavailable("disconnected")),
         ]);
-        let mut events = decoded_events(
-            stream,
-            &reply,
-            Some(Box::new(move |remaining| {
-                tx.send(remaining).unwrap();
-            })),
-            ReadFailure::default(),
-        );
+        reply.on_progress = Some(Box::new(move |remaining| {
+            tx.send(remaining).unwrap();
+        }));
+        let mut events = decoded_events(stream, &mut reply, ReadFailure::default());
         assert!(matches!(
             events.next().await,
             Some(Ok(DecodedTextEvent::Start { .. }))
@@ -746,9 +739,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parsed_first_output_commits_only_on_non_aborted_generation() {
+        for reason in [FinishReason::Stop, FinishReason::Aborted] {
+            let mut reply = test_reply(None);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            reply.on_first_output = Some(Box::new(move || tx.send(()).unwrap()));
+            let (input, stream) = mpsc::unbounded_channel();
+            let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(stream);
+            let mut events = decoded_events(stream, &mut reply, ReadFailure::default());
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(DecodedTextEvent::Start { .. }))
+            ));
+            input
+                .send(Ok(GenerateResponse {
+                    prompt_info: Some(PromptInfo::default()),
+                    ..Default::default()
+                }))
+                .unwrap();
+            assert!(futures_util::poll!(events.next()).is_pending());
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            input
+                .send(Ok(GenerateResponse {
+                    outputs: Some(SequenceOutput {
+                        token_ids: vec![42],
+                        num_tokens: 1,
+                        finish_info: Some(FinishInfo {
+                            finish_reason: reason as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+                .unwrap();
+            let finished = reason == FinishReason::Stop;
+            assert_eq!(events.next().await.unwrap().is_ok(), finished);
+            assert_eq!(rx.try_recv().is_ok(), finished);
+        }
+    }
+
+    #[tokio::test]
     async fn generated_tokens_require_ids_but_empty_finish_is_valid() {
         for num_tokens in [0, 1] {
-            let reply = test_reply(None);
+            let mut reply = test_reply(None);
             let response = GenerateResponse {
                 prefill_progress: None,
                 prompt_info: None,
@@ -769,8 +806,7 @@ mod tests {
             };
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
-                &reply,
-                None,
+                &mut reply,
                 ReadFailure::default(),
             );
             assert!(matches!(
@@ -804,7 +840,7 @@ mod tests {
     async fn observed_prompt_usage_requires_engine_evidence() {
         for reported in [Some(7), None] {
             let observer = Arc::new(EngineOutcomeObserver::default());
-            let reply = test_reply(Some(observer.clone()));
+            let mut reply = test_reply(Some(observer.clone()));
             let response = GenerateResponse {
                 prefill_progress: None,
                 prompt_info: reported.map(|count| PromptInfo {
@@ -824,8 +860,7 @@ mod tests {
             };
             let mut events = decoded_events(
                 futures_util::stream::iter([Ok(response)]),
-                &reply,
-                None,
+                &mut reply,
                 ReadFailure::default(),
             );
             let mut client_usage = None;

@@ -27,8 +27,8 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Tool/reasoning support and remaining chat-level gaps are
-listed under [Capability Boundaries](#capability-boundaries).
+See [Capability Boundaries](#capability-boundaries) for tools, reasoning
+and multimodal requests.
 
 ### `/v1/completions` on a gRPC pool
 
@@ -69,8 +69,9 @@ a configured gRPC worker or authentication proxy, set both `--api-key` and
 shared credential. Use the opt-in on a trusted link or behind transport protection.
 
 With the opt-in, health, inference and control RPCs use the configured key for
-startup-configured gRPC transports and their DP ranks. P/D also uses the
-selected credential for its separate `Control.Abort` cancellation RPC.
+startup-configured gRPC transports and their DP ranks, including encoder URLs
+from `--epd-config`. P/D also uses the selected credential for its separate
+`Control.Abort` cancellation RPC.
 Regular request cancellation drops the inference stream.
 Other registered addresses, including IGW registrations, receive no shared
 credential. An opted-in gRPC pool rejects empty keys, trailing spaces and
@@ -246,14 +247,20 @@ HTTP worker pool the router does not tokenize, so `VLLM_ROUTER_L0_CACHE` and
 Rust callers can use `EngineFrontend::with_encoding_caches(timeout, l0, l1)`.
 See the [L1 benchmark guide](../benchmarks/grpc_frontend_l1.md).
 
-Future work: multimodal placeholders (this path is text-only), tiktoken and
-tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
+Future work: tiktoken and tekken tokenizers, boundaries inside long messages,
+and HTTP worker pools. Multimodal gRPC chat without `--epd-config` stays
+text-only; Rust gRPC EPD with `Prompt.Media` is the multimodal path and needs
+vLLM 0.36.0 or later.
+
+The router's gRPC frontend reads the model's multimodal config on every gRPC
+pool, to learn its placeholder tokens. If that config cannot be loaded, it logs
+`multimodal chat unavailable` and loads the model as text-only. Text requests
+are not affected.
 
 ## Capability Boundaries
 
 - Use `tools` or `reasoning_effort` for parsed `tool_calls` and `reasoning` in
-  JSON and SSE. The router selects parsers from the model source name, not the
-  served alias. Unknown parsers return 400. Harmony models do not support
+  JSON and SSE. Parser selection uses the model source name. Unknown parsers return 400. Harmony models do not support
   parsed tools or reasoning on this path.
 - For parsed output, set `include_reasoning=false` to hide reasoning in both formats or
   `stream_reasoning=false` for SSE only. Tool calls and usage counts are preserved.
@@ -266,22 +273,28 @@ tekken tokenizers, boundaries inside long messages, and HTTP worker pools.
   [vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Constraints
   covering the first token or combined with reasoning require schema 0.6.0+
   on each gRPC worker. For constraints applied after reasoning, configure a
-  matching reasoning parser on the worker.
+  matching reasoning parser on the worker. An incompatible schema or parser
+  returns 502.
 - Send `documents` as objects with string values in an array. Non-string
-  values and multimodal content return 400.
+  values return 400.
 
-**Capability checks.** Requests with an engine reasoning gate use a dedicated
-gRPC connection to each selected worker. On that connection the router checks
-the schema with `GetServerInfo` once. A successful RPC also caches a missing,
-malformed or older schema as incompatible. Timeouts and failed control RPCs
-leave the check open for retry. The first request where reasoning may still
-be active fetches `GetModelInfo`. Each such request compares the declared
-parser. This assumes stable capabilities on one connection. Eviction or a
-new connection requires fresh checks.
-A request holding a disconnected channel can fail, including between Prefill
-and Decode. It cannot silently reconnect and send a checked request to a
-different worker. A schema or parser mismatch returns 502 for that attempt
-and leaves the regular pool's circuit breaker unchanged.
+Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
+`--epd-config` and `grpc://` workers, Rust gRPC EPD with `Prompt.Media` sends
+encoder features to PD or P. That function and design landed at vLLM 0.36.0
+with `PromptInfo.media`. An older encoder cannot return the features, and an
+older consumer cannot take them.
+`--epd-config` refuses startup and later worker adds when a gRPC encoder or
+consumer is older, or when the engine version is empty or unreadable. On
+v0.36 the Rust frontend still parses a whole `data:` URI to read the scheme;
+that extra cost is merged upstream and expected in v0.37, with no interface
+change. HTTP EPD workers are a separate path and do not use this handoff.
+gRPC E→P→D cannot be combined with Program scheduling, because Program P/D
+dispatch does not run the encoder stage; gRPC E+PD can.
+See [EPD routing](../epd.md#program-scheduling).
+Workers speak `Inference` on `--grpc-port`. On v0.36, `vllm serve --grpc-port`
+is that same Inference server: Python starts `vllm-rs` for you.
+`vllm serve --grpc` is the Python SMG `VllmEngine` server and is a different
+API.
 
 ## P/D Disaggregation
 
@@ -300,6 +313,10 @@ fields such as ports to the engine as floats, so every decode finishes
 `abort` with no tokens. Those workers still pass the gRPC health probe.
 At startup the router reads each gRPC P/D worker's `engine_version` and
 warns when it is older than 0.30.0. Colocated gRPC serving works on v0.29.
+Rust gRPC EPD with `Prompt.Media` is a separate requirement: `--epd-config`
+refuses startup, and later worker adds, when a gRPC encoder, P, D, or
+combined PD worker is older than 0.36.0, or when the engine version is empty
+or unreadable.
 
 A P or D leg that finishes `abort` fails the request. A streaming decode that
 fails after its stream opened still counts as a decode error. When a leg is
@@ -308,28 +325,17 @@ sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
 
-**Parsed SSE backpressure.** Each wait for queue space is bounded by
-`--sse-forward-stall-timeout-secs`. A stalled reader releases the parser
-and cancels unfinished work. If the reader resumes, it receives queued
-frames followed by an SSE error without `[DONE]`. A client stall does
-not count as a worker failure.
-
-During concurrent P/D, the router reads ahead
-while Prefill is pending so a full eight-frame queue does not immediately hide
-a Decode failure. It replays the buffered frames in order when Prefill
-succeeds. An observed Decode failure cancels pending Prefill and the client
-receives the stream error. At 256 KiB of staged data per request, including
-the complete frame that crosses the limit, the router pauses reads. A later
-error may remain unread. If Prefill remains pending for another
-`--sse-forward-stall-timeout-secs` (default 120 seconds), the router drops
-both legs and returns 504 before sending headers.
+For parsed SSE, `--sse-forward-stall-timeout-secs` (default 120) limits
+how long the router waits for a slow reader or for Prefill when the Decode
+buffer is full. A timeout before headers returns 504. After headers, the
+stream ends with an error and no `[DONE]`.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill
 worker's gRPC control service, and `/health_generate` returns `501`.
 `/flush_cache` also returns `501`, because vLLM's gRPC control service has no
 cache reset. `power_of_two` uses the router's own in-flight counts, since
-`grpc://` workers serve no HTTP `/get_load`.
+`grpc://` workers serve no HTTP `/load`.
 
 `--prefill-policy kv_aware` and `cache_aware` score the token ids the router
 sends P, so gRPC P/D needs no HTTP `/tokenize`. KV event sources come from
@@ -351,6 +357,7 @@ See [KV-aware P/D routing](../load_balancing/kv_aware.md#pd-routing) for layout 
 | `src/backend/vllm_frontend.rs` | Adapter around `vllm-chat`, `vllm-tokenizer`, and `vllm-text` |
 | `src/backend/convert.rs` | OpenAI request fields to `GenerateRequest`; `prepare_grpc_completion` lowers `/v1/completions` onto the chat shape (token ids only, shared with the gRPC P/D route); `prepare_grpc_completion_prompts` is the regular-pool text lower, used only by `EngineFrontend::prepare_completions` |
 | `src/backend/grpc.rs` | Cached tonic `InferenceClient` and `GenerateStream` |
+| `src/backend/encoder.rs` | gRPC EPD encoder call and reply, and splicing encoder features into the PD request |
 | `src/backend/openai.rs` | Proto chunks to OpenAI JSON/SSE for clients |
 
 `engine_ms` is a first-output residual diagnostic, not direct EngineCore
@@ -368,6 +375,8 @@ Two entrypoints are easy to mix up:
 |---|---|---|
 | `VLLM_USE_RUST_FRONTEND=1 vllm serve ...` | `vllm-rs frontend` for OpenAI HTTP | Not available |
 | `vllm-rs serve MODEL --grpc-port ...` | Rust serve mode with HTTP and Inference gRPC | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc-port ...` | On v0.36, the same Rust Inference server; Python starts `vllm-rs` | This is the `grpc://` worker |
+| `vllm serve MODEL --grpc` | Python SMG `VllmEngine` server | Not this worker. `--grpc` and `--grpc-port` are mutually exclusive |
 
 Locate the wheel binary:
 

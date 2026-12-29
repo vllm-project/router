@@ -21,9 +21,9 @@ impl ReadableSocket {
     pub(in crate::kv_index) fn new(socket: zmq::Socket) -> Self {
         #[cfg(unix)]
         {
-            // SAFETY: AsyncFd owns the ZMQ socket and its context. The signalling
-            // fd stays open and unchanged until the socket is dropped, after
-            // AsyncFd deregisters it; we never replace the inner socket.
+            // SAFETY: the ZMQ socket's fd stays open and unchanged while
+            // `AsyncFd` owns the socket. Registration failure returns the
+            // socket so this can fall back to polling.
             match unsafe {
                 tokio::io::unix::AsyncFd::register_with_interest(
                     socket,

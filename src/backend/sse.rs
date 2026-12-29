@@ -82,6 +82,10 @@ pub(crate) struct SseForward {
 }
 
 impl SseForward {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub(crate) async fn closed(&self) {
         self.tx.closed().await;
     }

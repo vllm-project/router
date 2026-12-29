@@ -70,6 +70,51 @@ async fn plain_tokenizer_keeps_its_public_contract() {
 }
 
 #[tokio::test]
+async fn epd_text_chat_keeps_the_gate_and_parser_local_to_the_request() {
+    use vllm_router_rs::backend::frontend::GrpcMedia;
+
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        frames: Some(frames(&model, OUTPUT)),
+        ..Default::default()
+    })
+    .await;
+    let mut req = request(&model, false);
+    req.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let mut prepared = frontend.prepare_with_media(req).await.unwrap();
+    // An EPD pool runs the encoder stage even for text-only chat.
+    prepared.set_media(GrpcMedia::default());
+    let response = frontend
+        .dispatch(&worker.grpc_url, prepared.for_decode())
+        .await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let message = &body["choices"][0]["message"];
+    assert_eq!(message["reasoning"], "Check weather.");
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "weather");
+
+    // Reusing the same cached model must not activate parsing on plain chat.
+    let plain = frontend
+        .prepare(fixture::chat_request(&model, "Hello", false))
+        .await
+        .unwrap();
+    assert!(plain.media().is_none());
+    let response = frontend.dispatch(&worker.grpc_url, plain).await;
+    assert_eq!(response.status(), 200);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let message = &body["choices"][0]["message"];
+    assert!(message["reasoning"].is_null());
+    assert!(message["tool_calls"].is_null());
+    let calls = worker.captured();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].request.engine_reasoning_gate.is_some());
+    assert!(calls[1].request.engine_reasoning_gate.is_none());
+}
+
+#[tokio::test]
 async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
@@ -136,10 +181,13 @@ async fn collected_tools_reasoning_reuse_cache_and_fresh_attempt_state() {
             .await
             .unwrap();
     }
-    assert!(worker
-        .captured()
-        .iter()
-        .all(|r| r.response.as_ref().unwrap().skip_special_tokens == Some(true)));
+    assert!(worker.captured().iter().all(|r| r
+        .request
+        .response
+        .as_ref()
+        .unwrap()
+        .skip_special_tokens
+        == Some(true)));
 }
 
 #[tokio::test]
@@ -280,6 +328,7 @@ async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
         assert!(captured
             .last()
             .unwrap()
+            .request
             .decoding
             .as_ref()
             .unwrap()
@@ -289,6 +338,7 @@ async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
             captured
                 .last()
                 .unwrap()
+                .request
                 .engine_reasoning_gate
                 .as_ref()
                 .and_then(|gate| gate.reasoning_ended),
@@ -390,7 +440,8 @@ async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
     let handoff = frontend
         .prefill(&prefill.grpc_url, &prepared, "pd-tools".into(), &json!({}))
         .await
-        .unwrap();
+        .unwrap()
+        .kv_transfer_params;
     assert_eq!(handoff, Some(kv.clone()));
     let response = frontend
         .dispatch_decode(&decode.grpc_url, prepared, "pd-tools".into(), handoff)
@@ -405,6 +456,7 @@ async fn pd_parses_only_decode_and_cancellation_aborts_that_attempt() {
     for captured in [prefill.captured(), decode.captured()] {
         assert_eq!(
             captured[0]
+                .request
                 .engine_reasoning_gate
                 .as_ref()
                 .and_then(|gate| gate.reasoning_ended),
@@ -523,7 +575,12 @@ async fn hidden_stops_keep_worker_text_trim_boundary() {
                 .contains("does not match local token decoding"));
         }
         assert_eq!(
-            worker.captured()[0].response.as_ref().unwrap().output_text,
+            worker.captured()[0]
+                .request
+                .response
+                .as_ref()
+                .unwrap()
+                .output_text,
             Some(true)
         );
     }
@@ -583,6 +640,7 @@ async fn kimi_k3_initial_channel_and_tool_argument_attribution() {
     assert_eq!(args["city"], "北京");
     assert_eq!(
         worker.captured()[0]
+            .request
             .response
             .as_ref()
             .unwrap()
@@ -795,9 +853,8 @@ async fn capability_mismatch_does_not_trip_the_worker_circuit_breaker() {
     let plain = fixture::chat_request(&model, "Hello", false);
     for (version, reason) in [("", "worker schema"), ("0.6.0", "reasoning parser")] {
         let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            proto_version: version.into(),
             reasoning_parser: String::new(),
-            ..Default::default()
+            ..MockVllmRs::with_proto_version(version)
         })
         .await;
         let urls = vec![worker.grpc_url.clone()];
@@ -832,9 +889,8 @@ async fn capability_mismatch_does_not_trip_the_worker_circuit_breaker() {
 async fn constrained_chat_rejects_unversioned_worker_before_generation() {
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        proto_version: String::new(),
         frames: Some(frames(&model, OUTPUT)),
-        ..Default::default()
+        ..MockVllmRs::with_proto_version("")
     })
     .await;
     let frontend = EngineFrontend::new();
@@ -860,13 +916,7 @@ async fn constrained_chat_rejects_unversioned_worker_before_generation() {
             .contains("worker schema >=0.6.0"));
         assert!(worker.captured().is_empty());
     }
-    assert_eq!(
-        worker
-            .state
-            .server_info_calls
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(worker.control_count("GetServerInfo"), 1);
     // Auto tools without a grammar still work with the old wire contract.
     let prepared = frontend.prepare(request(&model, false)).await.unwrap();
     let response = frontend.dispatch(&worker.grpc_url, prepared).await;
@@ -938,6 +988,7 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
             let Some(StructuredOutput::StructuralTag(tag)) = captured
                 .last()
                 .unwrap()
+                .request
                 .decoding
                 .as_ref()
                 .unwrap()
@@ -964,7 +1015,6 @@ async fn auto_tools_compose_the_answer_in_one_wire_constraint() {
 
 #[tokio::test]
 async fn gated_requests_share_connection_probes_and_recheck_after_eviction() {
-    use std::sync::atomic::Ordering::Relaxed;
     let model = model();
     let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
         frames: Some(frames(&model, "<think>ok</think>{}")),
@@ -978,8 +1028,8 @@ async fn gated_requests_share_connection_probes_and_recheck_after_eviction() {
     let send = |prepared| frontend.dispatch(&worker.grpc_url, prepared);
     let counts = || {
         (
-            worker.state.server_info_calls.load(Relaxed),
-            worker.state.model_info_calls.load(Relaxed),
+            worker.control_count("GetServerInfo"),
+            worker.control_count("GetModelInfo"),
         )
     };
     assert_eq!(send(from_start).await.status(), 200);
@@ -1006,29 +1056,30 @@ async fn gated_chat_retries_transient_probes_but_remembers_incompatible_schema()
     let prepared = frontend.prepare(req).await.unwrap();
     for (version, status) in [("0.6.0", 200u16), ("0.5.9", 502), ("malformed", 502)] {
         let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
-            proto_version: version.into(),
             frames: Some(frames(&model, OUTPUT)),
-            ..Default::default()
+            ..MockVllmRs::with_proto_version(version)
         })
         .await;
-        worker.state.fail_next_server_info.store(true, Relaxed);
+        worker
+            .state
+            .server_info_failures_remaining
+            .store(1, Relaxed);
         let send = || frontend.dispatch(&worker.grpc_url, prepared.clone());
         assert_eq!(send().await.status(), 503);
         assert!(worker.captured().is_empty());
         let (first, second) = tokio::join!(send(), send());
         assert_eq!(first.status(), status);
         assert_eq!(second.status(), status);
-        assert_eq!(worker.state.server_info_calls.load(Relaxed), 2, "{version}");
+        assert_eq!(worker.control_count("GetServerInfo"), 2, "{version}");
         frontend.remove_worker(&worker.grpc_url);
         assert_eq!(send().await.status(), status);
-        assert_eq!(worker.state.server_info_calls.load(Relaxed), 3);
+        assert_eq!(worker.control_count("GetServerInfo"), 3);
         assert_eq!(worker.captured().len(), if status == 200 { 3 } else { 0 });
     }
 }
 
 #[tokio::test]
 async fn constrained_chat_does_not_trust_a_replacement_on_the_same_address() {
-    use std::sync::atomic::Ordering::Relaxed;
     use tokio::net::{TcpListener, TcpStream};
 
     let model = model();
@@ -1041,11 +1092,7 @@ async fn constrained_chat_does_not_trust_a_replacement_on_the_same_address() {
         ..Default::default()
     })
     .await;
-    let legacy = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        proto_version: String::new(),
-        ..Default::default()
-    })
-    .await;
+    let legacy = MockVllmRsServer::spawn_with_state(MockVllmRs::with_proto_version("")).await;
     // Close the actual transport and change the upstream without evicting
     // the URI. A reconnecting channel must never reuse the earlier approval.
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -1071,7 +1118,7 @@ async fn constrained_chat_does_not_trust_a_replacement_on_the_same_address() {
             let response = frontend.dispatch(&url, prepared.clone()).await;
             assert!(!response.status().is_success());
             assert!(legacy.captured().is_empty());
-            if legacy.state.server_info_calls.load(Relaxed) > 0 {
+            if legacy.control_count("GetServerInfo") > 0 {
                 let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
                 assert!(String::from_utf8_lossy(&bytes).contains("worker schema"));
                 break;
@@ -1113,6 +1160,7 @@ async fn after_reasoning_constraints_require_a_matching_worker_parser() {
                 let captured = worker.captured();
                 assert_eq!(
                     captured[0]
+                        .request
                         .engine_reasoning_gate
                         .as_ref()
                         .unwrap()
@@ -1168,7 +1216,8 @@ async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_le
                 &json!({}),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .kv_transfer_params;
         let response = frontend
             .dispatch_decode(&decode.grpc_url, prepared, "reasoning-json".into(), handoff)
             .await;
@@ -1179,6 +1228,7 @@ async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_le
         assert_eq!(body["choices"][0]["message"]["content"], "{\"ok\":true}");
         for captured in [prefill.captured(), decode.captured()] {
             let gate = captured[0]
+                .request
                 .engine_reasoning_gate
                 .as_ref()
                 .expect("explicit answer constraints need the rendered thinking mode");
@@ -1203,6 +1253,7 @@ async fn explicit_answer_constraints_use_rendered_reasoning_kwargs_on_both_pd_le
             };
             assert_eq!(
                 captured[0]
+                    .request
                     .decoding
                     .as_ref()
                     .unwrap()

@@ -25,6 +25,7 @@ pub mod control;
 pub mod convert;
 pub mod detect;
 pub(crate) mod encode_cache;
+pub(crate) mod encoder;
 pub mod frontend;
 pub mod grpc;
 pub mod health;
