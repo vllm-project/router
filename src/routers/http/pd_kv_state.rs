@@ -1,9 +1,9 @@
 //! P/D KV source registration and request-input preparation.
 
-use super::pd_types::{PdEndpoint, PdPrefillInput};
+use super::pd_types::{PdEndpoint, PdPrefillInput, Stage};
 use crate::backend::preprocess::{
     http_cache_read_fallback, http_input_requires_render, prepare_http_token_inputs,
-    router_token_inputs,
+    router_cache_identity, router_token_inputs,
 };
 use crate::backend::WorkerAuth;
 use crate::config::KvConnector;
@@ -47,6 +47,7 @@ pub(super) struct PdKvState {
     targets: Mutex<HashMap<String, TargetRegistration>>,
     worker_pairs: Option<HashMap<String, HashSet<String>>>,
     allow_hybrid_layouts: bool,
+    grpc_program: bool,
     render_images: bool,
     nixl_decode_replay: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -75,9 +76,7 @@ impl PdKvState {
         registry: Arc<WorkerRegistry>,
         prefill_policy: Option<Arc<dyn LoadBalancingPolicy>>,
         decode_policy: Option<Arc<dyn LoadBalancingPolicy>>,
-        strict_recovery: bool,
-        allow_hybrid_layouts: bool,
-        render_images: bool,
+        config: &crate::config::RouterConfig,
     ) -> Arc<Self> {
         let mut state = Self::new_with_statics(client, sources);
         state.worker_pairs = (!pairs.is_empty()).then(|| {
@@ -88,11 +87,14 @@ impl PdKvState {
         });
         state.api_key = api_key;
         state.prefix_preparation_timeout = prefix_preparation_timeout;
-        state.allow_hybrid_layouts = allow_hybrid_layouts;
-        state.render_images = render_images;
+        state.allow_hybrid_layouts = config.allows_hybrid_pd_sources();
+        state.grpc_program = config.supports_grpc_program_pairs();
+        state.render_images = config.epd.is_none();
         state.nixl_decode_replay = connector == KvConnector::Nixl;
         state.supervisor.set_worker_auth(kv_probe_auth);
-        state.supervisor.set_strict_recovery(strict_recovery);
+        state
+            .supervisor
+            .set_strict_recovery(config.kv_event_strict_recovery);
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
@@ -150,11 +152,21 @@ impl PdKvState {
             targets: Mutex::new(HashMap::new()),
             worker_pairs: None,
             allow_hybrid_layouts: true,
+            grpc_program: false,
             render_images: true,
             nixl_decode_replay: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
         }
+    }
+
+    /// Program admission and native pair selection enforce the same allowlist.
+    pub(super) fn allows_pair(&self, prefill: &dyn Worker, decode: &dyn Worker) -> bool {
+        self.worker_pairs.as_ref().is_none_or(|pairs| {
+            pairs
+                .get(prefill.base_url())
+                .is_some_and(|decodes| decodes.contains(decode.base_url()))
+        })
     }
 
     /// Match Prefill workers with their configured Decode workers.
@@ -163,14 +175,11 @@ impl PdKvState {
         prefill: &[Arc<dyn Worker>],
         decode: &[Arc<dyn Worker>],
     ) -> Option<HashSet<(PdEndpoint, PdEndpoint)>> {
-        let configured = self.worker_pairs.as_ref()?;
+        self.worker_pairs.as_ref()?;
         let mut allowed = HashSet::new();
         for p in prefill {
             for d in decode {
-                if configured
-                    .get(p.base_url())
-                    .is_some_and(|decodes| decodes.contains(d.base_url()))
-                {
+                if self.allows_pair(p.as_ref(), d.as_ref()) {
                     allowed.insert((
                         PdEndpoint::for_worker(p.as_ref()),
                         PdEndpoint::for_worker(d.as_ref()),
@@ -306,7 +315,13 @@ impl PdKvState {
         for (stage, (workers, policy)) in pools.into_iter().enumerate() {
             let Some(policy) = policy else { continue };
             for worker in workers.iter().filter(|worker| is_current(worker)) {
-                let registration = registrations.get(worker.base_url());
+                // A Program must keep the same physical rank across turns.
+                let registration = registrations.get(worker.base_url()).filter(|reg| {
+                    !self.grpc_program
+                        || worker.dp_rank().is_some()
+                        || reg.provider.is_none()
+                        || reg.current.is_some()
+                });
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
@@ -499,6 +514,34 @@ impl PdKvState {
         }
     }
 
+    /// Price the chosen rank after permit waits using the exact gRPC prompt.
+    /// D-local prefill must recompute replay windows, just like native bypass.
+    pub(super) fn reprice_grpc_prefill(
+        &self,
+        stage: Stage,
+        worker: &Arc<dyn Worker>,
+        request: &Value,
+        prompts: &[Vec<u32>],
+    ) -> Option<PdWorkPrices> {
+        let policy = match stage {
+            Stage::Prefill => &self.prefill_policy,
+            Stage::Decode => &self.decode_policy,
+        };
+        let kv = kv_aware_ops(policy.as_deref()?)?;
+        let bases = [worker.base_url().to_owned()];
+        let eligibility = self
+            .supervisor
+            .worker_model_eligibility(&bases, request.get("model").and_then(Value::as_str));
+        let credit = router_cache_identity(request).is_ok()
+            && self.all_priceable(std::slice::from_ref(worker), request, &eligibility);
+        let input = [(worker.as_ref(), prompts, credit)];
+        let mut hashes = PromptHashes::new();
+        match stage {
+            Stage::Prefill => kv.prepare_prefill_prices(&input, &mut hashes),
+            Stage::Decode => kv.prepare_decode_prices(&input, &mut hashes, false),
+        }
+    }
+
     /// Pure: rendered prompts plus credit eligibility become `PdPrefillInput`s.
     fn build_prefill_inputs(
         request: &Value,
@@ -598,6 +641,13 @@ impl PdKvState {
         let rank = u32::try_from(worker.dp_rank().unwrap_or(0)).ok()?;
         let base = worker.base_url();
         let revision = self.supervisor.local_prefill_revision(base, rank)?;
+        if self.grpc_program && worker.dp_rank().is_none() {
+            // An unpinned RPC may reach any rank, even one without a subscriber.
+            let registration = self.supervisor.worker_registration_for_worker(base)?;
+            if registration.revision != revision || registration.current.is_none() {
+                return None;
+            }
+        }
         if self.discovered_decodes.get().is_none() {
             return Some(revision);
         }
@@ -605,6 +655,20 @@ impl PdKvState {
         let target = targets.get(worker.url())?;
         let live = target.discovery.as_ref()?.strong_count() > 0;
         (live && target.revision == revision).then_some(revision)
+    }
+
+    pub(super) async fn verify_local_prefill_guard(
+        &self,
+        worker: &dyn Worker,
+        revision: u64,
+        api_key: Option<&str>,
+    ) -> bool {
+        let Ok(rank) = u32::try_from(worker.dp_rank().unwrap_or(0)) else {
+            return false;
+        };
+        self.supervisor
+            .verify_local_prefill_guard(worker.base_url(), rank, revision, api_key)
+            .await
     }
 
     /// Marginal Decode context per candidate, priced against the KV index.
@@ -1243,6 +1307,52 @@ mod kv_input_tests {
     }
 
     #[tokio::test]
+    async fn grpc_program_multi_publisher_price_requires_a_pinned_rank() {
+        let (base, server) = models_server().await;
+        let base = format!("{base}/d");
+        let a = TestPublisher::new("kv/a");
+        let b = TestPublisher::new("kv/b");
+        let mut source = a.static_source("m");
+        let (live, replay) = b.endpoints();
+        source.endpoints.push(live);
+        source.replay_endpoints.as_mut().unwrap().push(replay);
+        let mut rank = b.static_source("m").hybrid.unwrap().ranks.remove(0);
+        rank.rank = 1;
+        source.hybrid.as_mut().unwrap().ranks.push(rank);
+        let mut state =
+            PdKvState::new_with_statics(Client::new(), HashMap::from([(base.clone(), source)]));
+        let policy = KvAwarePolicy::default();
+        let workers: [Arc<dyn Worker>; 2] = [
+            Arc::new(BasicWorker::new(base.clone(), WorkerType::Decode)),
+            Arc::new(crate::core::DPAwareWorker::new(
+                base,
+                0,
+                2,
+                WorkerType::Decode,
+            )),
+        ];
+        for grpc_program in [false, true] {
+            state.grpc_program = grpc_program;
+            state.bind(&workers, &policy).await;
+            for (worker, pinned) in workers.iter().zip([false, true]) {
+                let input = [(worker.as_ref(), &[vec![1, 2, 3]][..], true)];
+                assert_eq!(
+                    policy
+                        .prepare_decode_prices(&input, &mut PromptHashes::new(), false)
+                        .is_some(),
+                    !grpc_program || pinned
+                );
+                assert_eq!(
+                    policy.estimate_prefill_work(&input, &mut PromptHashes::new())[0]
+                        .placement_verified,
+                    !grpc_program || pinned
+                );
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn worker_removal_does_not_wait_for_source_discovery() {
         for replace in [false, true] {
             check_worker_removal_during_probe(replace).await;
@@ -1359,9 +1469,7 @@ mod kv_input_tests {
             registry.clone(),
             Some(prefill_policy.clone()),
             Some(decode_policy.clone()),
-            false,
-            true,
-            true,
+            &Default::default(),
         )
         .await;
         tokio::join!(

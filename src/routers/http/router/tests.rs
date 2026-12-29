@@ -306,6 +306,10 @@ async fn spawn_mock_http_worker(app: axum::Router) -> (String, tokio::task::Join
 }
 
 async fn completion_response_fixture() -> CompletionResponseFixture {
+    completion_response_fixture_for_model(None).await
+}
+
+async fn completion_response_fixture_for_model(model: Option<&str>) -> CompletionResponseFixture {
     let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
     let (responses, pending) = tokio::sync::mpsc::unbounded_channel::<Response>();
     let pending = Arc::new(tokio::sync::Mutex::new(pending));
@@ -325,7 +329,11 @@ async fn completion_response_fixture() -> CompletionResponseFixture {
             }),
         );
     let (url, server) = spawn_mock_http_worker(app).await;
-    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    let mut worker = BasicWorker::new(url, WorkerType::Regular);
+    if let Some(model) = model {
+        worker = worker.with_labels(HashMap::from([("model_id".into(), model.into())]));
+    }
+    let worker: Arc<dyn Worker> = Arc::new(worker);
     let mut router = create_test_kv_router();
     router.worker_registry.register(worker.clone());
     router.retry_config.max_retries = 0;
@@ -1274,6 +1282,25 @@ fn inferred_adapter_requires_a_complete_pool_of_base_model_names() {
         None
     );
     assert_eq!(inferred_lora_name(&[base], "adapter"), Some("adapter"));
+    let unlabeled_with_alias = [worker("http://aliased", UNLABELED_WORKER_MODEL_ID, "alias")];
+    assert!(!crate::kv_index::discovery::worker_serves_base_model(
+        unlabeled_with_alias[0].as_ref(),
+        UNLABELED_WORKER_MODEL_ID,
+    ));
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, UNLABELED_WORKER_MODEL_ID),
+        None
+    );
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, "adapter"),
+        Some("adapter")
+    );
+    let unlabeled_only = [worker(
+        "http://unclassified",
+        UNLABELED_WORKER_MODEL_ID,
+        UNLABELED_WORKER_MODEL_ID,
+    )];
+    assert_eq!(inferred_lora_name(&unlabeled_only, "adapter"), None);
     let mut router = create_test_kv_router();
     let (supervisor, _) =
         crate::kv_index::KvIndexSupervisor::new_http_full_attention(Client::new());
@@ -1890,7 +1917,19 @@ async fn completion_worker_errors_preserve_raw_and_release_only_current_load() {
 
 #[tokio::test]
 async fn program_retry_settles_before_readmission_and_cancellation_frees_worker() {
-    let mut fixture = completion_response_fixture().await;
+    for remove_named_worker in [false, true] {
+        check_program_retry(remove_named_worker).await;
+    }
+}
+
+async fn check_program_retry(remove_named_worker: bool) {
+    let mut fixture =
+        completion_response_fixture_for_model(remove_named_worker.then_some("m")).await;
+    let mut fallback = if remove_named_worker {
+        Some(completion_response_fixture().await)
+    } else {
+        None
+    };
     let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
     let router = Arc::get_mut(&mut fixture.router).unwrap();
     router.program_scheduler = Some(scheduler.clone());
@@ -1901,12 +1940,15 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
         jitter_factor: 0.0,
         ..Default::default()
     };
+    if let Some(fallback) = &fallback {
+        router.worker_registry.register(fallback.worker.clone());
+    }
     let policy = router.policy_registry.get_default_policy();
     let kv = kv_aware_policy(policy.as_ref()).unwrap();
     let slots = kv.slot_manager().unwrap();
-    let target = kv.target_for_worker(fixture.worker.as_ref());
+    let registry = router.worker_registry.clone();
     let router = fixture.router.clone();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         let request: CompletionRequest = serde_json::from_value(serde_json::json!({
             "model":"m", "prompt":[1,2,3],
             "vllm_xargs":{"agentic_context":{"program_id":"retry","expected_resume":false}}
@@ -1920,33 +1962,73 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
     // A single active generation and one slot must be visible on each dispatch.
     let mut generations = vec![];
     for attempt in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), fixture.requests.recv())
-            .await
-            .expect("worker dispatch timed out")
-            .unwrap();
-        assert_eq!(fixture.worker.load(), 1);
-        assert_eq!(slots.sample(&target).active_requests, 1);
+        let active = if attempt == 1 {
+            fallback.as_mut().unwrap_or(&mut fixture)
+        } else {
+            &mut fixture
+        };
+        tokio::select! {
+            request = tokio::time::timeout(Duration::from_secs(5), active.requests.recv()) => {
+                request.expect("worker dispatch timed out").expect("worker stopped");
+            }
+            response = &mut task => {
+                panic!("attempt {attempt} ended without dispatch: {}", response.unwrap().status());
+            }
+        }
+        assert_eq!(active.worker.load(), 1);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(active.worker.as_ref()))
+                .active_requests,
+            1
+        );
         let snapshot = scheduler.diagnostics();
-        assert_eq!(snapshot.ranks.len(), 1);
-        let rank = &snapshot.ranks[0];
+        assert_eq!(
+            snapshot
+                .ranks
+                .iter()
+                .map(|r| r.router_in_flight_requests)
+                .sum::<usize>(),
+            1
+        );
+        let rank = snapshot
+            .ranks
+            .iter()
+            .find(|r| r.target_id == active.worker.url())
+            .unwrap();
         assert_eq!(rank.router_in_flight_requests, 1);
         assert_eq!(rank.programs.len(), 1);
         generations.push(rank.programs[0].generation);
         if attempt == 0 {
-            fixture
+            if remove_named_worker {
+                registry.remove_by_url(active.worker.url()).unwrap();
+            }
+            active
                 .responses
                 .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
                 .unwrap();
         }
     }
-    assert!(generations[1] > generations[0], "{generations:?}");
+    if remove_named_worker {
+        assert_eq!(fixture.worker.load(), 0);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(fixture.worker.as_ref()))
+                .active_requests,
+            0
+        );
+    } else {
+        assert!(generations[1] > generations[0], "{generations:?}");
+    }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(fixture.worker.load(), 0);
-    assert_eq!(
-        slots.sample(&target),
-        crate::policies::LoadSample::default()
-    );
+    for worker in std::iter::once(&fixture.worker).chain(fallback.iter().map(|f| &f.worker)) {
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            slots.sample(&kv.target_for_worker(worker.as_ref())),
+            crate::policies::LoadSample::default()
+        );
+    }
     let snapshot = scheduler.diagnostics();
     assert_eq!(snapshot.retained_requests, 0);
     assert!(snapshot
@@ -4504,7 +4586,7 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
             "/get_server_info",
             get(|| async {
                 Json(serde_json::json!({
-                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias"]
+                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias,variant"]
                 }))
             }),
         );
@@ -4529,10 +4611,6 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         &worker,
         "served-alias"
     ));
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
         &worker, "adapter"
     ));
@@ -4553,13 +4631,19 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         None,
     )
     .await;
-    let worker = BasicWorker::new(url, WorkerType::Regular).with_labels(labels);
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
+    let worker: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(url, WorkerType::Regular).with_labels(labels));
+    assert_eq!(
+        inferred_lora_name(std::slice::from_ref(&worker), "adapter"),
+        Some("adapter")
+    );
+    assert_eq!(
+        worker.metadata().labels["served_model_aliases"],
+        "metadata-alias,variant"
+    );
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
-        &worker, "adapter"
+        worker.as_ref(),
+        "adapter"
     ));
     server.abort();
 }
@@ -4819,12 +4903,21 @@ async fn test_grpc_health_generate_is_explicitly_not_implemented() {
 
 #[tokio::test]
 async fn test_add_worker_rejects_mixed_scheme() {
-    let router = create_test_regular_router();
+    let mut router = create_test_regular_router();
     let err = router
         .add_worker("grpc://127.0.0.1:50051")
         .await
         .unwrap_err();
     assert!(err.contains("mixed"), "{err}");
+
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        ..Default::default()
+    })));
+    let err = router.add_worker("https://worker:8000").await.unwrap_err();
+    assert!(err.contains("gRPC workers"), "{err}");
 }
 
 /// An axum backend that echoes the header names and values it received, so a
@@ -6500,6 +6593,42 @@ fn select_for_test(
 }
 
 #[test]
+fn program_rank_must_match_the_registered_model_and_role() {
+    let router = create_test_regular_router();
+    let url = "grpc://rank:50051";
+    for role in [WorkerType::Regular, WorkerType::Decode] {
+        let regular = role == WorkerType::Regular;
+        router
+            .worker_registry
+            .register(Arc::new(BasicWorker::new(url.into(), role).with_labels(
+                HashMap::from([
+                    ("model_id".into(), "base".into()),
+                    ("served_model_aliases".into(), "alias".into()),
+                ]),
+            )));
+        let exact = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}base");
+        let alias = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}alias");
+        for kv_program in [false, true] {
+            let workers =
+                Router::workers_for_program_model_pool(&router.worker_registry, &exact, kv_program);
+            assert_eq!(workers.len(), usize::from(regular || !kv_program));
+            assert!(Router::workers_for_program_model_pool(
+                &router.worker_registry,
+                &alias,
+                kv_program
+            )
+            .is_empty());
+        }
+        for model in ["base", "alias", "other"] {
+            assert_eq!(
+                router.program_worker(url, Some(model)).is_some(),
+                regular && model == "base"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
     let router = create_test_consistent_hash_router();
     let policy = router.policy_for_model(None);
@@ -7072,6 +7201,9 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         == format!(
             r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
         )));
+    assert!(scrape.lines().any(|line| {
+        line == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#
+    }));
     assert!(!scrape.lines().any(|line| {
         line.starts_with("vllm_router_policy_decisions_total{")
             && line.contains(r#"worker="unregistered""#)
@@ -8013,7 +8145,7 @@ async fn test_get_load_normalizes_trailing_slash() {
         requests
             .borrow()
             .iter()
-            .filter(|(path, _)| path.ends_with("get_load"))
+            .filter(|(path, _)| path == "/load")
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -8033,8 +8165,8 @@ async fn test_get_load_normalizes_trailing_slash() {
     assert_eq!(
         load_probes(),
         [
-            ("/get_load".to_string(), StatusCode::OK),
-            ("/get_load".to_string(), StatusCode::OK)
+            ("/load".to_string(), StatusCode::OK),
+            ("/load".to_string(), StatusCode::OK)
         ]
     );
 
@@ -8072,16 +8204,186 @@ async fn test_flush_cache_and_get_load_fail_without_matching_api_key() {
 }
 
 #[tokio::test]
+async fn load_monitor_publishes_server_load_and_clears_it_when_probes_fail() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{extract::State, routing::get, Router as AxumRouter};
+    use std::sync::RwLock;
+
+    type Body = Arc<RwLock<Option<&'static str>>>;
+    let body: Body = Arc::new(RwLock::new(Some(r#"{"server_load":7}"#)));
+    let app = AxumRouter::new()
+        .route(
+            "/load",
+            get(|State(body): State<Body>| async move {
+                match *body.read().unwrap() {
+                    Some(json) => (StatusCode::OK, json),
+                    None => (StatusCode::NOT_FOUND, ""),
+                }
+            }),
+        )
+        .with_state(body.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let ready = client.get(format!("{url}/load")).send().await.unwrap();
+    assert!(ready.status().is_success());
+
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![url.clone()],
+        tx,
+        1,
+        policy.clone(),
+        client,
+        None,
+        Arc::new(crate::core::WorkerRegistry::new()),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rx.borrow_and_update().clone(),
+        HashMap::from([(url.clone(), 7)])
+    );
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+        Arc::new(BasicWorker::new(
+            "http://other:9".to_string(),
+            WorkerType::Regular,
+        )),
+    ];
+    // Cached 7 against a local 0. The other worker wins only if update_loads ran.
+    assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+    *body.write().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .expect("an all-error poll still publishes")
+        .unwrap();
+    assert!(rx.borrow_and_update().is_empty());
+    for _ in 0..3 {
+        workers[1].increment_load();
+    }
+    // Stale cached 7 would outrank a local 3. The cleared cache does not.
+    assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn load_monitor_omits_a_negative_server_load_beside_a_positive_one() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let negative = serve(r#"{"server_load":-3}"#).await;
+    let positive = serve(r#"{"server_load":4}"#).await;
+    let client = reqwest::Client::new();
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![negative.clone(), positive.clone()],
+        tx,
+        1,
+        policy.clone(),
+        client,
+        None,
+        Arc::new(crate::core::WorkerRegistry::new()),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let published = rx.borrow_and_update().clone();
+    assert_eq!(published.get(&positive), Some(&4));
+    assert!(!published.contains_key(&negative));
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(BasicWorker::new(negative, WorkerType::Regular)),
+        Arc::new(BasicWorker::new(positive, WorkerType::Regular)),
+    ];
+    workers[1].increment_load();
+    // Cached -3 would make the first worker look idle. Omitting it keeps
+    // the local counter, so the loaded positive reporter loses.
+    assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn load_monitor_does_not_double_count_router_in_flight() {
+    use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let a_url = serve(r#"{"server_load":10}"#).await;
+    let b_url = serve(r#"{"server_load":0}"#).await;
+    let a = Arc::new(BasicWorker::new(a_url.clone(), WorkerType::Regular));
+    for _ in 0..10 {
+        a.increment_load();
+    }
+    let b = Arc::new(BasicWorker::new(b_url.clone(), WorkerType::Regular));
+    for _ in 0..12 {
+        b.increment_load();
+    }
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(a.clone());
+    registry.register(b.clone());
+    let workers: Vec<Arc<dyn Worker>> = vec![a, b];
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![a_url, b_url],
+        tx,
+        1,
+        policy.clone(),
+        reqwest::Client::new(),
+        None,
+        registry,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    // A=10 already in server_load. Cached+local would score 20 vs 12 and pick B.
+    for _ in 0..20 {
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
+    monitor.abort();
+}
+
+#[tokio::test]
 async fn test_load_poll_clears_stale_samples_after_rejected_key() {
     let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
     let app = axum::Router::new().route(
-        "/get_load",
+        "/load",
         axum::routing::get(move |headers: HeaderMap| {
             let authorized =
                 headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(*key.borrow());
             async move {
                 if authorized {
-                    Ok(Json(serde_json::json!({"load": 4})))
+                    Ok(Json(serde_json::json!({"server_load": 4})))
                 } else {
                     Err(StatusCode::UNAUTHORIZED)
                 }
@@ -8109,6 +8411,7 @@ async fn test_load_poll_clears_stale_samples_after_rejected_key() {
         policy.clone(),
         Client::new(),
         Some("worker-key".into()),
+        Arc::new(crate::core::WorkerRegistry::new()),
     ));
 
     tokio::time::timeout(Duration::from_secs(3), monitored.changed())

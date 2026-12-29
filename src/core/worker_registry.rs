@@ -7,12 +7,41 @@ use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
 };
 use uuid::Uuid;
+
+/// Registration checks and execution permits must use the same endpoint identity.
+pub(crate) fn pd_base_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if let Some(address) = base.strip_prefix("grpc://") {
+        // Tonic replaces the path and query with the RPC method. Normalize the
+        // authority as h2c to retain IPv6, host case and default-port handling.
+        return url::Url::parse(&format!("http://{address}"))
+            .map_or_else(|_| base.to_owned(), |u| format!("grpc://{}", u.authority()));
+    }
+    url::Url::parse(base).map_or_else(
+        |_| base.to_owned(),
+        |u| u.as_str().trim_end_matches('/').to_owned(),
+    )
+}
+
+/// Aggregate and explicit DP registrations cannot independently claim
+/// the same endpoint. Distinct pinned ranks are independent.
+fn overlapping_ranks<'a>(ranks: impl Iterator<Item = (&'a str, Option<usize>)>) -> HashSet<String> {
+    let mut seen = HashMap::<_, HashSet<_>>::new();
+    let mut conflicts = HashSet::new();
+    for (url, rank) in ranks {
+        let registered = seen.entry(pd_base_url(url)).or_default();
+        if !registered.insert(rank) || (registered.len() > 1 && registered.contains(&None)) {
+            conflicts.insert(pd_base_url(url));
+        }
+    }
+    conflicts
+}
 
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -140,7 +169,43 @@ impl WorkerRegistry {
 
     /// Register a new worker
     pub fn register(&self, worker: Arc<dyn Worker>) -> WorkerId {
+        self.register_locked(worker, &mut self.mutation_lock.lock())
+    }
+
+    /// Check the entire registration under the same lock as publication.
+    /// A Program gate must have only one URL for each physical rank.
+    pub(crate) fn register_pd_batch(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        program_scheduling: bool,
+    ) -> Result<(), String> {
         let mut slots = self.mutation_lock.lock();
+        if program_scheduling && !workers.is_empty() {
+            let current = self.get_all();
+            let pool = current
+                .iter()
+                .chain(workers)
+                .filter(|w| w.worker_type() != WorkerType::Regular);
+            let transport = crate::backend::classify_worker_urls(
+                &pool.clone().map(|w| w.url().to_owned()).collect::<Vec<_>>(),
+            )?;
+            if matches!(transport, Some(crate::backend::WorkerPoolKind::Grpc)) {
+                let conflicts = overlapping_ranks(pool.map(|w| (w.base_url(), w.dp_rank())));
+                if let Some(worker) = workers
+                    .iter()
+                    .find(|w| conflicts.contains(&pd_base_url(w.base_url())))
+                {
+                    return Err(format!("Duplicate Program worker rank at {}", worker.url()));
+                }
+            }
+        }
+        for worker in workers {
+            self.register_locked(worker.clone(), &mut slots);
+        }
+        Ok(())
+    }
+
+    fn register_locked(&self, worker: Arc<dyn Worker>, slots: &mut WorkerLoadSlots) -> WorkerId {
         let (worker_id, is_new) = if let Some(existing_id) = self.url_to_id.get(worker.url()) {
             // Worker with this URL already exists, update it
             (existing_id.clone(), false)
@@ -437,6 +502,13 @@ impl WorkerRegistry {
             .unwrap_or_default()
     }
 
+    /// Inspect registration metadata without cloning the whole pool.
+    pub(crate) fn any_worker(&self, matches: impl Fn(&dyn Worker) -> bool) -> bool {
+        self.workers
+            .iter()
+            .any(|entry| matches(entry.value().as_ref()))
+    }
+
     /// Get all workers
     pub fn get_all(&self) -> Vec<Arc<dyn Worker>> {
         self.workers
@@ -678,6 +750,48 @@ mod tests {
         BasicWorker, CircuitBreaker, CircuitBreakerConfig, WorkerFactory, WorkerResult,
     };
     use std::collections::HashMap;
+
+    #[test]
+    fn overlapping_decode_rank_aliases() {
+        let conflicts = overlapping_ranks(
+            [
+                ("http://d:80/", None),
+                ("http://d", Some(0)),
+                ("grpc://D:5000", Some(1)),
+                ("grpc://d:5000", Some(1)),
+                ("grpc://[::1]:50051", None),
+                ("grpc://[0:0:0:0:0:0:0:1]:50051", Some(0)),
+                ("http://other", Some(0)),
+                ("http://other", Some(1)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            conflicts,
+            HashSet::from([
+                "http://d".into(),
+                "grpc://d:5000".into(),
+                "grpc://[::1]:50051".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn grpc_rank_identity_follows_the_transport_authority() {
+        // Tonic sets the RPC path. HTTP deployments can use distinct path prefixes.
+        for suffix in ["", "/proxy", "/PROXY", "?pool=other"] {
+            let alias = format!("grpc://WORKER:80{suffix}");
+            assert_eq!(pd_base_url(&alias), "grpc://worker");
+            assert!(overlapping_ranks(
+                [("grpc://worker", Some(0)), (alias.as_str(), Some(1))].into_iter()
+            )
+            .is_empty());
+        }
+        assert_ne!(
+            pd_base_url("http://worker/PROXY"),
+            pd_base_url("http://worker/proxy")
+        );
+    }
 
     #[test]
     fn replacement_model_lookup_returns_only_the_current_worker() {

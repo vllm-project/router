@@ -4,9 +4,38 @@ use super::types::{
 use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
-use crate::policies::{kv_aware_ops, LoadBalancingPolicy};
+use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
+use crate::session_affinity::{AffinityOutcome, PinRequest};
 use std::sync::Arc;
 use tracing::debug;
+
+fn stage_label(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Prefill => "prefill",
+        Stage::Decode => "decode",
+    }
+}
+
+fn stateless_stage_pick(
+    stage: Stage,
+    projected: &[Arc<dyn Worker>],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<usize> {
+    match cache_aware_policy(policy) {
+        Some(cache) => cache.select_prepared(
+            projected,
+            context.stage_cache(stage),
+            stage_label(stage),
+            context.probe,
+        ),
+        None => policy.select_worker_with_headers(
+            projected,
+            context.legacy_policy_input,
+            context.headers,
+        ),
+    }
+}
 
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
@@ -17,7 +46,6 @@ pub(super) fn select_stage(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> Option<ObservedStageDecision> {
-    let policy_input = context.legacy_policy_input;
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
@@ -140,7 +168,40 @@ pub(super) fn select_stage(
         }
     }
     let mut decode_prices_used = false;
-    let (picked, affinity_outcome, affinity_binding) = if stage == Stage::Decode && kv_aware {
+    let pinned = context.session.and_then(|session| {
+        if stage == Stage::Decode && session.hold.is_some_and(|hold| hold.aborted()) {
+            return None;
+        }
+        Some((
+            session.key,
+            session.pin(stage == Stage::Prefill, policy.name())?,
+            session.hold.filter(|_| stage == Stage::Decode),
+        ))
+    });
+    let (picked, affinity_outcome, affinity_binding) = if let Some((key, pin, hold)) = pinned {
+        let registered: Vec<_> = indices
+            .iter()
+            .map(|&index| workers[index].clone())
+            .collect();
+        let (picked, outcome) = pin.select(
+            policy,
+            PinRequest {
+                key: Some(key),
+                registered: &registered,
+                candidates: &projected,
+                excluded: &[],
+                stage: stage_label(stage),
+                hold,
+            },
+            |_| stateless_stage_pick(stage, &projected, policy, context),
+            |_| context.stage_cache(stage),
+        )?;
+        (
+            picked,
+            (outcome == AffinityOutcome::StickyHit).then_some("sticky_hit"),
+            None,
+        )
+    } else if stage == Stage::Decode && kv_aware {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
@@ -187,30 +248,12 @@ pub(super) fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
-    } else if let Some(cache) = policy
-        .as_any()
-        .downcast_ref::<crate::policies::CacheAwarePolicy>()
-    {
-        let prepared = if stage == Stage::Prefill {
-            context.prefill_cache
-        } else {
-            context.decode_cache
-        };
-        let picked = cache.select_prepared(
-            &projected,
-            prepared,
-            if stage == Stage::Prefill {
-                "prefill"
-            } else {
-                "decode"
-            },
-            context.probe,
-        )?;
-        (picked, None, None)
     } else {
-        let picked =
-            policy.select_worker_with_headers(&projected, policy_input, context.headers)?;
-        (picked, None, None)
+        (
+            stateless_stage_pick(stage, &projected, policy, context)?,
+            None,
+            None,
+        )
     };
     let decision_outcome = if affinity_outcome == Some("sticky_hit") {
         "sticky_hit"
