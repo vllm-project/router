@@ -2,17 +2,19 @@
 //! lifetimes stay with the caller, including across retries.
 use super::{
     cache_aware_policy, get_healthy_worker_indices, kv_aware_ops, select_with_kv_observation,
-    AffinityKey, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection, QualifiedKvInput,
-    RequestHeaders,
+    select_with_kv_observation_and_history, AffinityKey, CompletionHistoryRequest,
+    HistoryObservation, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection,
+    QualifiedKvInput, RequestHeaders, SelectionIdentity,
 };
 use crate::core::Worker;
-use crate::session_affinity::{AffinityOutcome, SessionAffinity, SessionCounts};
+use crate::session_affinity::{PinRequest, SessionAffinity, SessionCounts};
 use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(crate) struct SelectedWorker {
     pub worker: Arc<dyn Worker>,
     pub kv_receipt: Option<ObservedKvSelection>,
+    pub history: Option<HistoryObservation>,
 }
 
 /// The transparent proxy can defer building the cache key until a plain pick.
@@ -24,6 +26,7 @@ pub(crate) enum LegacyText {
 
 pub(crate) struct RegularRequest<'a> {
     pub policy: &'a dyn LoadBalancingPolicy,
+    pub history: Option<&'a CompletionHistoryRequest>,
     pub model_id: Option<&'a str>,
     pub tokens: KvRequestTokens<'a>,
     pub lora_name: Option<&'a str>,
@@ -33,33 +36,33 @@ pub(crate) struct RegularRequest<'a> {
 }
 
 impl RegularRequest<'_> {
-    fn observe(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        eligibility: Option<&[bool]>,
-        excluded: &[String],
-    ) -> Option<ObservedKvSelection> {
-        select_with_kv_observation(
-            self.policy,
-            workers,
-            QualifiedKvInput {
-                tokens: self.tokens,
-                eligibility,
-                cache_read_fallback: self.cache_read_fallback,
-            },
-            self.lora_name,
-            self.cache_salt,
-            self.affinity_key,
-            excluded,
-        )
+    fn input<'a>(&'a self, eligibility: Option<&'a [bool]>) -> QualifiedKvInput<'a> {
+        QualifiedKvInput {
+            tokens: self.tokens,
+            eligibility,
+            cache_read_fallback: self.cache_read_fallback,
+        }
     }
 
     /// Program admission already chose the target. A missing KV receipt is
     /// not a reason to consult a pin or route to a different worker.
     pub fn bound(&self, worker: Arc<dyn Worker>, eligibility: Option<&[bool]>) -> SelectedWorker {
-        let kv_receipt = kv_aware_ops(self.policy)
-            .and_then(|_| self.observe(std::slice::from_ref(&worker), eligibility, &[]));
-        SelectedWorker { worker, kv_receipt }
+        let kv_receipt = kv_aware_ops(self.policy).and_then(|_| {
+            select_with_kv_observation(
+                self.policy,
+                std::slice::from_ref(&worker),
+                self.input(eligibility),
+                self.lora_name,
+                self.cache_salt,
+                self.affinity_key,
+                &[],
+            )
+        });
+        SelectedWorker {
+            worker,
+            kv_receipt,
+            history: None,
+        }
     }
 
     pub fn select<'a>(
@@ -76,39 +79,53 @@ impl RegularRequest<'_> {
         }
 
         let index = if let Some(affinity) = pin {
-            let (index, outcome) = affinity.route(
-                session_key,
-                available,
-                excluded,
-                self.policy.ranks_by_load(),
-                |counts| {
-                    self.first_pick(available, excluded, counts, || {
+            // Prepare the cache-aware prompt once so a sticky hit can record
+            // it without ranking again. Bind and miss still go through first_pick.
+            let prepared = cache_aware_policy(self.policy).and_then(|cache| {
+                cache.prepare_selection(
+                    available,
+                    self.tokens,
+                    self.model_id,
+                    self.lora_name,
+                    self.cache_salt,
+                )
+            });
+            let (index, _) = affinity.select(
+                self.policy,
+                PinRequest {
+                    key: session_key,
+                    registered: available,
+                    candidates: available,
+                    excluded,
+                    stage: "regular",
+                    hold: None,
+                },
+                |skip| {
+                    self.first_pick(available, skip, excluded, None, || {
                         legacy_input(LegacyText::Request)
                     })
                 },
+                |_| prepared.as_ref(),
             )?;
-            if outcome == AffinityOutcome::StickyHit {
-                let worker = available.get(index)?;
-                // A sticky hit skips policy selection. Record the prompt
-                // on the pinned worker and account for that decision once.
-                if let Some(cache) = cache_aware_policy(self.policy) {
-                    cache.record_prompt(
-                        worker,
-                        self.tokens,
-                        self.model_id,
-                        self.lora_name,
-                        self.cache_salt,
-                    );
-                }
-                worker.record_processed_policy_decision(self.policy.name());
-            }
             index
         } else if kv_aware_ops(self.policy).is_some() {
             // A retry exclusion must not rewrite a still-valid binding.
-            let receipt = self.observe(available, eligibility, excluded)?;
+            let (receipt, prediction, history, trace) = select_with_kv_observation_and_history(
+                self.policy,
+                available,
+                self.input(eligibility),
+                SelectionIdentity {
+                    lora_name: self.lora_name,
+                    cache_salt: self.cache_salt,
+                    affinity_key: self.affinity_key,
+                },
+                excluded,
+                self.history,
+            )?;
             return Some(SelectedWorker {
-                worker: available.get(receipt.0.worker_index)?.clone(),
-                kv_receipt: Some(receipt),
+                worker: available.get(receipt.worker_index)?.clone(),
+                kv_receipt: Some((receipt, prediction, trace)),
+                history,
             });
         } else {
             self.pick(available, || {
@@ -122,6 +139,7 @@ impl RegularRequest<'_> {
         Some(SelectedWorker {
             worker: available.get(index)?.clone(),
             kv_receipt: None,
+            history: None,
         })
     }
 
@@ -149,43 +167,75 @@ impl RegularRequest<'_> {
     fn first_pick<'a>(
         &self,
         available: &[Arc<dyn Worker>],
-        excluded: &[String],
+        skip: &[String],
+        retry: &[String],
         counts: Option<&SessionCounts>,
         legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<usize> {
         // Once every healthy worker has failed this request, retry them all.
+        // Soft avoidance is not a retry failure: if it emptied the healthy
+        // set, rank again with only the retry list so a failed worker stays
+        // closed and the pin can still be chosen.
         let healthy = get_healthy_worker_indices(available);
         let every_healthy_failed = healthy
             .iter()
-            .all(|&idx| excluded.iter().any(|item| item == available[idx].url()));
-        let excluded = if every_healthy_failed { &[] } else { excluded };
-        let allowed = |url: &str| !excluded.iter().any(|item| item == url);
-        if let Some(counts) = counts.filter(|_| self.policy.ranks_by_load()) {
-            let loads: Vec<_> = healthy
-                .into_iter()
-                .filter(|&idx| allowed(available[idx].url()))
-                .map(|idx| (idx, counts.get(available[idx].as_ref())))
+            .all(|&idx| retry.iter().any(|item| item == available[idx].url()));
+        // Cache-aware and load ranking never read legacy text. Soft avoidance
+        // can rank twice, so materialize that text only on the first plain pick.
+        let mut legacy_input = Some(legacy_input);
+        let mut legacy = None;
+        let mut rank = |skip: &[String]| {
+            let allowed = |url: &str| !skip.iter().any(|item| item == url);
+            if let Some(counts) = counts.filter(|_| self.policy.ranks_by_load()) {
+                let loads: Vec<_> = healthy
+                    .iter()
+                    .copied()
+                    .filter(|&idx| allowed(available[idx].url()))
+                    .map(|idx| (idx, counts.get(available[idx].as_ref())))
+                    .collect();
+                return self.policy.select_by_loads(available, &loads);
+            }
+            if cache_aware_policy(self.policy).is_none() && legacy.is_none() {
+                legacy = Some(legacy_input.take().expect("legacy input")());
+            }
+            let pick = |workers: &[Arc<dyn Worker>]| {
+                if let Some(cache) = cache_aware_policy(self.policy) {
+                    return cache.select_worker_with_inputs(
+                        workers,
+                        self.tokens,
+                        self.model_id,
+                        self.lora_name,
+                        self.cache_salt,
+                        "regular",
+                    );
+                }
+                let (text, headers) = legacy.as_ref().expect("legacy input");
+                self.policy
+                    .select_worker_with_headers(workers, text.as_deref(), headers.as_ref())
+            };
+            if skip.is_empty() {
+                return pick(available);
+            }
+            let candidates: Vec<_> = available
+                .iter()
+                .enumerate()
+                .filter(|(_, worker)| allowed(worker.url()))
+                .map(|(idx, _)| idx)
                 .collect();
-            return self.policy.select_by_loads(available, &loads);
+            if candidates.is_empty() {
+                return None;
+            }
+            let subset: Vec<_> = candidates
+                .iter()
+                .map(|&idx| Arc::clone(&available[idx]))
+                .collect();
+            let chosen = pick(&subset)?;
+            candidates.get(chosen).copied()
+        };
+        if every_healthy_failed {
+            return rank(&[]);
         }
-        if excluded.is_empty() {
-            return self.pick(available, legacy_input);
-        }
-        let candidates: Vec<_> = available
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| allowed(worker.url()))
-            .map(|(idx, _)| idx)
-            .collect();
-        if candidates.is_empty() {
-            return None;
-        }
-        let subset: Vec<_> = candidates
-            .iter()
-            .map(|&idx| Arc::clone(&available[idx]))
-            .collect();
-        let chosen = self.pick(&subset, legacy_input)?;
-        candidates.get(chosen).copied()
+        rank(skip).or_else(|| (skip != retry).then(|| rank(retry)).flatten())
     }
 }
 
@@ -233,6 +283,7 @@ mod tests {
             })
             .collect();
         let request = RegularRequest {
+            history: None,
             policy: &TextPolicy,
             model_id: None,
             tokens: KvRequestTokens::Shared(None),
@@ -278,6 +329,7 @@ mod tests {
         let affinity = SessionAffinity::hard(60);
         let policy = RoundRobinPolicy::new();
         let request = RegularRequest {
+            history: None,
             policy: &policy,
             model_id: None,
             tokens: KvRequestTokens::Shared(None),
@@ -310,5 +362,123 @@ mod tests {
         assert_eq!(affinity.active_sessions(&*workers[0]), 1);
         assert_eq!(affinity.active_sessions(&*workers[1]), 0);
         assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
+
+    fn regular_workers(prefix: &str, count: usize) -> Vec<Arc<dyn Worker>> {
+        (0..count)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://{prefix}{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect()
+    }
+
+    fn regular_request<'a>(policy: &'a RoundRobinPolicy) -> RegularRequest<'a> {
+        RegularRequest {
+            history: None,
+            policy,
+            model_id: None,
+            tokens: KvRequestTokens::Shared(None),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            cache_read_fallback: None,
+        }
+    }
+
+    #[test]
+    fn soft_same_worker_records_one_policy_decision() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let policy = RoundRobinPolicy::new();
+        let workers = regular_workers("soft", 3);
+        let affinity = SessionAffinity::soft(7200);
+        let request = regular_request(&policy);
+        let decisions = |rendered: &str| -> u64 {
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("vllm_router_policy_decisions_total{"))
+                .map(|line| {
+                    line.split_whitespace()
+                        .last()
+                        .unwrap_or("0")
+                        .parse::<f64>()
+                        .unwrap_or(0.0) as u64
+                })
+                .sum()
+        };
+        metrics::with_local_recorder(&recorder, || {
+            let pinned = request
+                .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
+                    (None, None)
+                })
+                .unwrap()
+                .worker;
+            for _ in 0..5 {
+                pinned.increment_load();
+            }
+            let failed = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url())
+                .unwrap();
+            let unhealthy = workers
+                .iter()
+                .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+                .unwrap();
+            unhealthy.set_healthy(false);
+            let before = decisions(&recorder.handle().render());
+            let stayed = request
+                .select(
+                    &workers,
+                    None,
+                    &[failed.url().to_string()],
+                    Some(&affinity),
+                    Some("s"),
+                    |_| (None, None),
+                )
+                .unwrap()
+                .worker;
+            assert_eq!(stayed.url(), pinned.url());
+            assert_eq!(decisions(&recorder.handle().render()) - before, 1);
+        });
+    }
+
+    #[test]
+    fn soft_avoidance_does_not_reopen_a_failed_worker() {
+        let policy = RoundRobinPolicy::new();
+        let workers = regular_workers("retry", 3);
+        let affinity = SessionAffinity::soft(7200);
+        let request = regular_request(&policy);
+        let pinned = request
+            .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
+                (None, None)
+            })
+            .unwrap()
+            .worker;
+        for _ in 0..5 {
+            pinned.increment_load();
+        }
+        let failed = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.is_healthy())
+            .unwrap();
+        let unhealthy = workers
+            .iter()
+            .find(|worker| worker.url() != pinned.url() && worker.url() != failed.url())
+            .unwrap();
+        unhealthy.set_healthy(false);
+        let stayed = request
+            .select(
+                &workers,
+                None,
+                &[failed.url().to_string()],
+                Some(&affinity),
+                Some("s"),
+                |_| (None, None),
+            )
+            .unwrap()
+            .worker;
+        assert_eq!(stayed.url(), pinned.url());
     }
 }

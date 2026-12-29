@@ -89,6 +89,10 @@ JSON under `tests/python/e2e/results/perf/`.
 
 ## grpc
 
+All three bundled transport cases use Qwen3-4B-Instruct-2507, matching
+router-policy replay. Their numeric timing targets are null pending calibration;
+the historical 27B reference values no longer apply.
+
 Run the gRPC suite (**must** target `perf/grpc`: `--perf-case` is registered only in
 `grpc/conftest.py`, not in this directory):
 

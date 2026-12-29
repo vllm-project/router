@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.python.e2e.function.helpers import launch
+from tests.python.helpers import ports as launch
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
 
@@ -49,7 +49,7 @@ def test_delayed_ports_are_reserved_across_processes(
         child_temp.mkdir()
     child = """
 import json, os, sys
-from tests.python.e2e.function.helpers import launch
+from tests.python.helpers import ports as launch
 launch._port_candidates = lambda: json.loads(sys.argv[1])
 launch.tempfile.gettempdir = lambda: sys.argv[2]
 with launch.reserve_available_ports(2) as ports:

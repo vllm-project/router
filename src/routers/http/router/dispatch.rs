@@ -3,7 +3,8 @@
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
-        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
+        WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
@@ -27,7 +28,9 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
-use std::{sync::Arc, time::Instant};
+use bytes::BytesMut;
+use futures_util::TryStreamExt;
+use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
 pub(super) struct TransparentDispatch<'a> {
@@ -55,8 +58,10 @@ impl Router {
             completion,
             load,
             prepared,
+            history,
             request_body,
             traffic,
+            outcome,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -76,11 +81,48 @@ impl Router {
                 )
                     .into_response();
             };
-            // Dropping a callback must not release the request's load guard.
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
+            // Streams change phase at the output frame. Dropping the callback
+            // must not release the outer request load guard.
             let slot = load.kv_slot();
-            let on_first_output = slot.filter(|_| !is_stream).cloned().map(|slot| {
-                Arc::new(move || slot.begin_decode()) as crate::backend::grpc::FirstOutputCallback
-            });
+            let decode_slot = slot.filter(|_| !is_stream).cloned();
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output =
+                (decode_slot.is_some() || history.is_some() || transfers.is_some()).then(|| {
+                    Box::new(move || {
+                        if let Some(slot) = decode_slot {
+                            slot.begin_decode();
+                        }
+                        if let Some(attempt) = history {
+                            attempt.commit();
+                        }
+                        if let Some(mut transfers) = transfers {
+                            transfers.disarm();
+                        }
+                    }) as crate::backend::grpc::FirstOutputCallback
+                });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
                     as crate::backend::grpc::PrefillProgressCallback
@@ -111,6 +153,7 @@ impl Router {
 
         let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
+        debug_assert!(history.is_none() || !strip_usage);
         let stream_end = StreamEnd::for_http_route(route);
         let (mut request_builder, extracted_dp_rank, request_url) =
             if self.intra_node_data_parallel_size > 1 {
@@ -251,6 +294,15 @@ impl Router {
 
         let status = StatusCode::from_u16(res.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut history = history.and_then(|attempt| {
+            attempt.for_http_response(
+                route,
+                is_stream,
+                status,
+                res.headers(),
+                completion.is_some_and(|input| !input.echo),
+            )
+        });
         let kv_attempt = load.response_observation(
             status,
             worker_url,
@@ -304,6 +356,10 @@ impl Router {
                     if let Some(completion) = &program_completion {
                         completion.observe_json(&body);
                     }
+                    if let Some(mut attempt) = history.filter(|attempt| attempt.observe_body(&body))
+                    {
+                        attempt.commit();
+                    }
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
@@ -329,10 +385,13 @@ impl Router {
         } else {
             // All policies use the same bounded hand-off. Only tracked
             // completions inspect output frames to move prefill to decode.
-            let mut completion_output = completion
-                .filter(|_| load.tracks_worker())
+            // The history observer also classifies Completion load. Keep the
+            // same frame tracking regardless of which observer reads the bytes.
+            let tracked_completion = completion.filter(|_| load.tracks_worker());
+            let mut completion_output = tracked_completion
+                .filter(|_| history.is_none())
                 .map(|input| input.output_observer(status));
-            let track_first_frame = load.tracks_worker() && completion_output.is_none();
+            let track_first_frame = load.tracks_worker() && completion.is_none();
             // The forwarding task and response body share one cleanup receipt.
             let completion = if status.is_success() {
                 program_completion
@@ -355,10 +414,15 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
+            let outcome = outcome.take_if(|_| status.is_success());
+            let stream = usage_stream::observe_sse_stream(
+                OutcomeStream::new(res.bytes_stream(), outcome),
+                kv_attempt,
+                status,
+            );
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
-            let (mut producer_output_frame, output_frame) = if completion_output.is_some() {
+            let (mut producer_output_frame, output_frame) = if tracked_completion.is_some() {
                 let (producer, consumer) = output_frame_tracking();
                 (Some(producer), Some(consumer))
             } else {
@@ -411,9 +475,17 @@ impl Router {
                             {
                                 producer_load.release();
                             }
-                            let has_output = completion_output
-                                .as_mut()
-                                .is_some_and(|observer| observer.observe(&bytes));
+                            // History and Program stripping are mutually exclusive,
+                            // so history sees exactly the bytes we send.
+                            let (has_output, history_ready) = match history.as_mut() {
+                                Some(attempt) => attempt.observe(Some(&bytes)),
+                                None => (
+                                    completion_output
+                                        .as_mut()
+                                        .is_some_and(|observer| observer.observe(Some(&bytes))),
+                                    false,
+                                ),
+                            };
                             let outgoing = match usage_stripper.as_mut() {
                                 Some(stripper) => match stripper.push(&bytes) {
                                     Ok(Some(bytes)) => bytes,
@@ -444,6 +516,9 @@ impl Router {
                                 stream_succeeded = false;
                                 break;
                             }
+                            if let Some(attempt) = history.as_mut().filter(|_| history_ready) {
+                                attempt.commit();
+                            }
                             if has_output {
                                 producer_load.begin_decode();
                             }
@@ -461,6 +536,24 @@ impl Router {
                     .and_then(SseUsageStripper::finish)
                 {
                     stream_succeeded = forward.send(tail).await == HandOff::Sent;
+                }
+                // A clean EOF resolves a pending CR at the observation limit.
+                // The delimiter itself was already handed to the client queue.
+                if stream_succeeded && !forward.tx.is_closed() {
+                    let output = if let Some(attempt) = &mut history {
+                        let (output, ready) = attempt.observe(None);
+                        if ready {
+                            attempt.commit();
+                        }
+                        output
+                    } else {
+                        completion_output
+                            .as_mut()
+                            .is_some_and(|observer| observer.observe(None))
+                    };
+                    if output {
+                        producer_load.begin_decode();
+                    }
                 }
                 if let Some(completion) = &completion {
                     completion.finish_http_stream(stream_succeeded, stream_end);
@@ -496,6 +589,7 @@ impl Router {
             worker,
             load,
             decision_trace,
+            history: _,
         } = attempt;
         let url = worker.endpoint_url(path);
         let kv_attempt = load.kv_attempt();
@@ -585,6 +679,7 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let outcome = self.worker_outcome(worker.clone());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -609,8 +704,14 @@ impl Router {
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
                 // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure.
-                self.record_worker_outcome(worker.as_ref(), status);
+                // 4xx counts as success, 5xx as worker failure, and 2xx is
+                // decided by whether the body reaches its end.
+                let outcome = if status.is_success() {
+                    Some(outcome)
+                } else {
+                    outcome.record_status(status);
+                    None
+                };
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -634,7 +735,7 @@ impl Router {
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
                 if program_completion.is_none() {
-                    let stream = response.bytes_stream();
+                    let stream = OutcomeStream::new(response.bytes_stream(), outcome);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -657,8 +758,17 @@ impl Router {
                             .into_response()
                     })
                 } else if !is_stream {
-                    match response.bytes().await {
-                        Ok(bytes) => {
+                    // Read through `OutcomeStream`, which also records an
+                    // outcome if this request is cancelled partway.
+                    let body = OutcomeStream::new(response.bytes_stream(), outcome)
+                        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                            body.extend_from_slice(&chunk);
+                            Ok(body)
+                        })
+                        .await;
+                    match body {
+                        Ok(body) => {
+                            let bytes = body.freeze();
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -700,7 +810,7 @@ impl Router {
                     }
                 } else {
                     let stream = usage_stream::observe_sse_stream(
-                        response.bytes_stream(),
+                        OutcomeStream::new(response.bytes_stream(), outcome),
                         kv_attempt,
                         status,
                     );
@@ -762,7 +872,7 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(worker.as_ref(), StatusCode::BAD_GATEWAY);
+                outcome.record(false);
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),
