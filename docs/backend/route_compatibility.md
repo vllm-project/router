@@ -12,7 +12,7 @@ Routing behaviour per policy is in [load_balancing](../load_balancing/README.md)
 |---|---|---|---|
 | `/generate`, `/inference/v1/generate` | first class | first class | |
 | `/v1/chat/completions` | first class | first class | transparent when EPD is configured |
-| `/v1/completions`, `/v1/embeddings`, `/rerank`, `/v1/rerank` | first class | first class | P/D with NIXL pull, Mooncake, MooncakeV2 or MoRI-IO sends a completions request with more than one prompt in total, counting each `prompt_embeds` entry, to Decode only, without `kv_transfer_params`; Decode computes every prompt. NIXL push keeps P/D. `prompt_embeds` without `prompt` is rejected at the HTTP boundary |
+| `/v1/completions`, `/v1/embeddings`, `/rerank`, `/v1/rerank` | first class | first class | See [batched completions](#batched-completions) for P/D restrictions |
 | `/v1/responses` | transparent | transparent | get, cancel, delete and list input items also routed |
 | `/v1/messages` | first class | transparent | `--backend openai` does not route it, `--backend anthropic` and `--backend trtllm` use the regular router |
 | `/v1/messages/count_tokens` | unsupported | unsupported | |
@@ -21,6 +21,21 @@ Routing behaviour per policy is in [load_balancing](../load_balancing/README.md)
 | `/v1/audio/transcriptions`, `/v1/audio/translations` | unsupported | unsupported | multipart bodies |
 
 gRPC pools follow their own route contract, see [gRPC worker backend](grpc.md).
+
+## Batched completions
+
+HTTP P/D counts each prompt and each `prompt_embeds` entry separately. A flat
+token ID list counts as one prompt. The HTTP API still requires `prompt`.
+For multiple prompts, cached NIXL push keeps P/D. Otherwise Decode computes
+each prompt without `kv_transfer_params`. Two cases require a check on Decode.
+
+- MoRI-IO requires `/version` to report vLLM ≥0.32.0 for WRITE or ≥0.33.0 for READ.
+- With ZMQ discovery and the default `nixl` setting, `/server_info?config_format=json`
+  must identify `NixlConnector`, `NixlPullConnector` or `NixlPushConnector`.
+  This endpoint is normally disabled in vLLM.
+
+If a required check fails or is unavailable, including for P2pNccl, the router
+returns HTTP 400. Send one prompt per request.
 
 ## `/v1/messages`
 

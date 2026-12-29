@@ -257,7 +257,7 @@ remain Router 503s.
 | `binding_strategy` | `consistent_hash` | `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, `kv_aware` (requires `capacity_first_binding`) |
 | `global_queue` | `false` | one Router-wide Program queue instead of per-rank queues |
 | `resume_order` | `mru` | `mru` or `fcfs` |
-| `queue_timeout_seconds` | `600` | one absolute queue deadline from registration through admission and P permit acquisition (including a retry). Expiry returns HTTP 429. Work already executing and response streaming keep their own timeouts |
+| `queue_timeout_seconds` | `600` | One deadline covers registration, admission, P permit acquisition and preparation before dispatch, including retries. For Decode-only batches this includes worker compatibility checks and request serialization. Expiry returns HTTP 429. Work already executing and response streaming keep their own timeouts |
 | `force_resume_timeout_seconds` | `300` | relaxes growth reserve for a starved Program; capacity/count gates still apply |
 | `paused_retention_ttl_seconds` | `1800` | how long a paused Program keeps its record |
 | `decode_buffer_tokens` | `100` | per-request output reserve added to context accounting |
@@ -272,7 +272,7 @@ remain Router 503s.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target. Decode-only multi-prompt `/v1/completions` skips this gate |
+| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target. [Decode-only completion batches](../backend/route_compatibility.md#batched-completions) skip this gate and never fall back to P |
 | `max_decode_requests_per_target` | `0` | Maximum dispatched Program requests per D rank. Zero disables this gate. |
 | `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |

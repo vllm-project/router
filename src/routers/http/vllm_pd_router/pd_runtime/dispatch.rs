@@ -140,9 +140,11 @@ impl PdRuntime {
                 .into_response());
         }
         let deadline = program_prefill.as_ref().map(|program| program.deadline);
-        // One kv_transfer_params describes one engine request's KV; vLLM answers
-        // with the first prompt's and applies it to every prompt in Decode.
-        if self.skip_copied_completion_prefill(path, &original_request, prefill_worker.as_ref()) {
+        // Learning a NIXL push identity after Program admission cannot grant
+        // this turn a Prefill permit. A lost identity can still force D-only.
+        if program_prefill.as_ref().is_some_and(|p| p.permit.is_none())
+            || self.skip_copied_completion_prefill(path, &original_request, prefill_worker.as_ref())
+        {
             // Prefill never runs: drop any Program Prefill permit and keep the
             // queue deadline.
             drop(program_prefill);
@@ -540,16 +542,32 @@ impl PdRuntime {
             if let Some(commit) = commit {
                 decode_worker = self
                     .select_and_commit_decode(attempt, commit, &request, headers, false)
-                    .await?;
+                    .await
+                    .inspect_err(|_| RouterMetrics::record_pd_error("server_selection"))?;
+            }
+            if !self
+                .supports_decode_only_batch(decode_worker.as_ref())
+                .await
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Cannot verify local prefill on Decode. Send one prompt per request."
+                        .to_owned(),
+                ));
             }
             profiling.decode = self.profiler.start(decode_worker.base_url()).await;
-            Ok::<_, (StatusCode, String)>(())
+            let url = decode_worker.endpoint_url(path);
+            let id = Uuid::new_v4().to_string();
+            let target = (url.as_str(), decode_worker.dp_rank());
+            let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
+            let prepared = dispatch
+                .in_scope(|| self.prepare_http_decode(target, &id, (&request, path, headers)));
+            Ok(prepared.send().instrument(dispatch))
         })
         .await;
-        match prepared {
-            Ok(Ok(())) => {}
+        let sent = match prepared {
+            Ok(Ok(sent)) => sent,
             Ok(Err((status, message))) => {
-                RouterMetrics::record_pd_error("server_selection");
                 request_metrics.record();
                 return Ok((status, message).into_response());
             }
@@ -558,20 +576,13 @@ impl PdRuntime {
                     .stop_detached(decode_worker.base_url(), profiling.decode.take());
                 return Err(error.into());
             }
-        }
+        };
         let base = decode_worker.base_url().to_owned();
-        let url = decode_worker.endpoint_url(path);
         attempt.begin_decode();
-        let id = Uuid::new_v4().to_string();
-        let target = (url.as_str(), decode_worker.dp_rank());
-        let response = self
-            .send_http_decode(target, &id, (&request, path, headers))
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
-            .await
-            .map_err(|error| {
-                attempt.finish_decode();
-                PdRequestError::from_reqwest(PdPhase::Decode, error)
-            })?;
+        let response = sent.await.map_err(|error| {
+            attempt.finish_decode();
+            PdRequestError::from_reqwest(PdPhase::Decode, error)
+        })?;
         request_metrics.record();
         RouterMetrics::record_pd_decode_request(&base);
         let status = response.status();
@@ -836,6 +847,65 @@ impl PdRuntime {
         )
         .await
     }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[tokio::test]
+async fn program_batch_stays_decode_only_if_push_is_learned_after_admission() {
+    use super::super::tests::{nixl_push_prefill_response, nixl_router, spawn_test_server};
+    use crate::core::BasicWorker;
+    use axum::{routing::post, Json};
+
+    let app = axum::Router::new()
+        .route(
+            "/p/v1/completions",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .route(
+            "/d/v1/completions",
+            post(|body: Json<Value>| async { body }),
+        );
+    let url = spawn_test_server(app).await;
+    let p: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+        format!("{url}/p"),
+        WorkerType::Prefill {
+            bootstrap_port: None,
+        },
+    ));
+    let d: Arc<dyn Worker> = Arc::new(BasicWorker::new(format!("{url}/d"), WorkerType::Decode));
+    let rt = nixl_router().await.runtime;
+    let path = "/v1/completions";
+    let request = json!({"prompt": ["a", "b"]});
+    assert!(rt.skip_copied_completion_prefill(path, &request, p.as_ref()));
+    let program = ProgramPrefill {
+        permit: None,
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    };
+    // A concurrent single-prompt request finishes between admission and dispatch.
+    rt.maybe_cache_nixl_push_identity(p.base_url(), None, &nixl_push_prefill_response());
+    let attempt = rt
+        .pd_router
+        .pd_load
+        .admit_program(p.clone(), d.clone(), false, None);
+    let response = rt
+        .process_vllm_two_stage_request(
+            request.clone(),
+            p,
+            d,
+            path,
+            None,
+            attempt,
+            Some(program),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), request);
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

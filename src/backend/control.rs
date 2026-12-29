@@ -121,9 +121,9 @@ fn grpc_engine_release(version: &str) -> Option<(u64, u64, u64)> {
 }
 
 // Keep unrecognized builds distinct from known old releases. Native P/D
-// only warns about old releases, but Program P/D and gRPC EPD require a
+// only warns about old gRPC releases, but Program P/D and gRPC EPD require a
 // verified floor. A prerelease of the floor (`0.36.0.dev1`) is not enough.
-fn grpc_release_at_least(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
+pub(crate) fn vllm_release_at_least(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
     static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^v?(\d+)\.(\d+)\.(\d+)((?:a|b|rc|\.dev)\d+)?(?:\.post\d+(?:\.dev\d+)?)?(?:\+[a-z0-9._-]+)?$").unwrap()
     });
@@ -134,11 +134,11 @@ fn grpc_release_at_least(version: &str, floor: (u64, u64, u64)) -> Option<bool> 
 }
 
 fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
-    grpc_release_at_least(version, (0, 30, 0))
+    vllm_release_at_least(version, (0, 30, 0))
 }
 
 fn supports_grpc_prompt_media(version: &str) -> Option<bool> {
-    grpc_release_at_least(version, (0, 36, 0))
+    vllm_release_at_least(version, (0, 36, 0))
 }
 
 /// True when `version` is a dotted release older than 0.30.0.
