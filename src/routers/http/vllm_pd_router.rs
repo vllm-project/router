@@ -2209,6 +2209,12 @@ impl VllmPDRouter {
         &self.runtime.pd_router.worker_registry
     }
 
+    /// Bound ZMQ discovery endpoint, including the assigned port for a wildcard
+    /// bind. Direct URL mode has no discovery listener.
+    pub fn discovery_endpoint(&self) -> Option<&str> {
+        self.runtime.service_registry.bound_endpoint.as_deref()
+    }
+
     /// Test hook: pin token ids so gRPC P/D tests do not load a model.
     pub fn pin_test_token_ids(&self, token_ids: Vec<u32>) {
         self.runtime.grpc_frontend.pin_test_token_ids(token_ids);
