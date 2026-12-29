@@ -164,6 +164,8 @@ struct Router {
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
+    // JSON encoder orchestration. Appended so existing positional slots stay put.
+    epd_config: Option<String>,
 }
 
 impl Router {
@@ -272,7 +274,6 @@ impl Router {
         });
 
         Ok(config::RouterConfig {
-            epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
@@ -320,6 +321,14 @@ impl Router {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            epd: self
+                .epd_config
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| config::ConfigError::ValidationFailed {
+                    reason: format!("Invalid --epd-config: {e}"),
+                })?,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
             prefill_session_affinity: self.prefill_session_affinity,
@@ -472,7 +481,8 @@ impl Router {
         prefill_session_affinity = None,
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
-        decode_session_affinity_ttl_secs = None
+        decode_session_affinity_ttl_secs = None,
+        epd_config = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -572,6 +582,7 @@ impl Router {
         decode_session_affinity: Option<String>,
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
+        epd_config: Option<String>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -709,6 +720,7 @@ impl Router {
             otlp_traces_endpoint,
             kv_connector,
             program_scheduling_config_json,
+            epd_config,
         })
     }
 
@@ -839,5 +851,31 @@ mod tests {
                 && error.contains("nixl, mooncake, mooncake-v2, moriio"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn python_epd_config_survives_config_conversion() {
+        let router = Router {
+            epd_config: Some(r#"{"encoder_urls":["http://e0:8000"]}"#.into()),
+            worker_urls: vec!["http://pd0:8000".into()],
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let config = router.to_router_config().unwrap();
+        assert_eq!(
+            config.epd.unwrap().encoder_urls,
+            vec!["http://e0:8000".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_epd_config_rejects_invalid_json() {
+        let router = Router {
+            epd_config: Some("{".into()),
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let error = router.to_router_config().unwrap_err().to_string();
+        assert!(error.contains("Invalid --epd-config"), "{error}");
     }
 }
