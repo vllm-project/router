@@ -14,17 +14,6 @@ async fn prepare_before_dispatch<T>(
         .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
 
-/// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
-/// as its own engine request; a string or a flat token-id list is one prompt.
-fn completion_prompt_count(request: &Value) -> usize {
-    let count = |prompts: &Value| match prompts {
-        Value::Null => 0,
-        Value::Array(items) if !items.first().is_some_and(Value::is_number) => items.len(),
-        _ => 1,
-    };
-    count(&request["prompt_embeds"]) + count(&request["prompt"])
-}
-
 impl PdRuntime {
     /// Two-stage request processing for vLLM disaggregated mode
     ///
@@ -154,7 +143,7 @@ impl PdRuntime {
         // One kv_transfer_params describes one engine request's KV; vLLM answers
         // with the first prompt's and applies it to every prompt in Decode.
         if path == "/v1/completions"
-            && completion_prompt_count(&original_request) > 1
+            && pd_program_adapter::completion_prompt_count(&original_request) > 1
             && self.decode_copies_prefill_handoff(prefill_worker.as_ref())
         {
             // Prefill never runs: release its permit and keep the queue deadline.
@@ -852,6 +841,10 @@ fn completion_prompt_count_follows_the_vllm_renderer() {
         (json!({"prompt": "a", "prompt_embeds": "AAAA"}), 2),
         (json!({"prompt": "a", "prompt_embeds": ["AAAA", "BBBB"]}), 3),
     ] {
-        assert_eq!(completion_prompt_count(&request), count, "{request}");
+        assert_eq!(
+            pd_program_adapter::completion_prompt_count(&request),
+            count,
+            "{request}"
+        );
     }
 }
