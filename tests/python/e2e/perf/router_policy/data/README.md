@@ -20,7 +20,7 @@ The script checks the compressed source SHA-256 and the extracted file SHA-256.
 
 ## AgentX (PD disaggregated)
 
-The three disaggregated scenarios share `agentx-l4-pd-decode-c8.jsonl`, with 16
+The original cache-aware and KV-aware scenarios share `agentx-l4-pd-decode-c8.jsonl`, with 16
 distinct source sessions and 34 source requests. The slice retains the original
 requests, source model names, token counts, hash IDs, and timing fields.
 
@@ -40,7 +40,7 @@ Qwen3-4B BF16 pool with 16-token blocks. With one branch per Decode worker,
 the block-aligned upper bound for one branch plus all seven short sessions
 is 85,520 tokens in the first wave and 86,240 in the second.
 
-Each PD case uses `task-num=16`, `max-concurrency=[8]`, `max_inflight=2`,
+Each original PD case uses `task-num=16`, `max-concurrency=[8]`, `max_inflight=2`,
 `task_waves=true`, and `gap_scale=0.002`. AgentInfer uses `replay_agentX.yaml`
 and sends hash snapshots as token IDs through `/v1/completions`. Maximum
 input plus output is 62,714 tokens. Each of the 34 source requests is
@@ -62,7 +62,7 @@ The source SHA-256 is
 `e39cd2ff3eba21d4a3664be51da743ac3d2149a1933898cafc7bfeac8147eeef`.
 The output SHA-256 is
 `4df595c9edd1f2842d1d7af08f86e4c65bb4eb8b069ee3a0fe5bacdd07af3e68`.
-The extractor verifies both digests before writing the fixture. All three
+The extractor verifies both digests before writing the fixture. Both original
 PD cases check the output digest before GPU startup, normalizing CRLF to LF
 without rewriting the file. Other content changes still fail verification.
 Publication requires the planned sessions to match the two pinned waves, one
@@ -71,3 +71,34 @@ replay plan. Nightly uses the committed subset.
 
 `TRACELAB_JSONL_URL` overrides only the merged TraceLab workload. It cannot
 replace the pinned AgentX fixture or relax the PD session/request counts.
+
+## AgentX session prefixes for the L4 bypass pair
+
+Both bypass cases use the first consecutive requests that fit a 65,536-token
+context in each of [#579's eight sessions](https://github.com/vllm-project/router/pull/579#issuecomment-7827954727).
+The source is the Apache-2.0 [SemiAnalysis AgentX dataset](https://huggingface.co/datasets/semianalysisai/cc-traces-weka-062126/tree/23f152f6f0f9399a85901b89a6458def0ef16729).
+Stop each session before its first oversized request. Keep the original
+timestamps, lengths and hash IDs. The retained counts are 1, 7, 1, 4, 5,
+12, 7 and 1. The 38 requests contain 1,595,072 input and 11,226 output
+tokens. The longest request needs 65,477 tokens. This shorter replay cannot
+reproduce the full 191-request performance results.
+
+To regenerate `agentx-l4-pd-bypass-c8.jsonl`, run the following in this directory
+with the pinned source file `traces.jsonl`.
+
+```python
+import hashlib
+import json
+from itertools import takewhile
+from pathlib import Path
+
+with open("traces.jsonl", "rb") as source:
+    lines = [line for i, line in enumerate(source, 1) if i in (34, 65, 104, 196, 263, 325, 355, 387)]
+assert hashlib.sha256(b"".join(lines)).hexdigest() == "17a7f1cf062600a7478126e795ee74de455db3b8d0736b58646a70afb90d097c"
+with Path("agentx-l4-pd-bypass-c8.jsonl").open("w", encoding="utf-8", newline="\n") as out:
+    for line in lines:
+        session = json.loads(line)
+        fits = lambda r: r["in"] + r["out"] <= 65536
+        session["requests"] = list(takewhile(fits, session["requests"]))
+        print(json.dumps(session, separators=(",", ":")), file=out)
+```
