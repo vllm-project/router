@@ -585,12 +585,15 @@ impl Admission {
             // require more than the seat reserved for the cancelled turn.
             if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
                 let now = Instant::now();
-                let paused = self.pause_idle(
-                    &mut state,
-                    program,
-                    ProgramPauseReason::RequestCancelled,
-                    now,
-                );
+                // Binding-only placements bypass the capacity queue even
+                // when their first request is cancelled before dispatch.
+                let paused = !self.config.binding_only
+                    && self.pause_idle(
+                        &mut state,
+                        program,
+                        ProgramPauseReason::RequestCancelled,
+                        now,
+                    );
                 let decision = state.decisions.get_mut(program).unwrap();
                 decision.context = context;
                 decision.context_shrink_observations = 0;

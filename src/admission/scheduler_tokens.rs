@@ -935,6 +935,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_program_admission_binding_only_keeps_successor_on_cancel() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.binding_only = true;
+        cfg.max_active_programs_per_target = 1;
+        let scheduler = ProgramScheduler::new(cfg);
+        let first = scheduler
+            .acquire(identity("first"), 4, &[target()], None)
+            .await
+            .unwrap();
+        let fp = TokenizerFingerprint::from_parts(&["binding-only"]);
+        let ids = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+        );
+        let head = scheduler
+            .register(identity("waiting"), ids, None, None)
+            .unwrap();
+        let tail = scheduler
+            .register(identity("waiting"), ids, None, None)
+            .unwrap();
+        drop(head);
+        let next =
+            tokio::time::timeout(Duration::from_secs(1), scheduler.wait_dispatch(tail, None))
+                .await
+                .expect("binding-only successor should bypass capacity admission")
+                .unwrap();
+        scheduler.complete(&next, true, true, Some(42_000), None);
+        scheduler.complete(&first, true, true, Some(4), None);
+        assert_eq!(
+            scheduler.test_ledger().state.lock().observations["rank-0"].active_program_token_delta,
+            0.0
+        );
+    }
+
+    #[tokio::test]
     async fn cold_program_admission_cancelled_return_does_not_price_a_later_visit() {
         let mut cfg = config(TokenCountMode::Exact, 100_000);
         cfg.max_active_programs_per_target = 1;
