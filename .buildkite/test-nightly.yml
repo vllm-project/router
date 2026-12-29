@@ -406,6 +406,7 @@ steps:
           - src/routers/http/pd_kv_state.rs
           - tests/python/e2e/perf/router_policy/cases/pd_disagg_*.json
           - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl
+          - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-bypass-c8.jsonl
         retry: *perf_job_retry
         if: build.env("ROCM_ONLY") != "1"
         timeout_in_minutes: 180

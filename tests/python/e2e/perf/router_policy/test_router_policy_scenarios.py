@@ -243,6 +243,7 @@ def _run_cell(case_file: Path, concurrency: int) -> Path:
     expected_inventory: tuple[int, int] | None = {
         "tracelab-ci-uniform-28.jsonl": (8, 28),
         AGENTX_TRACE_FILE: (16, 34),
+        "agentx-l4-pd-bypass-c8.jsonl": (8, 38),
     }[trace_file]
     expected_waves = ()
     if trace_file == AGENTX_TRACE_FILE:
