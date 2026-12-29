@@ -1,17 +1,32 @@
 //! Adapt a prepared request and live registry to the regular policy.
 //! A Program target is authoritative. Its only policy operation is the KV
 //! observation on that one worker. It must never fall through to native routing.
-use super::Router;
-use crate::core::{worker::UNLABELED_WORKER_MODEL_ID, Worker};
+use super::{Router, UNLABELED_WORKER_MODEL_ID};
+use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::policies::{
     kv_aware_ops,
     regular::{LegacyText, RegularRequest, SelectedWorker},
     AffinityKey, LoadBalancingPolicy,
 };
+use crate::program_core::binding::ProgramTargetEligibility;
 use crate::request_identity::StableIdentity;
-use crate::session_affinity::{pin_key, SessionAffinity};
+use crate::session_affinity::{pin_key_from_identity, SessionAffinity};
 use axum::http::HeaderMap;
 use std::{borrow::Cow, sync::Arc};
+
+#[derive(Debug)]
+pub(super) struct RegularEligibility {
+    pub registry: Arc<WorkerRegistry>,
+    pub model: Option<String>,
+}
+
+impl ProgramTargetEligibility for RegularEligibility {
+    fn allows(&self, target: &str) -> bool {
+        self.registry.get_by_url(target).is_some_and(|worker| {
+            Router::eligible_program_worker(worker.as_ref(), self.model.as_deref())
+        })
+    }
+}
 
 pub(super) struct PlacementKeys {
     pub kv: Option<AffinityKey>,
@@ -73,6 +88,35 @@ impl Router {
         }
     }
 
+    pub(super) fn kv_program_policy(&self, model_id: Option<&str>) -> Arc<dyn LoadBalancingPolicy> {
+        let policy = self.policy_for_model(model_id);
+        if kv_aware_ops(policy.as_ref()).is_some() {
+            policy
+        } else {
+            // Model hints can override native routing. Membership also registers
+            // each rank with the default KV policy used by Program binding.
+            self.policy_registry.get_default_policy()
+        }
+    }
+
+    /// Recheck the resolved registry pool before sending a prompt. Worker URLs
+    /// may be reused by another model while a Program waits for capacity.
+    pub(super) fn program_worker(
+        &self,
+        target: &str,
+        registry_model: Option<&str>,
+    ) -> Option<Arc<dyn Worker>> {
+        self.worker_registry
+            .get_by_url(target)
+            .filter(|worker| Self::eligible_program_worker(worker.as_ref(), registry_model))
+    }
+
+    fn eligible_program_worker(worker: &dyn Worker, registry_model: Option<&str>) -> bool {
+        worker.worker_type() == WorkerType::Regular
+            && worker.is_available()
+            && registry_model.is_none_or(|model| worker.model_id() == model)
+    }
+
     pub(super) fn available_workers(&self, model_id: Option<&str>) -> Vec<Arc<dyn Worker>> {
         let workers = match model_id {
             Some(model) => self.worker_registry.get_by_model_fast(model),
@@ -111,7 +155,7 @@ impl Router {
         policy: &dyn LoadBalancingPolicy,
     ) -> Option<Arc<SessionAffinity>> {
         let pin = self.policy_registry.session_affinity();
-        (pin.is_enabled() && SessionAffinity::applies(policy.name())).then_some(pin)
+        pin.for_policy(policy.name()).is_some().then_some(pin)
     }
 
     /// Only parse the identity when needed. Native pins use the registered
@@ -127,13 +171,10 @@ impl Router {
         let use_kv =
             self.kv_aware_session_affinity_ttl_secs.is_some() && kv_aware_ops(policy).is_some();
         let identity = (use_kv || use_pin).then(identity).flatten();
-        let session = identity.as_ref().filter(|_| use_pin).map(|id| {
-            pin_key(
-                id.source.as_str(),
-                &id.program_id,
-                routing_model.unwrap_or(""),
-            )
-        });
+        let session = identity
+            .as_ref()
+            .filter(|_| use_pin)
+            .map(|id| pin_key_from_identity(id, routing_model));
         let kv = identity
             .filter(|_| use_kv)
             .map(|id| AffinityKey::from_identity(id, affinity_model.unwrap_or("default")));
@@ -166,7 +207,17 @@ impl Router {
                 // A tokenization RPC can outlive a worker. Check the current
                 // registration and its availability immediately before dispatch.
                 let worker = self.worker_registry.get_by_url(target)?;
-                if !worker.is_available()
+                if self
+                    .program_scheduler
+                    .as_ref()
+                    .is_some_and(|s| s.uses_kv_aware_binding())
+                {
+                    if !Self::eligible_program_worker(worker.as_ref(), expected_model)
+                        || !crate::backend::is_grpc_url(worker.url())
+                    {
+                        return None;
+                    }
+                } else if !worker.is_available()
                     || expected_model.is_some_and(|model| {
                         worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
                     })
