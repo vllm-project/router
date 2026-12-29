@@ -1451,6 +1451,31 @@ mod tests {
     }
 
     #[test]
+    fn igw_accepts_default_program_scheduling_with_stage_overrides() {
+        for pd_flag in [None, Some("--vllm-pd-disaggregation")] {
+            let args = [
+                "vllm-router",
+                "--enable-igw",
+                "--enable-program-scheduling",
+                "--decode-policy",
+                "consistent_hash",
+            ];
+            let config = CliArgs::try_parse_from(args.into_iter().chain(pd_flag))
+                .unwrap()
+                .to_router_config(vec![])
+                .unwrap();
+            assert!(matches!(config.mode, RoutingMode::Regular { .. }));
+            assert!(config
+                .program_scheduling
+                .as_ref()
+                .unwrap()
+                .token_capacity_per_dp_rank
+                .is_none());
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn igw_stage_policies_survive_config_conversion() {
         let args = CliArgs::try_parse_from([
             "vllm-router",

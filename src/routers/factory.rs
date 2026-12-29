@@ -210,6 +210,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn igw_unset_stages_inherit_the_main_policy() {
+        for (prefill_policy, decode_policy, expected) in [
+            (Some(PolicyConfig::Random), None, ("random", "round_robin")),
+            (None, Some(PolicyConfig::Random), ("round_robin", "random")),
+            (None, None, ("round_robin", "round_robin")),
+        ] {
+            let config = RouterConfig {
+                enable_igw: true,
+                policy: PolicyConfig::RoundRobin,
+                prefill_policy,
+                decode_policy,
+                ..Default::default()
+            };
+            let ctx =
+                Arc::new(AppContext::new(config, reqwest::Client::new(), 8, None, vec![]).unwrap());
+            RouterFactory::create_igw_pd_router(&ctx).await.unwrap();
+            assert_eq!(ctx.policy_registry.get_prefill_policy().name(), expected.0);
+            assert_eq!(ctx.policy_registry.get_decode_policy().name(), expected.1);
+        }
+    }
+
+    #[tokio::test]
     async fn igw_stage_policy_overrides_reach_pd_router() {
         let config = RouterConfig {
             enable_igw: true,

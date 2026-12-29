@@ -958,13 +958,6 @@ impl PdRouterBase {
             )?;
         }
 
-        // Get all workers from registry for load monitoring
-        let all_workers = ctx.worker_registry.get_all();
-        let all_urls: Vec<String> = all_workers
-            .iter()
-            .map(|worker| worker.url().to_string())
-            .collect();
-
         // Initialize cache-aware policies with workers from registry
         // Note: We need to get workers by type and convert to Box<dyn Worker> for CacheAwarePolicy
         // This is a temporary workaround until CacheAwarePolicy is updated to work with Arc<dyn Worker>
@@ -980,13 +973,6 @@ impl PdRouterBase {
 
         let load_monitor_handle =
             if prefill_policy.name() == "power_of_two" || decode_policy.name() == "power_of_two" {
-                // grpc:// workers serve no HTTP /load. A failed probe would
-                // cache load 0 and hide their local in-flight count.
-                let monitor_urls: Vec<String> = all_urls
-                    .iter()
-                    .filter(|url| !crate::backend::is_grpc_url(url))
-                    .cloned()
-                    .collect();
                 let monitor_interval = ctx.router_config.worker_startup_check_interval_secs;
                 let monitor_client = ctx.client.clone();
                 let monitor_auth = admin_auth.clone();
@@ -996,7 +982,6 @@ impl PdRouterBase {
                 let monitor_workers = ctx.worker_registry.clone();
                 Some(Arc::new(tokio::spawn(async move {
                     Self::monitor_worker_loads_with_client(
-                        monitor_urls,
                         tx,
                         monitor_interval,
                         monitor_client,
@@ -1069,9 +1054,7 @@ impl PdRouterBase {
     }
 
     // Background task to monitor worker loads with shared client
-    #[allow(clippy::too_many_arguments)]
     async fn monitor_worker_loads_with_client(
-        worker_urls: Vec<String>,
         tx: tokio::sync::watch::Sender<HashMap<String, isize>>,
         interval_secs: u64,
         client: Client,
@@ -1081,24 +1064,33 @@ impl PdRouterBase {
         workers: Arc<WorkerRegistry>,
     ) {
         loop {
-            let mut loads = HashMap::new();
-
-            let futures: Vec<_> = worker_urls
-                .iter()
-                .map(|url| {
-                    let client = client.clone();
-                    let api_key = admin_auth.key_for(url);
-                    let url = url.clone();
+            // IGW registers P/D workers after startup. Only HTTP workers expose /load.
+            let probes = workers
+                .get_all()
+                .into_iter()
+                .filter(|worker| {
+                    matches!(
+                        worker.worker_type(),
+                        WorkerType::Prefill { .. } | WorkerType::Decode
+                    )
+                })
+                .filter(|worker| !crate::backend::is_grpc_url(worker.url()))
+                .map(|worker| {
+                    let url = worker.url().to_owned();
+                    let client = &client;
+                    let api_key = admin_auth.key_for(&url);
                     async move {
-                        let load = get_worker_load(&client, &url, api_key).await;
+                        // One stalled worker must not hold the batch for the inference timeout.
+                        let probe = get_worker_load(client, &url, api_key);
+                        let load = tokio::time::timeout(Duration::from_secs(2), probe)
+                            .await
+                            .ok()
+                            .flatten();
                         (url, load)
                     }
-                })
-                .collect();
-
-            let results = futures_util::future::join_all(futures).await;
-
-            for (url, load) in results {
+                });
+            let mut loads = HashMap::new();
+            for (url, load) in futures_util::future::join_all(probes).await {
                 super::worker_load::insert_probe(&mut loads, url, load);
             }
 
@@ -1600,6 +1592,64 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn pd_load_monitor_tracks_dynamic_worker_membership() {
+        let (p, p_server, _) = start_admin_auth_mock_server(None).await;
+        let (d, d_server, _) = start_admin_auth_mock_server(None).await;
+        let (regular, regular_server, requests) = start_admin_auth_mock_server(None).await;
+        let registry = Arc::new(WorkerRegistry::new());
+        let policy = Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
+            tx,
+            1,
+            Client::new(),
+            PdAdminAuth::default(),
+            policy.clone(),
+            policy,
+            registry.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(12), async {
+            rx.changed().await.unwrap();
+            assert!(rx.borrow().is_empty());
+            registry.register(Arc::new(BasicWorker::new(regular, WorkerType::Regular)));
+            registry.register(Arc::new(BasicWorker::new(
+                "grpc://127.0.0.1:1".into(),
+                WorkerType::Decode,
+            )));
+            registry.register(Arc::new(BasicWorker::new(
+                p.clone(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )));
+            let mut expected = HashMap::from([(p.clone(), 7)]);
+            rx.wait_for(|loads| *loads == expected).await.unwrap();
+
+            // A listening socket that never responds must not block healthy samples.
+            let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", stalled.local_addr().unwrap());
+            registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)));
+            registry.register(Arc::new(BasicWorker::new(d.clone(), WorkerType::Decode)));
+            let (_socket, _) = stalled.accept().await.unwrap();
+            expected.insert(d.clone(), 7);
+            rx.wait_for(|loads| *loads == expected).await.unwrap();
+            registry.remove_by_url(&url);
+            registry.remove_by_url(&d);
+            expected.remove(&d);
+            rx.wait_for(|loads| *loads == expected).await.unwrap();
+            registry.remove_by_url(&p);
+            rx.wait_for(HashMap::is_empty).await.unwrap();
+            assert!(requests.borrow().is_empty());
+        })
+        .await
+        .unwrap();
+        monitor.abort();
+        p_server.abort();
+        d_server.abort();
+        regular_server.abort();
+    }
+
+    #[tokio::test]
     async fn pd_load_monitor_omits_a_failed_probe_beside_a_positive_load() {
         use crate::policies::PowerOfTwoPolicy;
         use axum::{routing::get, Router as AxumRouter};
@@ -1634,15 +1684,18 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
         let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let registry = Arc::new(WorkerRegistry::new());
+        for url in [&up, &down] {
+            registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)));
+        }
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
-            vec![up.clone(), down.clone()],
             tx,
             60,
             client,
             PdAdminAuth::new(None, [up.as_str(), down.as_str()].into_iter()),
             policy.clone(),
             policy.clone(),
-            Arc::new(WorkerRegistry::new()),
+            registry,
         ));
 
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -1693,15 +1746,23 @@ mod tests {
         let client = Client::new();
         let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
         let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let registry = Arc::new(WorkerRegistry::new());
+        for rank in 0..2 {
+            registry.register(Arc::new(DPAwareWorker::new(
+                url.clone(),
+                rank,
+                2,
+                WorkerType::Decode,
+            )));
+        }
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
-            vec![ranked0.clone(), ranked1.clone()],
             tx,
             60,
             client,
             PdAdminAuth::new(None, [ranked0.as_str(), ranked1.as_str()].into_iter()),
             policy.clone(),
             policy,
-            Arc::new(WorkerRegistry::new()),
+            registry,
         ));
 
         tokio::time::timeout(Duration::from_secs(5), rx.changed())
@@ -1847,7 +1908,7 @@ mod tests {
             .unwrap(),
         );
         // Registry membership alone must not authorize the shared credential,
-        // including for the constructor's background load-monitor snapshot.
+        // including for background probes after registration.
         ctx.worker_registry.register(Arc::new(DPAwareWorker::new(
             discovered_url.clone(),
             0,
@@ -1913,16 +1974,17 @@ mod tests {
         let mut monitored = router.worker_loads.as_ref().clone();
         let batch = tokio::time::timeout(
             Duration::from_secs(2),
-            monitored.wait_for(|loads| loads.len() == 5),
+            monitored.wait_for(|loads| loads.len() == 6),
         )
         .await
         .unwrap()
         .unwrap()
         .clone();
-        assert!(
-            batch.values().all(|load| *load == 7),
-            "background load probes must use the same credential scope: {batch:?}"
-        );
+        for url in [&prefill_url, &decode_url, &discovered_url] {
+            for rank in 0..2 {
+                assert_eq!(batch.get(&format!("{url}@{rank}")), Some(&7), "{batch:?}");
+            }
+        }
         router.load_monitor_handle.as_ref().unwrap().abort();
 
         prefill_server.abort();
@@ -1995,14 +2057,13 @@ mod tests {
         let policy: Arc<dyn LoadBalancingPolicy> =
             Arc::new(crate::policies::RoundRobinPolicy::new());
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
-            vec![prefill_url.clone(), decode_url.clone()],
             tx,
             60,
             Client::new(),
             router.admin_auth.clone(),
             Arc::clone(&policy),
             policy,
-            Arc::new(WorkerRegistry::new()),
+            Arc::clone(&router.worker_registry),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await
@@ -2095,9 +2156,9 @@ mod tests {
             ]));
             assert_eq!(policy.select_worker(&workers, None), Some(1));
         }
+        router.worker_registry.register(Arc::clone(&workers[1]));
         let (tx, mut monitored) = tokio::sync::watch::channel(HashMap::new());
         let monitor = tokio::spawn(PdRouterBase::monitor_worker_loads_with_client(
-            vec![failed_url, healthy_url.clone()],
             tx,
             60,
             Client::new(),
@@ -2107,7 +2168,7 @@ mod tests {
             ),
             prefill_policy.clone(),
             decode_policy.clone(),
-            Arc::new(WorkerRegistry::new()),
+            Arc::clone(&router.worker_registry),
         ));
         let batch = tokio::time::timeout(Duration::from_secs(2), monitored.changed())
             .await

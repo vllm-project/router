@@ -176,10 +176,12 @@ class RouterManager:
             if decode_urls:
                 for url in decode_urls:
                     cmd.extend(["--decode", url])
-            if prefill_policy:
-                cmd.extend(["--prefill-policy", prefill_policy])
-            if decode_policy:
-                cmd.extend(["--decode-policy", decode_policy])
+        # Stage policies are independent flags: IGW hosts a PD router even
+        # without --vllm-pd-disaggregation.
+        if prefill_policy:
+            cmd.extend(["--prefill-policy", prefill_policy])
+        if decode_policy:
+            cmd.extend(["--decode-policy", decode_policy])
 
         # Map supported extras to CLI flags (subset for integration)
         if extra:
@@ -188,6 +190,7 @@ class RouterManager:
                 "intra_node_data_parallel_size": "--intra-node-data-parallel-size",
                 "api_key": "--api-key",
                 "allow_plaintext_grpc_worker_auth": "--allow-plaintext-grpc-worker-auth",
+                "enable_igw": "--enable-igw",
                 # Health/monitoring
                 "worker_metric_label": "--worker-metric-label",
                 "worker_startup_check_interval": "--worker-startup-check-interval",
