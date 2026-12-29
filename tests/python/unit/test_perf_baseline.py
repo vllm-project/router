@@ -97,8 +97,9 @@ def test_empty_metric_settings_run_once():
     assert run_with_baseline(config, measure) == {}
 
 
-def test_null_baseline_keeps_metric_inactive_until_filled():
-    metric = {"baseline": None, "direction": "lower", "improvement_pct": 0}
+@pytest.mark.parametrize("improvement", [0, None])
+def test_null_baseline_keeps_metric_inactive_until_filled(improvement):
+    metric = {"baseline": None, "direction": "lower", "improvement_pct": improvement}
     case = {"baseline_metrics": {"ttft_ms.p50": metric}}
 
     pending = BaselineConfig.from_case(case, where="case.json")
@@ -106,6 +107,7 @@ def test_null_baseline_keeps_metric_inactive_until_filled():
     assert pending.metrics == ()
 
     metric["baseline"] = 100
+    metric["improvement_pct"] = 0
     case["baseline_metrics"]["e2e_ms.p50"] = {**metric, "baseline": None}
     config = BaselineConfig.from_case(case, where="case.json")
 
@@ -115,6 +117,34 @@ def test_null_baseline_keeps_metric_inactive_until_filled():
         return result["baseline_comparison"]["metrics"]
 
     assert list(run_with_baseline(config, measure)) == ["ttft_ms.p50"]
+
+
+@pytest.mark.parametrize(
+    "overrides,field",
+    [
+        ({"direction": "sideways"}, "direction"),
+        ({"allow_equal": 1}, "allow_equal"),
+    ],
+)
+def test_pending_targets_still_validate_metric_settings(overrides, field):
+    metric = {
+        "baseline": None,
+        "direction": "lower",
+        "improvement_pct": None,
+        **overrides,
+    }
+    with pytest.raises(ValueError, match=field):
+        BaselineConfig.from_case(
+            {"baseline_metrics": {"latency": metric}}, where="case.json"
+        )
+
+
+def test_pending_baseline_requires_explicit_improvement_field():
+    with pytest.raises(ValueError, match="improvement_pct"):
+        BaselineConfig.from_case(
+            {"baseline_metrics": {"latency": {"baseline": None, "direction": "lower"}}},
+            where="case.json",
+        )
 
 
 @pytest.mark.parametrize(

@@ -370,10 +370,24 @@ pub(crate) fn framework_session_header(headers: &HeaderMap) -> Option<(&'static 
     None
 }
 
-pub(crate) fn read_nonempty_header(
-    headers: &HeaderMap,
-    name: &str,
-) -> Result<Option<String>, IdentityError> {
+/// Optional placement hint for a distinct generic session. A higher-priority
+/// identity keeps its own scope even when both headers are also present.
+pub(crate) fn parent_program_id(identity: &StableIdentity, headers: &HeaderMap) -> Option<String> {
+    let parent = read_nonempty_header(headers, "x-dynamo-parent-session-id").ok()??;
+    let (source, child) = framework_session_header(headers)?;
+    if source != GENERIC_SESSION_HEADER
+        || identity.source != IdentitySource::FrameworkHeader
+        || identity.agent_id.is_some()
+        || identity.session_id.as_deref() != Some(&child)
+        || child == parent
+    {
+        return None;
+    }
+    let program = scoped_program_id(&parent, None);
+    (program.len() <= MAX_IDENTITY_COMPONENT_BYTES).then_some(program)
+}
+
+fn read_nonempty_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, IdentityError> {
     headers
         .get(name)
         .map(|value| {

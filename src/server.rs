@@ -80,6 +80,11 @@ impl AppContext {
                 source.validate(worker).map_err(|error| error.to_string())?;
             }
         }
+        if router_config.kv_aware_completion_history {
+            if let Err(reason) = router_config.regular_history_support() {
+                warn!(reason, "Completion history disabled");
+            }
+        }
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
@@ -128,6 +133,7 @@ fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
     Arc::new(match setting.mode {
         SessionAffinityMode::Off => SessionAffinity::off(),
         SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+        SessionAffinityMode::Soft => SessionAffinity::soft(setting.ttl_secs),
     })
 }
 
@@ -182,8 +188,9 @@ fn stage_session_pins(config: &RouterConfig) -> StagePins {
             info!(
                 stage,
                 policy,
+                mode = ?setting.mode,
                 ttl_secs = setting.ttl_secs,
-                "hard session affinity is on for this P/D stage"
+                "session affinity is on for this P/D stage"
             );
         } else {
             warn!(
@@ -1088,7 +1095,15 @@ pub fn build_app_with_wasm_middleware(
         .route("/inference/v1/generate", post(inference_generate))
         .route(
             "/v1/chat/completions",
-            if app_state.context.router_config.epd.is_some() {
+            // HTTP EPD rewrites the raw JSON body; experimental gRPC EPD stays
+            // on the typed handler, whose gRPC path calls the encoders.
+            if app_state
+                .context
+                .router_config
+                .epd
+                .as_ref()
+                .is_some_and(|epd| !epd.is_grpc())
+            {
                 post(epd_chat_completions)
             } else {
                 post(v1_chat_completions)
@@ -1627,6 +1642,10 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
 
     cors.max_age(Duration::from_secs(3600))
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod handler_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

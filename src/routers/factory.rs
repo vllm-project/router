@@ -61,12 +61,13 @@ impl RouterFactory {
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
         let config = &ctx.router_config;
+        let (prefill_policy, decode_policy) = config.stage_policies();
         Self::create_vllm_pd_router(
             &[],
             &[],
             None,
-            config.prefill_policy.as_ref(),
-            config.decode_policy.as_ref(),
+            Some(prefill_policy),
+            Some(decode_policy),
             &config.policy,
             ctx,
         )

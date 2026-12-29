@@ -90,6 +90,25 @@ def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     return cmds
 
 
+def test_start_router_forwards_prefill_bypass_limits(monkeypatch):
+    manager = router_manager.RouterManager()
+    cmds = _patch_start(monkeypatch, manager, [53000, 53001], [None], [""])
+
+    manager.start_router(
+        router_bin="test-router",
+        extra={
+            "pd_bypass_policy": "short_suffix",
+            "pd_bypass_d_max_tokens": 4096,
+            "pd_bypass_d_max_ratio": 0.5,
+        },
+    )
+
+    (cmd,) = cmds
+    assert cmd[cmd.index("--pd-bypass-policy") + 1] == "short_suffix"
+    assert cmd[cmd.index("--pd-bypass-d-max-tokens") + 1] == "4096"
+    assert cmd[cmd.index("--pd-bypass-d-max-ratio") + 1] == "0.5"
+
+
 def _ports(cmd):
     return cmd[cmd.index("--port") + 1], cmd[cmd.index("--prometheus-port") + 1]
 
