@@ -577,8 +577,9 @@ fn reserve_output_budget(
     // Saturate instead of wrapping: an impossible budget must fail closed at
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
-    // Decode-only dispatch runs one engine request per prompt and per
-    // `prompt_embeds` entry, so reserve an output budget for each.
+    // Decode runs one engine request per prompt and per `prompt_embeds`
+    // entry, on the P/D and Decode-only paths alike, so reserve an output
+    // budget for each.
     let prompt_count = if path == "/v1/completions" {
         completion_prompt_count(request).max(1)
     } else {
