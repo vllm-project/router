@@ -1740,51 +1740,48 @@ async fn push_pair() -> (MockVllmRsServer, MockVllmRsServer, VllmPDRouter) {
 
 #[tokio::test]
 async fn grpc_pd_power_of_two_uses_local_prefill_load() {
-    let busy = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        finish_kv_transfer_params: Some(prefill_kv()),
-        reply_delay: std::time::Duration::from_secs(30),
-        ..Default::default()
-    })
-    .await;
-    let idle = MockVllmRsServer::spawn_with_state(MockVllmRs {
-        finish_kv_transfer_params: Some(prefill_kv()),
-        ..Default::default()
-    })
-    .await;
+    let gate = HoldGate::hold_all();
+    let busy = program_prefill(Some(gate.clone())).await;
+    let idle = program_prefill(None).await;
     let decode = MockVllmRsServer::spawn().await;
     let policy = PolicyConfig::PowerOfTwo {
         load_check_interval_secs: 1,
     };
     let router = pd_router_with_pools(&[&busy, &idle], &decode, 1, policy).await;
     router.pin_test_token_ids(vec![1, 2, 3]);
-    // Let the load monitor run its first pass; it caches 0 for grpc:// URLs.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    // Hold one admitted request on the slow prefill. Requests that land on
-    // the idle prefill finish right away.
+    // Force only the first choice. A slow response alone doesn't tell us
+    // which prefill received the request, or whether it arrived at all.
+    let registry = router.worker_registry();
+    let busy_worker = registry.get_by_url(&busy.grpc_url).unwrap();
+    let idle_worker = registry.get_by_url(&idle.grpc_url).unwrap();
+    idle_worker.set_healthy(false);
     let request = chat(false);
-    let mut held = None;
-    for _ in 0..32 {
-        let mut pending = Box::pin(router.route_chat(None, &request, None));
-        tokio::select! {
-            response = &mut pending => assert!(response.status().is_success()),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
-                held = Some(pending);
-                break;
-            }
-        }
-    }
-    assert!(held.is_some(), "no request reached the slow prefill");
+    let mut held = Box::pin(router.route_chat(None, &request, None));
+    expect_held_prefill(&busy, &mut held).await;
+    idle_worker.set_healthy(true);
+    assert!(busy_worker.is_available() && idle_worker.is_available());
+    assert_eq!((busy_worker.load(), idle_worker.load()), (1, 0));
     assert_eq!(busy.captured().len(), 1);
-    let idle_before = idle.captured().len();
+    assert!(idle.captured().is_empty());
 
-    for _ in 0..8 {
-        let response = router.route_chat(None, &chat(false), None).await;
-        assert!(response.status().is_success());
-    }
+    timeout(Duration::from_secs(5), async {
+        for _ in 0..8 {
+            let response = router.route_chat(None, &chat(false), None).await;
+            assert!(response.status().is_success());
+        }
+    })
+    .await
+    .expect("requests should finish while the busy prefill is held");
     assert_eq!(busy.captured().len(), 1, "the busy prefill was picked");
-    assert_eq!(idle.captured().len(), idle_before + 8);
-    drop(held);
+    assert_eq!(idle.captured().len(), 8);
+
+    gate.release();
+    let response = timeout(Duration::from_secs(2), held)
+        .await
+        .expect("held request should finish after releasing the prefill");
+    assert!(response.status().is_success());
+    assert_eq!(busy_worker.load(), 0);
 }
 
 fn prefill_source(publisher: &KvPublisher, model: &str) -> PdKvEventSources {
@@ -2798,17 +2795,34 @@ async fn disconnect_with_both_legs_active(
 
 /// Drops the request while P is still prefilling, as a disconnecting client
 /// does, and expects P's RPC to be cancelled and its load released.
-async fn disconnect_during_prefill(router: &VllmPDRouter, prefill: &MockVllmRsServer) {
+async fn disconnect_during_prefill(
+    router: &VllmPDRouter,
+    prefill: &MockVllmRsServer,
+    parallel_decode: Option<&MockVllmRsServer>,
+) {
     let p = router
         .worker_registry()
         .get_by_url(&prefill.grpc_url)
         .unwrap();
     let cancelled_before = prefill.state.cancelled.load(Ordering::Relaxed);
+    // NIXL push has already sent a warmup to both workers. Wait for the
+    // new RPCs before disconnecting so a warmup cannot satisfy this check.
+    let prefill_before = prefill.captured().len();
+    let decode_before = parallel_decode.map(|d| (d, d.captured().len()));
     let request = chat(true);
     let mut pending = Box::pin(router.route_chat(None, &request, None));
+    let dispatched = async {
+        while prefill.captured().len() == prefill_before
+            || decode_before.is_some_and(|(d, count)| d.captured().len() == count)
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
     tokio::select! {
         _ = &mut pending => panic!("request finished before prefill did"),
-        _ = tokio::time::sleep(PREFILL_DELAY / 3) => {}
+        result = timeout(Duration::from_secs(2), dispatched) => {
+            result.expect("request was not dispatched before disconnect");
+        }
     }
     assert_eq!(p.load(), 1, "P stays loaded while prefilling");
 
@@ -2995,7 +3009,7 @@ async fn grpc_pd_client_disconnect_during_prefill_cancels_prefill() {
     let decode = MockVllmRsServer::spawn().await;
     let router = pd_router_with_api_key(&prefill, &decode, "worker-secret", true).await;
 
-    disconnect_during_prefill(&router, &prefill).await;
+    disconnect_during_prefill(&router, &prefill, None).await;
     assert!(decode.captured().is_empty(), "D is never reached");
 }
 
@@ -3008,7 +3022,7 @@ async fn grpc_pd_nixl_push_client_disconnect_during_prefill_releases_both_legs()
         .await
         .unwrap();
 
-    disconnect_during_prefill(&router, &prefill).await;
+    disconnect_during_prefill(&router, &prefill, Some(&decode)).await;
     assert_eq!(decode.captured().len(), 2, "D was sent alongside P");
     let d = router
         .worker_registry()
