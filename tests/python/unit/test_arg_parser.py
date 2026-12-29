@@ -312,7 +312,7 @@ class TestSessionAffinityArgs:
     @pytest.mark.parametrize("stage", ["prefill", "decode"])
     def test_unknown_stage_mode_is_rejected(self, stage):
         with pytest.raises(SystemExit):
-            parse_router_args([f"--{stage}-session-affinity", "soft"])
+            parse_router_args([f"--{stage}-session-affinity", "sticky"])
 
     @pytest.mark.parametrize("stage", ["prefill", "decode"])
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
@@ -369,7 +369,7 @@ class TestSessionAffinityArgs:
 
         NativeRouter([], prefill_session_affinity="hard", decode_session_affinity="off")
         with pytest.raises(ValueError, match="decode_session_affinity"):
-            NativeRouter([], decode_session_affinity="soft")
+            NativeRouter([], decode_session_affinity="sticky")
 
     def test_pd_kv_events_keeps_its_positional_slot(self):
         """A list in the historical pd_kv_events position must not land on session_affinity.
@@ -452,7 +452,14 @@ class TestSessionAffinityArgs:
 
     def test_unknown_mode_is_rejected(self):
         with pytest.raises(SystemExit):
-            parse_router_args(["--session-affinity", "soft"])
+            parse_router_args(["--session-affinity", "sticky"])
+
+    def test_soft_mode_reaches_the_native_router(self):
+        args = parse_router_args(["--session-affinity", "soft"])
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        assert native_router.call_args.kwargs["session_affinity"] == "soft"
 
     @pytest.mark.parametrize("ttl", [0, 31_536_001])
     def test_hard_ttl_is_bounded(self, ttl):

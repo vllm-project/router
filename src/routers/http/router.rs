@@ -2045,7 +2045,13 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
-                } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                } = WorkerAttempt::start(
+                    selection,
+                    policy.as_ref(),
+                    program_completion.is_some(),
+                    pin.as_ref()
+                        .is_some_and(|pin| pin.needs_request_load(policy.name())),
+                );
                 // A half-open worker admits one probe at a time. Another request
                 // may have taken the slot since selection; this attempt then
                 // gets a retryable 503, and the retry skips the worker. The
@@ -3154,7 +3160,13 @@ impl RouterTrait for Router {
             load,
             decision_trace,
             history,
-        } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        } = WorkerAttempt::start(
+            selection,
+            policy.as_ref(),
+            program_completion.is_some(),
+            pin.as_ref()
+                .is_some_and(|pin| pin.needs_request_load(policy.name())),
+        );
         // A half-open worker admits one probe at a time. The admission is
         // freed when the outcome is recorded (for a probe's stream, when it
         // ends), or on any early return or cancellation.

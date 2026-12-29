@@ -23,6 +23,13 @@ use crate::policies::{kv_aware_ops, LoadBalancingPolicy, RequestHeaders};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Test view of a registration whose [`Worker::load`] is the stage sample.
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn with_sampled_load_for_test(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
+    with_sampled_load(inner, load, false)
+}
+
 /// Whether a decode policy can be re-run at dispatch and still produce a
 /// meaningful answer.
 ///

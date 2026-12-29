@@ -47,6 +47,7 @@ impl WorkerAttempt {
         selection: SelectedWorker,
         policy: &dyn LoadBalancingPolicy,
         program: bool,
+        soft_load: bool,
     ) -> Self {
         let SelectedWorker {
             worker,
@@ -59,7 +60,7 @@ impl WorkerAttempt {
         let load = RequestLoadGuard::from_selection(
             worker.clone(),
             kv_receipt,
-            program || policy.tracks_request_load(),
+            program || policy.tracks_request_load() || soft_load,
         );
         Self {
             worker,
@@ -544,7 +545,7 @@ mod tests {
             .clone();
         slots.begin_prefill(&target, 9);
         assert_eq!(worker.load(), 2);
-        let attempt = WorkerAttempt::start(selection, &policy, true);
+        let attempt = WorkerAttempt::start(selection, &policy, true, false);
         assert_eq!(worker.load(), 2);
         let occupied = slots.sample(&target);
         assert_eq!(occupied.active_requests, 2);
@@ -572,7 +573,7 @@ mod tests {
                 kv_receipt: None,
                 history: None,
             };
-            let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program);
+            let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program, false);
             assert_eq!(attempt.load.tracks_worker(), program);
             assert_eq!(worker.load(), if program { 1 } else { 0 });
             drop(attempt);
