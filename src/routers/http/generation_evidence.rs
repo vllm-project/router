@@ -2,7 +2,9 @@
 
 use super::completion_output::CompletionOutputObserver;
 use crate::core::{
-    body_shows_generated_tokens, generation_evidence::MAX_SCAN_BYTES, Worker, WorkerRegistry,
+    body_shows_generated_tokens,
+    generation_evidence::{inspect_generation, MAX_SCAN_BYTES},
+    Worker, WorkerRegistry,
 };
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
@@ -13,10 +15,16 @@ use std::task::{ready, Poll};
 pub(super) fn for_response(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
+    path: &str,
+    echo: bool,
     response: &reqwest::Response,
 ) -> Option<Arc<dyn Worker>> {
+    // Prompt echoes can precede any generated token. A redirect can return
+    // another worker's output. Forward both, but keep probing this worker.
     (registry.inference_probe_enabled()
+        && !echo
         && response.status().is_success()
+        && reqwest::Url::parse(&worker.endpoint_url(path)).is_ok_and(|url| url == *response.url())
         && response
             .headers()
             .get_all(http::header::CONTENT_ENCODING)
@@ -58,12 +66,12 @@ where
             };
             if let Some(sse) = &mut sse {
                 if sse.observe_with(chunk, |event, data| {
-                    if event == Some(b"error") || data.trim_ascii() == b"[DONE]" {
+                    if matches!(event, Some(b"error" | b"abort" | b"response.failed"))
+                        || data.trim_ascii() == b"[DONE]"
+                    {
                         ControlFlow::Break(false)
-                    } else if body_shows_generated_tokens(data) {
-                        ControlFlow::Break(true)
                     } else {
-                        ControlFlow::Continue(())
+                        inspect_generation(data)
                     }
                 }) {
                     selected.note_generation_evidence();
@@ -117,6 +125,26 @@ mod tests {
             assert_eq!(worker.last_generation_ts(), 0);
             assert!(stream.next().await.is_none());
             assert_eq!(worker.last_generation_ts() > 0, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_sse_events_stop_observation_without_changing_the_stream() {
+        for event in [
+            "event: abort\ndata: {\"choices\":[{\"text\":\"echo\"}]}\n\n",
+            "data: {\"object\":\"error\",\"choices\":[{\"text\":\"echo\"}]}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+        ] {
+            let worker = worker();
+            let chunks = [
+                Ok::<_, ()>(Bytes::from_static(event.as_bytes())),
+                Ok(Bytes::from_static(
+                    b"data: {\"choices\":[{\"text\":\"late\"}]}\n\n",
+                )),
+            ];
+            let stream = observe_stream(stream::iter(chunks.clone()), Some(worker.clone()), true);
+            assert_eq!(stream.collect::<Vec<_>>().await, chunks);
+            assert_eq!(worker.last_generation_ts(), 0, "{event}");
         }
     }
 

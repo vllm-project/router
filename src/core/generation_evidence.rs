@@ -23,6 +23,7 @@
 //! worker is probed again on a later sweep — that self-healing property is why
 //! skipping a busy worker is safe.
 
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -64,6 +65,16 @@ struct Generation {
     choices: Option<Vec<Choice>>,
     usage: Option<serde_json::Value>,
     error: Option<serde::de::IgnoredAny>,
+    object: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    status: Option<String>,
+    response: Option<ResponseStatus>,
+}
+
+#[derive(serde::Deserialize)]
+struct ResponseStatus {
+    status: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -80,49 +91,67 @@ struct Message {
 }
 
 pub fn body_shows_generated_tokens(body: &[u8]) -> bool {
+    inspect_generation(body) == ControlFlow::Break(true)
+}
+
+/// An explicit failure ends observation even if later SSE events contain text.
+pub(crate) fn inspect_generation(body: &[u8]) -> ControlFlow<bool> {
     if body.len() > MAX_SCAN_BYTES {
-        return false;
+        return ControlFlow::Continue(());
     }
     let Ok(frame) = serde_json::from_slice::<Generation>(body) else {
-        return false;
+        return ControlFlow::Continue(());
     };
     let choices = frame.choices.as_deref();
     if frame.error.is_some()
+        || crate::protocols::spec::has_failure_marker(
+            frame.object.as_deref(),
+            frame.kind.as_deref(),
+            frame.status.as_deref(),
+            frame.response.as_ref().and_then(|r| r.status.as_deref()),
+        )
         || choices.is_some_and(|items| {
-            items.is_empty()
-                || items.iter().any(|choice| {
-                    matches!(
-                        choice.finish_reason.as_deref(),
-                        Some("error" | "abort" | "content_filter")
-                    )
-                })
+            items.iter().any(|choice| {
+                matches!(
+                    choice.finish_reason.as_deref(),
+                    Some("error" | "abort" | "content_filter")
+                )
+            })
         })
     {
-        return false;
+        return ControlFlow::Break(false);
+    }
+    if choices.is_some_and(<[_]>::is_empty) {
+        return ControlFlow::Continue(());
     }
 
     // An explicit zero or malformed count vetoes the text fallback. A bare
     // usage document can qualify, but the empty choices of an SSE trailer cannot.
-    if let Some(count) = frame
+    let generated = if let Some(count) = frame
         .usage
         .as_ref()
         .and_then(|usage| usage.get("completion_tokens"))
     {
-        return count.as_u64().is_some_and(|tokens| tokens > 0);
-    }
-
-    choices.is_some_and(|items| {
-        items.iter().any(|choice| {
-            [
-                choice.text.as_deref(),
-                choice.message.as_ref().and_then(|m| m.content.as_deref()),
-                choice.delta.as_ref().and_then(|m| m.content.as_deref()),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|text| !text.is_empty())
+        count.as_u64().is_some_and(|tokens| tokens > 0)
+    } else {
+        choices.is_some_and(|items| {
+            items.iter().any(|choice| {
+                [
+                    choice.text.as_deref(),
+                    choice.message.as_ref().and_then(|m| m.content.as_deref()),
+                    choice.delta.as_ref().and_then(|m| m.content.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|text| !text.is_empty())
+            })
         })
-    })
+    };
+    if generated {
+        ControlFlow::Break(true)
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -196,6 +225,24 @@ mod tests {
             r#"{"choices":[{"text":"."}],"error":{"message":"aborted"}}"#,
         ] {
             assert!(!body_shows_generated_tokens(body.as_bytes()), "{body}");
+        }
+    }
+
+    #[test]
+    fn rejects_failed_responses_even_with_text_and_positive_usage() {
+        for mut frame in [
+            serde_json::json!({"object": "error"}),
+            serde_json::json!({"type": "error"}),
+            serde_json::json!({"type": "response.failed"}),
+            serde_json::json!({"status": "failed"}),
+            serde_json::json!({"response": {"status": "cancelled"}}),
+        ] {
+            frame["choices"] = serde_json::json!([{"text": ".", "finish_reason": "stop"}]);
+            frame["usage"] = serde_json::json!({"completion_tokens": 1});
+            assert!(
+                !body_shows_generated_tokens(frame.to_string().as_bytes()),
+                "{frame}"
+            );
         }
     }
 

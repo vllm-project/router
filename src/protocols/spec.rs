@@ -2048,6 +2048,34 @@ pub struct ErrorResponse {
     pub error: ErrorDetail,
 }
 
+/// Shared by the selective generation scan and full JSON response accounting.
+pub(crate) fn has_failure_marker(
+    object: Option<&str>,
+    kind: Option<&str>,
+    status: Option<&str>,
+    response_status: Option<&str>,
+) -> bool {
+    object == Some("error")
+        || matches!(kind, Some("error" | "response.failed"))
+        || matches!(status, Some("cancelled" | "failed"))
+        || matches!(response_status, Some("cancelled" | "failed"))
+}
+
+pub(crate) fn is_failed_response(value: &Value) -> bool {
+    !value["error"].is_null()
+        || has_failure_marker(
+            value["object"].as_str(),
+            value["type"].as_str(),
+            value["status"].as_str(),
+            value["response"]["status"].as_str(),
+        )
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice["finish_reason"].as_str() == Some("abort"))
+        })
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ErrorDetail {
     pub message: String,

@@ -117,6 +117,8 @@ impl PdRuntime {
         let evidence = generation_evidence::for_response(
             &self.pd_router.worker_registry,
             &decode_worker,
+            path,
+            request.get("echo").and_then(Value::as_bool) == Some(true),
             &decode_response,
         );
         let is_streaming = request

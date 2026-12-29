@@ -2571,6 +2571,77 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
 }
 
 #[tokio::test]
+async fn typed_stream_generation_evidence_excludes_echoed_prompts() {
+    use axum::routing::post;
+
+    const TEXT: &str = "data: {\"choices\":[{\"text\":\"hi\"}]}\n\ndata: [DONE]\n\n";
+    const CHAT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+    let app = axum::Router::new()
+        .route("/v1/completions", post(|| async { TEXT }))
+        .route("/v1/chat/completions", post(|| async { CHAT }));
+    let (url, server) = spawn_mock_http_worker(app).await;
+    for chat in [false, true] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let probe = router.worker_registry.start_inference_probe(60, 5, 1);
+        for echo in [true, false] {
+            let response = if chat {
+                let request = serde_json::from_value(serde_json::json!({
+                    "model": "m", "stream": true, "echo": echo,
+                    "messages": [{"role": "assistant", "content": "hi"}]
+                }))
+                .unwrap();
+                router.route_chat(None, &request, None).await
+            } else {
+                let request = serde_json::from_value(serde_json::json!({
+                    "model": "m", "stream": true, "echo": echo,
+                    "prompt": "hi", "max_tokens": if echo { 0 } else { 1 }
+                }))
+                .unwrap();
+                router.route_completion(None, &request, None).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert!(body.ends_with(if chat { CHAT } else { TEXT }.as_bytes()));
+            assert_eq!(worker.last_generation_ts() > 0, !echo, "chat={chat}");
+        }
+        probe.stop();
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn redirected_response_preserves_body_without_crediting_the_selected_worker() {
+    const BODY: &str = r#"{"choices":[{"text":"hi"}],"usage":{"completion_tokens":1}}"#;
+    let app = axum::Router::new().route("/v1/completions", axum::routing::post(|| async { BODY }));
+    let (url, server) = spawn_mock_http_worker(app).await;
+    let fixture = completion_response_fixture().await;
+    let probe = fixture
+        .router
+        .worker_registry
+        .start_inference_probe(60, 5, 1);
+    let redirect = axum::response::Redirect::temporary(&format!("{url}/v1/completions"));
+    fixture.responses.send(redirect.into_response()).unwrap();
+    let response = fixture
+        .router
+        .route_transparent(
+            None,
+            "/v1/completions",
+            &Method::POST,
+            serde_json::json!({"prompt":[1]}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body.as_ref(), BODY.as_bytes());
+    assert_eq!(fixture.worker.last_generation_ts(), 0);
+    probe.stop();
+    server.abort();
+}
+
+#[tokio::test]
 async fn transparent_generation_evidence_waits_for_the_trailing_usage() {
     use bytes::Bytes;
 
@@ -2702,6 +2773,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
                 route: "/v1/chat/completions",
                 worker: &router.worker_registry.get_by_url(&worker_url).unwrap(),
                 is_stream: false,
+                echo: false,
                 worker_key_overrides_auth: false,
                 completion: None,
                 // No worker is tracked, so this dispatch does not count against
@@ -5561,6 +5633,7 @@ async fn http_completion_stream_requires_complete_model_output() {
                 route: "/v1/completions",
                 worker: &worker,
                 is_stream: true,
+                echo: request.echo,
                 worker_key_overrides_auth: false,
                 completion: Some(&completion),
                 load,
@@ -5824,6 +5897,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                     route: "/v1/completions",
                     worker: &fixture.worker,
                     is_stream: true,
+                    echo,
                     worker_key_overrides_auth: false,
                     completion: Some(&completion),
                     load,
@@ -7625,6 +7699,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
                 route: "/v1/chat/completions",
                 worker: &worker.worker,
                 is_stream: true,
+                echo: false,
                 worker_key_overrides_auth: false,
                 completion: None,
                 load: RequestLoadGuard::new(Some(worker.worker.clone()), None),
@@ -7780,6 +7855,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                     route: "/v1/chat/completions",
                     worker: &worker,
                     is_stream: true,
+                    echo: false,
                     worker_key_overrides_auth: false,
                     completion: None,
                     load: RequestLoadGuard::new(Some(worker.clone()), None),

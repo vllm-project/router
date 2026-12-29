@@ -176,10 +176,10 @@ pub async fn probe_inference(worker: &dyn Worker, timeout_secs: u64) -> Inferenc
             started.elapsed(),
         );
     }
-    if !finish_reason_ok {
+    if !finish_reason_ok || crate::protocols::spec::is_failed_response(&payload) {
         return InferenceProbeOutcome::failed(
             "abnormal_finish",
-            "completion did not terminate normally (missing or abnormal finish_reason)".to_string(),
+            "completion reported failure or lacked a normal finish_reason".to_string(),
             started.elapsed(),
         );
     }
@@ -257,6 +257,8 @@ mod tests {
         Completion,
         /// A completion whose finish_reason is abnormal (engine failed).
         AbnormalFinish,
+        /// A failed response with an otherwise successful choice.
+        ErrorObject,
         /// A completion that reports zero generated tokens.
         ZeroTokens,
         /// A completion that reports null finish_reason with a token.
@@ -312,6 +314,12 @@ mod tests {
                 Reply::AbnormalFinish => Json(serde_json::json!({
                     "id": "cmpl-probe",
                     "choices": [{"text": ".", "index": 0, "finish_reason": "error"}],
+                    "usage": {"completion_tokens": 1}
+                }))
+                .into_response(),
+                Reply::ErrorObject => Json(serde_json::json!({
+                    "object": "error",
+                    "choices": [{"text": ".", "finish_reason": "stop"}],
                     "usage": {"completion_tokens": 1}
                 }))
                 .into_response(),
@@ -437,6 +445,15 @@ mod tests {
             !outcome.ok,
             "abnormal finish_reason must not count as success"
         );
+        assert_eq!(outcome.reason, "abnormal_finish");
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_an_error_object_with_a_normal_choice() {
+        let (url, _obs) = spawn_mock(Reply::ErrorObject).await;
+        let worker = BasicWorker::new(url, WorkerType::Regular);
+        let outcome = probe_inference(&worker, 5).await;
+        assert!(!outcome.ok);
         assert_eq!(outcome.reason, "abnormal_finish");
     }
 

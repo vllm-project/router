@@ -99,12 +99,11 @@ HTTP health checks. When configured, it is sent as `Authorization: Bearer <key>`
 
 ### Coverage
 
-The sweep iterates over **all registered HTTP workers**, so every node of the
-P/D topology is covered, including nodes that never receive traffic. Workers
-currently being verified by their own real traffic are skipped rather than
-probed (see *Continuous traffic* below), and gRPC workers are excluded (see
-*Other modes*). This is deliberately different from the router-level
-`GET /health_generate` endpoint, which samples a single P/D pair per call.
+The sweep covers **all HTTP workers in the worker registry**, including idle
+prefill and decode workers. It excludes gRPC workers and peers known only to
+the separate vLLM ZMQ discovery registry. Workers with recent generation
+evidence can skip a probe (see *Continuous traffic* below). The router-level
+`GET /health_generate` endpoint samples a single P/D pair per call.
 
 ### Cost and tuning
 
@@ -141,9 +140,11 @@ from "probed and passed" (`result="ok"`), so a dashboard can show how much of
 the fleet is being verified by real traffic rather than by the probe.
 
 The router checks complete JSON responses and individual SSE events from
-successful HTTP requests. A positive `usage.completion_tokens` counts as
-evidence unless `choices` is empty. Choice text counts only when the token
-count is absent. An explicit zero or an error vetoes the text fallback.
+successful HTTP requests. It skips requests with `echo=true` and responses
+whose final URL differs from the selected worker's endpoint. An error or
+abort ends observation. Otherwise, a positive `usage.completion_tokens`
+counts as evidence unless `choices` is empty. Choice text counts only when
+the token count is absent.
 Only the first qualifying event of a stream refreshes the evidence clock.
 A long stream can therefore receive a probe on a later sweep. The router skips
 inspection of JSON documents larger than 64 KiB and encoded responses.

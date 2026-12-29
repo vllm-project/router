@@ -51,6 +51,7 @@ impl Router {
             route,
             worker,
             is_stream,
+            echo,
             worker_key_overrides_auth,
             completion,
             load,
@@ -277,7 +278,8 @@ impl Router {
                 .map(|c| c.dispatch().target_id.as_str()),
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
-        let evidence = generation_evidence::for_response(&self.worker_registry, worker, &res);
+        let evidence =
+            generation_evidence::for_response(&self.worker_registry, worker, route, echo, &res);
 
         if strip_usage
             && res
@@ -689,8 +691,13 @@ impl Router {
                     }
                 }
 
-                let evidence =
-                    generation_evidence::for_response(&self.worker_registry, &worker, &response);
+                let evidence = generation_evidence::for_response(
+                    &self.worker_registry,
+                    &worker,
+                    path,
+                    body.get("echo").and_then(serde_json::Value::as_bool) == Some(true),
+                    &response,
+                );
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // and probe observation use bounded copies while forwarding.
                 if program_completion.is_none() {

@@ -1,6 +1,7 @@
 //! HTTP adapters for the shared attempt accounting kernel.
 use super::usage_merge;
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason, MAX_USAGE_BYTES};
+pub(super) use crate::protocols::spec::is_failed_response;
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt};
 use http::StatusCode;
@@ -18,33 +19,6 @@ fn http_failure(status: StatusCode) -> Option<UnavailableReason> {
     } else {
         None
     }
-}
-
-pub(super) fn is_failed_response(value: &Value) -> bool {
-    let response = value
-        .get("response")
-        .filter(|response| response.is_object());
-    value.get("error").is_some_and(|error| !error.is_null())
-        || value.get("object").and_then(Value::as_str) == Some("error")
-        || matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("error" | "response.failed")
-        )
-        || matches!(
-            value.get("status").and_then(Value::as_str),
-            Some("cancelled" | "failed")
-        )
-        || matches!(
-            response
-                .and_then(|value| value.get("status"))
-                .and_then(Value::as_str),
-            Some("cancelled" | "failed")
-        )
-        || value["choices"].as_array().is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice.get("finish_reason").and_then(Value::as_str) == Some("abort"))
-        })
 }
 
 fn observed_cached_tokens(value: &Value, dialect: usage_merge::UsageDialect) -> Option<u64> {
