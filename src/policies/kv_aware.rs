@@ -2286,13 +2286,16 @@ impl KvAwarePolicy {
             }
             let start = binding.cache_key.as_ref().map(|_| Instant::now());
             let evidence_start = hashes.placement.as_ref().map(Vec::len);
-            let mut observed = binding.matches.observed_matches_with_cache(
-                tokens,
-                binding.block_size,
-                lora_name,
-                binding.index_target.dp_rank,
-                hashes,
-            );
+            let mut observed = binding
+                .matches
+                .observed_matches_with_cache_for_model(
+                    tokens,
+                    binding.block_size,
+                    lora_name,
+                    binding.cache_key.as_ref().map(|key| key.model.as_ref()),
+                    binding.index_target.dp_rank,
+                    hashes,
+                );
             let matches = &mut observed.matches;
             let hit_count = matches.hits.len();
             if let Some(start) = evidence_start {

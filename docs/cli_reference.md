@@ -91,6 +91,7 @@ while an earlier request is still running, even with `--max-concurrent-requests 
 | `--kv-event-strict-recovery` | `flag` | `false` | `flag` | `false` | Require complete worker recovery or a worker KV clear before granting cache credit. Requests remain routable by load while the source is recovering. |
 | `--kv-hybrid-layout` | `std::path::PathBuf` | `unset` | `string` | `unset` | Cache group, hash and reuse rules keyed by worker URL. [Manual setup](load_balancing/kv_aware.md#manual-configuration). |
 | `--mooncake-store-events` | `string` | `unset` | `string` | `unset` | Mooncake Store ZMQ event endpoint for KV-aware routing. [Setup](load_balancing/kv_aware.md#mooncake-store-events). |
+| `--kv-index-config` | `std::path::PathBuf` | `unset` | `string` | `unset` | JSON document selecting the `kv_aware` placement index (`local` or external `conductor`). [Setup](load_balancing/kv_aware.md#external-placement-index-conductor). |
 | `--kv-event-topic` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static event topics as `WORKER_URL=TOPIC[,TOPIC...]`, in DP-rank order. |
 
 The Rust CLI requires worker URLs in regular mode unless service discovery is

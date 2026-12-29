@@ -3,7 +3,7 @@ use std::sync::Arc;
 /// One hit: the block intervals `[start, end)` a target holds at this tier,
 /// each maximal. Flat — one row per `(target, tier)` — so the cost model
 /// applies two-segment reuse over a target's tiers in one pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TierMatch {
     pub target: RoutableTarget,
     pub tier: StorageTier,
