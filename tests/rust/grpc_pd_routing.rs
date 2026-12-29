@@ -2528,14 +2528,12 @@ fn local_refusal() -> tonic::Status {
     refusal
 }
 
-#[tokio::test]
-async fn parsed_program_preserves_guarded_opening_and_retries_only_before_progress() {
-    use vllm_router_rs::backend::pb;
-    use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
-
-    let model = fixture::named_model("Qwen3-");
+async fn parsed_program(
+    model: &tempfile::TempDir,
+    queue_timeout_seconds: f64,
+) -> (GuardedPrefill, ChatCompletionRequest) {
     let name = model.path().to_str().unwrap();
-    let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
         "model": name,
         "messages": [{"role":"user", "content":"Return an empty JSON object."}],
         "reasoning_effort": "high", "response_format": {"type":"json_object"},
@@ -2556,12 +2554,57 @@ async fn parsed_program_preserves_guarded_opening_and_retries_only_before_progre
     .await;
     let (decode, publishers) = guarded_decode(name, 1, false).await;
     let (url, metrics) = program_metrics().await;
-    let config = program_pool(&[&prefill], &[&decode], 1, &url);
+    let mut config = program_pool(&[&prefill], &[&decode], 1, &url);
+    let program = config.program_scheduling.as_mut().unwrap();
+    program.queue_timeout_seconds = queue_timeout_seconds;
+    program.force_resume_timeout_seconds = queue_timeout_seconds;
     // Cache complete blocks and allow up to one block of local prefill.
-    let (_ctx, router) = guarded_router_with_limit(config, 17).await;
+    let (ctx, router) = guarded_router_with_limit(config, 17).await;
     publishers[0]
         .restore(&ids[..(ids.len() - 1) / 16 * 16], 16)
         .await;
+    let fixture = GuardedPrefill {
+        ctx,
+        router,
+        prefill,
+        decode,
+        prompt: ids.to_vec(),
+        _publishers: publishers,
+        metrics,
+    };
+    (fixture, request)
+}
+
+#[tokio::test]
+async fn parsed_program_guarded_decode_probe_respects_queue_deadline() {
+    let model = fixture::named_model("Qwen3-");
+    let (fixture, request) = parsed_program(&model, 1.0).await;
+    let (p, d) = (&fixture.prefill, &fixture.decode);
+    for worker in [p, d] {
+        worker.state.control_calls.lock().unwrap().clear();
+    }
+    let gate = d.state.model_info_gate.get_or_init(HoldGate::hold_all);
+    let response = timeout(
+        Duration::from_secs(3),
+        fixture.router.route_chat(None, &request, None),
+    )
+    .await;
+    gate.release();
+    let response = response.expect("Decode capability probe outlived the Program queue deadline");
+    assert_eq!(response.status(), 429);
+    assert_eq!(d.control_count("GetModelInfo"), 1);
+    assert_eq!(p.control_count("GetServerInfo"), 0);
+    assert!(p.captured().is_empty() && d.captured().is_empty());
+}
+
+#[tokio::test]
+async fn parsed_program_preserves_guarded_opening_and_retries_only_before_progress() {
+    use vllm_router_rs::backend::pb;
+    use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer};
+
+    let model = fixture::named_model("Qwen3-");
+    let (fixture, mut request) = parsed_program(&model, 4.0).await;
+    let (prefill, decode, router) = (&fixture.prefill, &fixture.decode, &fixture.router);
 
     // The frame consumed by the refusal check can itself finish generation.
     let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
@@ -2629,7 +2672,6 @@ async fn parsed_program_preserves_guarded_opening_and_retries_only_before_progre
         d[2].kv_transfer_params.as_ref().unwrap()["do_remote_prefill"],
         true
     );
-    metrics.abort();
 }
 
 #[tokio::test]

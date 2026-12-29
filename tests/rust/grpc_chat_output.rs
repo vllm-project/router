@@ -315,15 +315,28 @@ async fn parser_constraints_are_sent_and_client_constraints_not_overwritten() {
         ..Default::default()
     })
     .await;
-    for choice in [
-        json!("required"),
-        json!({"type":"function","function":{"name":"weather"}}),
+    for (choice, expected_finish) in [
+        (json!("required"), "tool_calls"),
+        (
+            json!({"type":"function","function":{"name":"weather"}}),
+            "stop",
+        ),
     ] {
         let mut req = request(&model, false);
         req.tool_choice = Some(serde_json::from_value(choice).unwrap());
-        let prepared = frontend.prepare(req.clone()).await.unwrap();
-        let response = frontend.dispatch(&worker.grpc_url, prepared).await;
-        assert_eq!(response.status(), 200);
+        for stream in [false, true] {
+            req.stream = stream;
+            let prepared = frontend.prepare(req.clone()).await.unwrap();
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            assert_eq!(response.status(), 200);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            assert!(body.contains(r#""name":"weather""#), "{body}");
+            assert!(
+                body.contains(&format!(r#""finish_reason":"{expected_finish}""#)),
+                "{body}"
+            );
+        }
         let captured = worker.captured();
         assert!(captured
             .last()
@@ -526,6 +539,88 @@ async fn reasoning_only_and_disabled_tool_parsing() {
         serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert!(body["choices"][0]["message"]["tool_calls"].is_null());
     assert!(body["choices"][0]["message"]["reasoning"].is_null());
+}
+
+#[tokio::test]
+async fn parsed_chat_trims_only_marked_stop_tokens_and_keeps_usage() {
+    use vllm_router_rs::backend::pb::{
+        self,
+        finish_info::{FinishReason, StopReason},
+    };
+
+    let model = model();
+    let frontend = EngineFrontend::new();
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs::default()).await;
+    let tokenizer = HuggingFaceTokenizer::new(&model.path().join("tokenizer.json")).unwrap();
+    let ids = tokenizer
+        .encode("<think>done</think>{}<|im_end|>", false)
+        .unwrap();
+    let eos = *ids.last().unwrap();
+    for stream in [false, true] {
+        for (reason, stop, keep, expected) in [
+            (
+                FinishReason::Stop,
+                Some(StopReason::EosTokenId(eos)),
+                false,
+                "{}",
+            ),
+            (
+                FinishReason::Stop,
+                Some(StopReason::StopTokenId(eos)),
+                false,
+                "{}",
+            ),
+            (
+                FinishReason::Stop,
+                Some(StopReason::EosTokenId(eos)),
+                true,
+                "{}<|im_end|>",
+            ),
+            (FinishReason::Length, None, false, "{}<|im_end|>"),
+        ] {
+            let mut req = request(&model, stream);
+            req.skip_special_tokens = false;
+            req.no_stop_trim = keep;
+            let prepared = frontend.prepare(req).await.unwrap();
+            let frame = pb::GenerateResponse {
+                outputs: Some(pb::SequenceOutput {
+                    num_tokens: ids.len() as u32,
+                    token_ids: ids.clone(),
+                    finish_info: Some(pb::FinishInfo {
+                        finish_reason: reason as i32,
+                        stop_reason: stop,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            *worker.state.next_generate.lock().unwrap() = Some(Ok(vec![Ok(frame)]));
+            let response = frontend.dispatch(&worker.grpc_url, prepared).await;
+            assert_eq!(response.status(), 200);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let mut content = String::new();
+            let mut usage = None;
+            for line in std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter(|s| !s.is_empty() && *s != "data: [DONE]")
+            {
+                let event: Value =
+                    serde_json::from_str(line.strip_prefix("data: ").unwrap_or(line)).unwrap();
+                let message = &event["choices"][0][if stream { "delta" } else { "message" }];
+                content.push_str(message["content"].as_str().unwrap_or_default());
+                if event["usage"].is_object() {
+                    usage = event["usage"]["completion_tokens"].as_u64();
+                }
+            }
+            assert_eq!(
+                content, expected,
+                "stream={stream} keep={keep} reason={reason:?}"
+            );
+            assert_eq!(usage, Some(ids.len() as u64));
+        }
+    }
 }
 
 #[tokio::test]

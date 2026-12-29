@@ -86,7 +86,7 @@ impl PreparedRequest {
         }
     }
 
-    pub(crate) fn requires_pair_preflight(&self) -> bool {
+    pub(crate) fn requires_chat_preflight(&self) -> bool {
         self.handle.engine_reasoning_gate.is_some()
     }
 
@@ -685,20 +685,23 @@ impl EngineFrontend {
             .await
     }
 
-    pub(crate) async fn preflight_pair(
+    pub(crate) async fn preflight_chat(
         &self,
         prepared: &mut PreparedRequest,
-        prefill: &str,
+        prefill: Option<&str>,
         decode: &str,
     ) -> Result<(), Response> {
-        if prepared.requires_pair_preflight() {
-            let (p, d) = tokio::try_join!(
-                self.grpc.checked_channel(prefill, prepared),
-                self.grpc.checked_channel(decode, prepared),
-            )?;
-            prepared.handle.checked_pair =
-                Some(Arc::new([(prefill.to_owned(), p), (decode.to_owned(), d)]));
+        if !prepared.requires_chat_preflight() {
+            return Ok(());
         }
+        let check_decode = self.grpc.checked_channel(decode, prepared);
+        prepared.handle.checked_channels = Some(if let Some(prefill) = prefill {
+            let (p, d) =
+                tokio::try_join!(self.grpc.checked_channel(prefill, prepared), check_decode)?;
+            Arc::from([(prefill.to_owned(), p), (decode.to_owned(), d)])
+        } else {
+            Arc::from([(decode.to_owned(), check_decode.await?)])
+        });
         Ok(())
     }
 

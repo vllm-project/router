@@ -1105,10 +1105,7 @@ impl Router {
         let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
         if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
-                let fingerprint = prepared_chat_fingerprint(
-                    prepared.request.as_ref(),
-                    prepared.tokenized.encode_backend,
-                );
+                let fingerprint = prepared_chat_fingerprint(prepared);
                 return Some(TokenFacts::prepared_token_ids(tokens, fingerprint));
             }
         }

@@ -150,7 +150,7 @@ impl PdRuntime {
                 Some(&router_prompts),
                 // Bind the actual Decode worker before either Generate RPC.
                 // A late schema rejection would strand KV on Prefill.
-                !prepared.requires_pair_preflight()
+                !prepared.requires_chat_preflight()
                     && self.decode_commit_can_defer(&prefill_workers),
             )
             .await
@@ -413,6 +413,24 @@ impl PdRuntime {
         Ok(settle_grpc_response(result, streaming, completion))
     }
 
+    /// Capability probes are preparation. Bound them by the Program queue
+    /// deadline without imposing it on Generate or the response stream.
+    pub(in crate::routers::http::vllm_pd_router) async fn preflight_grpc(
+        &self,
+        prepared: &mut crate::backend::PreparedRequest,
+        prefill: Option<&str>,
+        decode: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), Response> {
+        let check = self.grpc_frontend.preflight_chat(prepared, prefill, decode);
+        match deadline {
+            Some(deadline) => pd_program_adapter::within_queue_deadline(deadline, check)
+                .await
+                .map_err(pd_program_adapter::error_response)?,
+            None => check.await,
+        }
+    }
+
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
     /// HTTP path; it travels in `GenerateRequest.kv.kv_transfer_params` and
     /// comes back in `FinishInfo.kv_transfer_params`. P finishes before D
@@ -434,26 +452,19 @@ impl PdRuntime {
         program: Option<GrpcProgram<'_>>,
     ) -> Response {
         let start_time = Instant::now();
-        // A gated pair must pass both checks before Prefill starts. Program
-        // preparation, including these control RPCs, shares the queue deadline.
-        let preflight = self.grpc_frontend.preflight_pair(
-            &mut prepared,
-            prefill_worker.url(),
-            decode_worker.url(),
-        );
-        let result = if let Some(turn) = &program {
-            match pd_program_adapter::within_queue_deadline(turn.deadline, preflight).await {
-                Ok(result) => result,
-                Err(error) => Err(pd_program_adapter::error_response(error)),
-            }
-        } else {
-            preflight.await
-        };
-        if let Err(response) = result {
+        if let Err(response) = self
+            .preflight_grpc(
+                &mut prepared,
+                Some(prefill_worker.url()),
+                decode_worker.url(),
+                program.as_ref().map(|turn| turn.deadline),
+            )
+            .await
+        {
             attempt.release();
             return response;
         }
-        if prepared.requires_pair_preflight() {
+        if prepared.requires_chat_preflight() {
             // Registrations can change while the control RPCs are in flight.
             // The checked channels belong to the originally selected pair.
             let registry = &self.pd_router.worker_registry;

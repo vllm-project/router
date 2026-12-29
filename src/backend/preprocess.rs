@@ -1103,8 +1103,8 @@ pub struct FrontendHandle {
     pub(crate) media: Option<super::frontend::MediaState>,
     pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
     pub(crate) engine_reasoning_gate: Option<Arc<super::pb::EngineReasoningGate>>,
-    // Only set on the attempt-local copy for a statically selected pair.
-    pub(crate) checked_pair: Option<Arc<[(String, tonic::transport::Channel); 2]>>,
+    // Pin the checked connection(s) only on this attempt's copy.
+    pub(crate) checked_channels: Option<Arc<[(String, tonic::transport::Channel)]>>,
 }
 
 impl FrontendHandle {
@@ -1114,7 +1114,7 @@ impl FrontendHandle {
             media: None,
             output_chat: None,
             engine_reasoning_gate: None,
-            checked_pair: None,
+            checked_channels: None,
         }
     }
 

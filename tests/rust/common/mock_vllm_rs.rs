@@ -118,6 +118,8 @@ pub struct MockVllmRs {
     /// Transient GetServerInfo failures before a successful reply. Health
     /// still reports SERVING so startup can pass the shared host probe.
     pub server_info_failures_remaining: Arc<AtomicUsize>,
+    /// Install after startup to hold subsequent GetModelInfo calls.
+    pub model_info_gate: Arc<std::sync::OnceLock<HoldGate>>,
     pub served_model_name: String,
     pub reasoning_parser: String,
     pub served_model_aliases: Vec<String>,
@@ -202,6 +204,7 @@ impl Default for MockVllmRs {
                 ..Default::default()
             },
             server_info_failures_remaining: Arc::new(AtomicUsize::new(0)),
+            model_info_gate: Default::default(),
             served_model_name: String::new(),
             reasoning_parser: "qwen3".into(),
             served_model_aliases: Vec::new(),
@@ -626,6 +629,9 @@ macro_rules! mock_control {
                 request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 self.verify_control("GetModelInfo", &request)?;
+                if let Some(gate) = self.model_info_gate.get() {
+                    gate.wait().await;
+                }
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),

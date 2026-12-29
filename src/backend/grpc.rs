@@ -410,12 +410,12 @@ impl GrpcEngineBackend {
         url: &str,
         prepared: &PreparedRequest,
     ) -> Result<Channel, Response> {
-        if let Some(pair) = &prepared.handle.checked_pair {
-            if let Some((_, channel)) = pair.iter().find(|(worker, _)| worker == url) {
+        if let Some(channels) = &prepared.handle.checked_channels {
+            if let Some((_, channel)) = channels.iter().find(|(worker, _)| worker == url) {
                 return Ok(channel.clone());
             }
         }
-        if prepared.handle.engine_reasoning_gate.is_some() {
+        if prepared.requires_chat_preflight() {
             let uri =
                 grpc_connect_uri(url).map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
             return self
@@ -776,6 +776,11 @@ impl GrpcEngineBackend {
             prompt_ids: detok_prompt_ids,
             skip_special,
             prefer_worker_text: requires_worker_output_text(request),
+            no_stop_trim: request.no_stop_trim,
+            is_named_tool_choice: matches!(
+                request.tool_choice,
+                Some(crate::protocols::spec::ToolChoice::Function { .. })
+            ),
             include_reasoning: request.include_reasoning
                 && (!request.stream || request.stream_reasoning),
             include_usage: request
@@ -848,6 +853,8 @@ struct ChatReply {
     prompt_ids: Arc<[u32]>,
     skip_special: bool,
     prefer_worker_text: bool,
+    no_stop_trim: bool,
+    is_named_tool_choice: bool,
     include_reasoning: bool,
     include_usage: bool,
     shape: ResponseShape,
@@ -947,6 +954,8 @@ async fn stream_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        no_stop_trim: _,
+        is_named_tool_choice: _,
         include_reasoning: _,
         include_usage,
         shape,
@@ -1169,6 +1178,8 @@ async fn collect_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        no_stop_trim: _,
+        is_named_tool_choice: _,
         include_reasoning: _,
         include_usage: _,
         shape,
@@ -1666,6 +1677,8 @@ mod tests {
                 prompt_ids: Arc::from([1]),
                 skip_special: true,
                 prefer_worker_text: true,
+                no_stop_trim: false,
+                is_named_tool_choice: false,
                 include_reasoning: true,
                 include_usage: false,
                 shape: ResponseShape::Chat,

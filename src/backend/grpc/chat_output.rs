@@ -46,6 +46,29 @@ fn worker_visible_prefix(
     }
 }
 
+// The gRPC worker keeps the terminal ID in sampled tokens. Hide only a
+// matching, explicitly marked stop from text, even when the tool parser
+// needs other special tokens to remain visible.
+fn decodable_ids(output: &super::super::pb::SequenceOutput, no_stop_trim: bool) -> &[u32] {
+    use super::super::pb::finish_info::StopReason;
+    let ids = &output.token_ids;
+    let Some(finish) = output
+        .finish_info
+        .as_ref()
+        .filter(|finish| !no_stop_trim && finish.finish_reason == FinishReason::Stop as i32)
+    else {
+        return ids;
+    };
+    match finish.stop_reason {
+        Some(StopReason::EosTokenId(id) | StopReason::StopTokenId(id))
+            if ids.last() == Some(&id) =>
+        {
+            &ids[..ids.len() - 1]
+        }
+        _ => ids,
+    }
+}
+
 // Carry the transport status through the chat parser.
 type ReadFailure = Arc<OnceLock<StatusCode>>;
 
@@ -61,6 +84,7 @@ fn decoded_events(
     let prompt_ids = reply.prompt_ids.clone();
     let skip_special = reply.skip_special;
     let prefer_worker_text = reply.prefer_worker_text;
+    let no_stop_trim = reply.no_stop_trim;
     let timeout = reply.request_timeout;
     let deadline = reply.deadline;
     // Output-frame tracking drives streaming load accounting. This separate
@@ -97,7 +121,7 @@ fn decoded_events(
             let terminal = output.finish_info.as_ref();
             let mut decoded = DecodedText::default();
             if let Some(decoder) = detok.as_mut() {
-                for id in &output.token_ids {
+                for id in decodable_ids(output, no_stop_trim) {
                     decoder.push_token(*id).map_err(parser_error)?;
                     if let Some(chunk) = decoder.next_chunk() { decoded.append(chunk); }
                 }
@@ -141,9 +165,10 @@ fn decoded_events(
     }.boxed()
 }
 
-fn finish_name(reason: &vllm_chat::FinishReason, has_tools: bool) -> String {
+fn finish_name(reason: &vllm_chat::FinishReason, has_tools: bool, named: bool) -> String {
     match reason {
-        vllm_chat::FinishReason::Stop(_) if has_tools => "tool_calls",
+        // vLLM keeps the call payload but reports a normal stop for a named tool.
+        vllm_chat::FinishReason::Stop(_) if has_tools && !named => "tool_calls",
         vllm_chat::FinishReason::Stop(_) => "stop",
         vllm_chat::FinishReason::Length => "length",
         _ => "abort",
@@ -206,7 +231,11 @@ async fn collect_events(
                 finish_reason,
                 ..
             }) => {
-                let finish = finish_name(&finish_reason, message.has_tool_calls());
+                let finish = finish_name(
+                    &finish_reason,
+                    message.has_tool_calls(),
+                    reply.is_named_tool_choice,
+                );
                 let mut response = final_response(
                     &reply.request_id,
                     &reply.model,
@@ -287,7 +316,6 @@ async fn stream_events(
     let (failed_tx, failed_rx) = watch::channel(false);
     let stages = reply.stages.clone();
     let producer = tokio::spawn(async move {
-        let mut tool_indices = std::collections::HashMap::new();
         let mut failure = "chat output stream closed before Done".to_string();
         loop {
             let event = tokio::select! {
@@ -328,10 +356,9 @@ async fn stream_events(
                     }
                 }
                 Ok(ChatEvent::ToolCallStart { index, id, name }) => {
-                    let tool_index = tool_indices.len() as u32;
-                    tool_indices.insert(index, tool_index);
+                    // vllm-chat numbers tool calls independently of text blocks.
                     delta.tool_calls = Some(vec![ToolCallDelta {
-                        index: tool_index,
+                        index: index as u32,
                         id: Some(id),
                         tool_type: Some("function".into()),
                         function: Some(FunctionCallDelta {
@@ -345,12 +372,8 @@ async fn stream_events(
                     index,
                     delta: arguments,
                 }) => {
-                    let Some(index) = tool_indices.get(&index).copied() else {
-                        failure = "chat output parser returned arguments before a tool call".into();
-                        break;
-                    };
                     delta.tool_calls = Some(vec![ToolCallDelta {
-                        index,
+                        index: index as u32,
                         id: None,
                         tool_type: None,
                         function: Some(FunctionCallDelta {
@@ -369,8 +392,11 @@ async fn stream_events(
                     // Done confirms engine completion. The client can still
                     // disconnect while any of the final frames awaits capacity.
                     reply.abort.disarm();
-                    chunk.choices[0].finish_reason =
-                        Some(finish_name(&finish_reason, message.has_tool_calls()));
+                    chunk.choices[0].finish_reason = Some(finish_name(
+                        &finish_reason,
+                        message.has_tool_calls(),
+                        reply.is_named_tool_choice,
+                    ));
                     if tx
                         .send(super::super::openai::format_sse(&chunk).into())
                         .await
@@ -470,6 +496,8 @@ mod tests {
             prompt_ids: vec![1, 2, 3].into(),
             skip_special: true,
             prefer_worker_text: true,
+            no_stop_trim: false,
+            is_named_tool_choice: false,
             include_reasoning: true,
             include_usage: true,
             shape: ResponseShape::Chat,
