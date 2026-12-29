@@ -658,11 +658,10 @@ impl Tree {
         text: &str,
         tenant: &str,
     ) -> (usize, bool) {
-        let (matched_chars, node, tenant_id, whole_node) =
+        let (matched_chars, node, tenant_id, past_node) =
             self.prefix_match_tenant_state(text, tenant);
-        let continues = whole_node
+        let continues = past_node
             && matched_chars > 0
-            && !advance_by_chars(text, matched_chars).is_empty()
             && !node.children.iter().any(|child| {
                 child
                     .tenant_last_access_time
@@ -671,7 +670,8 @@ impl Tree {
         (matched_chars, continues)
     }
 
-    /// The last element is false if the match ends inside the returned node.
+    /// The last element is whether `text` goes on past the end of the
+    /// returned node.
     fn prefix_match_tenant_state(
         &self,
         text: &str,
@@ -707,7 +707,7 @@ impl Tree {
             }
             remaining = advance_by_chars(remaining, shared_chars);
         }
-        (matched_chars, previous, tenant_id, true)
+        (matched_chars, previous, tenant_id, !remaining.is_empty())
     }
 
     /// Return the list of tenants for which this node is a leaf.
@@ -1113,6 +1113,24 @@ mod tests {
 
         assert_eq!(matched_text, "");
         assert_eq!(tenant, "empty");
+    }
+
+    #[test]
+    fn continuation_needs_the_end_of_an_entry_without_a_longer_one() {
+        let tree = Tree::new();
+        tree.insert("chat turn1", "a");
+        tree.insert("chat other", "a");
+        // Another tenant's longer entry must not hide the end of a's entry.
+        tree.insert("chat turn1 turn2", "b");
+        let check = |text| tree.prefix_match_tenant_continuation(text, "a");
+        assert_eq!(check("chat turn1 next"), (10, true));
+        assert_eq!(check("chat turn1"), (10, false));
+        // Leaves an entry midway, inside a node and at a split.
+        assert_eq!(check("chat turX"), (8, false));
+        assert_eq!(check("chat new"), (5, false));
+
+        tree.insert("chat turn1 turn2", "a");
+        assert_eq!(check("chat turn1 next"), (11, false));
     }
 
     #[test]

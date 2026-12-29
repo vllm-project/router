@@ -27,8 +27,8 @@
     a. For each request, find the worker with the highest prefix match
     b. If match rate > cache_threshold:
     Route to the worker with the most matching full KV blocks (likely has
-    relevant data cached). Among equals, prefer one that served the prompt
-    this request continues, then the least loaded one
+    relevant data cached). Among equals, prefer the longest served prompt
+    that this request continues, then the least loaded worker
     c. If match rate ≤ cache_threshold:
     Route to the worker with the lowest load
     d. Background maintenance:

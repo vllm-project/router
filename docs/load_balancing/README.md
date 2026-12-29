@@ -255,7 +255,7 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 1. **Balanced mode** (when load is even):
    - Find the highest prefix match for the request
-   - If its match rate > `cache_threshold`: route to the worker with the most matching full 64-token blocks (cache hit). Among equals, prefer a worker that served the prompt this request continues, such as the previous turn of a chat, then the one with the lowest load
+   - If its match rate > `cache_threshold`: route to the worker with the most matching full 64-token blocks (cache hit). Among equals, prefer the worker that served the longest prompt this request continues, such as the previous turn of a chat, then the one with the lowest load
    - Otherwise: route to worker with lowest load
 
 2. **Imbalanced mode** (when load is skewed):
@@ -264,7 +264,7 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
 
-vLLM reuses only full KV blocks, 64 tokens by default. If no worker matches a full block, workers are compared by matching tokens instead. The 64-token size is fixed: with larger engine blocks, a longer match can still win without saving prefill. With smaller ones, up to 63 matching tokens can be ignored in favor of a less loaded worker.
+vLLM reuses only full KV blocks, 64 tokens by default. If no worker matches a full block, workers are compared by matching tokens instead. The 64-token size is fixed: with larger engine blocks, a longer match can still win without saving prefill. With smaller ones, up to 63 matching tokens per prompt can be ignored in favor of a less loaded worker.
 
 With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
