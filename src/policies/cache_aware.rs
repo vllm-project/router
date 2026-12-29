@@ -104,6 +104,8 @@ pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
     prefix_hash: Option<u64>,
+    // Hash and match rate of the next deepest prefix on another worker.
+    shorter_match: Option<(u64, f64)>,
 }
 
 impl PreparedCacheSelection {
@@ -118,11 +120,14 @@ impl PreparedCacheSelection {
     ) -> Option<usize> {
         let prefix = self.prefix_hash?;
         let url = |i: usize| workers[healthy[i]].url();
-        let home = (0..healthy.len()).max_by_key(|&i| {
-            let mut score = DefaultHasher::new();
-            (prefix, url(i)).hash(&mut score);
-            score.finish()
-        })?;
+        let winner = |hash: u64| {
+            (0..healthy.len()).max_by_key(|&i| {
+                let mut score = DefaultHasher::new();
+                (hash, url(i)).hash(&mut score);
+                score.finish()
+            })
+        };
+        let home = winner(prefix)?;
         if home == holder {
             return None;
         }
@@ -135,9 +140,30 @@ impl PreparedCacheSelection {
         // Only pay a cold prefill if the difference exceeds a whole key.
         let key_size = keys.first()?.len(); // Token keys are ASCII.
         let credit = |i| self.tree.tenant_char_count.get(url(i)).map_or(0, |n| *n);
-        (workers[healthy[home]].load() <= workers[healthy[holder]].load()
-            && credit(holder).saturating_sub(credit(home)) > key_size)
-            .then_some(home)
+        let history = credit(holder);
+        if workers[healthy[home]].load() > workers[healthy[holder]].load()
+            || history.saturating_sub(credit(home)) <= key_size
+        {
+            return None;
+        }
+
+        // A cold move can grow the winner's history by up to a prompt.
+        // Discount that key when checking if another worker could have
+        // handed the shorter prefix to this holder. Avoid a second cold
+        // move just because the longer match hashes to a different worker.
+        if let Some((hash, shorter_rate)) = self.shorter_match {
+            if winner(hash) == Some(holder)
+                && (0..healthy.len()).any(|i| {
+                    self.candidates
+                        .get(url(i))
+                        .is_some_and(|entry| entry.1 == shorter_rate)
+                        && credit(i) > history.saturating_sub(key_size)
+                })
+            {
+                return None;
+            }
+        }
+        Some(home)
     }
 
     /// Insert the keys already prepared for one rank. The candidate map is
@@ -388,7 +414,7 @@ impl CacheAwarePolicy {
         // for every candidate.
         let mut encoded: HashMap<&[u32], Arc<str>> = HashMap::new();
         let mut candidates = HashMap::new();
-        let mut longest_match = 0;
+        let (mut longest_match, mut runner_up) = (0, 0);
         for index in healthy {
             let worker = &workers[index];
             let prompts = tokens.prompts_for(worker.as_ref());
@@ -420,6 +446,7 @@ impl CacheAwarePolicy {
                 input += input_tokens;
             }
             if keys.len() == 1 {
+                runner_up = runner_up.max(longest_match.min(matched));
                 longest_match = longest_match.max(matched);
             }
             let rate = if input == 0 {
@@ -429,27 +456,34 @@ impl CacheAwarePolicy {
             };
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        // Only a single common effective prompt has a comparable prefix
-        // across workers. Use complete 1K-token chunks so varying suffixes
-        // and incidental short overlaps do not change its rendezvous score.
-        let prefix_hash = if longest_match >= MIN_REBALANCE_TOKENS
+        // Keep enough of the match to distinguish prompts that share a
+        // system message. Hash only complete chunks, outside the pool lock.
+        let mut prefix_hash = None;
+        let mut shorter_match = None;
+        if longest_match >= MIN_REBALANCE_TOKENS
             && candidates.len() > 1
             && encoded.len() == 1
             && candidates.values().all(|(keys, _)| keys.len() == 1)
         {
             let ids = encoded.keys().next()?;
-            let end = longest_match - longest_match % MIN_REBALANCE_TOKENS;
-            let mut hasher = DefaultHasher::new();
-            scope_prefix.hash(&mut hasher);
-            ids.get(..end)?.hash(&mut hasher);
-            Some(hasher.finish())
-        } else {
-            None
-        };
+            let hash = |chunks: usize| {
+                let mut hasher = DefaultHasher::new();
+                scope_prefix.hash(&mut hasher);
+                ids.get(..chunks * MIN_REBALANCE_TOKENS)?.hash(&mut hasher);
+                Some(hasher.finish())
+            };
+            let longest = longest_match / MIN_REBALANCE_TOKENS;
+            let shorter = runner_up / MIN_REBALANCE_TOKENS;
+            prefix_hash = hash(longest);
+            if shorter > 0 && shorter < longest {
+                shorter_match = Some((hash(shorter)?, runner_up as f64 / ids.len() as f64));
+            }
+        }
         Some(PreparedCacheSelection {
             tree,
             candidates,
             prefix_hash,
+            shorter_match,
         })
     }
 
@@ -1479,6 +1513,78 @@ mod tests {
             select_tokens(&policy, &workers, &prompt(moved as u32, 4)),
             2
         );
+    }
+
+    fn assert_stable_placement(lengths: [usize; 4], background: usize) {
+        // Vary the prefix so the test doesn't depend on a specific hash winner.
+        let mut moved = false;
+        for token in 0..32 {
+            let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+            // Only w0 knows this prefix. Give w0 and w1 enough unrelated
+            // history for two successive cold moves to be possible.
+            select_tokens(&policy, &workers[..1], &vec![100; background]);
+            select_tokens(&policy, &workers[1..2], &[101; 4096]);
+            select_tokens(&policy, &workers[..1], &[token; 1536]);
+
+            let owners = lengths.map(|len| select_tokens(&policy, &workers, &vec![token; len]));
+            // Only a first placement away from w0 is a cold move.
+            if owners[0] == 0 {
+                continue;
+            }
+            moved = true;
+            assert_eq!(
+                owners, [owners[0]; 4],
+                "prefix {token}, lengths {lengths:?}"
+            );
+        }
+        assert!(moved, "no prefix changed workers");
+    }
+
+    #[test]
+    fn identical_requests_keep_their_worker_after_a_cold_move() {
+        assert_stable_placement([2048; 4], 8192);
+    }
+
+    #[test]
+    fn growing_conversations_keep_their_worker_after_a_cold_move() {
+        // In the smaller case the growing conversation can push the new
+        // holder's history past the original holder's.
+        for background in [4200, 8192] {
+            assert_stable_placement([1536, 2560, 3072, 3072], background);
+        }
+    }
+
+    #[test]
+    fn shared_opening_keeps_distinct_full_matches() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        let mut first = vec![1; 2048];
+        let second = first.clone();
+        first[1024..].fill(2);
+        select_tokens(&policy, &workers[..1], &first);
+        select_tokens(&policy, &workers[1..], &second);
+
+        // Equal history sizes rule out a cold move. Compare the whole prompt
+        // for affinity even when both requests share the first 1,024 tokens.
+        assert_eq!(select_tokens(&policy, &workers, &first), 0);
+        assert_eq!(select_tokens(&policy, &workers, &second), 1);
+    }
+
+    #[test]
+    fn scale_out_distinguishes_prefixes_with_a_common_opening() {
+        let (policy, workers) = cache_fixture(4, CacheAwareConfig::default());
+        let prompt = |id| {
+            let mut ids = vec![42; 1024];
+            ids.extend([id; 2048]);
+            ids
+        };
+        for id in 0..40 {
+            let owner = id % 2;
+            select_tokens(&policy, &workers[owner..=owner], &prompt(id as u32));
+        }
+        let owners: Vec<_> = (0..40)
+            .map(|id| select_tokens(&policy, &workers, &prompt(id)))
+            .collect();
+        assert!(owners.contains(&2) && owners.contains(&3));
     }
 
     #[test]

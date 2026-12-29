@@ -265,6 +265,8 @@ For regular requests, a worker with little routing history can take over a long 
 
 This rule requires one identical token sequence across candidates and at least 1,024 matched tokens. Rendezvous hashing selects a candidate using the matched prefix in whole 1,024-token chunks and each worker's URL. The candidate can take over if it is no busier than the best match and the gap in recorded history exceeds the size of the prompt key. The first placement can cost a cold prefill. When both workers match equally, the hash winner keeps the prefix.
 
+After a move, the new worker can match more of the prompt on the next request. A deeper match can change the hash winner. Before making a second cold move, the router checks the next-longest match on another worker. If the current holder won that shorter prefix, the router discounts one prompt key from its recorded history to account for the new placement. It keeps the current holder if the other worker has more history after that adjustment. Distinct prefixes that share a long system prompt can still spread across workers.
+
 For other ties at the lowest load, the policy picks a candidate uniformly at random.
 
 With `--session-affinity hard`, a returning session stays on the worker that first served it, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
