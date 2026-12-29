@@ -7326,6 +7326,7 @@ dependencies = [
  "kube",
  "lazy_static",
  "libc",
+ "llm-multimodal",
  "lru",
  "metrics",
  "metrics-exporter-prometheus",

@@ -117,6 +117,10 @@ KV-aware Program binding, queued Prefill reservations, recompute weighting
 and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
 The gRPC Program path requires the KV settings above and supports cold Progress-TTL.
 
+Static gRPC P/D with Program scheduling cannot be combined with `--epd-config`.
+This path does not run the encoder stage, so startup refuses the combination.
+HTTP P/D and gRPC E+PD can be combined. See [EPD routing](../epd.md#program-scheduling).
+
 ### Queue accounting and local prefill
 
 With static gRPC P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
