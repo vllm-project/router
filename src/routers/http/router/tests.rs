@@ -9933,6 +9933,58 @@ async fn grpc_error_frame_at_the_limit_fails_the_probe() {
     }
 }
 
+/// A gRPC stream that the router ended because the client stopped reading frees
+/// the probe slot with no outcome, whichever side of the limit the reader is on.
+#[tokio::test(start_paused = true)]
+async fn grpc_client_stall_does_not_fail_the_probe() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::backend::grpc::{GrpcStreamTask, GRPC_SSE_STALL_ERROR};
+    use crate::core::CircuitState;
+
+    let router = create_test_regular_router();
+    for (paused, stalled) in [(10, true), (3700, true), (10, false), (3700, false)] {
+        let case = format!("paused={paused} stalled={stalled}");
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let (upstream, body) =
+            tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
+        let last = if stalled {
+            GRPC_SSE_STALL_ERROR
+        } else {
+            "data: {\"error\":\"x\"}\n\n"
+        };
+        let (_terminal, line) = tokio::sync::watch::channel(Some(last.to_string()));
+        let (_failed, failed) = tokio::sync::watch::channel(true);
+        let mut response = Response::new(Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(body),
+        ));
+        response.extensions_mut().insert(
+            GrpcStreamTask::new(tokio::spawn(async {}))
+                .with_failure(failed)
+                .with_terminal(line),
+        );
+        let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
+            .into_body()
+            .into_data_stream();
+        tokio::time::sleep(Duration::from_secs(paused)).await;
+        upstream.send(Ok("data: {}\n\n")).unwrap();
+        upstream.send(Ok(last)).unwrap();
+        drop(upstream);
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+        let breaker = worker.circuit_breaker();
+        if stalled {
+            assert_eq!(breaker.state(), CircuitState::HalfOpen, "{case}");
+            assert!(breaker.can_admit(), "{case}: the slot is free");
+            assert_eq!(breaker.stats().total_failures, 0, "{case}");
+        } else {
+            assert_eq!(breaker.state(), CircuitState::Open, "{case}");
+        }
+    }
+}
+
 /// The limit through the real dispatch paths. A worker that sends no response
 /// head, or stalls after its first chunk, fails after the limit, and one that
 /// keeps streaming passes then. The waiting client gets the whole answer, which

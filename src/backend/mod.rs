@@ -81,6 +81,7 @@ pub(crate) mod stream_output {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    #[cfg(test)]
     use tokio::sync::mpsc::UnboundedSender;
 
     pub(crate) struct OutputFrameProducer {
@@ -111,6 +112,9 @@ pub(crate) mod stream_output {
 
     impl OutputFrameProducer {
         /// Own both indexing and enqueueing so every emitted chunk is counted.
+        /// Unbounded path is test-only; production gRPC/HTTP SSE uses `send_bounded`.
+        #[cfg(test)]
+        #[cfg_attr(coverage_nightly, coverage(off))]
         pub(crate) fn send<T, E>(
             &mut self,
             tx: &UnboundedSender<Result<T, E>>,
@@ -133,11 +137,15 @@ pub(crate) mod stream_output {
             true
         }
 
-        /// Reserve capacity before publishing the output frame marker.
-        pub(crate) async fn send_bounded(
+        /// Reserve a slot before publishing the first-output marker.
+        ///
+        /// The marker is a position in the queue. Publishing it while `reserve`
+        /// is still waiting would tell a P/D consumer that model output exists
+        /// before the frame has been handed off.
+        pub(crate) async fn send_bounded<T>(
             &mut self,
-            tx: &tokio::sync::mpsc::Sender<bytes::Bytes>,
-            chunk: bytes::Bytes,
+            tx: &tokio::sync::mpsc::Sender<T>,
+            chunk: T,
             has_generated_output: bool,
         ) -> bool {
             let Ok(permit) = tx.reserve().await else {
@@ -228,25 +236,17 @@ pub(crate) mod stream_output {
         /// the frame it points at has not been enqueued yet.
         #[tokio::test]
         async fn bounded_send_keeps_the_marker_unpublished_until_a_slot_frees() {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(2);
             let (mut producer, mut consumer) = output_frame_tracking();
-            assert!(
-                producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"meta"), false)
-                    .await
-            );
-            assert!(
-                producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"first token"), true)
-                    .await
-            );
+            assert!(producer.send_bounded(&tx, "meta", false).await);
+            assert!(producer.send_bounded(&tx, "first token", true).await);
             assert_eq!(producer.first_output.load(Ordering::Acquire), 2);
 
             // Queue is full: the third frame cannot be reserved, and the marker
             // must stay where it is while the send waits.
             let blocked = tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                producer.send_bounded(&tx, bytes::Bytes::from_static(b"second token"), true),
+                producer.send_bounded(&tx, "second token", true),
             )
             .await;
             assert!(
@@ -256,28 +256,38 @@ pub(crate) mod stream_output {
             assert_eq!(producer.emitted, 2);
             assert_eq!(producer.first_output.load(Ordering::Acquire), 2);
 
-            assert_eq!(rx.recv().await, Some(bytes::Bytes::from_static(b"meta")));
+            assert_eq!(rx.recv().await, Some("meta"));
             assert!(!consumer.on_frame());
-            assert_eq!(
-                rx.recv().await,
-                Some(bytes::Bytes::from_static(b"first token"))
-            );
+            assert_eq!(rx.recv().await, Some("first token"));
             assert!(consumer.on_frame());
+        }
+
+        /// The first generated frame is the one waiting for the only free slot.
+        #[tokio::test]
+        async fn bounded_send_keeps_the_first_token_unpublished_while_that_send_waits() {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
+            let (mut producer, _consumer) = output_frame_tracking();
+            assert!(producer.send_bounded(&tx, "meta", false).await);
+            let blocked = tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                producer.send_bounded(&tx, "first token", true),
+            )
+            .await;
+            assert!(blocked.is_err());
+            assert_eq!(producer.emitted, 1);
+            assert_eq!(producer.first_output.load(Ordering::Acquire), 0);
+            assert_eq!(rx.recv().await, Some("meta"));
+            assert!(producer.send_bounded(&tx, "first token", true).await);
+            assert_eq!(producer.first_output.load(Ordering::Acquire), 2);
         }
 
         #[tokio::test]
         async fn bounded_send_publishes_the_marker_once_capacity_arrives() {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
             let (mut producer, _consumer) = output_frame_tracking();
-            assert!(
-                producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"meta"), false)
-                    .await
-            );
+            assert!(producer.send_bounded(&tx, "meta", false).await);
             let pending = tokio::spawn(async move {
-                let sent = producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"first token"), true)
-                    .await;
+                let sent = producer.send_bounded(&tx, "first token", true).await;
                 (
                     sent,
                     producer.emitted,
@@ -285,7 +295,7 @@ pub(crate) mod stream_output {
                 )
             });
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert_eq!(rx.recv().await, Some(bytes::Bytes::from_static(b"meta")));
+            assert_eq!(rx.recv().await, Some("meta"));
             let (sent, emitted, first_output) = pending.await.unwrap();
             assert!(sent);
             assert_eq!(emitted, 2);
@@ -299,17 +309,11 @@ pub(crate) mod stream_output {
         /// hand-off without publishing a marker for a frame nobody will see.
         #[tokio::test]
         async fn bounded_send_reports_closed_receiver_without_publishing() {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (tx, rx) = tokio::sync::mpsc::channel::<&str>(1);
             let (mut producer, _consumer) = output_frame_tracking();
-            assert!(
-                producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"meta"), false)
-                    .await
-            );
+            assert!(producer.send_bounded(&tx, "meta", false).await);
             let pending = tokio::spawn(async move {
-                let sent = producer
-                    .send_bounded(&tx, bytes::Bytes::from_static(b"first token"), true)
-                    .await;
+                let sent = producer.send_bounded(&tx, "first token", true).await;
                 (
                     sent,
                     producer.emitted,

@@ -333,7 +333,8 @@ impl<S> Drop for OutcomeStream<S> {
 }
 
 /// gRPC worker stream that settles a half-open probe as [`OutcomeStream`] does
-/// for HTTP. A read error or a failed producer is a failure. Dropping it first
+/// for HTTP. A read error or a failed producer is a failure, unless the producer
+/// stopped because the client did not read. That, or dropping the stream first,
 /// frees the probe slot with no outcome.
 struct GrpcProbeStream<S> {
     inner: S,
@@ -384,12 +385,12 @@ where
         if matches!(verdict, ProbeVerdict::Undecided) {
             return item;
         }
-        let failed = self
-            .grpc_task
-            .as_ref()
-            .is_some_and(|task| task.has_failed());
+        let task = self.grpc_task.as_ref();
+        let failed = task.is_some_and(|task| task.has_failed());
+        let client_stalled = task.is_some_and(|task| task.client_stalled());
         if let Some((outcome, _)) = self.probe.take() {
             match verdict {
+                _ if failed && client_stalled => {}
                 _ if failed => outcome.record(false),
                 ProbeVerdict::Outcome(success) => outcome.record(success),
                 _ => {}
