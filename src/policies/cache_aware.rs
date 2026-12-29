@@ -73,12 +73,15 @@ use crate::policies::normalize_model_key;
 use crate::protocols::spec::cache_routing;
 use crate::tree::{PrefixMatchResult, Tree};
 use dashmap::DashMap;
+use lru::LruCache;
+use parking_lot::Mutex;
 use rand::Rng;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
 /// Backend candidate for a side-effect-free cache-affinity query.
@@ -99,69 +102,114 @@ pub struct CacheAwarePlacement {
 // not encoded bytes, the request suffix, or the sum of prompts in a batch.
 const MIN_REBALANCE_TOKENS: usize = 1024;
 
+// Bound the cost and lifetime of placement hints independently of the tree.
+// A hit must never extend the original deadline.
+const MOVE_TTL: Duration = Duration::from_secs(120);
+// Limit the queue skew allowed to avoid refilling a just-moved prefix.
+// Ordinary equal matches always use the minimum outstanding load.
+const MAX_MOVE_LOAD_GAP: usize = 8;
+const MOVE_CAPACITY: usize = 4096;
+#[derive(Debug, Clone)]
+struct RecentMove {
+    target: Arc<str>,
+    prefix: u64,
+    until: Instant,
+}
+
+type RecentMoves = Mutex<LruCache<u64, RecentMove>>;
+
+struct RebalanceKeys {
+    home: u64,
+    matched: u64,
+    prompt: u64,
+    shared_opening: std::ops::RangeInclusive<f64>,
+}
+
 /// Prefix matching prepared before PD admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
-    prefix_hash: Option<u64>,
-    // Hash and match rate of the next deepest prefix on another worker.
-    shorter_match: Option<(u64, f64)>,
+    rebalance_keys: Option<RebalanceKeys>,
 }
 
 impl PreparedCacheSelection {
-    /// A new worker wins only its share of prefixes. Once it has the same
-    /// match, prefer it over the old holder even when their loads differ
-    /// slightly. The normal imbalance guard still takes precedence.
     fn rebalance(
         &self,
         workers: &[Arc<dyn Worker>],
         healthy: &[usize],
+        loads: &[usize],
         holder: usize,
+        recent_moves: &RecentMoves,
     ) -> Option<usize> {
-        let prefix = self.prefix_hash?;
+        let keys = self.rebalance_keys.as_ref()?;
+        // select_prepared already looked up every live URL in candidates.
+        // A missing worker can invalidate the match used to build these keys.
+        if healthy.len() != self.candidates.len() {
+            return None;
+        }
         let url = |i: usize| workers[healthy[i]].url();
-        let winner = |hash: u64| {
+        let (prompts, rate) = self.candidates.get(url(holder))?;
+        let winner = |prefix: u64| {
             (0..healthy.len()).max_by_key(|&i| {
                 let mut score = DefaultHasher::new();
-                (hash, url(i)).hash(&mut score);
+                (prefix, url(i)).hash(&mut score);
                 score.finish()
             })
         };
-        let home = winner(prefix)?;
-        if home == holder {
+        let now = Instant::now();
+        let recent = recent_moves.lock().get(&keys.matched).cloned();
+        if let Some(record) = recent.filter(|record| record.until > now) {
+            // Re-elect the original prefix against today's pool. Keep its
+            // placement only if the same worker still wins and matches best.
+            let i = winner(record.prefix)?;
+            if url(i) == record.target.as_ref() && self.candidates.get(url(i))?.1 == *rate {
+                if loads[i] > loads[holder].saturating_add(MAX_MOVE_LOAD_GAP) {
+                    return None;
+                }
+                if keys.prompt != keys.matched {
+                    recent_moves.lock().put(keys.prompt, record);
+                }
+                return Some(i);
+            }
+        }
+
+        let home = winner(keys.home)?;
+        if home == holder || loads[home] > loads[holder] {
             return None;
         }
-        let (keys, rate) = self.candidates.get(url(holder))?;
-        if self.candidates.get(url(home))?.1 == *rate {
+        let home_rate = self.candidates.get(url(home))?.1;
+        if home_rate == *rate {
             return Some(home);
         }
 
         // Character counts are approximate routing history, not KV capacity.
-        // Only pay a cold prefill if the difference exceeds a whole key.
-        let key_size = keys.first()?.len(); // Token keys are ASCII.
         let credit = |i| self.tree.tenant_char_count.get(url(i)).map_or(0, |n| *n);
-        let history = credit(holder);
-        if workers[healthy[home]].load() > workers[healthy[holder]].load()
-            || history.saturating_sub(credit(home)) <= key_size
-        {
+        let destination = credit(home);
+        if credit(holder).saturating_sub(destination) <= prompts.first()?.len() {
             return None;
         }
-
-        // A cold move can grow the winner's history by up to a prompt.
-        // Discount that key when checking if another worker could have
-        // handed the shorter prefix to this holder. Avoid a second cold
-        // move just because the longer match hashes to a different worker.
-        if let Some((hash, shorter_rate)) = self.shorter_match {
-            if winner(hash) == Some(holder)
-                && (0..healthy.len()).any(|i| {
-                    self.candidates
-                        .get(url(i))
-                        .is_some_and(|entry| entry.1 == shorter_rate)
-                        && credit(i) > history.saturating_sub(key_size)
-                })
-            {
+        // A worker sharing a long opening can accumulate many different
+        // continuations. Stop copying more there once its history reaches
+        // the pool average, even if one large holder still has more.
+        if keys.shared_opening.contains(&home_rate) {
+            let total = (0..healthy.len())
+                .map(credit)
+                .fold(0, usize::saturating_add);
+            if destination >= total / healthy.len() {
                 return None;
             }
+        }
+        // Only a real cold reassignment creates a hint. The next lookup
+        // can match either the shared prefix or the entire routed prompt.
+        let hint = RecentMove {
+            target: Arc::from(url(home)),
+            prefix: keys.home,
+            until: now + MOVE_TTL,
+        };
+        let mut moves = recent_moves.lock();
+        moves.put(keys.matched, hint.clone());
+        if keys.prompt != keys.matched {
+            moves.put(keys.prompt, hint);
         }
         Some(home)
     }
@@ -187,6 +235,7 @@ impl PreparedCacheSelection {
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
+    recent_moves: RecentMoves,
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -225,6 +274,7 @@ impl CacheAwarePolicy {
         Self {
             config,
             trees,
+            recent_moves: Mutex::new(LruCache::sparse(NonZeroUsize::new(MOVE_CAPACITY).unwrap())),
             eviction_handle,
         }
     }
@@ -394,7 +444,7 @@ impl CacheAwarePolicy {
         let first = workers.get(*healthy.first()?)?;
         // PD workers may have no model label. Request model/adapter names must
         // still isolate their cache history even when every label is unknown.
-        let model = normalize_model_key(model_id.unwrap_or_else(|| first.model_id())).to_owned();
+        let model = normalize_model_key(model_id.unwrap_or_else(|| first.model_id()));
         // Keep cache identities in the keys so all scopes share the model's
         // per-worker eviction budget instead of allocating a tree per salt.
         let scope_prefix = if lora_name.is_some() || cache_salt.is_some() {
@@ -406,7 +456,7 @@ impl CacheAwarePolicy {
         };
         let tree = self
             .trees
-            .entry(model)
+            .entry(model.to_owned())
             .or_insert_with(|| Arc::new(Tree::new()))
             .clone();
         // Token arrays and DP ranks commonly share prompts. Encode each
@@ -414,7 +464,7 @@ impl CacheAwarePolicy {
         // for every candidate.
         let mut encoded: HashMap<&[u32], Arc<str>> = HashMap::new();
         let mut candidates = HashMap::new();
-        let (mut longest_match, mut runner_up) = (0, 0);
+        let mut longest_match = 0;
         for index in healthy {
             let worker = &workers[index];
             let prompts = tokens.prompts_for(worker.as_ref());
@@ -446,7 +496,6 @@ impl CacheAwarePolicy {
                 input += input_tokens;
             }
             if keys.len() == 1 {
-                runner_up = runner_up.max(longest_match.min(matched));
                 longest_match = longest_match.max(matched);
             }
             let rate = if input == 0 {
@@ -458,32 +507,44 @@ impl CacheAwarePolicy {
         }
         // Keep enough of the match to distinguish prompts that share a
         // system message. Hash only complete chunks, outside the pool lock.
-        let mut prefix_hash = None;
-        let mut shorter_match = None;
-        if longest_match >= MIN_REBALANCE_TOKENS
+        let rebalance_keys = if longest_match >= MIN_REBALANCE_TOKENS
             && candidates.len() > 1
             && encoded.len() == 1
             && candidates.values().all(|(keys, _)| keys.len() == 1)
         {
-            let ids = encoded.keys().next()?;
-            let hash = |chunks: usize| {
-                let mut hasher = DefaultHasher::new();
-                scope_prefix.hash(&mut hasher);
-                ids.get(..chunks * MIN_REBALANCE_TOKENS)?.hash(&mut hasher);
-                Some(hasher.finish())
+            let ids = *encoded.keys().next()?;
+            let end = longest_match - longest_match % MIN_REBALANCE_TOKENS;
+            let mut hasher = DefaultHasher::new();
+            scope_prefix.hash(&mut hasher);
+            ids.get(..end)?.hash(&mut hasher);
+            // Keep the rendezvous input unchanged. Movement evidence needs
+            // the exact token boundary and model, including LoRA and salt.
+            let fingerprint = |tokens: &[u32]| {
+                let mut h = DefaultHasher::new();
+                (model, &scope_prefix, tokens).hash(&mut h);
+                h.finish()
             };
-            let longest = longest_match / MIN_REBALANCE_TOKENS;
-            let shorter = runner_up / MIN_REBALANCE_TOKENS;
-            prefix_hash = hash(longest);
-            if shorter > 0 && shorter < longest {
-                shorter_match = Some((hash(shorter)?, runner_up as f64 / ids.len() as f64));
-            }
-        }
+            let matched = fingerprint(ids.get(..longest_match)?);
+            Some(RebalanceKeys {
+                home: hasher.finish(),
+                // Require both a substantial common opening and a substantial
+                // continuation, using the same denominator as candidate rates.
+                shared_opening: (MIN_REBALANCE_TOKENS as f64 / ids.len() as f64)
+                    ..=((longest_match - MIN_REBALANCE_TOKENS) as f64 / ids.len() as f64),
+                matched,
+                prompt: if longest_match == ids.len() {
+                    matched
+                } else {
+                    fingerprint(ids)
+                },
+            })
+        } else {
+            None
+        };
         Some(PreparedCacheSelection {
             tree,
             candidates,
-            prefix_hash,
-            shorter_match,
+            rebalance_keys,
         })
     }
 
@@ -496,7 +557,9 @@ impl CacheAwarePolicy {
     ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
         healthy.first()?;
-        let (min_load, max_load) = self.load_range(workers, &healthy);
+        let loads: Vec<_> = healthy.iter().map(|&i| workers[i].load()).collect();
+        let min_load = *loads.iter().min()?;
+        let max_load = *loads.iter().max()?;
         let imbalanced = self.is_imbalanced(min_load, max_load);
         if imbalanced && !probe {
             RouterMetrics::record_load_balancing_event();
@@ -514,7 +577,7 @@ impl CacheAwarePolicy {
                     "missing_tokens",
                 );
             }
-            let index = Self::least_loaded(workers, &healthy)?;
+            let index = Self::pick_least_loaded(healthy.iter().copied().zip(loads))?;
             Self::record_selection(workers, index);
             return Some(index);
         };
@@ -526,11 +589,11 @@ impl CacheAwarePolicy {
         let position = Self::pick_least_loaded(
             (0..healthy.len())
                 .filter(|&i| !use_prefix || matches[i].1 == best_rate)
-                .map(|i| (i, workers[healthy[i]].load())),
+                .map(|i| (i, loads[i])),
         )?;
         let position = if use_prefix && stage == "regular" && !probe {
             prepared
-                .rebalance(workers, &healthy, position)
+                .rebalance(workers, &healthy, &loads, position, &self.recent_moves)
                 .unwrap_or(position)
         } else {
             position
@@ -2046,5 +2109,161 @@ mod tests {
                 .target_id,
             "rank-0"
         );
+    }
+
+    #[test]
+    fn first_move_with_similar_histories() {
+        let (policy, mut workers) = cache_fixture(2, CacheAwareConfig::default());
+        let openings = [[6; 1024], [2; 1024]];
+        for w in &workers {
+            for opening in &openings {
+                select_tokens(&policy, std::slice::from_ref(w), opening);
+            }
+        }
+        let prompts: Vec<_> = (0..40)
+            .map(|id| {
+                let mut ids = openings[id % 2].to_vec();
+                ids.extend([1000 + id as u32; 2048]);
+                select_tokens(&policy, std::slice::from_ref(&workers[id % 2]), &ids);
+                ids
+            })
+            .collect();
+        for i in 2..4 {
+            let w = Arc::new(BasicWorker::new(
+                format!("http://w{i}:8000"),
+                WorkerType::Regular,
+            ));
+            policy.add_worker(w.as_ref());
+            workers.push(w);
+        }
+        let rounds = [0; 3].map(|_| {
+            let mut picks = [0; 4];
+            for ids in &prompts {
+                picks[select_tokens(&policy, &workers, ids)] += 1;
+            }
+            picks
+        });
+        assert!(rounds.iter().all(|p| p[2] > 0 && p[3] > 0));
+    }
+
+    #[test]
+    fn losing_longest_match_respects_minimum() {
+        let mut picks = [0; 3];
+        for t in 0..32 {
+            let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+            let ids = vec![t; 1500];
+            select_tokens(&policy, &workers[..1], &ids);
+            select_tokens(&policy, &workers[1..2], &[900; 8192]);
+            select_tokens(&policy, &workers[1..2], &ids[..1000]);
+            let prepared = policy
+                .prepare_selection(
+                    &workers,
+                    KvRequestTokens::Shared(Some(&ids)),
+                    Some("model"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            workers[0].set_healthy(false);
+            picks[policy
+                .select_prepared(&workers, Some(&prepared), "regular", false)
+                .unwrap()] += 1;
+        }
+        assert_eq!(picks, [0, 32, 0]);
+    }
+
+    #[test]
+    fn equal_matches_respect_outstanding_load() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        for (i, w) in workers.iter().enumerate() {
+            let mut ids = vec![42; 1024];
+            ids.extend([7 + i as u32; 3072]);
+            select_tokens(&policy, std::slice::from_ref(w), &ids);
+        }
+        let mut counts = [0; 2];
+        for i in 0..66 {
+            let mut ids = vec![42; 1024];
+            ids.extend([1000 + i; 512]);
+            let pick = select_tokens(&policy, &workers, &ids);
+            workers[pick].increment_load();
+            counts[pick] += 1;
+            if [7, 31, 65].contains(&i) {
+                assert_eq!(counts[0], counts[1], "in flight {}", i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_opening_does_not_overfill_an_already_busy_tree() {
+        for t in 0..32 {
+            let mut ids = vec![42; 1024];
+            ids.extend([t; 1024]);
+            // Give w0 the continuation and w1 only its shared opening.
+            // Recreate the same pool history for each prospective hash winner.
+            let (p, w) = cache_fixture(4, CacheAwareConfig::default());
+            select_tokens(&p, &w[..1], &[100; 16384]);
+            select_tokens(&p, &w[1..2], &[101; 8192]);
+            select_tokens(&p, &w[1..2], &[42; 1024]);
+            select_tokens(&p, &w[..1], &ids);
+            assert_ne!(select_tokens(&p, &w, &ids), 1);
+        }
+    }
+
+    #[test]
+    fn expansion_keeps_only_moves_that_still_win() {
+        let (policy, workers) = cache_fixture(4, CacheAwareConfig::default());
+        // Leave enough history for a cold move even after both old workers
+        // hold the same prefix. Neither the load nor the history gate stops it.
+        select_tokens(&policy, &workers[..1], &[1000; 8192]);
+        let mut kept = false;
+        let mut moved = false;
+        for t in 0..64 {
+            let ids = [t; 1024];
+            select_tokens(&policy, &workers[..1], &ids);
+            if select_tokens(&policy, &workers[..2], &ids) != 1 {
+                continue;
+            }
+            let _busy = WorkerLoadGuard::new(workers[1].as_ref());
+            match select_tokens(&policy, &workers, &ids) {
+                1 => kept = true,
+                2 | 3 => moved = true,
+                _ => panic!("lost placement to the original holder"),
+            }
+        }
+        assert!(kept && moved);
+    }
+
+    #[test]
+    fn recent_move_tolerance_is_bounded_and_expires_without_refreshing() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        for t in 0..32 {
+            select_tokens(&policy, &workers[..1], &[t; 1024]);
+        }
+        let t = (0..32)
+            .find(|&t| select_tokens(&policy, &workers, &[t; 1024]) == 1)
+            .expect("expected a cold reassignment");
+        let deadline = policy.recent_moves.lock().peek_lru().unwrap().1.until;
+        workers[1].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 1);
+        let mut longer = vec![t; 1024];
+        longer.extend([99; 512]);
+        assert_eq!(select_tokens(&policy, &workers, &longer), 1);
+        {
+            let moves = policy.recent_moves.lock();
+            assert_eq!(moves.len(), 2);
+            assert!(moves.iter().all(|(_, record)| record.until == deadline));
+        }
+        {
+            let _at_limit: Vec<_> = (1..MAX_MOVE_LOAD_GAP)
+                .map(|_| WorkerLoadGuard::new(workers[1].as_ref()))
+                .collect();
+            assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 1);
+            let _extra = WorkerLoadGuard::new(workers[1].as_ref());
+            assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 0);
+        }
+        for (_, record) in policy.recent_moves.lock().iter_mut() {
+            record.until = Instant::now();
+        }
+        assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 0);
     }
 }

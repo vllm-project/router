@@ -30,7 +30,9 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::regular::{LegacyText, RegularRequest};
 use crate::policies::KvRequestTokens;
-use crate::policies::{kv_aware_ops, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{
+    cache_aware_policy, kv_aware_ops, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry,
+};
 use crate::program_core::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
     ProgramTarget, ScheduleError, TokenFacts, VllmMetricsObservationProvider,
@@ -1985,6 +1987,7 @@ impl Router {
                     }
                     Err(error) => return Self::schedule_error_response(error),
                 };
+                let native = program_completion.is_none();
                 let forced_worker_url = program_completion
                     .as_ref()
                     .map(|completion| completion.dispatch().target_id.as_str());
@@ -2060,7 +2063,9 @@ impl Router {
                 let status = response.status();
                 self.record_worker_outcome(worker.as_ref(), status);
                 if is_retryable_status(status)
-                    && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
+                    && (kv_aware_ops(policy.as_ref()).is_some()
+                        || pin.is_some()
+                        || (native && cache_aware_policy(policy.as_ref()).is_some()))
                 {
                     failed_workers.lock().push(worker.url().to_string());
                 }
