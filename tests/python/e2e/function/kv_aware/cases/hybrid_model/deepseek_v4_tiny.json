@@ -22,7 +22,6 @@
     "tensor_parallel_size": 1,
     "enable_prefix_caching": true,
     "prefix_caching_hash_algo": "sha256_cbor",
-    "prefix_match_unit": 4,
     "max_model_len": 4096,
     "max_num_batched_tokens": 4096,
     "max_num_seqs": 4,
