@@ -529,6 +529,15 @@ impl Tree {
     /// Performs prefix matching and returns detailed result with char counts.
     /// Optimized: no string allocations, deferred char counting.
     pub fn prefix_match_with_counts(&self, text: &str) -> PrefixMatchResult {
+        self.match_prefix(text, true)
+    }
+
+    /// Inspect a historical holder without refreshing its LRU during an outage.
+    pub(crate) fn peek_prefix(&self, text: &str) -> PrefixMatchResult {
+        self.match_prefix(text, false)
+    }
+
+    fn match_prefix(&self, text: &str, touch: bool) -> PrefixMatchResult {
         let mut remaining = text;
         let mut matched_chars = 0;
         let mut prev = Arc::clone(&self.root);
@@ -601,7 +610,7 @@ impl Tree {
         // Update timestamp probabilistically (1 in 8 matches) to reduce DashMap contention.
         // LRU eviction doesn't need perfect accuracy - approximate timestamps suffice.
         let epoch = get_epoch();
-        if epoch & 0x7 == 0 {
+        if touch && epoch & 0x7 == 0 {
             curr.tenant_last_access_time
                 .insert(Arc::clone(&tenant), epoch);
         }
