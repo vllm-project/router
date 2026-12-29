@@ -537,7 +537,20 @@ impl SessionAffinity {
         F: FnOnce(Option<&SessionCounts>, Option<usize>) -> Option<usize>,
     {
         let held = route.held;
-        let loads = route.loads;
+        // Soft fair share must see one load sample per worker. Public `route`
+        // does not pass a snapshot, so take one here instead of reading
+        // `Worker::load` again inside the share check.
+        let owned_loads = (self.mode == Mode::Soft && route.loads.is_none()).then(|| {
+            workers
+                .iter()
+                .map(|worker| worker.load())
+                .collect::<Vec<_>>()
+        });
+        let loads = if self.mode == Mode::Soft {
+            route.loads.or(owned_loads.as_deref())
+        } else {
+            None
+        };
         if !self.is_enabled() {
             let idx = first_pick(None, None)?;
             return Some((idx, RouteResult::NoSession));
@@ -593,7 +606,10 @@ impl SessionAffinity {
                     let idx = first_pick(counts.as_ref(), None)?;
                     return Some((idx, RouteResult::RetryBypass));
                 }
-                if self.mode != Mode::Soft {
+                // A retry keeps the pin that is current now. A concurrent turn
+                // may already have moved it off the worker this attempt failed
+                // on; soft fair share must not overwrite that newer pin.
+                if self.mode != Mode::Soft || !excluded.is_empty() {
                     touch(&mut store, key, self.ttl, now);
                     return Some((idx, RouteResult::StickyHit));
                 }
@@ -1049,18 +1065,32 @@ mod tests {
                     |_| None,
                 )
                 .unwrap();
-            let (again, outcome) = affinity
-                .select(
-                    &policy,
-                    pin_request("chat", &workers, &excluded),
-                    |skip| {
-                        assert!(skip.iter().any(|url| url == workers[0].url()));
-                        Some(1)
-                    },
-                    |_| None,
-                )
-                .unwrap();
-            assert_eq!((again, outcome), (1, AffinityOutcome::Rebind));
+            if exclude_busy {
+                // A retry keeps the current pin even when another worker
+                // is excluded from this attempt.
+                let (again, outcome) = affinity
+                    .select(
+                        &policy,
+                        pin_request("chat", &workers, &excluded),
+                        |_| panic!("retry rebound the pin"),
+                        |_| None,
+                    )
+                    .unwrap();
+                assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
+            } else {
+                let (again, outcome) = affinity
+                    .select(
+                        &policy,
+                        pin_request("chat", &workers, &excluded),
+                        |skip| {
+                            assert!(skip.iter().any(|url| url == workers[0].url()));
+                            Some(1)
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                assert_eq!((again, outcome), (1, AffinityOutcome::Rebind));
+            }
         }
     }
 
@@ -1163,7 +1193,7 @@ mod tests {
         affinity
             .select(
                 &round_robin,
-                pin_request("chat", &workers, &[]),
+                pin_request("chat", &workers[..1], &[]),
                 |_| Some(0),
                 |_| None,
             )
@@ -1216,7 +1246,7 @@ mod tests {
         }
         fn is_available(&self) -> bool {
             self.remaining
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                     Some(n.saturating_sub(1))
                 })
                 .map(|n| n > 0)
@@ -1425,6 +1455,136 @@ mod tests {
             })
             .unwrap();
         assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn soft_retry_keeps_a_pin_moved_by_a_concurrent_turn() {
+        // A later turn can move the pin while an earlier attempt is retrying.
+        // The retry excludes only the worker that failed, so RetryBypass does
+        // not run. Soft fair share must not overwrite the newer pin.
+        let affinity = SessionAffinity::soft(7200);
+        let workers = pool(&["http://w0:8000", "http://w1:8000", "http://w2:8000"]);
+        let policy = crate::policies::RoundRobinPolicy::new();
+        affinity
+            .select(
+                &policy,
+                pin_request("chat", &workers, &[]),
+                |_| Some(0),
+                |_| None,
+            )
+            .unwrap();
+        workers[0].increment_load();
+        workers[0].increment_load();
+        let (moved, outcome) = affinity
+            .select(
+                &policy,
+                pin_request("chat", &workers, &[]),
+                |_| Some(2),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!((moved, outcome), (2, AffinityOutcome::Rebind));
+        workers[2].increment_load();
+        workers[2].increment_load();
+        let excluded = [workers[0].url().to_string()];
+        let (retry, outcome) = affinity
+            .select(
+                &policy,
+                pin_request("chat", &workers, &excluded),
+                |_| Some(1),
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!((retry, outcome), (2, AffinityOutcome::StickyHit));
+        assert_eq!(affinity.active_sessions(workers[1].as_ref()), 0);
+        assert_eq!(affinity.active_sessions(workers[2].as_ref()), 1);
+    }
+
+    #[derive(Debug)]
+    struct RacingLoad {
+        inner: BasicWorker,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Worker for RacingLoad {
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn worker_type(&self) -> WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> crate::core::ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn is_healthy(&self) -> bool {
+            self.inner.is_healthy()
+        }
+        fn set_healthy(&self, healthy: bool) {
+            self.inner.set_healthy(healthy)
+        }
+        fn is_available(&self) -> bool {
+            self.inner.is_available()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        fn load(&self) -> usize {
+            // The first sample is over share. A later live read of the same
+            // worker looks idle, which is the public `route()` double-read.
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                2
+            } else {
+                1
+            }
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load()
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load()
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed()
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker(&self) -> &CircuitBreaker {
+            self.inner.circuit_breaker()
+        }
+    }
+
+    #[test]
+    fn soft_fair_share_reuses_one_load_sample() {
+        let affinity = SessionAffinity::soft(7200);
+        let racing = Arc::new(RacingLoad {
+            inner: BasicWorker::new("http://w0:8000".into(), WorkerType::Regular),
+            reads: AtomicUsize::new(0),
+        });
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            racing.clone(),
+            Arc::new(BasicWorker::new(
+                "http://w1:8000".into(),
+                WorkerType::Regular,
+            )),
+        ];
+        affinity
+            .route(Some("chat"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+        // Public `route` takes the fair-share snapshot once per call.
+        assert_eq!(racing.reads.load(Ordering::SeqCst), 1);
+        let (again, outcome) = affinity
+            .route(Some("chat"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        // The bind already consumed the over-share sample. This call must
+        // snapshot once more; a second live read of 1 would keep the pin.
+        assert_eq!((again, outcome), (1, AffinityOutcome::Rebind));
+        assert_eq!(racing.reads.load(Ordering::SeqCst), 2);
     }
 
     #[test]

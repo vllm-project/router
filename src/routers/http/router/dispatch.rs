@@ -77,20 +77,48 @@ impl Router {
                 )
                     .into_response();
             };
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
             // Streams change phase at the output frame. Dropping the callback
             // must not release the outer request load guard.
             let slot = load.kv_slot();
             let decode_slot = slot.filter(|_| !is_stream).cloned();
-            let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
-                Box::new(move || {
-                    if let Some(slot) = decode_slot {
-                        slot.begin_decode();
-                    }
-                    if let Some(attempt) = history {
-                        attempt.commit();
-                    }
-                }) as crate::backend::grpc::FirstOutputCallback
-            });
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output =
+                (decode_slot.is_some() || history.is_some() || transfers.is_some()).then(|| {
+                    Box::new(move || {
+                        if let Some(slot) = decode_slot {
+                            slot.begin_decode();
+                        }
+                        if let Some(attempt) = history {
+                            attempt.commit();
+                        }
+                        if let Some(mut transfers) = transfers {
+                            transfers.disarm();
+                        }
+                    }) as crate::backend::grpc::FirstOutputCallback
+                });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
                     as crate::backend::grpc::PrefillProgressCallback

@@ -71,6 +71,8 @@ impl PdAdminAuth {
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
+    /// Checks workers added later against the EPD pool.
+    epd: Option<crate::config::EpdConfig>,
     pub(super) kv_state: Option<Arc<PdKvState>>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub(super) pd_load: Arc<PdLoadManager>,
@@ -579,10 +581,29 @@ impl PdRouterBase {
         } else {
             "prefill"
         };
+        if let Some(reason) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode, self.dp_size))
+        {
+            return Err(PDRouterError::InvalidConfiguration { reason });
+        }
         // Wait for the new server to be healthy
         let api_key = self.worker_auth.key_for(&url);
         self.wait_for_server_health(&url, api_key.as_deref())
             .await?;
+        if self
+            .epd
+            .as_ref()
+            .is_some_and(crate::config::EpdConfig::is_grpc)
+        {
+            crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                [url.as_str()],
+                &self.worker_auth,
+            )
+            .await
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        }
 
         let labels = program_worker_labels(
             &url,
@@ -594,6 +615,7 @@ impl PdRouterBase {
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+        let embeds = worker_type != WorkerType::Decode;
         let workers = build_dp_workers(
             &url,
             dp_size,
@@ -604,6 +626,15 @@ impl PdRouterBase {
             None,
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        if embeds {
+            if let Some(reason) = self.epd.as_ref().and_then(|epd| {
+                workers
+                    .iter()
+                    .find_map(|worker| epd.worker_error(worker.url(), true, 1))
+            }) {
+                return Err(PDRouterError::InvalidConfiguration { reason });
+            }
+        }
 
         if workers
             .iter()
@@ -875,12 +906,19 @@ impl PdRouterBase {
         // Workers must be up before they can report their engine count.
         let prefill_base_urls: Vec<String> =
             prefill_urls.iter().map(|(url, _)| url.clone()).collect();
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
             prefill_base_urls
                 .iter()
                 .chain(decode_urls.iter())
-                .map(String::as_str),
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         for urls in [&prefill_base_urls, &decode_urls] {
@@ -956,6 +994,21 @@ impl PdRouterBase {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_prefill_workers()
+                .iter()
+                .chain(ctx.worker_registry.get_decode_workers().iter())
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Get all workers from registry for load monitoring
@@ -1048,6 +1101,7 @@ impl PdRouterBase {
         };
         Ok(PdRouterBase {
             worker_auth,
+            epd: ctx.router_config.epd.clone(),
             kv_state,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry: Arc::clone(&ctx.worker_registry),
@@ -1727,6 +1781,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
@@ -1752,6 +1807,7 @@ mod tests {
 
         PdRouterBase {
             worker_auth: Default::default(),
+            epd: None,
             kv_state: None,
             pd_load: Arc::new(PdLoadManager::default()),
             worker_registry,
