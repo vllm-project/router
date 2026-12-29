@@ -1120,7 +1120,7 @@ async fn epd_startup_retries_a_late_encoder_get_server_info() {
 
 /// Nightly and `.dev` strings are not a Prompt.Media release.
 #[tokio::test]
-async fn epd_startup_refuses_unparseable_and_prerelease_versions() {
+async fn epd_startup_refuses_unparsable_and_prerelease_versions() {
     for version in ["2026-nightly", "0.36.0.dev1"] {
         let encoder = MockVllmRsServer::spawn_with_state(mock_reporting(version)).await;
         let pd = spawn_epd().await;
