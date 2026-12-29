@@ -1,0 +1,111 @@
+[
+  {
+    "test_name": "test_qwen3_16k_l1on",
+    "retry": 2,
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "env": {
+      "host": "127.0.0.1"
+    },
+    "router": {
+      "bin": "target/release/vllm-router",
+      "port": 30000,
+      "prometheus_port": 29000,
+      "l1": "on"
+    },
+    "worker": {
+      "backend": "mock_grpc",
+      "grpc_port": 50051,
+      "bin": "target/release/examples/mock_vllm_rs_serve"
+    },
+    "bench": {
+      "tokens": 16384,
+      "max_tokens": 64,
+      "timeout": 1800,
+      "shape": "turns",
+      "turns": 8,
+      "waves": [
+        {"hit_rate": 0, "concurrency": 1, "requests": 2},
+        {"hit_rate": 0, "concurrency": 4, "requests": 8},
+        {"hit_rate": 0, "concurrency": 8, "requests": 16},
+        {"hit_rate": 0, "concurrency": 16, "requests": 32},
+        {"hit_rate": 0.3, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.3, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.3,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null, "allow_equal": true}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 1, "requests": 2},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 4,
+          "requests": 8,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+          }
+        },
+        {"hit_rate": 0.99999, "concurrency": 8, "requests": 16},
+        {
+          "hit_rate": 0.99999,
+          "concurrency": 16,
+          "requests": 32,
+          "baseline_metrics": {
+            "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+            "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+          }
+        }
+      ]
+    }
+  },
+  {
+    "test_name": "test_qwen3_16k_l1off",
+    "baseline_metrics": {
+      "wave.summary.encode_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null},
+      "wave.summary.frontend_ms.avg": {"baseline": null, "direction": "lower", "improvement_pct": null}
+    },
+    "retry": 2,
+    "model": "Qwen/Qwen3-4B-Instruct-2507",
+    "env": {
+      "host": "127.0.0.1"
+    },
+    "router": {
+      "bin": "target/release/vllm-router",
+      "port": 30000,
+      "prometheus_port": 29000,
+      "l1": "off"
+    },
+    "worker": {
+      "backend": "mock_grpc",
+      "grpc_port": 50051,
+      "bin": "target/release/examples/mock_vllm_rs_serve"
+    },
+    "bench": {
+      "tokens": 16384,
+      "max_tokens": 64,
+      "timeout": 1800,
+      "shape": "turns",
+      "turns": 8,
+      "hit_rates": [0.0, 0.30, 0.99999],
+      "waves": [
+        {"concurrency": 1, "requests": 2},
+        {"concurrency": 4, "requests": 8},
+        {"concurrency": 8, "requests": 16},
+        {"concurrency": 16, "requests": 32}
+      ]
+    }
+  }
+]
