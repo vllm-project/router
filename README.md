@@ -233,7 +233,7 @@ vllm-router \
   - Keep the limit above the longest time to first output. If every probe takes longer than that, the circuit reopens each time and the worker stays out. gRPC prefill progress does not count as output.
   - If the client stops reading, the next request can become the probe after twice the limit.
   - A healthy worker that streams answers longer than the limit is back after about success-threshold × `--cb-timeout-duration-secs`.
-  - A non-streaming probe is limited only by `--request-timeout-secs` until its response headers arrive. On the regular HTTP router the limit above then applies to its body too. With `--epd-config`, so is the encoder call of a probe, streaming or not, where it runs after the worker is chosen (HTTP workers, and gRPC with Mooncake).
+  - A non-streaming probe is limited only by `--request-timeout-secs`, except that the time limit also covers the response body of requests the router forwards unparsed (the transparent path). With `--epd-config`, the encoder call of a probe, streaming or not, is limited only by `--request-timeout-secs` too, where it runs after the worker is chosen (HTTP workers, and gRPC with Mooncake).
 
 On the regular HTTP router, a 2xx response counts once its body ends: a worker
 that breaks a stream partway counts as a failure, a client that disconnects does not. Half-open probes follow the rules above.

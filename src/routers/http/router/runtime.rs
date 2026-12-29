@@ -666,6 +666,8 @@ mod tests {
         let broken = start_body(&worker, true);
         worker.record_outcome(false);
         assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        // A late failure that reopened the circuit would make this probe stale.
+        let probe = start_body(&worker, false);
 
         finish_body(complete).await;
         drop(abandoned);
@@ -676,8 +678,35 @@ mod tests {
             (2, 2)
         );
 
-        finish_body(start_body(&worker, false)).await;
+        finish_body(probe).await;
         assert_eq!(breaker.state(), CircuitState::Closed);
+    }
+
+    /// Only one recovery probe runs at a time, so failures after it closed the
+    /// circuit come from new requests and must count towards opening it again.
+    #[tokio::test]
+    async fn failures_after_a_probe_closes_the_circuit_open_it_again() {
+        use crate::core::CircuitState;
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w".to_owned(), WorkerType::Regular)
+                .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                    failure_threshold: 2,
+                    success_threshold: 1,
+                    ..Default::default()
+                }),
+        );
+        let breaker = worker.circuit_breaker();
+        breaker.force_half_open_for_test();
+
+        let probe = start_body(&worker, false);
+        assert_eq!(breaker.try_admit().err(), Some(CircuitState::HalfOpen));
+        finish_body(probe).await;
+        assert_eq!(breaker.state(), CircuitState::Closed);
+
+        finish_body(start_body(&worker, true)).await;
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        finish_body(start_body(&worker, true)).await;
+        assert_eq!(breaker.state(), CircuitState::Open);
     }
 
     #[test]
