@@ -158,6 +158,7 @@ fn is_measured_route(path: &str) -> bool {
         path,
         "/v1/chat/completions"
             | "/v1/completions"
+            | "/v1/messages"
             | "/v1/responses"
             | "/generate"
             | "/inference/v1/generate"

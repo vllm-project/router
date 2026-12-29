@@ -16,8 +16,9 @@ for a prefill permit is excluded.
 | `prefill_dispatch` | Prefill dispatch through receipt of the prefill body |
 | `decode_dispatch` | Decode dispatch through receipt of response headers |
 
-The router tracks HTTP chat completions, completions, Responses and generation
-requests. A split request may run both dispatch stages at once. A request
+The router tracks Chat Completions, Completions, Messages (`/v1/messages`),
+Responses and generation requests over HTTP.
+A split request may run both dispatch stages at once. A request
 that bypasses prefill only runs decode dispatch. A long response stream can
 continue after both gauges reach zero. Use worker metrics for GPU execution
 time and KV transfer time.
