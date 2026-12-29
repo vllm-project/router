@@ -214,6 +214,43 @@ async fn read_until(response: &mut reqwest::Response, until: &str) {
 }
 
 #[tokio::test]
+async fn only_generation_routes_count_while_queued() {
+    run_scenario(async |metrics| {
+        let worker = Worker::start().await;
+        let mut cfg = config(RoutingMode::Regular {
+            worker_urls: vec![worker.server.url.clone()],
+        });
+        cfg.max_concurrent_requests = 0;
+        let (queue, mut rx) = mpsc::channel(1);
+        let app = router_with_queue(cfg, Some(queue)).await;
+
+        for (path, expected) in [
+            ("/generate", 1.),
+            ("/inference/v1/generate", 1.),
+            (CHAT, 1.),
+            (COMPLETIONS, 1.),
+            (RESPONSES, 1.),
+            (MESSAGES, 1.),
+            ("/rerank", 0.),
+            ("/v1/rerank", 0.),
+            ("/v1/embeddings", 0.),
+            ("/v1/responses/id/cancel", 0.),
+        ] {
+            let request = post(&app, path, json!({}));
+            let queued = rx.recv().await.unwrap();
+            assert_eq!(
+                sample(&metrics.scrape(), "active_requests", &[]),
+                expected,
+                "{path}"
+            );
+            drop(queued);
+            request.await.unwrap();
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn http_gauge_follows_grpc_to_http_replacement() {
     run_scenario(async |metrics| {
         let grpc = mock_vllm_rs::MockVllmRsServer::spawn().await;

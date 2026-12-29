@@ -77,7 +77,6 @@ pub(crate) async fn middleware(
 ) -> Response {
     let config = &context.router_config;
     if request.method() != http::Method::POST
-        || !is_measured_route(request.uri().path())
         || config.epd.is_some()
         || matches!(config.mode, RoutingMode::OpenAI { .. })
     {
@@ -90,18 +89,6 @@ pub(crate) async fn middleware(
     let count_on_entry = registry.get_by_connection(&ConnectionMode::Grpc).is_empty()
         || !registry.get_by_connection(&ConnectionMode::Http).is_empty();
     track_request(request, next, count_on_entry).await
-}
-
-fn is_measured_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/chat/completions"
-            | "/v1/completions"
-            | "/v1/messages"
-            | "/v1/responses"
-            | "/generate"
-            | "/inference/v1/generate"
-    )
 }
 
 async fn track_request(request: Request, next: Next, count_on_entry: bool) -> Response {
