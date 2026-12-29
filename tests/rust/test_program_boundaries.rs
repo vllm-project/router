@@ -41,6 +41,39 @@ fn targets() -> [ProgramTarget; 2] {
     })
 }
 
+#[tokio::test]
+async fn legacy_round_robin_still_advances_for_a_cancelled_waiter() {
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+        binding_strategy: ProgramBindingStrategy::ProgramRoundRobin,
+        max_active_programs_per_target: 1,
+        ..Default::default()
+    });
+    let ranks = targets();
+    let acquire = |name| {
+        scheduler.acquire(
+            identity("model", name),
+            ContextTokens::estimated(100),
+            &ranks,
+            None,
+        )
+    };
+    let first = acquire("one").await.unwrap();
+    let second = acquire("two").await.unwrap();
+    assert_eq!(
+        (first.target_id.as_str(), second.target_id.as_str()),
+        ("a", "b")
+    );
+    let mut blocked = Box::pin(acquire("blocked"));
+    assert!(futures::poll!(&mut blocked).is_pending());
+    drop(blocked);
+    for turn in [first, second] {
+        scheduler.complete(&turn, true, true, Some(100), None);
+    }
+    let next = acquire("next").await.unwrap();
+    assert_eq!(next.target_id, "b");
+    scheduler.complete(&next, true, true, Some(100), None);
+}
+
 #[test]
 fn standalone_bindings_keep_legacy_imports_and_model_scoped_cursors() {
     let mut bindings = ProgramBindings::new(ProgramBindingStrategy::ProgramRoundRobin, 160);
@@ -110,6 +143,60 @@ fn legacy_identity(name: &str, retain: bool) -> ProgramIdentity {
 
 fn usage(scheduler: &ProgramScheduler) -> usize {
     scheduler.diagnostics().ranks[0].router_estimated_used_tokens
+}
+
+#[tokio::test]
+async fn deferred_pause_keeps_live_growth_charged_until_idle() {
+    for global_queue in [false, true] {
+        let mut config = ProgramSchedulerConfig {
+            global_queue,
+            capacity_first_binding: true,
+            max_active_programs_per_target: 2,
+            ..Default::default()
+        };
+        config.progress_ttl.token_capacity = Some(1_000);
+        config.progress_ttl.low_watermark_ratio = 0.9;
+        config.progress_ttl.high_watermark_ratio = 0.95;
+        config.progress_ttl.enable_batch_gain_admission = false;
+        let scheduler = ProgramScheduler::new(config);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let get = |name, prompt| {
+            scheduler.acquire(
+                legacy_identity(name, false),
+                ContextTokens::estimated(prompt),
+                &ranks,
+                None,
+            )
+        };
+        let first = get("p", 100).await.unwrap();
+        let sample = |kv| {
+            scheduler.apply_observations(
+                scheduler.begin_observation(&ranks),
+                [BackendObservation {
+                    target_id: ranks[0].id.clone(),
+                    base_url: ranks[0].base_url.clone(),
+                    dp_rank: ranks[0].dp_rank,
+                    kv_cache_usage: Some(kv),
+                    running_requests: Some(1),
+                    waiting_requests: Some(0),
+                    observed_at: Instant::now(),
+                }],
+            )
+        };
+        sample(0.99);
+        scheduler.tick();
+        assert!(scheduler.diagnostics().ranks[0].programs[0].pause_when_idle);
+        sample(0.2);
+        let other = get("p", 700).await.unwrap();
+        assert_eq!(usage(&scheduler), 800);
+        let mut peer = Box::pin(get("peer", 400));
+        assert!(futures::poll!(&mut peer).is_pending());
+        scheduler.complete(&first, true, false, None, None);
+        scheduler.complete(&other, true, true, None, None);
+        scheduler.complete(&peer.await.unwrap(), true, true, None, None);
+        assert_eq!(usage(&scheduler), 0);
+    }
 }
 
 #[tokio::test]
@@ -961,4 +1048,108 @@ async fn settling_overlapping_turns_after_sample_preserves_other_program_usage()
     assert_eq!(usage(&scheduler), 9_600);
     scheduler.complete(&competitor, true, true, Some(9_500), None);
     assert_eq!(usage(&scheduler), 0);
+}
+
+fn bounded_scheduler(global_queue: bool, capacity_first_binding: bool) -> ProgramScheduler {
+    let mut config = ProgramSchedulerConfig {
+        global_queue,
+        capacity_first_binding,
+        max_active_programs_per_target: 2,
+        admission_waiting_request_threshold: 1,
+        ..Default::default()
+    };
+    config.progress_ttl.token_capacity = Some(1_000);
+    ProgramScheduler::new(config)
+}
+
+// Compare against a set of independent one-turn owners. With no samples,
+// retention or shared prefixes, the sum of their budgets is the exact debit.
+#[tokio::test]
+async fn seeded_rank_ledger_matches_live_owners_after_every_event() {
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+    let [rank, _] = targets();
+    let ranks = [rank];
+    for seed in 0..10_000 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let scheduler = bounded_scheduler(seed & 1 != 0, seed & 2 != 0);
+        let mut owners = Vec::new();
+        let mut used = 0;
+        for step in 0..12 {
+            if !owners.is_empty() && (step >= 10 || rng.random_bool(0.4)) {
+                let (turn, charge) = owners.swap_remove(rng.random_range(0..owners.len()));
+                scheduler.complete(&turn, true, true, None, None);
+                used -= charge;
+                assert_eq!(usage(&scheduler), used, "release {seed}:{step}");
+                // A late duplicate callback has no ownership left.
+                scheduler.complete(&turn, true, true, None, None);
+            } else if step < 10 {
+                let prompt = rng.random_range(1..=9) * 100;
+                let output = rng.random_range(1..=4) * 50;
+                let charge = prompt + output;
+                let mut arrival = Box::pin(scheduler.acquire(
+                    identity_with_output_budget("pool", &step.to_string(), output),
+                    ContextTokens::estimated(prompt),
+                    &ranks,
+                    None,
+                ));
+                let result = futures::poll!(&mut arrival);
+                let fits = owners.len() < 2 && used + charge <= 1_000;
+                assert_eq!(result.is_ready(), fits, "admit {seed}:{step}");
+                if let std::task::Poll::Ready(turn) = result {
+                    owners.push((turn.unwrap(), charge));
+                    used += charge;
+                }
+                // A blocked arrival is cancelled on drop.
+            }
+            let view = scheduler.diagnostics();
+            let rank = &view.ranks[0];
+            assert_eq!(
+                rank.router_estimated_used_tokens, used,
+                "debit {seed}:{step}"
+            );
+            assert_eq!(
+                rank.router_in_flight_requests,
+                owners.len(),
+                "live {seed}:{step}"
+            );
+            assert_eq!(rank.router_queued_requests, 0, "queue {seed}:{step}");
+        }
+        assert_eq!(used, 0, "drain {seed}");
+    }
+}
+
+#[tokio::test]
+async fn repeated_short_completions_cannot_release_a_live_prompt() {
+    for global in [false, true] {
+        let scheduler = bounded_scheduler(global, true);
+        let [rank, _] = targets();
+        let ranks = [rank];
+        let turn = |name, prompt| {
+            scheduler.acquire(
+                identity_with_output_budget("pool", name, 100),
+                ContextTokens::estimated(prompt),
+                &ranks,
+                None,
+            )
+        };
+        let long = turn("p", 800).await.unwrap();
+        for interleave in [false, true] {
+            let other = if interleave {
+                Some(turn("p", 800).await.unwrap())
+            } else {
+                None
+            };
+            for _ in 0..2 {
+                let short = turn("p", 100).await.unwrap();
+                scheduler.complete(&short, true, false, Some(100), None);
+                assert_eq!(usage(&scheduler), 900);
+                assert!(futures::poll!(Box::pin(turn("peer", 700))).is_pending());
+            }
+            if let Some(other) = other {
+                scheduler.complete(&other, true, false, Some(800), None);
+            }
+        }
+        scheduler.complete(&long, true, true, Some(800), None);
+        assert_eq!(usage(&scheduler), 0);
+    }
 }

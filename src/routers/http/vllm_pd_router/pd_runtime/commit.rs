@@ -15,7 +15,7 @@ impl PdRuntime {
     ///
     /// The body and headers are borrowed from the caller instead of being
     /// carried in the input: only the cache refresh below reads them.
-    pub(super) async fn select_and_commit_decode(
+    pub(in crate::routers::http::vllm_pd_router) async fn select_and_commit_decode(
         &self,
         attempt: &PdAttempt,
         input: &DecodeCommitInput,
@@ -125,6 +125,8 @@ impl PdRuntime {
             decode_cache: decode_cache.as_ref(),
             headers: None,
             affinity_key: input.affinity_key.clone(),
+            session: self
+                .stage_session_held(input.session_key.as_deref(), input.session_hold.as_ref()),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt: input.cache_salt.as_deref(),
             prefill_pricing: None,
