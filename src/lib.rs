@@ -808,6 +808,7 @@ mod tests {
             prefill_policy: Some(PolicyType::CacheAware),
             decode_policy: Some(PolicyType::ConsistentHash),
             kv_connector: "nixl".into(),
+            pd_held_kv_mode: "unknown".into(),
             ..Router::default()
         };
         let config = router.to_router_config().unwrap();
