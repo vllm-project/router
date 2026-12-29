@@ -59,6 +59,7 @@ type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+const MOONCAKE_V2_DISPATCH_BUFFER: Duration = Duration::from_secs(1);
 
 /// Sessions actually started by this HTTP attempt; provisional workers own none.
 #[derive(Default)]
@@ -1089,13 +1090,6 @@ impl PdRuntime {
         }
     }
 
-    fn missing_mooncake_v2_handoff(&self, prefill_response: &Value) -> bool {
-        self.kv_connector == KvConnector::MooncakeV2
-            && !prefill_response
-                .get("kv_transfer_params")
-                .is_some_and(Self::valid_mooncake_v2_handoff)
-    }
-
     fn invalid_grpc_mooncake_v2_handoff(prefill: &str, path: &str, started: Instant) -> Response {
         const MESSAGE: &str = "Prefill returned no valid Mooncake V2 KV handoff";
         warn!(prefill_url = prefill, path, "{MESSAGE}");
@@ -1105,15 +1099,29 @@ impl PdRuntime {
         (StatusCode::BAD_GATEWAY, MESSAGE).into_response()
     }
 
-    fn valid_mooncake_v2_handoff(params: &Value) -> bool {
-        let Some(groups) = params["remote_block_ids"].as_array() else {
-            return false;
-        };
-        let valid_groups = groups.iter().all(|group| {
-            group
+    /// Validate the V2 handoff before using its lease for Decode selection.
+    fn decode_lease_deadline(
+        &self,
+        response: &Value,
+        received: tokio::time::Instant,
+    ) -> Result<Option<tokio::time::Instant>, PdRequestError> {
+        if self.kv_connector != KvConnector::MooncakeV2 {
+            return Ok(None);
+        }
+        let params = &response["kv_transfer_params"];
+        let groups = params["remote_block_ids"]
+            .as_array()
+            .ok_or(PdRequestError::InvalidMooncakeHandoff)?;
+        let mut has_blocks = false;
+        for group in groups {
+            let blocks = group
                 .as_array()
-                .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
-        });
+                .ok_or(PdRequestError::InvalidMooncakeHandoff)?;
+            if !blocks.iter().all(Value::is_u64) {
+                return Err(PdRequestError::InvalidMooncakeHandoff);
+            }
+            has_blocks |= !blocks.is_empty();
+        }
         let has_peer_identity = ["remote_engine_id", "remote_request_id", "remote_host"]
             .into_iter()
             .all(|field| {
@@ -1124,20 +1132,29 @@ impl PdRuntime {
         let valid_port = params["remote_port"]
             .as_u64()
             .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port));
-        // Decode only renews a lease when Prefill supplies remote blocks.
-        let valid_lease = groups
-            .iter()
-            .all(|group| group.as_array().is_some_and(Vec::is_empty))
-            || params["remote_kv_lease_duration"]
-                .as_u64()
-                .is_some_and(|seconds| seconds >= 6);
-
-        params["do_remote_prefill"].as_bool() == Some(true)
-            && valid_groups
-            && has_peer_identity
-            && valid_port
-            && params["remote_num_prompt_tokens"].is_u64()
-            && valid_lease
+        if params["do_remote_prefill"].as_bool() != Some(true)
+            || !has_peer_identity
+            || !valid_port
+            || !params["remote_num_prompt_tokens"].is_u64()
+        {
+            return Err(PdRequestError::InvalidMooncakeHandoff);
+        }
+        if !has_blocks {
+            return Ok(None);
+        }
+        let seconds = params["remote_kv_lease_duration"]
+            .as_u64()
+            .filter(|&seconds| seconds >= 6)
+            .ok_or(PdRequestError::InvalidMooncakeHandoff)?;
+        // Reserve one heartbeat batch interval plus time for dispatch and admission.
+        let usable = Duration::from_secs(seconds - seconds / 6) - MOONCAKE_V2_DISPATCH_BUFFER;
+        // V2 omits the issue timestamp. Use the first observable handoff
+        // (HTTP headers or gRPC finish frame) for both selection and retries.
+        // Transit before receipt can consume part of the reserved margin.
+        received
+            .checked_add(usable)
+            .map(Some)
+            .ok_or(PdRequestError::InvalidMooncakeHandoff)
     }
 
     /// Build kv_transfer_params for the decode request (Mooncake only).
@@ -2727,6 +2744,11 @@ mod tests {
 
     impl PendingCommitTest {
         async fn start(wait_ms: u64) -> Self {
+            Self::start_with_handoff(wait_ms, KvConnector::Nixl, json!({"transfer_mode": "pull"}))
+                .await
+        }
+
+        async fn start_with_handoff(wait_ms: u64, connector: KvConnector, handoff: Value) -> Self {
             use axum::routing::post;
             use std::sync::atomic::{AtomicUsize, Ordering};
             use tokio::sync::Semaphore;
@@ -2741,6 +2763,7 @@ mod tests {
                     let finish = finish.clone();
                     let calls = prefill_calls.clone();
                     move || {
+                        let handoff = handoff.clone();
                         let entered = entered.clone();
                         let finish = finish.clone();
                         let calls = calls.clone();
@@ -2748,7 +2771,7 @@ mod tests {
                             calls.fetch_add(1, Ordering::Relaxed);
                             entered.add_permits(1);
                             finish.acquire().await.unwrap().forget();
-                            axum::Json(json!({"kv_transfer_params": {"transfer_mode": "pull"}}))
+                            axum::Json(json!({"kv_transfer_params": handoff}))
                         }
                     }
                 }),
@@ -2766,6 +2789,7 @@ mod tests {
             ))
             .await;
             let mut router = test_vllm_pd_router().await;
+            router.runtime.kv_connector = connector;
             router.runtime.pd_decode_commit_wait = Duration::from_millis(wait_ms);
             router
                 .runtime
@@ -2874,6 +2898,58 @@ mod tests {
         assert_eq!(test.prefill.load(), 0);
         assert_eq!(test.decode.load(), 0);
         assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mooncake_v2_deferred_decode_respects_lease_on_recovery() {
+        use std::sync::atomic::Ordering;
+        // A six-second lease leaves four seconds after reserving a heartbeat
+        // interval and dispatch time. The configured wait alone allows ten.
+        for (prefill_secs, recovery_secs, blocks, expected) in [
+            (0, 8, json!([[], [0]]), StatusCode::SERVICE_UNAVAILABLE),
+            (0, 4, json!([[], [0]]), StatusCode::SERVICE_UNAVAILABLE),
+            // Even a Prefill longer than the lease leaves the full retry window.
+            (7, 3, json!([[], [0]]), StatusCode::OK),
+            (0, 2, json!([[], [0]]), StatusCode::OK),
+            (0, 8, json!([[], []]), StatusCode::OK),
+        ] {
+            let mut handoff = mooncake_v2_handoff();
+            handoff["remote_block_ids"] = blocks;
+            handoff["remote_kv_lease_duration"] = json!(6);
+            let test =
+                PendingCommitTest::start_with_handoff(10_000, KvConnector::MooncakeV2, handoff)
+                    .await;
+            if prefill_secs > 0 {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(prefill_secs)).await;
+                tokio::time::resume();
+            }
+            test.finish_prefill().await;
+            assert!(!test.response.is_finished());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(recovery_secs)).await;
+            test.router.worker_registry().register(test.decode.clone());
+            tokio::time::resume();
+            let response = tokio::time::timeout(Duration::from_secs(1), test.response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "response after {prefill_secs}s, recovery {recovery_secs}s later"
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(test.prefill_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                test.decode_calls.load(Ordering::Relaxed),
+                usize::from(expected.is_success())
+            );
+            assert_eq!(test.decode.load(), 0);
+            assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3080,7 +3156,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let committed = router
                 .runtime
-                .select_and_commit_decode(&attempt, &input, &request, None, false);
+                .select_and_commit_decode(&attempt, &input, &request, None, false, None);
             tokio::pin!(committed);
             assert!(futures_util::poll!(committed.as_mut()).is_pending());
 
@@ -3244,8 +3320,14 @@ mod tests {
             // Only credit inserted by the final selection should be visible.
             policy.remove_worker_by_url(&url);
             admission.attempt.finish_prefill();
-            let commit =
-                runtime.select_and_commit_decode(&admission.attempt, &input, &request, None, false);
+            let commit = runtime.select_and_commit_decode(
+                &admission.attempt,
+                &input,
+                &request,
+                None,
+                false,
+                None,
+            );
             tokio::pin!(commit);
             if matches!(pool, Registry) {
                 // Force a retry, then recover or replace the exact same address.
@@ -3376,7 +3458,7 @@ mod tests {
         }
 
         let selected = runtime
-            .select_and_commit_decode(&attempt, &input, &request, None, false)
+            .select_and_commit_decode(&attempt, &input, &request, None, false, None)
             .await
             .unwrap();
         assert_eq!(cache.tenant_prefix_credit(&key, selected.url()), key.len());
@@ -3534,7 +3616,7 @@ mod tests {
         let attempt = admission.attempt;
         let committed = router
             .runtime
-            .select_and_commit_decode(&attempt, &input, &request, None, false);
+            .select_and_commit_decode(&attempt, &input, &request, None, false, None);
         tokio::pin!(committed);
         // Poll to the first retry sleep before introducing the new worker.
         assert!(futures_util::poll!(committed.as_mut()).is_pending());
@@ -8621,6 +8703,20 @@ mod tests {
         assert_eq!(decode_params, pull_kvt);
     }
 
+    fn mooncake_v2_handoff() -> Value {
+        json!({
+            "do_remote_prefill": true,
+            "remote_block_ids": [[], [0, 1]],
+            "remote_engine_id": "prefill",
+            "remote_request_id": "request",
+            "remote_host": "127.0.0.1",
+            "remote_port": 9000,
+            "remote_num_prompt_tokens": 65,
+            "remote_kv_lease_duration": 120,
+            "last_token_id": 42
+        })
+    }
+
     #[tokio::test]
     async fn mooncake_v2_forwards_the_prefill_handoff() {
         let mut router = test_vllm_pd_router().await;
@@ -8638,19 +8734,13 @@ mod tests {
                 bootstrap_port: None,
             },
         );
-        let handoff = json!({
-            "do_remote_prefill": true,
-            "remote_block_ids": [[], [0, 1]],
-            "remote_engine_id": "prefill",
-            "remote_request_id": "request",
-            "remote_host": "127.0.0.1",
-            "remote_port": 9000,
-            "remote_num_prompt_tokens": 65,
-            "remote_kv_lease_duration": 120,
-            "last_token_id": 42
-        });
-        let response = json!({"kv_transfer_params": handoff});
-        assert!(!router.runtime.missing_mooncake_v2_handoff(&response));
+        let response = json!({"kv_transfer_params": mooncake_v2_handoff()});
+        let received = tokio::time::Instant::now() - Duration::from_secs(2);
+        let deadline = |body: &Value| router.runtime.decode_lease_deadline(body, received);
+        assert_eq!(
+            deadline(&response).unwrap(),
+            Some(received + Duration::from_secs(99))
+        );
         let params =
             router
                 .runtime
@@ -8670,13 +8760,10 @@ mod tests {
         ] {
             let mut invalid = response.clone();
             invalid["kv_transfer_params"][field] = Value::Null;
-            assert!(
-                router.runtime.missing_mooncake_v2_handoff(&invalid),
-                "null {field}"
-            );
+            assert!(deadline(&invalid).is_err(), "null {field}");
             invalid["kv_transfer_params"][field] = invalid_value;
             assert!(
-                router.runtime.missing_mooncake_v2_handoff(&invalid),
+                deadline(&invalid).is_err(),
                 "invalid {field}: {}",
                 invalid["kv_transfer_params"][field]
             );
@@ -8685,7 +8772,7 @@ mod tests {
         let mut no_transfer = response;
         no_transfer["kv_transfer_params"]["remote_block_ids"] = json!([[], []]);
         no_transfer["kv_transfer_params"]["remote_kv_lease_duration"] = Value::Null;
-        assert!(!router.runtime.missing_mooncake_v2_handoff(&no_transfer));
+        assert_eq!(deadline(&no_transfer).unwrap(), None);
     }
 
     // --- MoRI-IO WRITE mode parameter tests ---

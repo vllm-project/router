@@ -642,11 +642,25 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
     use std::sync::Arc;
     use std::time::Duration;
 
-    for outcome in ["recover", "expire", "cancel"] {
+    for outcome in [
+        "recover",
+        "expire",
+        "cancel",
+        "late_recovery",
+        "slow_prefill",
+    ] {
+        let mut handoff = prefill_kv();
+        let mooncake = matches!(outcome, "late_recovery" | "slow_prefill");
+        let succeeds = matches!(outcome, "recover" | "slow_prefill");
+        if mooncake {
+            handoff["remote_request_id"] = json!("prefill-request");
+            handoff["remote_num_prompt_tokens"] = json!(3);
+            handoff["remote_kv_lease_duration"] = json!(6);
+        }
         let gate = HoldGate::hold_all();
         let p = MockVllmRsServer::spawn_with_state(MockVllmRs {
             hold: Some(gate.clone()),
-            finish_kv_transfer_params: Some(prefill_kv()),
+            finish_kv_transfer_params: Some(handoff),
             ..Default::default()
         })
         .await;
@@ -668,7 +682,16 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
             },
-            pd_decode_commit_wait_ms: if outcome == "expire" { 30 } else { 1000 },
+            kv_connector: if mooncake {
+                KvConnector::MooncakeV2
+            } else {
+                KvConnector::Nixl
+            },
+            pd_decode_commit_wait_ms: match outcome {
+                "expire" => 30,
+                "late_recovery" | "slow_prefill" => 10_000,
+                _ => 1000,
+            },
             worker_startup_timeout_secs: 5,
             ..Default::default()
         };
@@ -693,6 +716,12 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
         let registry = router.worker_registry();
         let removed = registry.remove_by_url(&d.grpc_url).unwrap();
         let p_worker = registry.get_prefill_workers()[0].clone();
+        if outcome == "slow_prefill" {
+            // Computation happens before the finish frame that carries the lease.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(7)).await;
+            tokio::time::resume();
+        }
         gate.release();
         tokio::time::timeout(Duration::from_secs(5), async {
             while p_worker.load() != 0 {
@@ -702,6 +731,13 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
         .await
         .unwrap();
         assert_eq!(removed.load(), 0, "waiting must not reserve Decode");
+        if mooncake {
+            assert!(!request.is_finished());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(if succeeds { 3 } else { 8 })).await;
+            registry.register(removed.clone());
+            tokio::time::resume();
+        }
         if outcome == "cancel" {
             request.abort();
             assert!(request.await.unwrap_err().is_cancelled());
@@ -719,7 +755,7 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            if outcome == "recover" {
+            if succeeds {
                 assert!(status.is_success());
             } else {
                 assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -728,7 +764,7 @@ async fn grpc_pd_commit_wait_recovers_expires_and_cancels() {
             }
         }
         assert_eq!(p.captured().len(), 1);
-        assert_eq!(d.captured().len(), usize::from(outcome == "recover"));
+        assert_eq!(d.captured().len(), usize::from(succeeds));
         assert_eq!(p_worker.load(), 0);
         assert_eq!(removed.load(), 0);
     }
