@@ -112,14 +112,26 @@ impl PdRuntime {
             RouterMetrics::record_pd_error("server_selection");
             return program_unavailable(&completion, "No feasible registered P/D pair");
         };
-        let permit = match runtime
-            .reserve_prefill(&prefill_id, completion.dispatch())
-            .await
-        {
-            Ok(permit) => permit,
-            Err(error) => {
+        // Decide Decode-only after the Prefill worker is known, before taking
+        // its semaphore: a batch that never runs Prefill must not queue on it.
+        let skip_prefill_gate =
+            self.skip_copied_completion_prefill(path, &request, prefill_worker.as_ref());
+        let permit = if skip_prefill_gate {
+            if let Err(error) = runtime.check_queue_budget(completion.dispatch()) {
                 completion.finish(false);
                 return pd_program_adapter::error_response(error);
+            }
+            None
+        } else {
+            match runtime
+                .reserve_prefill(&prefill_id, completion.dispatch())
+                .await
+            {
+                Ok(permit) => Some(permit),
+                Err(error) => {
+                    completion.finish(false);
+                    return pd_program_adapter::error_response(error);
+                }
             }
         };
         if !runtime

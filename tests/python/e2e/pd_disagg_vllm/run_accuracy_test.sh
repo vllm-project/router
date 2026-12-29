@@ -66,6 +66,7 @@ BYPASS_HASH_ARGS=()
 BYPASS_DECODE_ARGS=()
 if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
   source "$SCRIPT_DIR/prefill_bypass.sh"
+  BYPASS_DECODE_ARGS+=(--enable-scale-out)
 fi
 
 # Detect number of GPUs
