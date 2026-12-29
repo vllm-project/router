@@ -446,6 +446,7 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
+            "moriio_peer",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
