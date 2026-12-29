@@ -36,7 +36,7 @@ fences Store changes. The two idle cases use a debug-only 5-second TTL and wait
 standard ready/hardware marks. CI selects the two serial TTL cases by function
 name with `-k`, without an additional timing marker.
 
-## Physical checks: vLLM 0.30.0, L4 x 2
+## Physical checks: vLLM 0.36.0, L4 x 2
 
 | Case | Actual checks |
 | --- | --- |
@@ -48,7 +48,7 @@ hybrid input is 3U+U/2. Genuine 2U/3U/4U seeds plus a trailing token establish t
 native object inventory. Reuse requires all attention objects and an exact
 state checkpoint, capped before the final input token. RAM credit is floor(reuse x 0.6).
 
-The two configured restore cases use the 0.30 read-only worker extension to query
+The two configured restore cases use the 0.36 read-only worker extension to query
 native prefixes/chunks through `/collective_rpc` and cross-check GPU groups and
 partial-hit behavior, then supply `operator-layout.json` through
 `--kv-hybrid-layout`. Each pair owns a separate real Master/pool, tenant
@@ -89,7 +89,7 @@ python -m pytest --confcutdir=tests/python/e2e/function/mooncake_store \
 Ready's existing Python job runs those commands after its shared debug build,
 reusing `setup_kv_reliability.sh` and its artifact handling. The ready GPU step
 `mooncake-store-smoke` reuses `mirror_hardwares: l4_2` and the repository CI image
-(vLLM 0.30.0 plus Mooncake CUDA13 0.3.14/system libraries). The job reinstalls the
+(vLLM 0.36.0 plus Mooncake CUDA13 0.3.14/system libraries). The job reinstalls the
 current worker-layout plugin without rebuilding Rust, then selects only:
 
 ```bash

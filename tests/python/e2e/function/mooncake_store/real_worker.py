@@ -119,7 +119,7 @@ class RealStorePair:
         import vllm
         from mooncake.store import MooncakeDistributedStore
 
-        assert vllm.__version__.split("+")[0] == "0.30.0", vllm.__version__
+        assert vllm.__version__.split("+")[0] == "0.36.0", vllm.__version__
         self.stack = {
             "vllm": vllm.__version__,
             "torch": torch.__version__,
@@ -277,8 +277,6 @@ class RealStorePair:
             if "Qwen3.5" in model:
                 args += [
                     "--language-model-only",
-                    "--mamba-cache-mode",
-                    "align",
                     "--prefix-match-unit",
                     "16",
                 ]
@@ -374,7 +372,7 @@ class RealStorePair:
             self.router.stop()
         self.router_log = self.directory / f"router-{uuid4().hex[:8]}.log"
         self.url = f"http://127.0.0.1:{self.ports[12]}"
-        # 0.30 uses the documented operator binding path. Read declarations
+        # Use the operator binding path. Read declarations
         # from the actual connector, independently of expected hit counts.
         configured = {}
         for url, rank in zip(self.urls, self.layouts, strict=True):
@@ -894,10 +892,11 @@ class RealStorePair:
 
 
 class StoreLayoutProbe:
-    """Read-only probe for vLLM 0.30.0's version-specific Store contract.
+    """Read-only probe for vLLM 0.36.0's version-specific Store contract.
 
     This test intentionally uses MooncakeStoreConnector and private worker
-    fields: token_dbs, _lookup_key_prefixes, _kv_cache_groups and
+    fields: token_dbs, _lookup_key_prefixes, _kv_cache_groups, group-level
+    prefix_cacheable, db.chunk_size and
     coord.enable_partial_hash_hits. On every vLLM upgrade, revalidate these
     fields, their group/chunk/prefix semantics and the concrete connector
     before updating the pin. Contract drift must fail loudly; no fallback.
@@ -905,9 +904,7 @@ class StoreLayoutProbe:
 
     def mooncake_store_layout(self):
         from vllm.distributed.kv_transfer import get_kv_transfer_group
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import (
-            MooncakeStoreConfig,
-        )
+        from vllm.distributed.mooncake_store import MooncakeStoreConfig
 
         connector = get_kv_transfer_group()
         assert type(connector).__name__ == "MooncakeStoreConnector", type(connector)
@@ -921,11 +918,11 @@ class StoreLayoutProbe:
             worker._kv_cache_groups,
             strict=True,
         ):
-            if group.kv_cache_spec.prefix_cacheable:
+            if group.prefix_cacheable:
                 groups.append(
                     {
                         "group_idx": db.metadata.group_id,
-                        "chunk_tokens": db.block_size,
+                        "chunk_tokens": db.chunk_size,
                         "object_prefixes": [prefix + "@" for prefix in prefixes],
                     }
                 )
