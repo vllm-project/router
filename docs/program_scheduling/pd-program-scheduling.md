@@ -265,7 +265,7 @@ remain Router 503s.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target. Decode-only multi-prompt `/v1/completions` skips this gate |
 | `max_decode_requests_per_target` | `0` | Maximum dispatched Program requests per D rank. Zero disables this gate. |
 | `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |

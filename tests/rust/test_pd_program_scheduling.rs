@@ -769,6 +769,67 @@ async fn decode_only_program_batch_does_not_dispatch_after_queue_budget_expires_
 }
 
 #[tokio::test]
+async fn decode_only_program_batch_skips_exhausted_prefill_gate() {
+    use axum::http::StatusCode;
+    use std::time::Duration;
+
+    let p_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let p = mock_with_options(true, Some(p_gate.clone()), false).await;
+    let d = mock(false).await;
+    let mut config = router_config(&p, &d, true, 1, 100_000);
+    config
+        .program_scheduling
+        .as_mut()
+        .unwrap()
+        .pd
+        .max_prefill_requests_per_target = 1;
+    let router = Arc::new(router_from_config(&p, &d, config).await);
+
+    let first_router = router.clone();
+    let first = tokio::spawn(async move {
+        first_router
+            .route_completion(None, &request(true), Some("test"))
+            .await
+    });
+    wait_calls(&p, 1).await;
+
+    let mut value = serde_json::to_value(request(true)).unwrap();
+    value["prompt"] = json!([[100000, 100001], [100002, 100003]]);
+    value["vllm_xargs"]["agentic_context"]["program_id"] = json!("batch-task");
+    let batch = serde_json::from_value(value).unwrap();
+    let batch_response = tokio::time::timeout(
+        Duration::from_secs(1),
+        router.route_completion(None, &batch, Some("test")),
+    )
+    .await
+    .expect("Decode-only batch must not wait for Prefill capacity");
+    assert_eq!(batch_response.status(), StatusCode::OK);
+    axum::body::to_bytes(batch_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        p.calls.lock().unwrap().len(),
+        1,
+        "batch must not call Prefill while the P gate is held"
+    );
+    {
+        let decode = d.calls.lock().unwrap();
+        assert_eq!(decode.len(), 1);
+        assert_eq!(decode[0].1.get("kv_transfer_params"), None);
+    }
+
+    p_gate.add_permits(1);
+    let first_response = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_response.status(), StatusCode::OK);
+    axum::body::to_bytes(first_response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn serial_program_holds_permit_until_prefill_error_body_ends() {
     check_program_prefill_error(false, false).await;
 }

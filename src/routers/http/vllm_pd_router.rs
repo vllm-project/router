@@ -7519,6 +7519,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mooncake_and_moriio_write_batches_skip_prefill_until_version_check() {
+        for connector in [KvConnector::Mooncake, KvConnector::MoriIO] {
+            let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let p_bodies = prefill_bodies.clone();
+            let d_bodies = decode_bodies.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = p_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+                    }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = d_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"object": "text_completion"}))
+                    }
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let mut router = nixl_router().await;
+            router.runtime.kv_connector = connector;
+            if connector == KvConnector::MoriIO {
+                assert!(router
+                    .runtime
+                    .service_registry
+                    .moriio_transfer_mode
+                    .set(MoriIOTransferMode::Write)
+                    .is_ok());
+            }
+            let registry = &router.runtime.pd_router.worker_registry;
+            registry.register(prefill.clone());
+            registry.register(decode.clone());
+
+            let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
+            let request = serde_json::from_value(request).unwrap();
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{connector:?}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                prefill_bodies.lock().unwrap().is_empty(),
+                "Prefill must not run: {connector:?}"
+            );
+            let decode_bodies = decode_bodies.lock().unwrap();
+            assert_eq!(decode_bodies.len(), 1, "{connector:?}");
+            assert_eq!(
+                decode_bodies[0].get("kv_transfer_params"),
+                None,
+                "{connector:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn completions_with_several_prompts_release_both_stages_on_decode_error() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7589,7 +7661,7 @@ mod tests {
         for (connector, copied) in [
             (KvConnector::Nixl, true),
             (KvConnector::MooncakeV2, true),
-            (KvConnector::Mooncake, false),
+            (KvConnector::Mooncake, true),
         ] {
             runtime.kv_connector = connector;
             let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
@@ -7600,10 +7672,11 @@ mod tests {
         runtime.store_nixl_info(prefill.base_url(), None, identity);
         let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
         assert!(!copies, "NIXL push");
-        // MoRI-IO READ copies the handoff; WRITE pairs by transfer_id.
+        // MoRI-IO WRITE also copies on older vLLM (one shared transfer_id);
+        // Decode-only until a version check can restore per-prompt pairing.
         for (mode, copied) in [
             (MoriIOTransferMode::Read, true),
-            (MoriIOTransferMode::Write, false),
+            (MoriIOTransferMode::Write, true),
         ] {
             let mut router = test_vllm_pd_router().await;
             router.runtime.kv_connector = KvConnector::MoriIO;

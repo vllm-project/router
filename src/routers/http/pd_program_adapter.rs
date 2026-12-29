@@ -537,7 +537,9 @@ pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<
 
 /// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
 /// as its own engine request; a string or a flat token-id list is one prompt.
-/// Program admission and P/D dispatch both use this count.
+/// Program admission and P/D dispatch both use this count. A body with only
+/// `prompt_embeds` never reaches this helper: HTTP `CompletionRequest.prompt`
+/// is required.
 pub(super) fn completion_prompt_count(request: &Value) -> usize {
     let count = |prompts: &Value| match prompts {
         Value::Null => 0,

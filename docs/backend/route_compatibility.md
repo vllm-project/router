@@ -12,7 +12,7 @@ Routing behaviour per policy is in [load_balancing](../load_balancing/README.md)
 |---|---|---|---|
 | `/generate`, `/inference/v1/generate` | first class | first class | |
 | `/v1/chat/completions` | first class | first class | transparent when EPD is configured |
-| `/v1/completions`, `/v1/embeddings`, `/rerank`, `/v1/rerank` | first class | first class | P/D with NIXL pull, MooncakeV2 or MoRI-IO READ sends a completions request with more than one prompt in total, counting each `prompt_embeds` entry, to Decode only, without `kv_transfer_params`; Decode computes every prompt |
+| `/v1/completions`, `/v1/embeddings`, `/rerank`, `/v1/rerank` | first class | first class | P/D with NIXL pull, Mooncake, MooncakeV2 or MoRI-IO sends a completions request with more than one prompt in total, counting each `prompt_embeds` entry, to Decode only, without `kv_transfer_params`; Decode computes every prompt. NIXL push keeps P/D. `prompt_embeds` without `prompt` is rejected at the HTTP boundary |
 | `/v1/responses` | transparent | transparent | get, cancel, delete and list input items also routed |
 | `/v1/messages` | first class | transparent | `--backend openai` does not route it, `--backend anthropic` and `--backend trtllm` use the regular router |
 | `/v1/messages/count_tokens` | unsupported | unsupported | |

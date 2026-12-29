@@ -142,11 +142,9 @@ impl PdRuntime {
         let deadline = program_prefill.as_ref().map(|program| program.deadline);
         // One kv_transfer_params describes one engine request's KV; vLLM answers
         // with the first prompt's and applies it to every prompt in Decode.
-        if path == "/v1/completions"
-            && pd_program_adapter::completion_prompt_count(&original_request) > 1
-            && self.decode_copies_prefill_handoff(prefill_worker.as_ref())
-        {
-            // Prefill never runs: release its permit and keep the queue deadline.
+        if self.skip_copied_completion_prefill(path, &original_request, prefill_worker.as_ref()) {
+            // Prefill never runs: drop any Program Prefill permit and keep the
+            // queue deadline.
             drop(program_prefill);
             return self
                 .dispatch_decode_only(
@@ -344,7 +342,7 @@ impl PdRuntime {
                 &prefill_base_url,
                 &attempt,
                 &mut profiling.prefill,
-                program_prefill.map(|program| program.permit),
+                program_prefill.and_then(|program| program.permit),
             )
             .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
@@ -484,7 +482,10 @@ impl PdRuntime {
     }
 
     /// Decode copies the Prefill response's kv_transfer_params, which vLLM fills
-    /// from the first prompt. Push modes pair each prompt by transfer_id instead.
+    /// from the first prompt. NIXL push pairs each prompt by transfer_id from a
+    /// cached identity. Mooncake and MoRI-IO WRITE do that pairing on vLLM 0.36.0
+    /// and later (`_set_prompt_transfer_id`); older engines share the router's
+    /// one transfer_id, so those batches stay Decode-only until a version check.
     pub(in crate::routers::http::vllm_pd_router) fn decode_copies_prefill_handoff(
         &self,
         prefill_worker: &dyn Worker,
@@ -493,10 +494,21 @@ impl PdRuntime {
             KvConnector::Nixl => self
                 .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
                 .is_none(),
-            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read),
-            KvConnector::MooncakeV2 => true,
-            KvConnector::Mooncake => false,
+            KvConnector::MoriIO | KvConnector::MooncakeV2 | KvConnector::Mooncake => true,
         }
+    }
+
+    /// Completions with more than one engine request skip Prefill when Decode
+    /// would copy one handoff. Program uses this before `reserve_prefill`.
+    pub(super) fn skip_copied_completion_prefill(
+        &self,
+        path: &str,
+        request: &Value,
+        prefill_worker: &dyn Worker,
+    ) -> bool {
+        path == "/v1/completions"
+            && pd_program_adapter::completion_prompt_count(request) > 1
+            && self.decode_copies_prefill_handoff(prefill_worker)
     }
 
     /// Release P and send the request to Decode without a KV handoff, as the
@@ -748,7 +760,7 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
-        let prefill_permit = program_prefill.map(|program| program.permit);
+        let prefill_permit = program_prefill.and_then(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),
