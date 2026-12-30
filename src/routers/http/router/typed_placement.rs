@@ -154,6 +154,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             Some(
                 prepare_http_kv_inputs(
                     &self.router.client,
+                    &self.router.worker_registry,
                     &pending,
                     self.headers,
                     &body,

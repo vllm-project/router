@@ -249,6 +249,7 @@ impl PdRouterBase {
             None => {
                 prepare_http_token_inputs(
                     &self.client,
+                    Some(&self.worker_registry),
                     bases,
                     request,
                     route,

@@ -501,6 +501,7 @@ impl PdKvState {
             None => {
                 prepare_http_token_inputs(
                     &self.client,
+                    self.registry.as_deref(),
                     bases,
                     request,
                     route,
