@@ -19,7 +19,7 @@ use std::task::{Context, Poll};
 use futures_util::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::{mpsc, watch};
 use tonic::{metadata::AsciiMetadataValue, transport::Channel};
-use tracing::{debug, error, info, instrument::WithSubscriber, warn, Instrument};
+use tracing::{debug, info, instrument::WithSubscriber, warn, Instrument};
 use uuid::Uuid;
 
 use super::auth::set_bearer_metadata;
@@ -41,6 +41,9 @@ use super::pb::{AbortRequest, FinishInfo, GenerateResponse};
 use super::stream_output::{output_frame_tracking, OutputFrameConsumer, OutputFrameProducer};
 use super::vllm_frontend::{decode_stream, emit_detok, DynTokenizer, IncrementalDecoderTrait};
 use crate::protocols::spec::Usage;
+
+mod capabilities;
+mod chat_output;
 
 const DP_RANK_METADATA: &str = "x-data-parallel-rank";
 const ENGINE_ABORT_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -131,7 +134,10 @@ pub(crate) fn track_leg<F: std::future::Future>(
 /// vLLM registers a request before it answers the RPC, and an Abort for an
 /// unregistered id is a no-op. A leg dropped before its answer may race its
 /// own registration, so it gets a second Abort after a short delay.
+#[cfg_attr(test, derive(Default))]
 struct EngineAbortGuard {
+    #[cfg(test)]
+    abort_probe: Option<tokio::sync::oneshot::Sender<()>>,
     target: Option<(Channel, String)>,
     timeout: Duration,
     authorization: Option<AsciiMetadataValue>,
@@ -147,6 +153,8 @@ impl EngineAbortGuard {
         authorization: Option<AsciiMetadataValue>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            abort_probe: None,
             target: engine_request_id.map(|id| (channel.clone(), id.to_string())),
             timeout,
             authorization,
@@ -169,6 +177,11 @@ impl Drop for EngineAbortGuard {
         let Some((channel, request_id)) = self.target.take() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(probe) = self.abort_probe.take() {
+            let _ = probe.send(());
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -186,6 +199,11 @@ impl Drop for EngineAbortGuard {
         });
     }
 }
+
+/// A schema or parser mismatch prevents this request from using the worker.
+/// The regular pool may still use the worker for unconstrained traffic.
+#[derive(Clone, Copy)]
+pub(crate) struct ChatCapabilityMismatch;
 
 async fn send_engine_abort(
     channel: &Channel,
@@ -242,7 +260,7 @@ impl GrpcStreamTask {
         self
     }
 
-    /// Resolves once the producer has queued an error frame and stopped.
+    /// Resolves when the producer reports failure, even if the body queue is full.
     /// Stays pending for a stream that finishes cleanly.
     pub(crate) fn failure(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         let outcome = self.outcome();
@@ -253,8 +271,8 @@ impl GrpcStreamTask {
         }
     }
 
-    /// Resolves once the producer stops: `true` if it queued an error frame,
-    /// `false` if it finished cleanly or was dropped.
+    /// Returns `true` when the producer reports failure and `false` when
+    /// it finishes cleanly or is dropped without reporting failure.
     pub(crate) fn outcome(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let failed = self.failed.clone();
         async move {
@@ -294,35 +312,81 @@ enum Enqueue {
     Stalled,
 }
 
-async fn enqueue_sse(
-    tx: &mpsc::Sender<Result<String, std::io::Error>>,
-    output: &mut OutputFrameProducer,
-    terminal: &watch::Sender<Option<String>>,
-    chunk: String,
-    has_generated_output: bool,
-    request_timeout: Duration,
-    stall_arm: &mut watch::Receiver<bool>,
-) -> Enqueue {
-    tokio::select! {
-        biased;
-        sent = send_stream_chunk(tx, output, chunk, has_generated_output) => {
-            if sent {
-                Enqueue::Queued
-            } else {
-                Enqueue::Closed
-            }
-        }
-        _ = client_stall(stall_arm, request_timeout) => {
-            terminal.send_replace(Some(GRPC_SSE_STALL_ERROR.to_string()));
-            Enqueue::Stalled
-        }
+struct GrpcSseSender {
+    tx: mpsc::Sender<Result<String, std::io::Error>>,
+    output: OutputFrameProducer,
+    terminal: watch::Sender<Option<String>>,
+    timeout: Duration,
+    stall_arm: watch::Receiver<HandoffState>,
+}
+
+#[derive(Clone, Copy)]
+enum HandoffState {
+    Waiting,
+    Staging,
+    Armed,
+}
+
+/// Concurrent parsed Decode can be polled internally before Prefill finishes.
+/// In that case the replay stream owns the first client poll.
+#[derive(Clone)]
+pub(crate) struct GrpcSseHandoff(watch::Sender<HandoffState>);
+
+impl GrpcSseHandoff {
+    pub(crate) fn defer(response: &mut Response) -> Option<Self> {
+        let handoff = response.extensions_mut().remove::<Self>()?;
+        handoff.0.send_replace(HandoffState::Staging);
+        Some(handoff)
+    }
+
+    pub(crate) fn arm(self) {
+        self.0.send_replace(HandoffState::Armed);
     }
 }
 
+fn grpc_sse_channel(timeout: Duration) -> (GrpcSseSender, GrpcSseBody, OutputFrameConsumer) {
+    let (tx, rx) = mpsc::channel(GRPC_SSE_QUEUE_CHUNKS);
+    let (terminal, terminal_rx) = watch::channel(None);
+    let (arm, stall_arm) = watch::channel(HandoffState::Waiting);
+    let (output, consumer) = output_frame_tracking();
+    let sender = GrpcSseSender {
+        tx,
+        output,
+        terminal,
+        timeout,
+        stall_arm,
+    };
+    let body = GrpcSseBody {
+        rx,
+        terminal: terminal_rx,
+        finished: false,
+        stall_arm: Some(GrpcSseHandoff(arm)),
+    };
+    (sender, body, consumer)
+}
+
+impl GrpcSseSender {
+    async fn enqueue(&mut self, chunk: String, generated: bool) -> Enqueue {
+        tokio::select! {
+            biased;
+            sent = send_stream_chunk(&self.tx, &mut self.output, chunk, generated) => {
+                if sent { Enqueue::Queued } else { Enqueue::Closed }
+            }
+            _ = client_stall(&mut self.stall_arm, self.timeout) => {
+                publish_terminal(&self.terminal, GRPC_SSE_STALL_ERROR.to_string());
+                Enqueue::Stalled
+            }
+        }
+    }
+}
 /// The stall timeout starts only after handoff. A dropped arm, from a held
 /// response that never reached the client, does not become a stall.
-async fn client_stall(arm: &mut watch::Receiver<bool>, request_timeout: Duration) {
-    if !*arm.borrow() && arm.wait_for(|armed| *armed).await.is_err() {
+async fn client_stall(arm: &mut watch::Receiver<HandoffState>, request_timeout: Duration) {
+    if arm
+        .wait_for(|state| matches!(state, HandoffState::Armed))
+        .await
+        .is_err()
+    {
         std::future::pending::<()>().await;
     }
     tokio::time::sleep(request_timeout).await;
@@ -390,6 +454,8 @@ pub(super) fn grpc_status_code(status: &tonic::Status) -> StatusCode {
 #[derive(Clone)]
 pub struct GrpcEngineBackend {
     clients: Arc<DashMap<String, Channel>>,
+    gated: Arc<capabilities::GatedChannels>,
+    pub(super) sse_stall_timeout: Duration,
     channel_executor: ChannelTaskExecutor,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -422,6 +488,10 @@ impl GrpcEngineBackend {
     pub fn with_timeouts(connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
             clients: Arc::new(DashMap::new()),
+            gated: Arc::default(),
+            sse_stall_timeout: Duration::from_secs(
+                crate::config::DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
+            ),
             channel_executor: ChannelTaskExecutor::default(),
             connect_timeout,
             request_timeout,
@@ -445,9 +515,39 @@ impl GrpcEngineBackend {
         Ok(channel)
     }
 
+    pub(crate) async fn checked_channel(
+        &self,
+        url: &str,
+        prepared: &PreparedRequest,
+    ) -> Result<Channel, Response> {
+        if let Some(channels) = &prepared.handle.checked_channels {
+            if let Some((_, channel)) = channels.iter().find(|(worker, _)| worker == url) {
+                return Ok(channel.clone());
+            }
+        }
+        if prepared.requires_chat_preflight() {
+            let uri =
+                grpc_connect_uri(url).map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())?;
+            return self
+                .gated
+                .checked(
+                    uri,
+                    prepared,
+                    self.connect_timeout,
+                    self.channel_executor,
+                    self.auth.grpc_bearer_for(url),
+                )
+                .await;
+        }
+        self.channel_for(url)
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e).into_response())
+    }
+
     pub fn remove_client(&self, worker_url: &str) {
         if let Ok(uri) = grpc_connect_uri(worker_url) {
             self.clients.remove(&uri);
+            self.gated.remove(&uri);
         }
     }
 
@@ -513,6 +613,7 @@ impl GrpcEngineBackend {
             engine_request_id.clone(),
         )
         .map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())?;
+        proto.engine_reasoning_gate = prepared.handle.engine_reasoning_gate.as_deref().cloned();
         if let Some(media) = prepared.media() {
             media
                 .apply(&mut proto)
@@ -528,10 +629,7 @@ impl GrpcEngineBackend {
         set_kv_transfer_params(&mut proto, kv_transfer_params)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error).into_response())?;
 
-        let channel = self.channel_for(worker_url).await.map_err(|error| {
-            error!(error = %error, "grpc prefill connect failed");
-            (StatusCode::BAD_GATEWAY, error).into_response()
-        })?;
+        let channel = self.checked_channel(worker_url, prepared).await?;
         let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
         let mut abort = EngineAbortGuard::new(
             &channel,
@@ -633,7 +731,6 @@ impl GrpcEngineBackend {
         handoff: KvHandoff,
         observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
     ) -> Response {
-        let media = prepared.media().cloned();
         let PreparedRequest {
             request,
             tokenized,
@@ -642,9 +739,10 @@ impl GrpcEngineBackend {
             t_req,
             shape,
             emit_token_ids,
-        } = prepared;
+        } = &prepared;
         let request = request.as_ref();
-        let n_prompt_tokens = tokenized.token_ids.len();
+        let detok_prompt_ids = prepared.shared_prompt_ids().clone();
+        let n_prompt_tokens = detok_prompt_ids.len();
         let adapt_ms = tokenized.adapt_ms;
         let template_ms = tokenized.template_ms;
         let encode_ms = tokenized.encode_ms;
@@ -660,7 +758,6 @@ impl GrpcEngineBackend {
         let created = now_secs();
         let skip_special = request.skip_special_tokens;
         let detok_tokenizer = handle.tokenizer();
-        let detok_prompt_ids = tokenized.token_ids.clone();
         let abort_request_id = handoff.engine_request_id.clone();
         let guarded_local_prefill = handoff
             .kv_transfer_params
@@ -676,7 +773,8 @@ impl GrpcEngineBackend {
             Ok(proto) => proto,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
         };
-        if let Some(media) = &media {
+        proto.engine_reasoning_gate = handle.engine_reasoning_gate.as_deref().cloned();
+        if let Some(media) = prepared.media() {
             if let Err(error) = media.apply(&mut proto) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
             }
@@ -687,14 +785,27 @@ impl GrpcEngineBackend {
             }
         }
 
-        let t_connect = Instant::now();
-        let channel = match self.channel_for(worker_url).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(error = %e, "grpc backend connect failed");
-                return (StatusCode::BAD_GATEWAY, e).into_response();
+        let output_processor = match handle
+            .output_chat
+            .as_ref()
+            .map(|chat| handle.chat_output_processor(chat.as_ref().clone(), &detok_prompt_ids))
+            .transpose()
+        {
+            Ok(processor) => processor,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("chat output parser: {error}"),
+                )
+                    .into_response()
             }
         };
+        let t_connect = Instant::now();
+        let channel = match self.checked_channel(worker_url, &prepared).await {
+            Ok(channel) => channel,
+            Err(response) => return response,
+        };
+        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
         let authorization = self.auth.grpc_bearer_for(worker_url).cloned();
         let mut abort = EngineAbortGuard::new(
             &channel,
@@ -703,7 +814,6 @@ impl GrpcEngineBackend {
             authorization.clone(),
         );
         let mut client = InferenceClient::new(channel);
-        let grpc_connect_ms = t_connect.elapsed().as_secs_f64() * 1000.0;
 
         let mut tonic_req = tonic::Request::new(proto);
         tonic_req.set_timeout(self.request_timeout);
@@ -776,26 +886,38 @@ impl GrpcEngineBackend {
             prompt_ids: detok_prompt_ids,
             skip_special,
             prefer_worker_text: requires_worker_output_text(request),
+            no_stop_trim: request.no_stop_trim,
+            is_named_tool_choice: matches!(
+                request.tool_choice,
+                Some(crate::protocols::spec::ToolChoice::Function { .. })
+            ),
+            include_reasoning: request.include_reasoning
+                && (!request.stream || request.stream_reasoning),
             include_usage: request
                 .stream_options
                 .as_ref()
                 .and_then(|options| options.include_usage)
                 .unwrap_or(false),
-            shape,
-            emit_token_ids,
+            shape: *shape,
+            emit_token_ids: *emit_token_ids,
             request_timeout: self.request_timeout,
+            deadline,
             stages,
-            t_req,
+            t_req: *t_req,
             on_first_output,
             on_progress,
             fail_on_abort: abort_request_id.is_some(),
             abort,
             observer,
         };
+        if let Some(processor) = output_processor {
+            let stall_timeout = request.stream.then_some(self.sse_stall_timeout);
+            return chat_output::respond(stream, opening, reply, processor, stall_timeout).await;
+        }
         if request.stream {
-            stream_openai(stream, opening, reply, n_prompt_tokens, deadline).await
+            stream_openai(stream, opening, reply, n_prompt_tokens).await
         } else {
-            collect_openai(stream, opening, reply, deadline).await
+            collect_openai(stream, opening, reply).await
         }
     }
 }
@@ -835,10 +957,14 @@ struct ChatReply {
     prompt_ids: Arc<[u32]>,
     skip_special: bool,
     prefer_worker_text: bool,
+    no_stop_trim: bool,
+    is_named_tool_choice: bool,
+    include_reasoning: bool,
     include_usage: bool,
     shape: ResponseShape,
     emit_token_ids: bool,
     request_timeout: Duration,
+    deadline: tokio::time::Instant,
     stages: serde_json::Value,
     t_req: Instant,
     on_first_output: Option<FirstOutputCallback>,
@@ -889,11 +1015,12 @@ fn record_finish_outcome(observer: Option<&EngineOutcomeObserver>, finish: Optio
 // Each read has an idle timeout. For worker cancellations use the original
 // grpc-timeout deadline, even when earlier frames have reset the idle timer.
 async fn read_generation(
-    stream: &mut tonic::Streaming<super::pb::GenerateResponse>,
+    stream: &mut (impl futures_util::TryStream<Ok = super::pb::GenerateResponse, Error = tonic::Status>
+              + Unpin),
     idle_timeout: Duration,
     deadline: tokio::time::Instant,
 ) -> Result<Option<super::pb::GenerateResponse>, tonic::Status> {
-    match tokio::time::timeout(idle_timeout, stream.message()).await {
+    match tokio::time::timeout(idle_timeout, stream.try_next()).await {
         Ok(Ok(msg)) => Ok(msg),
         Ok(Err(status)) if !generation_timed_out(&status, deadline) => Err(status),
         Ok(Err(_)) | Err(_) => Err(tonic::Status::deadline_exceeded(
@@ -922,7 +1049,6 @@ async fn stream_openai<S>(
     mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
     n_prompt_tokens: usize,
-    deadline: tokio::time::Instant,
 ) -> Response
 where
     S: Stream<Item = Result<super::pb::GenerateResponse, tonic::Status>> + Unpin + Send + 'static,
@@ -935,10 +1061,14 @@ where
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        no_stop_trim: _,
+        is_named_tool_choice: _,
+        include_reasoning: _,
         include_usage,
         shape,
         emit_token_ids,
         request_timeout,
+        deadline,
         mut stages,
         t_req,
         mut on_first_output,
@@ -949,13 +1079,9 @@ where
     } = reply;
     let header_stages = stages.clone();
     let stages_on = crate::backend::stages_enabled();
-    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>(GRPC_SSE_QUEUE_CHUNKS);
-    let (terminal_tx, terminal_rx) = watch::channel(None::<String>);
-    let (mut producer_output_frame, output_frame) = output_frame_tracking();
+    let (mut sender, body, output_frame) = grpc_sse_channel(request_timeout);
     let (failed_tx, failed_rx) = watch::channel(false);
-    let (stall_arm_tx, stall_arm_rx) = watch::channel(false);
     let producer = tokio::spawn(async move {
-        let mut stall_arm = stall_arm_rx;
         let finished = async {
             let mut detok = tok
                 .as_ref()
@@ -1005,7 +1131,7 @@ where
                                         observer.record_error();
                                     }
                                     publish_terminal(
-                                        &terminal_tx,
+                                        &sender.terminal,
                                         format!(
                                             "data: {{\"error\":{}}}\n\n",
                                             serde_json::to_string(&error).unwrap_or_default()
@@ -1023,16 +1149,9 @@ where
                             if stages_on {
                                 info!(%stages, "grpc generate stages");
                                 if matches!(
-                                    enqueue_sse(
-                                        &tx,
-                                        &mut producer_output_frame,
-                                        &terminal_tx,
-                                        format!(": router-stages {stages}\n\n"),
-                                        false,
-                                        request_timeout,
-                                        &mut stall_arm,
-                                    )
-                                    .await,
+                                    sender
+                                        .enqueue(format!(": router-stages {stages}\n\n"), false)
+                                        .await,
                                     Enqueue::Stalled
                                 ) {
                                     return false;
@@ -1067,23 +1186,14 @@ where
                                 output_token_ids,
                             );
                             if !matches!(
-                                enqueue_sse(
-                                    &tx,
-                                    &mut producer_output_frame,
-                                    &terminal_tx,
-                                    line,
-                                    generated_output,
-                                    request_timeout,
-                                    &mut stall_arm,
-                                )
-                                .await,
+                                sender.enqueue(line, generated_output).await,
                                 Enqueue::Queued
                             ) {
                                 return false;
                             }
                             first = false;
                         }
-                        if on_first_output.is_some() && !tx.is_closed() {
+                        if on_first_output.is_some() && !sender.tx.is_closed() {
                             notify_first_output(&msg, generated_output, &mut on_first_output);
                         }
                         if finish.is_some() {
@@ -1103,19 +1213,7 @@ where
                                 };
                                 let line =
                                     sse_usage_chunk(shape, &request_id, &model, created, usage);
-                                if matches!(
-                                    enqueue_sse(
-                                        &tx,
-                                        &mut producer_output_frame,
-                                        &terminal_tx,
-                                        line,
-                                        false,
-                                        request_timeout,
-                                        &mut stall_arm,
-                                    )
-                                    .await,
-                                    Enqueue::Stalled
-                                ) {
+                                if matches!(sender.enqueue(line, false).await, Enqueue::Stalled) {
                                     // Finish already reached the client. A stall
                                     // on the usage frame is backpressure, not a
                                     // worker failure, so the abort guard drops.
@@ -1126,16 +1224,7 @@ where
                                 }
                             }
                             if matches!(
-                                enqueue_sse(
-                                    &tx,
-                                    &mut producer_output_frame,
-                                    &terminal_tx,
-                                    SSE_DONE.to_string(),
-                                    false,
-                                    request_timeout,
-                                    &mut stall_arm,
-                                )
-                                .await,
+                                sender.enqueue(SSE_DONE.to_string(), false).await,
                                 Enqueue::Stalled
                             ) {
                                 return record_finish_outcome(
@@ -1151,7 +1240,7 @@ where
                             observer.record_error();
                         }
                         publish_terminal(
-                            &terminal_tx,
+                            &sender.terminal,
                             format!(
                                 "data: {{\"error\":{}}}\n\n",
                                 serde_json::to_string(status.message()).unwrap_or_default()
@@ -1165,7 +1254,7 @@ where
                 observer.record_error();
             }
             publish_terminal(
-                &terminal_tx,
+                &sender.terminal,
                 "data: {\"error\":\"gRPC stream closed before finish_info\"}\n\n".to_string(),
             );
             false
@@ -1178,12 +1267,7 @@ where
         }
     });
 
-    let body = Body::from_stream(GrpcSseBody {
-        rx,
-        terminal: terminal_rx,
-        finished: false,
-        stall_arm: Some(stall_arm_tx),
-    });
+    let body = Body::from_stream(body);
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -1208,9 +1292,8 @@ struct GrpcSseBody {
     rx: mpsc::Receiver<Result<String, std::io::Error>>,
     terminal: watch::Receiver<Option<String>>,
     finished: bool,
-    /// Armed on the first poll, which is the handoff toward the client.
-    /// A held concurrent P/D response is not polled until prefill returns.
-    stall_arm: Option<watch::Sender<bool>>,
+    /// The first poll hands off to the client unless P/D is staging a prefix.
+    stall_arm: Option<GrpcSseHandoff>,
 }
 
 impl Stream for GrpcSseBody {
@@ -1219,7 +1302,9 @@ impl Stream for GrpcSseBody {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(arm) = this.stall_arm.take() {
-            arm.send_replace(true);
+            if matches!(*arm.0.borrow(), HandoffState::Waiting) {
+                arm.arm();
+            }
         }
         if this.finished {
             return Poll::Ready(None);
@@ -1242,7 +1327,6 @@ async fn collect_openai(
     mut stream: tonic::Streaming<super::pb::GenerateResponse>,
     mut opening: Option<super::pb::GenerateResponse>,
     reply: ChatReply,
-    deadline: tokio::time::Instant,
 ) -> Response {
     let ChatReply {
         request_id,
@@ -1252,10 +1336,14 @@ async fn collect_openai(
         prompt_ids,
         skip_special,
         prefer_worker_text,
+        no_stop_trim: _,
+        is_named_tool_choice: _,
+        include_reasoning: _,
         include_usage: _,
         shape,
         emit_token_ids,
         request_timeout,
+        deadline,
         mut stages,
         t_req,
         mut on_first_output,
@@ -1750,29 +1838,24 @@ mod tests {
                 prompt_ids: Arc::from([1]),
                 skip_special: true,
                 prefer_worker_text: true,
+                no_stop_trim: false,
+                is_named_tool_choice: false,
+                include_reasoning: true,
                 include_usage: false,
                 shape: ResponseShape::Chat,
                 emit_token_ids: false,
                 request_timeout: timeout,
+                deadline: tokio::time::Instant::now() + timeout,
                 stages: serde_json::json!({}),
                 t_req: Instant::now(),
                 on_first_output: Some(Box::new(move || callback.store(true, Ordering::Relaxed))),
                 on_progress: None,
                 fail_on_abort: false,
-                abort: EngineAbortGuard {
-                    target: None,
-                    timeout,
-                    authorization: None,
-                    answered: true,
-                    done: None,
-                },
+                abort: EngineAbortGuard::default(),
                 observer: None,
             };
-            let deadline = tokio::time::Instant::now() + timeout;
             // The producer has not run yet on this single-threaded runtime.
-            let (parts, body) = stream_openai(stream, None, reply, 1, deadline)
-                .await
-                .into_parts();
+            let (parts, body) = stream_openai(stream, None, reply, 1).await.into_parts();
             let body = (!disconnect).then_some(body);
             let outcome = parts.extensions.get::<GrpcStreamTask>().unwrap().outcome();
             // The stream has no finish frame, so the producer ends as failed.
@@ -1874,6 +1957,10 @@ mod tests {
             prompt_ids: Arc::from([]),
             skip_special: false,
             prefer_worker_text: false,
+            no_stop_trim: false,
+            is_named_tool_choice: false,
+            include_reasoning: true,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
             include_usage: false,
             shape: ResponseShape::Chat,
             emit_token_ids: false,
@@ -1883,13 +1970,7 @@ mod tests {
             on_first_output: None,
             on_progress: None,
             fail_on_abort: false,
-            abort: EngineAbortGuard {
-                target: None,
-                timeout: Duration::from_secs(1),
-                authorization: None,
-                answered: true,
-                done: None,
-            },
+            abort: EngineAbortGuard::default(),
             observer: None,
         }
     }
@@ -1898,8 +1979,7 @@ mod tests {
     where
         S: Stream<Item = Result<GenerateResponse, tonic::Status>> + Unpin + Send + 'static,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        stream_openai(stream, None, reply_for(timeout), 0, deadline).await
+        stream_openai(stream, None, reply_for(timeout), 0).await
     }
 
     #[tokio::test]

@@ -140,6 +140,7 @@ struct PdRuntime {
     discovery_workers: DiscoveredWorkerCache,
     /// Opt-in profiling sessions on vLLM workers
     profiler: PdProfiler,
+    sse_forward_stall_timeout: std::time::Duration,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -1445,9 +1446,8 @@ impl PdRuntime {
     /// Prefill response returns. That holds for Mooncake and for NIXL in pull
     /// mode; it does not hold once a NIXL push identity is cached for any
     /// prefill endpoint, nor for MoRI-IO, whose Prefill parameters embed the
-    /// decode DP size. Nothing here is user-configurable: a connector whose
-    /// handshake tolerates a late decode choice simply always gets the better
-    /// decision.
+    /// decode DP size. Gated gRPC requests also require a fixed pair for
+    /// capability checks, even if the connector allows a late choice.
     fn decode_commit_can_defer(&self, prefill_workers: &[Arc<dyn Worker>]) -> bool {
         match self.kv_connector {
             // A discovered Nixl fleet may run P2pNccl, whose `PUT_ASYNC` pushes
@@ -1957,6 +1957,8 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        let sse_forward_stall_timeout =
+            std::time::Duration::from_secs(ctx.router_config.sse_forward_stall_timeout_secs);
         if let Some(program) = &ctx.router_config.program_scheduling {
             program.validate_pd_transport(
                 !prefill_urls.is_empty()
@@ -2032,6 +2034,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: true,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2039,7 +2042,8 @@ impl VllmPDRouter {
                     // Runtime Mooncake registration is tracked in #209.
                     mooncake_prefill_info: Arc::new(HashMap::new()),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
-                    grpc_frontend: crate::backend::EngineFrontend::new(),
+                    grpc_frontend: crate::backend::EngineFrontend::new()
+                        .with_sse_stall_timeout(sse_forward_stall_timeout),
                 },
             })
         } else {
@@ -2060,7 +2064,8 @@ impl VllmPDRouter {
                     .map_err(|error| format!("tokenizer cache: {error}"))?
             } else {
                 crate::backend::EngineFrontend::with_request_timeout(request_timeout)
-            };
+            }
+            .with_sse_stall_timeout(sse_forward_stall_timeout);
 
             // Create underlying PD router with provided worker lists
             let grpc_workers: Vec<String> = prefill_urls
@@ -2162,6 +2167,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: false,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
