@@ -135,7 +135,7 @@ impl Router {
                 crate::kv_index::discovery::served_model_labels(
                     &self.client,
                     worker_url,
-                    self.api_key.as_deref(),
+                    self.api_key.as_ref().map(|key| key.as_str()),
                     dp_rank,
                     base_models,
                 )

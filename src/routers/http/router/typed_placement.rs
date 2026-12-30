@@ -158,7 +158,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                     self.headers,
                     &body,
                     self.route,
-                    self.router.api_key.as_deref(),
+                    self.router.api_key.as_ref().map(|key| key.as_str()),
                     self.router.prefix_preparation_timeout,
                     render_images,
                 )

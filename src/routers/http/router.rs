@@ -163,7 +163,7 @@ pub struct Router {
     worker_startup_timeout_secs: u64,
     worker_startup_check_interval_secs: u64,
     intra_node_data_parallel_size: usize,
-    api_key: Option<String>,
+    api_key: Option<crate::backend::RedactedWorkerKey>,
     retry_config: RetryConfig,
     circuit_breaker_config: CircuitBreakerConfig,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
@@ -743,7 +743,7 @@ impl Router {
                 .router_config
                 .worker_startup_check_interval_secs,
             intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
-            api_key: ctx.router_config.api_key.clone(),
+            api_key: ctx.router_config.api_key.clone().map(Into::into),
             retry_config: ctx.router_config.effective_retry_config(),
             circuit_breaker_config: core_cb_config,
             kv_aware_session_affinity_ttl_secs: ctx
@@ -1418,7 +1418,7 @@ impl Router {
         let request_builder = worker_get(
             &self.client,
             &format!("{}/health", health_url),
-            self.api_key.as_deref(),
+            self.api_key.as_ref().map(|key| key.as_str()),
         );
 
         let response = match otel_http::send_request(request_builder).await {
@@ -2160,8 +2160,12 @@ impl Router {
                 .await
             } else {
                 let health_url = format!("{base}/health");
-                let request = worker_get(&client, &health_url, self.api_key.as_deref())
-                    .timeout(budget.probe(health_timeout));
+                let request = worker_get(
+                    &client,
+                    &health_url,
+                    self.api_key.as_ref().map(|key| key.as_str()),
+                )
+                .timeout(budget.probe(health_timeout));
                 match otel_http::send_request(request).await {
                     Ok(res) if res.status().is_success() => Ok(()),
                     Ok(res) => Err(format!("HTTP health status {}", res.status())),
@@ -2185,7 +2189,7 @@ impl Router {
                         let url_vec = vec![String::from(worker_url)];
                         let dp_url_vec = dp_utils::get_dp_aware_workers(
                             &url_vec,
-                            &self.api_key,
+                            &None,
                             self.intra_node_data_parallel_size,
                         )
                         .await
@@ -2203,7 +2207,7 @@ impl Router {
                                 crate::kv_index::discovery::served_model_labels(
                                     &self.client,
                                     &base_url,
-                                    self.api_key.as_deref(),
+                                    self.api_key.as_ref().map(|key| key.as_str()),
                                     dp_rank,
                                     None,
                                 )
@@ -2366,7 +2370,12 @@ impl Router {
     }
 
     async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
-        Self::get_worker_load_static(&self.client, worker_url, self.api_key.as_deref()).await
+        Self::get_worker_load_static(
+            &self.client,
+            worker_url,
+            self.api_key.as_ref().map(|key| key.as_str()),
+        )
+        .await
     }
 
     // Background task to monitor worker loads
@@ -2768,7 +2777,7 @@ impl RouterTrait for Router {
                 tasks.push(flush_worker_cache(
                     &self.client,
                     base_url,
-                    self.api_key.as_deref(),
+                    self.api_key.as_ref().map(|key| key.as_str()),
                 ));
             }
         }
@@ -2923,7 +2932,7 @@ impl RouterTrait for Router {
                     headers,
                     &body,
                     path,
-                    self.api_key.as_deref(),
+                    self.api_key.as_ref().map(|key| key.as_str()),
                     self.prefix_preparation_timeout,
                     kv_ops.is_some(),
                 )
