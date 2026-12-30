@@ -881,15 +881,21 @@ impl PdAttempt {
         self.0.finish_prefill();
     }
 
-    /// Release P for a request that goes to Decode without ever running
-    /// prefill. The session pin gets its previous prompt back, so the next
-    /// sticky hit is not credited a prefix P never computed.
-    pub(super) fn skip_prefill(&self) {
+    /// For a request that ends before P is sent it. The session pin gets its
+    /// previous prompt back, so the next sticky hit is not credited a prefix
+    /// P never computed.
+    pub(super) fn withdraw_prompt(&self) {
         let recorded = self.0.state.lock().prefill_prompt.take();
-        self.0.finish_prefill();
         if let Some(recorded) = recorded {
             recorded.withdraw();
         }
+    }
+
+    /// Release P for a request that goes to Decode without ever running
+    /// prefill, and withdraw its prompt from the session pin.
+    pub(super) fn skip_prefill(&self) {
+        self.withdraw_prompt();
+        self.0.finish_prefill();
     }
     pub(super) fn hold_prefill_body(
         &self,

@@ -4607,6 +4607,65 @@ mod admission_tests {
         assert_eq!(after.prefill.credited_prefix_tokens, Some(1280));
     }
 
+    /// P's pick records the body on the session pin before Decode is chosen.
+    /// A pair that then finds no Decode is never admitted, so the pin gets
+    /// its previous body back.
+    #[test]
+    fn token_prefill_a_pair_without_decode_keeps_the_session_prompt() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+
+        #[derive(Debug)]
+        struct NoDecode;
+        impl crate::policies::LoadBalancingPolicy for NoDecode {
+            fn select_worker_with_headers(
+                &self,
+                _workers: &[Arc<dyn Worker>],
+                _request_text: Option<&str>,
+                _headers: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                None
+            }
+            fn name(&self) -> &'static str {
+                "no_decode"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("tk", 1);
+        let d = pool("tkd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let policy = token_least_load();
+        let admit = |body: &str, decode: &dyn crate::policies::LoadBalancingPolicy| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key: "s1",
+                    pins: &pins,
+                    parent: None,
+                    hold: None,
+                }),
+                ..context()
+            };
+            manager.admit(|loads| select_pair(loads, &p, &d, &policy, decode, &context, true))
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+
+        // P computes "ab".
+        drop(admit(&blocks("ab"), &decode).unwrap());
+        // "abcd" picks P (a sticky hit) but no Decode.
+        assert!(admit(&blocks("abcd"), &NoDecode).is_none());
+        // The next turn is credited only "ab", not "abcd".
+        let (next, _) = admit(&blocks("abcde"), &decode).unwrap();
+        assert_eq!(next.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(next.prefill.credited_prefix_tokens, Some(512));
+    }
+
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn health_probes_skip_kv_decision_spans() {

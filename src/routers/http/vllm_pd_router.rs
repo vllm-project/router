@@ -7790,43 +7790,82 @@ mod tests {
         assert_eq!(credited, [(true, Some(0)), (false, Some(1024))]);
     }
 
-    /// A gated gRPC chat checks its pair before either Generate RPC, after
-    /// admission has recorded the prompt on the session pin. A refused check
-    /// never reaches P, so under `--least-load-signal tokens` the pin keeps
-    /// the prompt P last computed. The ungated control reaches P's Generate.
-    #[tokio::test]
-    async fn a_refused_grpc_preflight_leaves_the_session_pin_prompt() {
-        use crate::config::{LeastLoadSignal, RouterConfig, SessionAffinityMode};
-        use crate::protocols::spec::ChatCompletionRequest;
+    /// A P/D pair under a hard prefill session pin and
+    /// `--least-load-signal tokens`.
+    async fn token_pinned_pair(
+        config: crate::config::RouterConfig,
+        prefill_url: String,
+        decode_url: String,
+    ) -> (VllmPDRouter, [Arc<dyn Worker>; 2]) {
+        use crate::config::{LeastLoadSignal, SessionAffinityMode};
 
-        // Nothing listens on either port, so every gRPC call fails at once.
-        let closed = || {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("grpc://{}", listener.local_addr().unwrap())
-        };
-        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
-            closed(),
-            WorkerType::Prefill {
-                bootstrap_port: None,
-            },
-        ));
-        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(closed(), WorkerType::Decode));
-        let router = router_for(RouterConfig {
+        let router = router_for(crate::config::RouterConfig {
             mode: pd_mode(),
-            kv_connector: KvConnector::Nixl,
             prefill_session_affinity: Some(SessionAffinityMode::Hard),
             least_load_signal: LeastLoadSignal::Tokens,
-            ..Default::default()
+            ..config
         })
         .await;
         router.runtime.policy_registry.set_prefill_policy(Arc::new(
             crate::policies::LeastLoadPolicy::with_prefill_signal(LeastLoadSignal::Tokens),
         ));
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
         let registry = &router.runtime.pd_router.worker_registry;
         registry.register(prefill.clone());
         registry.register(decode.clone());
-        router.pin_test_token_ids(vec![1, 2, 3]);
-        let (prefills, decodes) = ([prefill.clone()], [decode.clone()]);
+        (router, [prefill, decode])
+    }
+
+    /// Admits `body` for the session in `headers` and drops the attempt.
+    /// Returns the prefill pin's outcome and the credited prefix tokens.
+    async fn admit_turn(
+        router: &VllmPDRouter,
+        [prefill, decode]: &[Arc<dyn Worker>; 2],
+        headers: &HeaderMap,
+        path: &str,
+        body: &Value,
+    ) -> (Option<&'static str>, Option<u64>) {
+        let selection = router
+            .runtime
+            .admit_pair(
+                std::slice::from_ref(prefill),
+                std::slice::from_ref(decode),
+                body,
+                path,
+                Some(headers),
+                false,
+                false,
+            )
+            .await
+            .unwrap()
+            .selection;
+        (
+            selection.prefill.affinity_outcome,
+            selection.prefill.credited_prefix_tokens,
+        )
+    }
+
+    /// Nothing listens on the returned address, so every call to it fails.
+    fn closed_url(scheme: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("{scheme}://{}", listener.local_addr().unwrap())
+    }
+
+    /// gRPC turns that end after admission recorded their prompt on the
+    /// session pin, but before P's Generate. Under `--least-load-signal
+    /// tokens` the pin keeps the prompt P last computed ("hello"), so the next
+    /// sticky hit is credited nothing. The control reaches P's Generate.
+    #[tokio::test]
+    async fn grpc_turns_that_fail_before_prefill_leave_the_session_pin_prompt() {
+        use crate::protocols::spec::ChatCompletionRequest;
+
+        let path = "/v1/chat/completions";
         let chat = |text: &str| -> ChatCompletionRequest {
             serde_json::from_value(json!({
                 "model": "test",
@@ -7835,35 +7874,30 @@ mod tests {
             }))
             .unwrap()
         };
+        let body = |request: &ChatCompletionRequest| serde_json::to_value(request).unwrap();
         let long = "a".repeat(4096);
-        let next_turn = chat(&format!("{long}more"));
-
+        // (case, connector, the chat needs the pair check, next turn's credit)
+        let cases = [
+            // The pair's capability check refuses before either Generate.
+            ("preflight", KvConnector::Nixl, true, 0),
+            // No MoRI-IO instance registered a transfer mode, so P's
+            // kv_transfer_params cannot be built.
+            ("moriio_mode", KvConnector::MoriIO, false, 0),
+            ("control", KvConnector::Nixl, false, 1024),
+        ];
+        let expected: Vec<_> = cases.iter().map(|c| (c.0, Some(c.3))).collect();
         let mut credited = Vec::new();
-        for (session, gated) in [("s-refused", true), ("s-control", false)] {
-            let mut headers = HeaderMap::new();
-            headers.insert("x-session-id", session.parse().unwrap());
-            let admit = |body: &ChatCompletionRequest| {
-                let body = serde_json::to_value(body).unwrap();
-                let router = &router;
-                let (prefills, decodes, headers) = (&prefills, &decodes, &headers);
-                async move {
-                    router
-                        .runtime
-                        .admit_pair(
-                            prefills,
-                            decodes,
-                            &body,
-                            "/v1/chat/completions",
-                            Some(headers),
-                            false,
-                            false,
-                        )
-                        .await
-                        .unwrap()
-                        .selection
-                }
+        for (case, kv_connector, gated, _) in cases {
+            let config = crate::config::RouterConfig {
+                kv_connector,
+                ..Default::default()
             };
-            admit(&chat("hello")).await;
+            let (router, pair) =
+                token_pinned_pair(config, closed_url("grpc"), closed_url("grpc")).await;
+            router.pin_test_token_ids(vec![1, 2, 3]);
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", case.parse().unwrap());
+            admit_turn(&router, &pair, &headers, path, &body(&chat("hello"))).await;
 
             let second = chat(&long);
             let mut prepared = router
@@ -7875,31 +7909,146 @@ mod tests {
             if gated {
                 prepared.handle.engine_reasoning_gate = Some(Arc::new(Default::default()));
             }
-            assert_eq!(prepared.requires_chat_preflight(), gated);
+            assert_eq!(prepared.requires_chat_preflight(), gated, "{case}");
             let workers = router.runtime.available_grpc_workers().unwrap();
             let response = router
-                .route_prepared_grpc(
-                    serde_json::to_value(&second).unwrap(),
-                    "/v1/chat/completions",
-                    Some(&headers),
-                    prepared,
-                    workers,
-                )
+                .route_prepared_grpc(body(&second), path, Some(&headers), prepared, workers)
                 .await;
-            assert!(!response.status().is_success(), "{session}");
-            assert_eq!((prefill.load(), decode.load()), (0, 0), "{session}");
+            assert!(!response.status().is_success(), "{case}");
+            assert_eq!((pair[0].load(), pair[1].load()), (0, 0), "{case}");
 
-            let third = admit(&next_turn).await;
-            assert_eq!(
-                third.prefill.affinity_outcome,
-                Some("sticky_hit"),
-                "{session}"
-            );
-            credited.push((gated, third.prefill.credited_prefix_tokens));
+            let next = body(&chat(&format!("{long}more")));
+            let (outcome, credit) = admit_turn(&router, &pair, &headers, path, &next).await;
+            assert_eq!(outcome, Some("sticky_hit"), "{case}");
+            credited.push((case, credit));
         }
-        // Refused: the pin still holds "hello". Control: P was sent the long
-        // prompt, so the next turn is credited its whole blocks.
-        assert_eq!(credited, [(true, Some(0)), (false, Some(1024))]);
+        assert_eq!(credited, expected);
+    }
+
+    /// HTTP turns that end after admission recorded their prompt on the
+    /// session pin, but before the Prefill request. As for gRPC, the next
+    /// sticky hit is credited nothing. The control reaches P.
+    #[tokio::test]
+    async fn http_turns_that_fail_before_prefill_leave_the_session_pin_prompt() {
+        use crate::config::{EpdConfig, RouterConfig};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let prefill_calls = Arc::new(AtomicUsize::new(0));
+        let calls = prefill_calls.clone();
+        let prefill_url = spawn_test_server(axum::Router::new().fallback(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async { axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}})) }
+        }))
+        .await;
+        let decode_url = spawn_test_server(axum::Router::new().fallback(|| async {
+            axum::Json(json!({"object": "text_completion", "usage":
+                {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6}}))
+        }))
+        .await;
+        let long = "a".repeat(4096);
+        let more = format!("{long}more");
+        let completion = |prompt: &str| json!({"model": "test", "prompt": prompt, "max_tokens": 8});
+        let image_chat = |text: &str| {
+            json!({"model": "test", "max_tokens": 8, "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "text", "text": text},
+            ]}]})
+        };
+        let nixl = RouterConfig {
+            kv_connector: KvConnector::Nixl,
+            ..Default::default()
+        };
+        // (case, config, gRPC workers, path, this turn, next turn, next turn's credit)
+        let cases = [
+            // gRPC workers serve only chat and completions.
+            (
+                "grpc_workers",
+                nixl.clone(),
+                true,
+                "/v1/embeddings",
+                completion(&long),
+                completion(&more),
+                0,
+            ),
+            // The body must be a JSON object.
+            (
+                "not_an_object",
+                nixl.clone(),
+                false,
+                "/v1/completions",
+                json!([long]),
+                json!([more]),
+                0,
+            ),
+            // The encoder stage fails before dispatch.
+            (
+                "epd_encoder",
+                RouterConfig {
+                    epd: Some(EpdConfig {
+                        encoder_urls: vec![closed_url("http")],
+                        consumer_zmq_addrs: Default::default(),
+                    }),
+                    ..nixl.clone()
+                },
+                false,
+                "/v1/chat/completions",
+                image_chat(&long),
+                image_chat(&more),
+                0,
+            ),
+            // No MoRI-IO instance registered a transfer mode.
+            (
+                "moriio_mode",
+                RouterConfig {
+                    kv_connector: KvConnector::MoriIO,
+                    ..Default::default()
+                },
+                false,
+                "/v1/completions",
+                completion(&long),
+                completion(&more),
+                0,
+            ),
+            (
+                "control",
+                nixl,
+                false,
+                "/v1/completions",
+                completion(&long),
+                completion(&more),
+                1024,
+            ),
+        ];
+        let expected: Vec<_> = cases.iter().map(|c| (c.0, Some(c.6))).collect();
+        let mut credits = Vec::new();
+        for (case, config, grpc, path, second, next, credited) in cases {
+            let urls = if grpc {
+                (closed_url("grpc"), closed_url("grpc"))
+            } else {
+                (prefill_url.clone(), decode_url.clone())
+            };
+            let (router, pair) = token_pinned_pair(config, urls.0, urls.1).await;
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", case.parse().unwrap());
+            admit_turn(&router, &pair, &headers, path, &completion("hello")).await;
+
+            let before = prefill_calls.load(Ordering::Relaxed);
+            let response = router
+                .route_transparent(Some(&headers), path, &Method::POST, second)
+                .await;
+            let reached_prefill = prefill_calls.load(Ordering::Relaxed) > before;
+            assert_eq!(reached_prefill, credited > 0, "{case}");
+            assert_eq!(response.status().is_success(), credited > 0, "{case}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!((pair[0].load(), pair[1].load()), (0, 0), "{case}");
+
+            let (outcome, credit) = admit_turn(&router, &pair, &headers, path, &next).await;
+            assert_eq!(outcome, Some("sticky_hit"), "{case}");
+            credits.push((case, credit));
+        }
+        assert_eq!(credits, expected);
     }
 
     #[tokio::test]
