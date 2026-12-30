@@ -14,7 +14,7 @@ Design: [RFC #376](https://github.com/vllm-project/router/issues/376). Implement
 | Warm remote KV reuse | A returning turn may read retained KV from the same D source (`WarmRemote`); every mismatch, expiry or read failure falls back to cold. | off (`pd.warm_remote=false`) |
 | Automatic Acting TTL | The Program keeps its logical seat across tool gaps; the TTL is fitted online or from a calibration table. | off (`pd.automatic_ttl=false`) |
 
-A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path.
+A `program_scheduling` block opts HTTP and static gRPC P/D workers into Program scheduling. Without a Program identity, requests follow the native Router policy and the native request-level PD path. A turn that Program scheduling takes is never held by `--session-affinity`. Every other request follows the stage policy, with the session pin in front when the pin is on and the request has a session id.
 
 Static gRPC Program placement checks the model and aliases reported by both workers.
 The reported model is stored for Program placement. Native requests use the existing worker registry model.
@@ -117,6 +117,10 @@ KV-aware Program binding, queued Prefill reservations, recompute weighting
 and Decode request limits require static gRPC P/D pools. HTTP Program requests use the existing selection and admission path.
 The gRPC Program path requires the KV settings above and supports cold Progress-TTL.
 
+Static gRPC P/D with Program scheduling cannot be combined with `--epd-config`.
+This path does not run the encoder stage, so startup refuses the combination.
+HTTP P/D and gRPC E+PD can be combined. See [EPD routing](../epd.md#program-scheduling).
+
 ### Queue accounting and local prefill
 
 With static gRPC P/D worker URLs, set `pd.reserve_prefill_work` to include assigned
@@ -205,10 +209,13 @@ Rules enforced by the Router:
 2. Admit the FIFO head on a compatible D rank. Check the logical count,
    token budget and fresh backend observations. A serial successor can run
    after the previous attempt settles.
-3. Select P for the turn. Remote work waits for a P permit and releases
-   it after the P body ends. A local D-only attempt skips the P permit.
-   After a guarded local refusal, gRPC selects P again. Once both permits are held, gRPC rechecks the
-   selected P's KV cache to account for work saved during the wait.
+3. Select P for the turn. Remote work waits for a P permit and
+   releases it after the P body ends. A local D-only attempt skips the
+   P permit. After a guarded local refusal, gRPC selects P again. Once both
+   permits are held, gRPC rechecks the selected P's KV cache to account for
+   work saved during the wait. If that P is already unavailable, a turn on
+   the warm protocol returns HTTP 503 instead of joining the permit queue.
+   A turn declined to the cold path still waits.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before
    reuse. TTL retention keeps a Program seat independently of execution permits.
@@ -265,7 +272,7 @@ remain Router 503s.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target. Decode-only multi-prompt `/v1/completions` skips this gate |
 | `max_decode_requests_per_target` | `0` | Maximum dispatched Program requests per D rank. Zero disables this gate. |
 | `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |

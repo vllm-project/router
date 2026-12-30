@@ -279,6 +279,7 @@ def _run_cell(case_file: Path, concurrency: int, competitor: str | None = None) 
         "tracelab-ci-uniform-28.jsonl": (8, 28),
         AGENTX_TRACE_FILE: (16, 34),
         AGENTX_MERGE_TRACE_FILE: (16, 64),
+        "agentx-l4-pd-bypass-c8.jsonl": (8, 38),
     }[trace_file]
     expected_waves = ()
     if trace_file in (AGENTX_TRACE_FILE, AGENTX_MERGE_TRACE_FILE):

@@ -75,6 +75,10 @@ struct Router {
     kv_aware_completion_history: bool,
     session_affinity: config::SessionAffinityMode,
     session_affinity_ttl_secs: u64,
+    prefill_session_affinity: Option<config::SessionAffinityMode>,
+    decode_session_affinity: Option<config::SessionAffinityMode>,
+    prefill_session_affinity_ttl_secs: Option<u64>,
+    decode_session_affinity_ttl_secs: Option<u64>,
     prefix_preparation_timeout_ms: u64,
     pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
@@ -160,6 +164,8 @@ struct Router {
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
+    // JSON encoder orchestration. Appended so existing positional slots stay put.
+    epd_config: Option<String>,
 }
 
 impl Router {
@@ -268,7 +274,6 @@ impl Router {
         });
 
         Ok(config::RouterConfig {
-            epd: None,
             mode,
             pd_kv_event_sources: sources.pd,
             pd_worker_pairs: config::parse_pd_worker_pairs(&self.pd_pair)?,
@@ -316,8 +321,20 @@ impl Router {
             disable_circuit_breaker: self.disable_circuit_breaker,
             kv_aware_session_affinity_ttl_secs: self.kv_aware_session_affinity_ttl_secs,
             kv_aware_completion_history: self.kv_aware_completion_history,
+            epd: self
+                .epd_config
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|e| config::ConfigError::ValidationFailed {
+                    reason: format!("Invalid --epd-config: {e}"),
+                })?,
             session_affinity: self.session_affinity,
             session_affinity_ttl_secs: self.session_affinity_ttl_secs,
+            prefill_session_affinity: self.prefill_session_affinity,
+            decode_session_affinity: self.decode_session_affinity,
+            prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -460,7 +477,12 @@ impl Router {
         pd_bypass_p_busy_ratio = None,
         worker_metric_label = String::from("slot"),
         allow_plaintext_grpc_worker_auth = false,
-        kv_aware_completion_history = false
+        kv_aware_completion_history = false,
+        prefill_session_affinity = None,
+        decode_session_affinity = None,
+        prefill_session_affinity_ttl_secs = None,
+        decode_session_affinity_ttl_secs = None,
+        epd_config = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -556,19 +578,30 @@ impl Router {
         worker_metric_label: String,
         allow_plaintext_grpc_worker_auth: bool,
         kv_aware_completion_history: bool,
+        prefill_session_affinity: Option<String>,
+        decode_session_affinity: Option<String>,
+        prefill_session_affinity_ttl_secs: Option<u64>,
+        decode_session_affinity_ttl_secs: Option<u64>,
+        epd_config: Option<String>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let session_affinity = match session_affinity.as_str() {
-            "off" => config::SessionAffinityMode::Off,
-            "hard" => config::SessionAffinityMode::Hard,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "session_affinity must be 'off' or 'hard', got {other:?}"
-                )))
-            }
+        let parse_session_affinity = |field: &str, value: &str| match value {
+            "off" => Ok(config::SessionAffinityMode::Off),
+            "hard" => Ok(config::SessionAffinityMode::Hard),
+            "soft" => Ok(config::SessionAffinityMode::Soft),
+            other => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{field} must be 'off', 'hard', or 'soft', got {other:?}"
+            ))),
         };
+        let session_affinity = parse_session_affinity("session_affinity", &session_affinity)?;
+        let prefill_session_affinity = prefill_session_affinity
+            .map(|value| parse_session_affinity("prefill_session_affinity", &value))
+            .transpose()?;
+        let decode_session_affinity = decode_session_affinity
+            .map(|value| parse_session_affinity("decode_session_affinity", &value))
+            .transpose()?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -597,6 +630,10 @@ impl Router {
             kv_aware_completion_history,
             session_affinity,
             session_affinity_ttl_secs,
+            prefill_session_affinity,
+            decode_session_affinity,
+            prefill_session_affinity_ttl_secs,
+            decode_session_affinity_ttl_secs,
             prefix_preparation_timeout_ms,
             pd_prefill_bypass: PdPrefillBypassConfig {
                 max_tokens: pd_bypass_d_max_tokens
@@ -683,6 +720,7 @@ impl Router {
             otlp_traces_endpoint,
             kv_connector,
             program_scheduling_config_json,
+            epd_config,
         })
     }
 
@@ -813,5 +851,31 @@ mod tests {
                 && error.contains("nixl, mooncake, mooncake-v2, moriio"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn python_epd_config_survives_config_conversion() {
+        let router = Router {
+            epd_config: Some(r#"{"encoder_urls":["http://e0:8000"]}"#.into()),
+            worker_urls: vec!["http://pd0:8000".into()],
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let config = router.to_router_config().unwrap();
+        assert_eq!(
+            config.epd.unwrap().encoder_urls,
+            vec!["http://e0:8000".to_string()]
+        );
+    }
+
+    #[test]
+    fn python_epd_config_rejects_invalid_json() {
+        let router = Router {
+            epd_config: Some("{".into()),
+            kv_connector: "nixl".into(),
+            ..Router::default()
+        };
+        let error = router.to_router_config().unwrap_err().to_string();
+        assert!(error.contains("Invalid --epd-config"), "{error}");
     }
 }

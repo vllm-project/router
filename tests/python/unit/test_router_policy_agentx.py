@@ -52,6 +52,7 @@ def replay_dependencies(tmp_path, monkeypatch):
         "pd_merge_kv_aware_affinity",
         "pd_disagg_cache_aware",
         "pd_disagg_kv_aware",
+        "pd_disagg_kv_aware_bypass_baseline",
         "pd_disagg_kv_aware_bypass",
     )
 )
@@ -115,7 +116,7 @@ def test_pd_bypass_matches_kv_replay_except_for_bypass_flags(replay_dependencies
             SimpleNamespace(case=case, ports=ports)
         )
 
-    off, off_cmd = load("pd_disagg_kv_aware")
+    off, off_cmd = load("pd_disagg_kv_aware_bypass_baseline")
     on, on_cmd = load("pd_disagg_kv_aware_bypass")
     for field in ("runtime", "workers", "benchmark_params"):
         assert on[field] == off[field]

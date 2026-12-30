@@ -191,7 +191,7 @@ impl PrefillBypass {
             let dp = pd.intra_node_data_parallel_size;
             state.track_zmq_decodes(Box::new(move |registrations| {
                 let instances = registry.registrations(Decode);
-                PdRuntime::expand_discovery_candidates(instances, Decode, dp, |url, owner| {
+                super::super::discovered_workers::expand(instances, Decode, dp, |url, owner| {
                     registrations.insert(url.to_owned(), owner.clone());
                 })
             }));
@@ -215,7 +215,7 @@ impl PrefillBypass {
                     let revision = router.worker_registry.revision();
                     if let Some(services) = &services {
                         for (url, owner, _) in services.registrations(ServiceType::Prefill) {
-                            let base = PdRuntime::discovered_base_url(&url);
+                            let base = super::super::discovered_workers::base_url(&url);
                             targets.entry(base).or_default().push(owner);
                         }
                     } else {
@@ -328,6 +328,15 @@ impl PdRuntime {
         if !confirmed {
             return None;
         }
+        // Check only D before repricing and revalidating the registration.
+        // A refused attempt must leave the split retry free to check its own pair.
+        let mut local = prepared.clone();
+        if let Err(response) = self
+            .preflight_grpc(&mut local, None, decode.url(), Some(deadline))
+            .await
+        {
+            return Some(response);
+        }
         let prices = state.reprice_grpc_prefill(Stage::Decode, decode, request, prompts)?;
         let mut worker_limit = 0;
         let attempt = self.pd_router.pd_load.admit_program_if(
@@ -390,7 +399,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_decode_request(decode.base_url());
         let rpc = self.grpc_frontend.dispatch_decode_observed(
             decode.url(),
-            prepared.clone(),
+            local,
             uuid::Uuid::new_v4().to_string(),
             Some(serde_json::json!({
                 "do_remote_prefill": false,

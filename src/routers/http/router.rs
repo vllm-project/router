@@ -10,6 +10,7 @@ use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{http_cache_read_fallback, prepare_http_kv_inputs};
+use crate::backend::sse::{sse_forward_channel, HandOff, SseForward};
 use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
@@ -66,83 +67,9 @@ use runtime::WorkerAttempt;
 use runtime::{hold_request_load_until_body_done, RequestLoadGuard};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn, Instrument};
-
-/// Number of upstream body chunks the Router is willing to hold on behalf of a
-/// client that is not reading.
-///
-/// The forwarding task hands bytes over one chunk at a time, so this queue is
-/// the only Router-owned buffer on a streaming response. When it is unbounded
-/// the task pulls from the worker as fast as the worker produces, no matter how
-/// fast the client reads, and a stalled reader turns into unbounded memory.
-///
-/// This bounds the number of held chunks, not bytes: Router-owned memory on a
-/// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
-/// socket buffers, and nothing here caps how large a single upstream chunk can
-/// be. Size it as a queue depth, not as an RSS ceiling.
-const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
-
-/// The forwarding outcome, shared by the producer and the response body.
-///
-/// The forwarder can be parked on a full queue when the worker's stream fails,
-/// and it must not wait for a slot: the request is over, so its accounting has
-/// to finish. Recording the failure in a slot that never blocks lets the
-/// forwarder end immediately while the body still reports a truncated stream
-/// rather than a clean end of body. The body reads the slot only once the queue
-/// is drained, so the frames already handed over still reach the client first.
-/// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
-/// the body, which does not have a separate waker for this slot.
-struct SseForwardState {
-    terminal: Mutex<Option<String>>,
-    route: String,
-    stop_recorded: AtomicBool,
-}
-
-impl SseForwardState {
-    fn set_error(&self, message: String) {
-        let mut slot = self.terminal.lock();
-        if slot.is_none() {
-            *slot = Some(message);
-        }
-    }
-
-    fn take_error(&self) -> Option<String> {
-        self.terminal.lock().take()
-    }
-
-    fn record_stop(&self, reason: &'static str) {
-        if !self.stop_recorded.swap(true, Ordering::Relaxed) {
-            RouterMetrics::record_sse_forward_stop(&self.route, reason);
-        }
-    }
-}
-
-/// Result of handing a frame to the downstream response body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandOff {
-    Sent,
-    ClientGone,
-    StallTimeout,
-}
-
-/// Hand-off from a forwarding task to the body of a streaming response: data
-/// goes through the bounded queue, the terminal error goes around it.
-pub(crate) struct SseForward {
-    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    /// Maximum wait for capacity on each hand-off, independent of stream age.
-    /// This does not replace the HTTP client's upstream request timeout.
-    stall_timeout: Duration,
-    worker: String,
-    bytes_enqueued: AtomicU64,
-}
 
 impl SseForward {
     // Detached producers must release the traffic guard even if the worker
@@ -159,140 +86,12 @@ impl SseForward {
         tokio::select! {
             biased;
             chunk = stream.next() => chunk,
-            _ = self.tx.closed() => {
+            _ = self.closed() => {
                 *succeeded = false;
                 None
             }
         }
     }
-
-    /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
-    /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
-    pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
-        let len = chunk.len();
-        self.wait_for_capacity(async { self.tx.send(chunk).await.is_ok() }, len)
-            .await
-    }
-
-    pub(crate) async fn send_with_output(
-        &self,
-        chunk: bytes::Bytes,
-        output_frame: Option<&mut OutputFrameProducer>,
-        has_output: bool,
-    ) -> HandOff {
-        match output_frame {
-            Some(frame) => {
-                let len = chunk.len();
-                // Cancelling mid-reservation leaves the output marker unpublished.
-                self.wait_for_capacity(frame.send_bounded(&self.tx, chunk, has_output), len)
-                    .await
-            }
-            None => self.send(chunk).await,
-        }
-    }
-
-    async fn wait_for_capacity(&self, send: impl Future<Output = bool>, len: usize) -> HandOff {
-        tokio::select! {
-            // Prefer a ready send (or receiver closure) when the timer and the
-            // channel both become ready before the task is polled again.
-            biased;
-            sent = send => self.record_send(sent, len),
-            _ = tokio::time::sleep(self.stall_timeout) => self.expire(),
-        }
-    }
-
-    fn record_send(&self, sent: bool, len: usize) -> HandOff {
-        if sent {
-            self.bytes_enqueued.fetch_add(len as u64, Ordering::Relaxed);
-            HandOff::Sent
-        } else {
-            self.state.record_stop("client_gone");
-            HandOff::ClientGone
-        }
-    }
-
-    /// Records the error without waiting for capacity. The caller must then
-    /// return and drop this forwarder so the body wakes to read the error.
-    pub(crate) fn fail(&self, message: String) {
-        self.state.set_error(message);
-    }
-
-    fn expire(&self) -> HandOff {
-        self.state.record_stop("stall_timeout");
-        warn!(
-            worker = %self.worker,
-            route = %self.state.route,
-            bytes_enqueued = self.bytes_enqueued.load(Ordering::Relaxed),
-            stall_timeout_secs = self.stall_timeout.as_secs_f64(),
-            "SSE forwarding stopped while waiting for downstream capacity",
-        );
-        self.fail("Stream error: downstream queue stalled past the hand-off timeout".to_string());
-        HandOff::StallTimeout
-    }
-}
-
-/// Body of a forwarded streaming response: every frame the worker produced,
-/// then the error that ended it, if there was one.
-pub(crate) struct SseForwardBody {
-    rx: ReceiverStream<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    read_terminal: bool,
-}
-
-impl Stream for SseForwardBody {
-    type Item = Result<bytes::Bytes, String>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.rx).poll_next(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
-            // The queue is drained, which is the first moment the client can be
-            // told the stream failed without losing frames it is owed.
-            Poll::Ready(None) if !this.read_terminal => {
-                this.read_terminal = true;
-                Poll::Ready(this.state.take_error().map(Err))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl Drop for SseForwardBody {
-    fn drop(&mut self) {
-        let rx = self.rx.as_ref();
-        // The HTTP server may drop a fully delivered body without polling EOF.
-        if !self.read_terminal && (!rx.is_closed() || !rx.is_empty()) {
-            self.state.record_stop("client_gone");
-        }
-    }
-}
-
-pub(crate) fn sse_forward_channel(
-    stall_timeout: Duration,
-    worker: &str,
-    route: &str,
-) -> (SseForward, SseForwardBody) {
-    let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
-    let state = Arc::new(SseForwardState {
-        terminal: Mutex::new(None),
-        route: route.to_owned(),
-        stop_recorded: AtomicBool::new(false),
-    });
-    (
-        SseForward {
-            tx,
-            state: state.clone(),
-            stall_timeout,
-            worker: worker.to_owned(),
-            bytes_enqueued: AtomicU64::new(0),
-        },
-        SseForwardBody {
-            rx: ReceiverStream::new(rx),
-            state,
-            read_terminal: false,
-        },
-    )
 }
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
@@ -344,6 +143,9 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    /// Taken when the response body will report the outcome; otherwise the
+    /// caller records it from the status.
+    outcome: &'a mut Option<runtime::WorkerOutcome>,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -509,9 +311,18 @@ impl Router {
         for url in &worker_urls {
             validate_http_rank(url, ctx.router_config.intra_node_data_parallel_size)?;
         }
+        let encoder_urls = ctx
+            .router_config
+            .epd
+            .as_ref()
+            .map(|epd| epd.encoder_urls.as_slice())
+            .unwrap_or(&[]);
         let worker_auth = crate::backend::WorkerAuth::new(
             ctx.router_config.api_key.as_deref(),
-            worker_urls.iter().map(String::as_str),
+            worker_urls
+                .iter()
+                .map(String::as_str)
+                .chain(encoder_urls.iter().map(String::as_str)),
             ctx.router_config.allow_plaintext_grpc_worker_auth,
         )?;
         let default_policy = ctx.policy_registry.get_default_policy();
@@ -558,7 +369,10 @@ impl Router {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
         }
-        .with_worker_auth(worker_auth.clone());
+        .with_worker_auth(worker_auth.clone())
+        .with_sse_stall_timeout(Duration::from_secs(
+            ctx.router_config.sse_forward_stall_timeout_secs,
+        ));
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
             Self::wait_for_healthy_workers_with_auth(
@@ -703,6 +517,20 @@ impl Router {
                     .iter()
                     .map(|worker| worker.url()),
             )?;
+            let consumer_urls: Vec<String> = ctx
+                .worker_registry
+                .get_by_type(&WorkerType::Regular)
+                .iter()
+                .map(|worker| worker.url().to_string())
+                .collect();
+            super::epd::EncoderStage::refuse_without_prompt_media(
+                config,
+                &consumer_urls,
+                ctx.router_config.worker_startup_timeout_secs,
+                ctx.router_config.worker_startup_check_interval_secs,
+                &worker_auth,
+            )
+            .await?;
         }
 
         // Setup load monitoring for PowerOfTwo policy
@@ -717,6 +545,7 @@ impl Router {
             let client_clone = ctx.client.clone();
             let monitor_api_key = ctx.router_config.api_key.clone();
 
+            let monitor_workers = ctx.worker_registry.clone();
             Some(Arc::new(tokio::spawn(async move {
                 Self::monitor_worker_loads(
                     monitor_urls,
@@ -725,6 +554,7 @@ impl Router {
                     policy_clone,
                     client_clone,
                     monitor_api_key,
+                    monitor_workers,
                 )
                 .await;
             })))
@@ -1254,7 +1084,8 @@ impl Router {
 
     /// Build the pre-dispatch input-token fact for one attempt.
     ///
-    /// A prepared chat carries the exact IDs the Engine will receive. A
+    /// A prepared chat carries the exact IDs the Engine will receive, except
+    /// gRPC EPD media not yet expanded by the encoder stage. A
     /// token-ID prompt already *is* the Engine input, so the client array
     /// length is the exact fact even on the transparent HTTP path. Every other
     /// shape returns `None` and keeps the byte estimator.
@@ -1274,13 +1105,10 @@ impl Router {
         if !scheduler.prepared_token_pool_enabled(model_pool) {
             return None;
         }
-        if let Some(prepared) = prepared {
-            let tokens = prepared.tokenized.token_ids.len();
+        let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
+        if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
-                let fingerprint = prepared_chat_fingerprint(
-                    prepared.request.as_ref(),
-                    prepared.tokenized.encode_backend,
-                );
+                let fingerprint = prepared_chat_fingerprint(prepared);
                 return Some(TokenFacts::prepared_token_ids(tokens, fingerprint));
             }
         }
@@ -1822,11 +1650,18 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
-        let prepared = match (pool, typed_req.grpc_request()) {
+        let mut prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
             {
-                match self.frontend.prepare(chat.clone()).await {
+                // Experimental gRPC EPD: media render as markers, expanded by
+                // the encoder stage below.
+                let prepared = if self.epd.is_some() {
+                    self.frontend.prepare_with_media(chat.clone()).await
+                } else {
+                    self.frontend.prepare(chat.clone()).await
+                };
+                match prepared {
                     Ok(prepared) => Some(prepared),
                     Err(error) => {
                         return (prepare_error_status(&error), error.to_string()).into_response();
@@ -1893,6 +1728,20 @@ impl Router {
             }
             _ => None,
         };
+        // Experimental gRPC EPD: encode before admission and selection so both
+        // see PD's exact prompt. Mooncake needs the consumer first; dispatch
+        // encodes then.
+        if let (Some(epd), Some(prepared)) = (&self.epd, prepared.as_mut()) {
+            if !epd.encodes_after_selection() {
+                if let Err(error) = epd
+                    .prepare_grpc(&self.frontend, prepared, "", headers)
+                    .await
+                {
+                    RouterMetrics::record_request_error(route, "encoder_error");
+                    return error.into_response();
+                }
+            }
+        }
 
         // Build the token fact once per request, not per retry attempt. Only
         // request extra Engine usage when there is an actual fact to verify;
@@ -1919,7 +1768,7 @@ impl Router {
             grpc_tokens: prepared
                 .as_ref()
                 .filter(|_| !is_http)
-                .map(|prepared| prepared.tokenized.token_ids.as_ref()),
+                .map(|prepared| prepared.routing_token_ids()),
             identity,
             tokens: ProgramTokenEvidence {
                 prepared: prepared_facts,
@@ -1941,13 +1790,21 @@ impl Router {
         let prepared = &prepared;
         let injected_body = &injected_body;
         let completion = completion.as_ref();
+        let cache_tokens = prepared
+            .as_ref()
+            .filter(|_| !is_http)
+            .map(|prepared| prepared.cache_routing_token_ids());
         let placement = typed_placement::TypedPlacement::new(
             self,
             typed_req,
             headers,
             route,
             model_id,
-            arrival.grpc_tokens,
+            prepared
+                .as_ref()
+                .filter(|_| !is_http)
+                .map(|prepared| prepared.routing_token_ids()),
+            cache_tokens.as_deref(),
             completion,
         );
         let placement = &placement;
@@ -2023,7 +1880,13 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
-                } = WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+                } = WorkerAttempt::start(
+                    selection,
+                    policy.as_ref(),
+                    program_completion.is_some(),
+                    pin.as_ref()
+                        .is_some_and(|pin| pin.needs_request_load(policy.name())),
+                );
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -2032,6 +1895,7 @@ impl Router {
                         worker.url(),
                     )
                 });
+                let mut outcome = Some(self.worker_outcome(worker.clone()));
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -2047,16 +1911,31 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            outcome: &mut outcome,
                         },
                         program_completion,
                     )
                     .instrument(runtime::dispatch_span(decision_trace.as_ref()))
                     .await;
 
-                // Client errors (4xx) are not worker failures - only server errors (5xx)
-                // should count against the circuit breaker.
                 let status = response.status();
-                self.record_worker_outcome(worker.as_ref(), status);
+                if response
+                    .extensions()
+                    .get::<super::epd::EncoderStageFailure>()
+                    .is_some()
+                {
+                    return response;
+                }
+                // A capability mismatch only rules this worker out for the
+                // current request. Keep its existing circuit-breaker state.
+                if let Some(outcome) = outcome.filter(|_| {
+                    response
+                        .extensions()
+                        .get::<crate::backend::grpc::ChatCapabilityMismatch>()
+                        .is_none()
+                }) {
+                    outcome.record_status(status);
+                }
                 if is_retryable_status(status)
                     && (kv_aware_ops(policy.as_ref()).is_some() || pin.is_some())
                 {
@@ -2065,9 +1944,14 @@ impl Router {
 
                 response
             },
-            // Do not restart the KV admission deadline after a local timeout.
-            |res, _| {
+            // should_retry predicate. Encoder-stage failures and local
+            // ScheduleError timeouts are not retried as worker faults.
+            |res, _attempt| {
                 is_retryable_status(res.status())
+                    && res
+                        .extensions()
+                        .get::<super::epd::EncoderStageFailure>()
+                        .is_none()
                     && res.extensions().get::<ScheduleError>().is_none()
             },
             // on_backoff hook
@@ -2084,7 +1968,12 @@ impl Router {
             let duration = start.elapsed();
             RouterMetrics::record_request(route);
             RouterMetrics::record_generate_duration(duration);
-        } else if !is_retryable_status(response.status()) {
+        } else if !is_retryable_status(response.status())
+            && response
+                .extensions()
+                .get::<super::epd::EncoderStageFailure>()
+                .is_none()
+        {
             RouterMetrics::record_request_error(route, "non_retryable_error");
         }
 
@@ -2218,6 +2107,13 @@ impl Router {
 
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         validate_http_rank(worker_url, self.intra_node_data_parallel_size)?;
+        if let Some(error) = self
+            .epd
+            .as_ref()
+            .and_then(|epd| epd.worker_error(worker_url, self.intra_node_data_parallel_size))
+        {
+            return Err(error);
+        }
         if self
             .program_scheduler
             .as_ref()
@@ -2275,6 +2171,13 @@ impl Router {
 
             match health_result {
                 Ok(()) => {
+                    if self.epd.as_ref().is_some_and(|epd| epd.uses_grpc_handoff()) {
+                        crate::backend::control::refuse_grpc_epd_without_prompt_media(
+                            [worker_url],
+                            self.frontend.worker_auth(),
+                        )
+                        .await?;
+                    }
                     if self.intra_node_data_parallel_size > 1 {
                         // Expand worker URL into multiple DP-aware URLs based on configured intra_node_data_parallel_size
                         // (e.g., "http://host:8000" → "http://host:8000@0", "@1", etc.)
@@ -2474,6 +2377,7 @@ impl Router {
         policy: Arc<dyn LoadBalancingPolicy>,
         client: Client,
         api_key: Option<String>,
+        workers: Arc<WorkerRegistry>,
     ) {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
 
@@ -2482,15 +2386,18 @@ impl Router {
 
             let mut loads = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) =
-                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await
-                {
-                    loads.insert(url.clone(), load);
-                }
+                super::worker_load::insert_probe(
+                    &mut loads,
+                    url.clone(),
+                    Self::get_worker_load_static(&client, url, api_key.as_deref()).await,
+                );
             }
 
-            // An empty poll clears the last samples so selection uses local load.
-            policy.update_loads(&loads);
+            // An all-zero poll is tracking disabled. An all-error poll must
+            // not keep the previous ranking. Both publish an empty map.
+            let loads = super::worker_load::loads_for_policy(loads);
+            let locals = super::worker_load::local_loads(&workers);
+            policy.on_sampled_loads(&loads, &locals);
             if tx.send(loads).is_err() {
                 break;
             }
@@ -3100,8 +3007,13 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
-        let attempt =
-            WorkerAttempt::start(selection, policy.as_ref(), program_completion.is_some());
+        let attempt = WorkerAttempt::start(
+            selection,
+            policy.as_ref(),
+            program_completion.is_some(),
+            pin.as_ref()
+                .is_some_and(|pin| pin.needs_request_load(policy.name())),
+        );
         self.send_transparent_request(
             dispatch::TransparentDispatch {
                 headers,

@@ -302,7 +302,7 @@ def test_dynamo_system_ports_fit_native_i16(tmp_path, monkeypatch):
 
 def test_competitor_selection_is_opt_in():
     ordinary = set(_scenario_cells())
-    assert len(ordinary) == 6
+    assert len(ordinary) == 7
     assert set(_scenario_cells(program=True)) == {
         (CASES / f"pd_{layout}_program_kv_aware.json", 8)
         for layout in ("merge", "disagg")

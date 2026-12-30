@@ -25,7 +25,7 @@ for name in names:
 Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
 PY
 uv pip install --python "$(command -v python)" --torch-backend=cu130 \
-    --constraint "$constraints" vllm==0.30.0 agentinfer==0.2.0 "${packages[@]}"
+    --constraint "$constraints" vllm agentinfer "${packages[@]}"
 
 if [[ "$1" == smg ]]; then
     python -m smg.cli launch --help >/dev/null
