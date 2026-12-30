@@ -8,6 +8,8 @@
 //!   cargo test --features cpu,ready --test grpc_epd_routing
 
 mod common;
+#[path = "grpc_epd_routing/matrix.rs"]
+mod matrix;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,7 +134,8 @@ fn fail_next(server: &MockVllmRsServer) {
 fn epd_config(encoder: &MockVllmRsServer, control: Option<(&str, &str)>) -> RouterConfig {
     RouterConfig {
         policy: PolicyConfig::RoundRobin,
-        worker_startup_timeout_secs: 5,
+        // Allow for parallel loopback server startup on high-core CI hosts.
+        worker_startup_timeout_secs: 15,
         disable_retries: true,
         epd: Some(EpdConfig {
             encoder_urls: vec![encoder.grpc_url.clone()],
