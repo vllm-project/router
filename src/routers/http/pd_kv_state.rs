@@ -218,24 +218,27 @@ impl PdKvState {
         }
         // Explicit KV sources opt out of endpoint discovery. Never guess a
         // metrics address for a gRPC worker or forward a global credential.
-        let revision = registry.revision();
         let workers = registry.get_prefill_workers();
-        let targets: Vec<_> = workers
+        let snapshot: HashMap<_, _> = workers
             .iter()
             .filter(|w| {
                 w.is_healthy()
                     && !crate::backend::is_grpc_url(w.base_url())
                     && !static_sources.contains(w.base_url())
             })
+            .map(|w| (w.url(), w))
+            .collect();
+        if snapshot.len() < 2 {
+            return;
+        }
+        let targets: Vec<_> = snapshot
+            .values()
             .map(|w| ProgramTarget {
                 id: w.url().to_owned(),
                 base_url: w.base_url().to_owned(),
                 dp_rank: w.dp_rank(),
             })
             .collect();
-        if targets.len() < 2 {
-            return;
-        }
         let start = Instant::now();
         let (samples, _) = VllmMetricsObservationProvider::new(self.client.clone(), None)
             .with_request_timeout(REFRESH_TICK / 2)
@@ -243,11 +246,12 @@ impl PdKvState {
             .observe(&targets)
             .await;
         for sample in samples {
-            let Some(worker) = registry.get_by_url(&sample.target_id) else {
+            // A replacement at the same URL must never inherit the old sample.
+            let Some(&worker) = snapshot.get(sample.target_id.as_str()) else {
                 continue;
             };
-            if registry.revision() != revision {
-                break;
+            if !registry.is_current(worker) {
+                continue;
             }
             if let (Some(load), Some(running), Some(waiting)) = (
                 worker.load_state(),
