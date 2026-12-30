@@ -7790,6 +7790,118 @@ mod tests {
         assert_eq!(credited, [(true, Some(0)), (false, Some(1024))]);
     }
 
+    /// A gated gRPC chat checks its pair before either Generate RPC, after
+    /// admission has recorded the prompt on the session pin. A refused check
+    /// never reaches P, so under `--least-load-signal tokens` the pin keeps
+    /// the prompt P last computed. The ungated control reaches P's Generate.
+    #[tokio::test]
+    async fn a_refused_grpc_preflight_leaves_the_session_pin_prompt() {
+        use crate::config::{LeastLoadSignal, RouterConfig, SessionAffinityMode};
+        use crate::protocols::spec::ChatCompletionRequest;
+
+        // Nothing listens on either port, so every gRPC call fails at once.
+        let closed = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("grpc://{}", listener.local_addr().unwrap())
+        };
+        let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            closed(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(closed(), WorkerType::Decode));
+        let router = router_for(RouterConfig {
+            mode: pd_mode(),
+            kv_connector: KvConnector::Nixl,
+            prefill_session_affinity: Some(SessionAffinityMode::Hard),
+            least_load_signal: LeastLoadSignal::Tokens,
+            ..Default::default()
+        })
+        .await;
+        router.runtime.policy_registry.set_prefill_policy(Arc::new(
+            crate::policies::LeastLoadPolicy::with_prefill_signal(LeastLoadSignal::Tokens),
+        ));
+        let registry = &router.runtime.pd_router.worker_registry;
+        registry.register(prefill.clone());
+        registry.register(decode.clone());
+        router.pin_test_token_ids(vec![1, 2, 3]);
+        let (prefills, decodes) = ([prefill.clone()], [decode.clone()]);
+        let chat = |text: &str| -> ChatCompletionRequest {
+            serde_json::from_value(json!({
+                "model": "test",
+                "messages": [{"role": "user", "content": text}],
+                "max_tokens": 8,
+            }))
+            .unwrap()
+        };
+        let long = "a".repeat(4096);
+        let next_turn = chat(&format!("{long}more"));
+
+        let mut credited = Vec::new();
+        for (session, gated) in [("s-refused", true), ("s-control", false)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", session.parse().unwrap());
+            let admit = |body: &ChatCompletionRequest| {
+                let body = serde_json::to_value(body).unwrap();
+                let router = &router;
+                let (prefills, decodes, headers) = (&prefills, &decodes, &headers);
+                async move {
+                    router
+                        .runtime
+                        .admit_pair(
+                            prefills,
+                            decodes,
+                            &body,
+                            "/v1/chat/completions",
+                            Some(headers),
+                            false,
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                        .selection
+                }
+            };
+            admit(&chat("hello")).await;
+
+            let second = chat(&long);
+            let mut prepared = router
+                .runtime
+                .grpc_frontend
+                .prepare(second.clone())
+                .await
+                .unwrap();
+            if gated {
+                prepared.handle.engine_reasoning_gate = Some(Arc::new(Default::default()));
+            }
+            assert_eq!(prepared.requires_chat_preflight(), gated);
+            let workers = router.runtime.available_grpc_workers().unwrap();
+            let response = router
+                .route_prepared_grpc(
+                    serde_json::to_value(&second).unwrap(),
+                    "/v1/chat/completions",
+                    Some(&headers),
+                    prepared,
+                    workers,
+                )
+                .await;
+            assert!(!response.status().is_success(), "{session}");
+            assert_eq!((prefill.load(), decode.load()), (0, 0), "{session}");
+
+            let third = admit(&next_turn).await;
+            assert_eq!(
+                third.prefill.affinity_outcome,
+                Some("sticky_hit"),
+                "{session}"
+            );
+            credited.push((gated, third.prefill.credited_prefix_tokens));
+        }
+        // Refused: the pin still holds "hello". Control: P was sent the long
+        // prompt, so the next turn is credited its whole blocks.
+        assert_eq!(credited, [(true, Some(0)), (false, Some(1024))]);
+    }
+
     #[tokio::test]
     async fn several_prompts_skip_prefill_only_where_decode_copies_its_handoff() {
         let prefill = nixl_prefill_worker();

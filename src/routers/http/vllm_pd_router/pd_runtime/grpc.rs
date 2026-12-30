@@ -461,6 +461,8 @@ impl PdRuntime {
             )
             .await
         {
+            // P never ran: the session pin gets its previous prompt back.
+            attempt.skip_prefill();
             attempt.release();
             return response;
         }
@@ -474,6 +476,7 @@ impl PdRuntime {
                     .as_ref()
                     .is_some_and(|turn| !turn.observations.dispatch_is_current(turn.dispatch))
             {
+                attempt.skip_prefill();
                 attempt.release();
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
