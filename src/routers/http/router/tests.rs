@@ -3036,6 +3036,7 @@ struct HttpKvFixture {
     loads: Arc<Mutex<Vec<(usize, crate::policies::LoadSample)>>>,
     fail_first: Arc<AtomicBool>,
     hold_json_open: Arc<AtomicBool>,
+    scale_out_disabled: Arc<AtomicBool>,
 }
 
 impl Drop for HttpKvFixture {
@@ -3079,6 +3080,7 @@ async fn http_kv_fixture_with_options(
     let loads = Arc::new(Mutex::new(Vec::new()));
     let fail_first = Arc::new(AtomicBool::new(false));
     let hold_json_open = Arc::new(AtomicBool::new(false));
+    let scale_out_disabled = Arc::new(AtomicBool::new(false));
     let mut servers = Vec::new();
     let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
     for (worker_index, prompts) in inputs.iter().cloned().enumerate() {
@@ -3086,12 +3088,14 @@ async fn http_kv_fixture_with_options(
         let dispatch_loads = loads.clone();
         let fail_first = fail_first.clone();
         let hold_json_open = hold_json_open.clone();
+        let scale_out_disabled = scale_out_disabled.clone();
         let policy = router.policy_registry.get_default_policy();
         let app = axum::Router::new().fallback(post(move |OriginalUri(uri): OriginalUri, headers: HeaderMap, Json(body): Json<serde_json::Value>| {
             let prompts = prompts.clone(); let captured = captured.clone();
             let (dispatch_loads, policy) = (dispatch_loads.clone(), policy.clone());
             let fail_first = fail_first.clone();
             let hold_json_open = hold_json_open.clone();
+            let scale_out_disabled = scale_out_disabled.clone();
             async move {
                 let path = uri.path().to_string();
                 let stream = body["stream"] == true;
@@ -3104,6 +3108,9 @@ async fn http_kv_fixture_with_options(
                     if prompts.is_empty() {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if scale_out_disabled.load(Ordering::SeqCst) {
+                        return crate::backend::preprocess::disabled_scale_out_response();
                     }
                     if !render_available { return StatusCode::NOT_FOUND.into_response(); }
                     let features = if with_image {
@@ -3212,6 +3219,7 @@ async fn http_kv_fixture_with_options(
         loads,
         fail_first,
         hold_json_open,
+        scale_out_disabled,
     }
 }
 
@@ -3278,7 +3286,11 @@ fn assert_history_idle(kv: &KvAwarePolicy, workers: &[Arc<dyn Worker>]) {
 /// hit the cache aware tree instead of the least loaded fallback.
 #[tokio::test]
 async fn messages_cache_aware_routing_uses_prepared_prefixes() {
-    for render_available in [true, false] {
+    for render_error in [
+        None,
+        Some(StatusCode::NOT_FOUND),
+        Some(StatusCode::FORBIDDEN),
+    ] {
         use axum::{extract::OriginalUri, routing::post};
         let mut router = create_test_regular_router();
         router.worker_registry = Arc::new(WorkerRegistry::new());
@@ -3304,8 +3316,15 @@ async fn messages_cache_aware_routing_uses_prepared_prefixes() {
                         captured
                             .lock()
                             .push((worker_index, path.clone(), body.clone()));
-                        if path == "/v1/messages/render" && !render_available {
-                            return StatusCode::NOT_FOUND.into_response();
+                        if path == "/v1/messages/render" {
+                            match render_error {
+                                Some(StatusCode::FORBIDDEN) => {
+                                    return crate::backend::preprocess::disabled_scale_out_response(
+                                    )
+                                }
+                                Some(status) => return status.into_response(),
+                                None => {}
+                            }
                         }
                         if path == "/tokenize" || path == "/v1/messages/render" {
                             // One token per byte of the conversation text.
@@ -3360,7 +3379,7 @@ async fn messages_cache_aware_routing_uses_prepared_prefixes() {
                 2,
                 "each worker renders its own prompt"
             );
-            if render_available {
+            if render_error.is_none() {
                 assert_eq!(count("/tokenize"), 0);
             } else {
                 let tokenize: Vec<_> = calls.iter().filter(|(_, p, _)| p == "/tokenize").collect();
@@ -4340,22 +4359,31 @@ async fn http_chat_shapes_preserve_full_render_and_dispatch_payloads() {
 
 #[tokio::test]
 async fn http_render_uses_each_workers_own_tokens_and_batch_prefixes() {
-    let a = vec![1, 2, 3, 4, 5, 6];
-    let b = vec![11, 12, 13, 14, 15, 16];
-    let fixture = http_kv_fixture([vec![a.clone(), a], vec![b.clone(), b]], 1, true).await;
-    let request: CompletionRequest =
-        serde_json::from_value(serde_json::json!({"prompt":["one","two"]})).unwrap();
-    assert_eq!(
-        selected_http_worker(
-            fixture
-                .router
-                .route_typed_request(None, &request, "/v1/completions", None)
-                .await
-        )
-        .await,
-        1
-    );
-    assert_eq!(fixture.workers[1].load(), 1);
+    for scale_out_disabled in [false, true] {
+        let a = vec![1, 2, 3, 4, 5, 6];
+        let b = vec![11, 12, 13, 14, 15, 16];
+        let fixture = http_kv_fixture([vec![a.clone(), a], vec![b.clone(), b]], 1, true).await;
+        fixture
+            .scale_out_disabled
+            .store(scale_out_disabled, Ordering::SeqCst);
+        let request: CompletionRequest =
+            serde_json::from_value(serde_json::json!({"prompt":["one","two"]})).unwrap();
+        assert_eq!(
+            selected_http_worker(
+                fixture
+                    .router
+                    .route_typed_request(None, &request, "/v1/completions", None)
+                    .await
+            )
+            .await,
+            1
+        );
+        assert_eq!(fixture.workers[1].load(), 1);
+        // Without render, each worker tokenizes both prompts.
+        let calls = fixture.calls.lock();
+        let tokenized = calls.iter().filter(|(_, path, _)| path == "/tokenize");
+        assert_eq!(tokenized.count(), if scale_out_disabled { 4 } else { 0 });
+    }
 }
 
 #[tokio::test]
@@ -4571,7 +4599,9 @@ async fn assert_tool_chat_retry_affinity(retry_status: StatusCode, confirmed_cas
                         let render_calls = render_calls.clone();
                         async move {
                             render_calls.fetch_add(1, Ordering::SeqCst);
-                            if confirmed || index == 0 {
+                            if confirmed && index == 1 {
+                                crate::backend::preprocess::disabled_scale_out_response()
+                            } else if index == 0 {
                                 (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"})))
                                     .into_response()
                             } else {

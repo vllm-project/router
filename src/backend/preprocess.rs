@@ -700,6 +700,17 @@ async fn http_input_json(
             }
             return Err("render_unavailable");
         }
+        reqwest::StatusCode::FORBIDDEN => {
+            let original_url = reqwest::Url::parse(&endpoint);
+            let same_url = original_url.is_ok_and(|url| response.url() == &url);
+            if !is_disabled_scale_out(response).await {
+                return Err("preparation_rejected");
+            }
+            if let Some((registry, revision)) = cache_scope.filter(|_| same_url) {
+                registry.remember_missing_preparation_endpoint(endpoint, revision);
+            }
+            return Err("render_unavailable");
+        }
         reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED => {
             return Err("render_unavailable")
         }
@@ -719,14 +730,40 @@ async fn http_input_json(
 /// reports an unknown model in an `error` object. An ambiguous 404 still
 /// allows fallback for this request but cannot disable later probes.
 async fn is_missing_fastapi_route(response: reqwest::Response) -> bool {
+    small_error_body(response)
+        .await
+        .is_some_and(|body| body == serde_json::json!({"detail": "Not Found"}))
+}
+
+/// vLLM 0.32+ registers the render routes but refuses them with this error
+/// unless it runs with `--enable-scale-out`. Any other 403 is a real refusal.
+async fn is_disabled_scale_out(response: reqwest::Response) -> bool {
+    small_error_body(response).await.is_some_and(|body| {
+        body["error"]["type"] == "PermissionDeniedError"
+            && body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Scale-out endpoints are disabled"))
+    })
+}
+
+async fn small_error_body(response: reqwest::Response) -> Option<serde_json::Value> {
     const MAX_ROUTE_ERROR_BYTES: u64 = 256;
-    response
-        .content_length()
-        .is_some_and(|len| len <= MAX_ROUTE_ERROR_BYTES)
-        && response.bytes().await.is_ok_and(|body| {
-            serde_json::from_slice::<serde_json::Value>(&body)
-                .is_ok_and(|body| body == serde_json::json!({"detail": "Not Found"}))
-        })
+    if response.content_length()? > MAX_ROUTE_ERROR_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&response.bytes().await.ok()?).ok()
+}
+
+/// The body of vLLM 0.32+ for a render route without `--enable-scale-out`.
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn disabled_scale_out_response() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let error = serde_json::json!({"error": {
+        "message": "Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.",
+        "type": "PermissionDeniedError", "param": null, "code": 403,
+    }});
+    (axum::http::StatusCode::FORBIDDEN, axum::Json(error)).into_response()
 }
 
 /// Text of a Messages content value, mirroring vLLM's Anthropic conversion:
@@ -2125,6 +2162,86 @@ mod tests {
         registry.register(worker());
         probe(&complete, "/v1/completions").await;
         assert_eq!(counters(), [3, 3, 1]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_scale_out_falls_back_and_is_cached_unlike_other_403s() {
+        use super::{disabled_scale_out_response, prepare_http_token_inputs};
+        use crate::core::WorkerRegistry;
+        use axum::{
+            extract::OriginalUri,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            Json, Router,
+        };
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
+
+        // `/vllm` is a default vLLM 0.32+, `/acl` a proxy that refuses render,
+        // and `/closed` a worker that refuses tokenize too.
+        let renders = Arc::new(AtomicUsize::new(0));
+        let count = renders.clone();
+        let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let count = count.clone();
+            async move {
+                let path = uri.path();
+                if path.ends_with("/render") {
+                    count.fetch_add(1, Relaxed);
+                }
+                match path {
+                    "/vllm/v1/completions/render" | "/closed/v1/completions/render" => {
+                        disabled_scale_out_response()
+                    }
+                    "/acl/v1/completions/render" | "/closed/tokenize" => {
+                        (StatusCode::FORBIDDEN, Json(json!({"detail": "Forbidden"})))
+                            .into_response()
+                    }
+                    "/vllm/tokenize" | "/acl/tokenize" => {
+                        Json(json!({"tokens": [1, 2, 3], "count": 3})).into_response()
+                    }
+                    path => panic!("unexpected probe: {path}"),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let registry = WorkerRegistry::new();
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert("authorization", "Bearer caller".parse().unwrap());
+        let body = json!({"model": "m", "prompt": "hello"});
+
+        // The source or error, and how many render probes two requests make.
+        for (worker, headers, expected, probes) in [
+            ("vllm", Some(&forwarded), Ok("tokenize"), 2),
+            ("vllm", None, Ok("tokenize"), 1),
+            ("vllm", Some(&forwarded), Ok("tokenize"), 2),
+            ("acl", None, Err("preparation_rejected"), 2),
+            ("closed", None, Err("preparation_rejected"), 1),
+        ] {
+            let url = format!("{base}/{worker}");
+            renders.store(0, Relaxed);
+            for _ in 0..2 {
+                let inputs = prepare_http_token_inputs(
+                    &client,
+                    Some(&registry),
+                    vec![url.clone()],
+                    &body,
+                    "/v1/completions",
+                    headers,
+                    None,
+                    Duration::from_secs(1),
+                    false,
+                )
+                .await;
+                let result = inputs[&url].as_ref().map(|input| input.source);
+                assert_eq!(result.map_err(|reason| *reason), expected, "{worker}");
+            }
+            assert_eq!(renders.load(Relaxed), probes, "{worker}, {headers:?}");
+        }
         server.abort();
     }
 
