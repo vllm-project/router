@@ -459,6 +459,7 @@ def test_smg_readiness_shares_worker_deadline(worker_startup, monkeypatch):
 
 def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeypatch):
     run, processes, health_checks = worker_startup
+    monkeypatch.delenv("MIMALLOC_ALLOW_THP", raising=False)
     monkeypatch.setenv("UCX_TLS", "tcp,self")
     handshake_ports = run.ports["handshake"]
     assert len(set(handshake_ports)) == run.case.worker_count
@@ -472,6 +473,7 @@ def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeyp
     ]
     assert [proc.env["CUDA_VISIBLE_DEVICES"] for proc in processes] == run.gpus
     assert all(proc.env["UCX_TLS"] == "tcp,self" for proc in processes)
+    assert all(proc.env["MIMALLOC_ALLOW_THP"] == "0" for proc in processes)
     assert all(proc.poll() is None for proc in processes)
 
 

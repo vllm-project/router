@@ -97,9 +97,16 @@ impl VerifiedPair<'_> {
         };
         if let Some(c) = candidate.as_ref() {
             // A restarted source can reuse the exact same address.
+            let worker_api_key = self.remote.engine_api_key();
             let source = within_queue_deadline(
                 deadline,
-                identify_uncached(self.input.client, &c.source, self.input.headers, cfg),
+                identify_uncached(
+                    self.input.client,
+                    &c.source,
+                    self.input.headers,
+                    worker_api_key.as_deref(),
+                    cfg,
+                ),
             )
             .await?;
             if c.topology_revision != self.revision
@@ -118,6 +125,7 @@ impl VerifiedPair<'_> {
                 .as_ref()
                 .is_some_and(|c| c.source == *d && c.engine == self.de)
         {
+            let worker_api_key = self.remote.engine_api_key();
             within_queue_deadline(
                 deadline,
                 local_prefix(
@@ -125,6 +133,7 @@ impl VerifiedPair<'_> {
                     d,
                     self.input.request,
                     self.input.headers,
+                    worker_api_key.as_deref(),
                     &self.de,
                     cfg.max_metadata_bytes,
                 ),
@@ -314,11 +323,13 @@ impl VerifiedPair<'_> {
         dispatch: &ProgramDispatch,
         params: Option<&Value>,
     ) -> Result<Value, PrefillError> {
+        let worker_api_key = self.remote.engine_api_key();
         prefill(
             self.input.client,
             &self.p,
             self.input.request,
             self.input.headers,
+            worker_api_key.as_deref(),
             params,
             &self.remote.config,
             self.runtime.queue_deadline(dispatch),
@@ -410,7 +421,15 @@ impl VerifiedPair<'_> {
         }
         let mut dr = input.request.clone();
         dr["kv_transfer_params"] = params;
-        let request = builder(input.client, d, input.path, input.headers).json(&dr);
+        let worker_api_key = self.remote.engine_api_key();
+        let request = builder(
+            input.client,
+            d,
+            input.path,
+            input.headers,
+            worker_api_key.as_deref(),
+        )
+        .json(&dr);
         // Local Decode starts the attempt. Remote Decode continues the Prefill attempt.
         if route == PdPath::LocalAppend {
             self.runtime
