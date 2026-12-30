@@ -145,16 +145,18 @@ local queue yields to the shortest queue. Equal loads keep the KV choice.
   reserved requests. Static KV sources skip polling. Missing, ambiguous or
   stale samples do not trigger diversion.
 
-This preference applies to registered workers. Workers supplied by
-`--vllm-discovery-address` keep normal KV selection because discovery
-provides neither pressure samples nor a running width. With Program scheduling
+This preference applies to workers registered through the P/D router.
+Workers from `--vllm-discovery-address` or the IGW management API keep normal
+KV selection because those paths lack rank pressure hints. With Program scheduling
 enabled, polling starts only on the first native HTTP request. If
 `busy_prefill` is enabled, its load check uses the original prefix winner.
 A successful bypass goes directly to Decode. Otherwise, the selected
 Prefill peer handles the request.
 
 This preference does not enforce a queue limit or prevent a shared frontend
-from rejecting requests. Decode and Program placement are unchanged.
+from rejecting requests. The Decode policy and Program admission stay
+unchanged. With `--pd-pair`, the selected Prefill worker determines which
+Decode workers are eligible.
 
 #### Set worker ports and transfer parameters
 

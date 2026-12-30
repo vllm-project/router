@@ -253,6 +253,8 @@ impl PdKvState {
             .iter()
             .filter(|w| {
                 w.is_healthy()
+                    // IGW management registrations have no verified rank mapping.
+                    && w.dp_size().is_some()
                     && !crate::backend::is_grpc_url(w.base_url())
                     && !self.supervisor.has_static_pd_source(w.base_url())
             })
@@ -1458,6 +1460,30 @@ mod kv_input_tests {
         assert!(!state.prefill_observer.is_completed());
         state.start_prefill_observer();
         assert!(state.prefill_observer.is_completed());
+    }
+
+    #[tokio::test]
+    async fn prefill_without_dp_metadata_skips_pressure_scrapes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let registry = Arc::new(WorkerRegistry::new());
+        for name in ["a", "b"] {
+            let url = format!("http://{}/{name}", listener.local_addr().unwrap());
+            registry.register(Arc::new(BasicWorker::new(
+                url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            )));
+        }
+        let mut state = PdKvState::new(Client::new());
+        state.registry = Some(registry);
+        state.prefill_policy = Some(Arc::new(KvAwarePolicy::default()));
+        state.observe_prefill().await;
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
