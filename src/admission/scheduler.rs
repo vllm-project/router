@@ -495,6 +495,10 @@ impl Admission {
                     .observed_usage_with(state, target_id, now, || summary.router_usage)
                     .unwrap_or(summary.router_usage);
                 let immediately_admissible = if let Some(demand) = demand {
+                    if !self.binding_reservation_fits(state, target_id, now, demand.required_tokens)
+                    {
+                        return None;
+                    }
                     self.plan_for_rank(state, target_id, demand, &summary.active, target_usage)?;
                     true
                 } else {
