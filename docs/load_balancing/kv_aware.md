@@ -351,7 +351,17 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | `vllm_router_mooncake_last_batch_sequence` | Wire sequence number of that batch. Compare it with the publisher's sequence to spot a stalled subscription. |
 | `vllm_router_kv_placement_lookups_total{result}` | Inspect routing outcomes for candidate bindings, including skipped lookups. A shared miss can affect several candidates. |
 | `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
+| `vllm_router_kv_index_errors_total{kind}` | `hash_contract` counts each batch rejected for integer hashes or an inferred root mismatch, including replay attempts. These rejections also appear in `kv_events_total`. |
+| `vllm_router_kv_index_miss_reason_total{reason}` | `hash_mismatch` means the queried rank has an unresolved hash rejection. Other misses report `no_match`. A shared miss counts once per eligible rank here. Memo reuse adds nothing. |
 | `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+Use `hash_mismatch` to check the publisher's hash settings. The counter cannot
+tell whether the worker cached a particular prompt. It reports observed event
+rejections only. A new lease, empty replay or store with no hashes leaves
+the diagnostic in place. A successful batch containing a store with hashes
+clears it once any required root check has passed. A replacement binding
+starts without prior evidence. The reason is sampled after lookup and may
+reflect a concurrent recovery.
 
 The Mooncake gauges are process-wide. After accepting a batch with a valid
 timestamp, a subscriber writes both values before another subscriber can

@@ -10,6 +10,53 @@ impl LayoutWorkerProvider {
 }
 
 #[test]
+fn layout_provider_reports_hash_rejections_only_for_the_affected_rank() {
+    use crate::kv_index::source::test_support::{event_batch, warm_full};
+    use crate::kv_index::{
+        wire::ExternalBlockHash, RoutableTarget, SourceError, TieredMatchProvider,
+    };
+
+    let indexes = [0, 1]
+        .into_iter()
+        .map(|dp_rank| {
+            let source = Arc::new(full_binding(
+                RoutableTarget {
+                    instance_id: "worker".into(),
+                    dp_rank,
+                },
+                16,
+            ));
+            source.begin_empty(0);
+            (dp_rank, source)
+        })
+        .collect();
+    let provider = LayoutWorkerProvider {
+        indexes,
+        lifecycle: Arc::new(WorkerLifecycle::new(
+            Arc::new(AtomicBool::new(true)),
+            true,
+            None,
+        )),
+    };
+    let mut store = full_store(&[42; 16], 16, None);
+    store.block_hashes[0] = ExternalBlockHash::Int(7);
+    let mut batch = event_batch(vec![KVEvent::BlockStored(store)]);
+    batch.data_parallel_rank = Some(1);
+    let source = &provider.indexes[&1];
+    assert_eq!(
+        source.apply_batch(0, &batch),
+        Err(SourceError::IntBlockHashes)
+    );
+    assert!(provider.hash_contract_failed(1));
+    assert!(!provider.hash_contract_failed(0));
+    assert!(!provider.hash_contract_failed(2));
+
+    source.begin_empty(0);
+    warm_full(source, 0, &[42; 16]);
+    assert!(!provider.hash_contract_failed(1));
+}
+
+#[test]
 fn observed_empty_rank_requires_the_same_current_lifecycle_grant() {
     use crate::kv_index::{RequestHashCache, RoutableTarget, TieredMatchProvider};
     let active = Arc::new(AtomicBool::new(true));
