@@ -96,6 +96,18 @@ struct MooncakeRegistration {
     dp_engine_ids: HashMap<usize, String>,
 }
 
+/// Mooncake handoff captured for the selected Prefill worker before dispatch:
+/// the engine id and bootstrap address registered for its DP rank. The Decode
+/// leg reuses this request-local binding so a replacement registered at the
+/// same address while the request is in flight cannot be paired with this
+/// request's transfer id; an unpinned worker is pinned to `rank` for dispatch.
+#[derive(Clone, Debug)]
+struct MooncakeHandoff {
+    rank: usize,
+    bootstrap_addr: String,
+    engine_id: String,
+}
+
 /// Request-scoped facts threaded into decode-response handling: the route,
 /// stage endpoints, timing, and the response shape the client asked for.
 struct DecodeResponseContext<'a> {
@@ -921,13 +933,25 @@ impl PdRuntime {
         decode_base: Option<&str>,
         decode_dp_size: Option<usize>,
         decode_dp_rank: Option<usize>,
+        mooncake_handoff: Option<&MooncakeHandoff>,
     ) -> Result<Value, String> {
         match self.kv_connector {
-            KvConnector::Mooncake => Ok(json!({
-                "do_remote_decode": true,
-                "do_remote_prefill": false,
-                "transfer_id": transfer_id.unwrap_or(""),
-            })),
+            KvConnector::Mooncake => Ok(match mooncake_handoff {
+                Some(_) => json!({
+                    "do_remote_decode": true,
+                    "do_remote_prefill": false,
+                    "transfer_id": transfer_id.unwrap_or(""),
+                }),
+                // No registered metadata for the selected worker: fail open.
+                // Do not arm a remote decode on Prefill - nothing would pull
+                // its KV and the producer would hold the blocks until the
+                // lease or transfer timeout; Decode recomputes locally.
+                None => json!({
+                    "do_remote_decode": false,
+                    "do_remote_prefill": false,
+                    "transfer_id": "",
+                }),
+            }),
             KvConnector::MoriIO => {
                 let mode = self.moriio_transfer_mode().ok_or_else(|| {
                     "No MoRI-IO instances have registered a transfer mode; \
@@ -1004,17 +1028,17 @@ impl PdRuntime {
         prefill_response_json: Option<&Value>,
         transfer_id: Option<&str>,
         request_id: Option<&str>,
+        mooncake_handoff: Option<&MooncakeHandoff>,
     ) -> Option<Value> {
         let prefill_url = prefill_worker.base_url();
         let prefill_dp_rank = prefill_worker.dp_rank();
         match self.kv_connector {
             KvConnector::Mooncake => {
-                let WorkerType::Prefill { bootstrap_port } = prefill_worker.worker_type() else {
-                    return None;
-                };
-                let Some((bootstrap_addr, engine_id)) =
-                    self.get_mooncake_info(prefill_url, bootstrap_port, prefill_dp_rank)
-                else {
+                let Some(handoff) = mooncake_handoff else {
+                    let bootstrap_port = match prefill_worker.worker_type() {
+                        WorkerType::Prefill { bootstrap_port } => bootstrap_port,
+                        _ => None,
+                    };
                     warn!(
                         prefill_url = prefill_worker.url(),
                         ?bootstrap_port,
@@ -1024,8 +1048,8 @@ impl PdRuntime {
                 };
                 Some(self.build_mooncake_decode_kv_transfer_params(
                     transfer_id.unwrap_or(""),
-                    &bootstrap_addr,
-                    &engine_id,
+                    &handoff.bootstrap_addr,
+                    &handoff.engine_id,
                 ))
             }
             KvConnector::MoriIO => {
@@ -1160,19 +1184,20 @@ impl PdRuntime {
         })
     }
 
-    /// Borrow metadata from the selected worker's bootstrap server.
-    fn get_mooncake_info(
+    /// Resolve the Mooncake binding for `prefill_url`, returning the DP rank
+    /// the engine id belongs to.
+    fn resolve_mooncake_info(
         &self,
         prefill_url: &str,
         bootstrap_port: Option<u16>,
         dp_rank: Option<usize>,
-    ) -> Option<(String, String)> {
+    ) -> Option<(usize, String, String)> {
         let bootstrap_port = bootstrap_port.unwrap_or(MOONCAKE_DEFAULT_BOOTSTRAP_PORT);
         let table = self.read_mooncake_table();
         let prefill_info = table.get(&bootstrap_port)?.get(prefill_url)?;
         let rank = dp_rank.unwrap_or(0);
         if let Some(engine_id) = prefill_info.dp_engine_ids.get(&rank) {
-            return Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()));
+            return Some((rank, prefill_info.bootstrap_addr.clone(), engine_id.clone()));
         }
         if dp_rank.is_some() {
             // A rank-pinned worker whose rank has no live registration must
@@ -1205,7 +1230,41 @@ impl PdRuntime {
                 "Mooncake DP rank missing; using the lowest available rank"
             );
         }
-        Some((prefill_info.bootstrap_addr.clone(), engine_id.clone()))
+        Some((
+            fallback_rank,
+            prefill_info.bootstrap_addr.clone(),
+            engine_id.clone(),
+        ))
+    }
+
+    /// Borrow metadata from the selected worker's bootstrap server.
+    #[cfg(test)]
+    fn get_mooncake_info(
+        &self,
+        prefill_url: &str,
+        bootstrap_port: Option<u16>,
+        dp_rank: Option<usize>,
+    ) -> Option<(String, String)> {
+        self.resolve_mooncake_info(prefill_url, bootstrap_port, dp_rank)
+            .map(|(_, bootstrap_addr, engine_id)| (bootstrap_addr, engine_id))
+    }
+
+    /// Capture the Mooncake handoff for a selected Prefill worker before
+    /// Prefill is dispatched. `None` for other connectors, non-prefill
+    /// workers or when no metadata is registered (fail-open).
+    fn capture_mooncake_handoff(&self, worker: &dyn Worker) -> Option<MooncakeHandoff> {
+        if self.kv_connector != KvConnector::Mooncake {
+            return None;
+        }
+        let WorkerType::Prefill { bootstrap_port } = worker.worker_type() else {
+            return None;
+        };
+        self.resolve_mooncake_info(worker.base_url(), bootstrap_port, worker.dp_rank())
+            .map(|(rank, bootstrap_addr, engine_id)| MooncakeHandoff {
+                rank,
+                bootstrap_addr,
+                engine_id,
+            })
     }
 
     fn is_nixl_push_mode(kvt: &Value) -> bool {
@@ -2258,6 +2317,7 @@ impl PdRuntime {
             return None;
         }
         let transfer_id = self.generate_transfer_id();
+        let mooncake_handoff = self.capture_mooncake_handoff(prefill_worker.as_ref());
         let prefill_zmq_addr = self.get_zmq_address(prefill_worker.as_ref(), ServiceType::Prefill);
         let decode_zmq_addr = self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode);
         let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
@@ -2270,6 +2330,7 @@ impl PdRuntime {
                 Some(&decode_base_url),
                 decode_worker.dp_size(),
                 decode_worker.dp_rank(),
+                mooncake_handoff.as_ref(),
             )
             .ok()?;
 
@@ -2285,6 +2346,7 @@ impl PdRuntime {
             None,
             transfer_id.as_deref(),
             Some(&request_id),
+            mooncake_handoff.as_ref(),
         )?;
 
         Some((prefill_request, decode_request, request_id))
@@ -3443,6 +3505,10 @@ mod tests {
                 None,
                 Some("xfer-test"),
                 Some("request-test"),
+                router
+                    .runtime
+                    .capture_mooncake_handoff(worker.as_ref())
+                    .as_ref(),
             );
             assert_eq!(
                 params,
@@ -3464,7 +3530,13 @@ mod tests {
             );
             assert!(router
                 .runtime
-                .build_decode_kv_transfer_params(&worker, None, None, None)
+                .build_decode_kv_transfer_params(
+                    &worker,
+                    None,
+                    None,
+                    None,
+                    router.runtime.capture_mooncake_handoff(&worker).as_ref()
+                )
                 .is_none());
         }
     }
@@ -3528,7 +3600,13 @@ mod tests {
                     );
                     let params = router
                         .runtime
-                        .build_decode_kv_transfer_params(&worker, None, Some("xfer-test"), None)
+                        .build_decode_kv_transfer_params(
+                            &worker,
+                            None,
+                            Some("xfer-test"),
+                            None,
+                            router.runtime.capture_mooncake_handoff(&worker).as_ref(),
+                        )
                         .unwrap_or_else(|| panic!("missing metadata for {prefill}"));
                     assert_eq!(params["remote_engine_id"], *engine, "{prefill} {order:?}");
                     assert_eq!(
@@ -3845,9 +3923,13 @@ mod tests {
             },
         );
         assert_eq!(
-            router
-                .runtime
-                .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None),
+            router.runtime.build_decode_kv_transfer_params(
+                &worker,
+                None,
+                Some("xfer-1"),
+                None,
+                router.runtime.capture_mooncake_handoff(&worker).as_ref()
+            ),
             Some(json!({
                 "do_remote_decode": false,
                 "do_remote_prefill": true,
@@ -3869,7 +3951,13 @@ mod tests {
             .is_none());
         assert!(router
             .runtime
-            .build_decode_kv_transfer_params(&worker, None, Some("xfer-2"), None)
+            .build_decode_kv_transfer_params(
+                &worker,
+                None,
+                Some("xfer-2"),
+                None,
+                router.runtime.capture_mooncake_handoff(&worker).as_ref()
+            )
             .is_none());
 
         // ...and re-adding it re-registers from the bootstrap server.
@@ -3962,7 +4050,13 @@ mod tests {
         );
         assert!(router
             .runtime
-            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                &worker,
+                None,
+                Some("xfer-1"),
+                None,
+                router.runtime.capture_mooncake_handoff(&worker).as_ref()
+            )
             .is_none());
     }
 
@@ -3989,6 +4083,309 @@ mod tests {
             .runtime
             .get_mooncake_info(&worker_url, Some(dead_port), None)
             .is_none());
+    }
+
+    /// An unpinned Prefill worker (DP discovery fell back to 1) must dispatch on
+    /// the DP rank its Mooncake binding was resolved for: the outgoing
+    /// X-data-parallel-rank header has to name the engine the Decode handoff
+    /// selects, even when the client sent a different rank.
+    #[tokio::test]
+    async fn mooncake_unpinned_prefill_dispatch_pins_handoff_rank() {
+        let prefill_headers = Arc::new(std::sync::Mutex::new(Vec::<HeaderMap>::new()));
+        let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let p_headers = prefill_headers.clone();
+        let d_bodies = decode_bodies.clone();
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(
+                        move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                            let captured = p_headers.clone();
+                            async move {
+                                captured.lock().unwrap().push(headers);
+                                axum::Json(json!({"kv_transfer_params": {}}))
+                            }
+                        },
+                    ),
+                ),
+        )
+        .await;
+        let decode_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let captured = d_bodies.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            axum::Json(json!({"choices": []}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let (_bootstrap_url, bootstrap_port) = spawn_mock_mooncake_bootstrap().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router
+            .runtime
+            .policy_registry
+            .set_decode_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+        router
+            .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router.add_decode_server(decode_url).await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-data-parallel-rank", "1".parse().unwrap());
+        let response = router
+            .route_transparent(
+                Some(&headers),
+                "/v1/completions",
+                &Method::POST,
+                json!({"model": "m", "prompt": "hi", "stream": false, "max_tokens": 2}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let sent = prefill_headers.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        let decode = decode_bodies.lock().unwrap().clone();
+        assert_eq!(decode.len(), 1);
+        let params = &decode[0]["kv_transfer_params"];
+        assert_eq!(params["remote_engine_id"], "engine-0");
+        assert_eq!(
+            sent[0]
+                .get("x-data-parallel-rank")
+                .and_then(|value| value.to_str().ok()),
+            Some("0"),
+            "the outgoing Prefill rank must match the engine named in the Decode handoff"
+        );
+    }
+
+    /// The Decode leg of a deferred request must pair its transfer id with the
+    /// engine that served its Prefill: a replacement registered at the same
+    /// URL, bootstrap port and rank while Prefill is in flight belongs to the
+    /// next request.
+    #[tokio::test]
+    async fn mooncake_deferred_decode_keeps_handoff_engine_captured_before_prefill() {
+        use std::sync::atomic::Ordering;
+        use tokio::sync::{mpsc, Semaphore};
+
+        let gate = Arc::new(Semaphore::new(0));
+        let prefill_gate = gate.clone();
+        let (entered, mut events) = mpsc::unbounded_channel::<&'static str>();
+        let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let p_bodies = prefill_bodies.clone();
+        let d_bodies = decode_bodies.clone();
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let gate = prefill_gate.clone();
+                        let entered = entered.clone();
+                        let captured = p_bodies.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            entered.send("P").unwrap();
+                            gate.acquire().await.unwrap().forget();
+                            axum::Json(json!({"kv_transfer_params": {}}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let decode_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let captured = d_bodies.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            axum::Json(json!({"choices": []}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let (bootstrap_port, fresh) = spawn_switchable_mooncake_bootstrap_dp2().await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router
+            .runtime
+            .policy_registry
+            .set_decode_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+        router
+            .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        router.add_decode_server(decode_url).await.unwrap();
+        let router = Arc::new(router);
+
+        let runner = router.clone();
+        let request = tokio::spawn(async move {
+            runner
+                .route_transparent(
+                    None,
+                    "/v1/completions",
+                    &Method::POST,
+                    json!({"model": "m", "prompt": "hi", "stream": false, "max_tokens": 2}),
+                )
+                .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap(),
+            Some("P"),
+            "the Prefill leg must be running before the replacement registers"
+        );
+
+        // Remove the original worker and register a replacement with fresh
+        // engines at the same URL, bootstrap port and rank.
+        router.remove_prefill_server(&prefill_url).await.unwrap();
+        fresh.store(true, Ordering::SeqCst);
+        router
+            .add_prefill_server(prefill_url.clone(), Some(bootstrap_port))
+            .await
+            .unwrap();
+        gate.add_permits(1);
+
+        let response = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let prefill = prefill_bodies.lock().unwrap().clone();
+        assert_eq!(prefill.len(), 1);
+        let decode = decode_bodies.lock().unwrap().clone();
+        assert_eq!(decode.len(), 1);
+        let first = &decode[0]["kv_transfer_params"];
+        assert_eq!(
+            first["remote_engine_id"], "engine-0",
+            "the in-flight transfer must stay with the engine that served its Prefill"
+        );
+        let first_transfer = first["transfer_id"].as_str().unwrap().to_string();
+        assert_eq!(prefill[0]["kv_transfer_params"]["do_remote_decode"], true);
+        assert_eq!(
+            prefill[0]["kv_transfer_params"]["transfer_id"],
+            first_transfer
+        );
+
+        // The next request uses the replacement's engine.
+        gate.add_permits(1);
+        let response = router
+            .route_transparent(
+                None,
+                "/v1/completions",
+                &Method::POST,
+                json!({"model": "m", "prompt": "hi", "stream": false, "max_tokens": 2}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let decode = decode_bodies.lock().unwrap().clone();
+        assert_eq!(decode.len(), 2);
+        assert_eq!(
+            decode[1]["kv_transfer_params"]["remote_engine_id"],
+            "fresh-0"
+        );
+        assert_ne!(
+            decode[1]["kv_transfer_params"]["transfer_id"],
+            first_transfer.as_str()
+        );
+    }
+
+    /// Fail-open without Mooncake metadata: Prefill is not armed with a
+    /// remote-decode transfer (nothing would pull its KV) and Decode carries no
+    /// kv_transfer_params, dropping any stale client-supplied ones.
+    #[tokio::test]
+    async fn mooncake_fail_open_leaves_no_armed_transfer() {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let p_bodies = prefill_bodies.clone();
+        let d_bodies = decode_bodies.clone();
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let captured = p_bodies.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            axum::Json(json!({"kv_transfer_params": {}}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let decode_url = spawn_test_server(
+            axum::Router::new()
+                .route("/health", axum::routing::get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let captured = d_bodies.clone();
+                        async move {
+                            captured.lock().unwrap().push(body);
+                            axum::Json(json!({"choices": []}))
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router
+            .add_prefill_server(prefill_url.clone(), Some(dead_port))
+            .await
+            .unwrap();
+        router.add_decode_server(decode_url).await.unwrap();
+        let response = router
+            .route_transparent(
+                None,
+                "/v1/completions",
+                &Method::POST,
+                json!({
+                    "model": "m",
+                    "prompt": "hi",
+                    "stream": false,
+                    "max_tokens": 2,
+                    "kv_transfer_params": {"remote_engine_id": "stale"},
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let prefill = prefill_bodies.lock().unwrap().clone();
+        assert_eq!(prefill.len(), 1);
+        let prefill_params = &prefill[0]["kv_transfer_params"];
+        assert_eq!(prefill_params["do_remote_decode"], false);
+        assert_eq!(prefill_params["do_remote_prefill"], false);
+        assert_eq!(prefill_params["transfer_id"], "");
+
+        let decode = decode_bodies.lock().unwrap().clone();
+        assert_eq!(decode.len(), 1);
+        assert!(
+            decode[0].get("kv_transfer_params").is_none(),
+            "a fail-open Decode must not carry stale kv_transfer_params: {:?}",
+            decode[0]
+        );
     }
 
     #[tokio::test]
@@ -4087,7 +4484,16 @@ mod tests {
                 .expect("rank-pinned discovered candidate");
             let params = router
                 .runtime
-                .build_decode_kv_transfer_params(candidate.as_ref(), None, Some("xfer-1"), None)
+                .build_decode_kv_transfer_params(
+                    candidate.as_ref(),
+                    None,
+                    Some("xfer-1"),
+                    None,
+                    router
+                        .runtime
+                        .capture_mooncake_handoff(candidate.as_ref())
+                        .as_ref(),
+                )
                 .expect("discovered candidate must resolve its own bootstrap port");
             assert_eq!(
                 params["remote_engine_id"],
@@ -4123,7 +4529,16 @@ mod tests {
         );
         assert!(router
             .runtime
-            .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                &replacement,
+                None,
+                Some("xfer-1"),
+                None,
+                router
+                    .runtime
+                    .capture_mooncake_handoff(&replacement)
+                    .as_ref()
+            )
             .is_none());
     }
 
@@ -4192,7 +4607,13 @@ mod tests {
         );
         assert!(router
             .runtime
-            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                &worker,
+                None,
+                Some("xfer-1"),
+                None,
+                router.runtime.capture_mooncake_handoff(&worker).as_ref()
+            )
             .is_some());
     }
 
@@ -4250,7 +4671,13 @@ mod tests {
         );
         assert!(router
             .runtime
-            .build_decode_kv_transfer_params(&worker, None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                &worker,
+                None,
+                Some("xfer-1"),
+                None,
+                router.runtime.capture_mooncake_handoff(&worker).as_ref()
+            )
             .is_some());
     }
 
@@ -4307,7 +4734,16 @@ mod tests {
         assert!(
             router
                 .runtime
-                .build_decode_kv_transfer_params(&replacement, None, Some("xfer-1"), None)
+                .build_decode_kv_transfer_params(
+                    &replacement,
+                    None,
+                    Some("xfer-1"),
+                    None,
+                    router
+                        .runtime
+                        .capture_mooncake_handoff(&replacement)
+                        .as_ref()
+                )
                 .is_none(),
             "a failed-query replacement must not inherit the retired worker's engine IDs"
         );
@@ -4566,7 +5002,16 @@ mod tests {
         );
         let params = router
             .runtime
-            .build_decode_kv_transfer_params(&live_rank0, None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                &live_rank0,
+                None,
+                Some("xfer-1"),
+                None,
+                router
+                    .runtime
+                    .capture_mooncake_handoff(&live_rank0)
+                    .as_ref(),
+            )
             .expect("live rank 0 must keep its transfer metadata");
         assert_eq!(params["remote_engine_id"], "engine-0");
     }
@@ -4694,7 +5139,11 @@ mod tests {
                 candidate.as_ref(),
                 None,
                 Some("xfer-1"),
-                None
+                None,
+                router
+                    .runtime
+                    .capture_mooncake_handoff(candidate.as_ref())
+                    .as_ref()
             ),
             Some(json!({
                 "do_remote_decode": false,
@@ -4820,7 +5269,16 @@ mod tests {
         assert_eq!(candidates[0].dp_rank(), None);
         let params = router
             .runtime
-            .build_decode_kv_transfer_params(candidates[0].as_ref(), None, Some("xfer-1"), None)
+            .build_decode_kv_transfer_params(
+                candidates[0].as_ref(),
+                None,
+                Some("xfer-1"),
+                None,
+                router
+                    .runtime
+                    .capture_mooncake_handoff(candidates[0].as_ref())
+                    .as_ref(),
+            )
             .expect("unpinned candidate must resolve rank 0 metadata");
         assert_eq!(params["remote_engine_id"], "engine-0");
     }
@@ -5227,6 +5685,10 @@ mod tests {
                             None,
                             Some("xfer-test"),
                             None,
+                            router
+                                .runtime
+                                .capture_mooncake_handoff(worker.as_ref())
+                                .as_ref(),
                         )
                         .unwrap();
                     assert_eq!(
@@ -5309,7 +5771,16 @@ mod tests {
                 let rank = worker.dp_rank().unwrap();
                 let params = router
                     .runtime
-                    .build_decode_kv_transfer_params(worker.as_ref(), None, Some("xfer-test"), None)
+                    .build_decode_kv_transfer_params(
+                        worker.as_ref(),
+                        None,
+                        Some("xfer-test"),
+                        None,
+                        router
+                            .runtime
+                            .capture_mooncake_handoff(worker.as_ref())
+                            .as_ref(),
+                    )
                     .unwrap();
                 assert_eq!(
                     params["remote_bootstrap_addr"], bootstraps[rank],
@@ -9801,7 +10272,7 @@ mod tests {
 
         let prefill_params = router
             .runtime
-            .build_prefill_kv_transfer_params(transfer_id.as_deref(), None, None, None)
+            .build_prefill_kv_transfer_params(transfer_id.as_deref(), None, None, None, None)
             .unwrap();
         let decode_params = router
             .runtime
@@ -9810,6 +10281,7 @@ mod tests {
                 Some(&nixl_push_prefill_response()),
                 transfer_id.as_deref(),
                 Some("router-request-id"),
+                None,
             )
             .unwrap();
 
@@ -9880,6 +10352,7 @@ mod tests {
                 Some(&json!({ "kv_transfer_params": pull_kvt.clone() })),
                 Some("xfer-unused"),
                 Some("router-request-id"),
+                None,
             )
             .unwrap();
 
@@ -9902,7 +10375,7 @@ mod tests {
         router.runtime.kv_connector = KvConnector::MooncakeV2;
         let params = router
             .runtime
-            .build_prefill_kv_transfer_params(None, None, None, None)
+            .build_prefill_kv_transfer_params(None, None, None, None, None)
             .unwrap();
         assert_eq!(params["do_remote_decode"], true);
         assert_eq!(params["do_remote_prefill"], false);
@@ -9926,10 +10399,13 @@ mod tests {
         });
         let response = json!({"kv_transfer_params": handoff});
         assert!(!router.runtime.missing_mooncake_v2_handoff(&response));
-        let params =
-            router
-                .runtime
-                .build_decode_kv_transfer_params(&worker, Some(&response), None, None);
+        let params = router.runtime.build_decode_kv_transfer_params(
+            &worker,
+            Some(&response),
+            None,
+            None,
+            None,
+        );
         assert_eq!(params.as_ref(), response.get("kv_transfer_params"));
         for (field, invalid_value) in [
             ("do_remote_prefill", json!(false)),
