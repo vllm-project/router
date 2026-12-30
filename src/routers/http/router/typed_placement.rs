@@ -32,6 +32,7 @@ pub(super) struct TypedPlacement<'a, T> {
     route: &'a str,
     model_id: Option<&'a str>,
     grpc_tokens: Option<&'a [u32]>,
+    cache_tokens: Option<&'a [u32]>,
     completion: Option<&'a CompletionRoute>,
     identity: OnceLock<Option<StableIdentity>>,
     cache_read_fallback: OnceLock<Option<&'static str>>,
@@ -47,6 +48,7 @@ struct PreparedHttpInputs {
 }
 
 impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         router: &'a Router,
         request: &'a T,
@@ -54,6 +56,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         route: &'a str,
         model_id: Option<&'a str>,
         grpc_tokens: Option<&'a [u32]>,
+        cache_tokens: Option<&'a [u32]>,
         completion: Option<&'a CompletionRoute>,
     ) -> Self {
         Self {
@@ -63,6 +66,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             route,
             model_id,
             grpc_tokens,
+            cache_tokens,
             completion,
             identity: OnceLock::new(),
             cache_read_fallback: OnceLock::new(),
@@ -150,6 +154,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             Some(
                 prepare_http_kv_inputs(
                     &self.router.client,
+                    &self.router.worker_registry,
                     &pending,
                     self.headers,
                     &body,
@@ -190,7 +195,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         &self,
         policy: &dyn LoadBalancingPolicy,
         pin: Option<&SessionAffinity>,
-        target: Option<&str>,
+        target: Option<(&str, Option<&str>)>,
         excluded: &[String],
         attempt: u32,
         history: Option<&CompletionHistoryRequest>,
@@ -221,7 +226,12 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             inferred_lora_name(&workers, self.request.get_model()?)
         });
         let http_inputs;
-        let tokens = if let Some(ids) = self.grpc_tokens {
+        let grpc_tokens = if policy.needs_cache_routing_key() {
+            self.cache_tokens.or(self.grpc_tokens)
+        } else {
+            self.grpc_tokens
+        };
+        let tokens = if let Some(ids) = grpc_tokens {
             // Only gRPC already owns the token IDs it sends. HTTP exact-token
             // facts are for admission and do not replace worker preparation.
             if kv.is_some() {
@@ -242,9 +252,9 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             KvRequestTokens::Shared(None)
         };
         let destination = match target {
-            Some(target) => Destination::Program {
+            Some((target, expected_model)) => Destination::Program {
                 target,
-                expected_model: self.model_id,
+                expected_model,
             },
             None => Destination::Native {
                 workers: &workers,

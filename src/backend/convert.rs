@@ -11,14 +11,16 @@ use crate::backend::pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransfe
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, GenerationRequest, PromptInput, StringOrArray,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 /// Passthrough keys the gRPC pipeline forwards to the worker. Anything else is
 /// rejected: a field the adapter cannot express must not be dropped silently.
-const SUPPORTED_OTHER: [&str; 7] = [
+const SUPPORTED_OTHER: [&str; 8] = [
     "add_special_tokens",
     "cache_salt",
     "documents",
     "lora_name",
+    "media_io_kwargs",
     "priority",
     "truncate_prompt_tokens",
     "watermarking",
@@ -118,12 +120,13 @@ pub fn chat_to_generate_request(
         .unwrap_or_default();
 
     let decoding = pb::DecodingParameters {
+        // Omitted keeps the model default. Zero is an explicit "no penalty".
         presence_penalty: request.presence_penalty,
         frequency_penalty: request.frequency_penalty,
         repetition_penalty: request.repetition_penalty,
         logit_bias,
         // Keep the original field numbers for workers predating the nested message.
-        legacy_structured_output: structured_output(request)?,
+        legacy_structured_output: structured_output(request)?.map(wire_constraint),
         ..Default::default()
     };
 
@@ -190,51 +193,76 @@ pub fn chat_to_generate_request(
             .map(str::to_string),
         lora_name: lora_name.unwrap_or_default().to_string(),
         watermarking: other_bool(request, "watermarking")?,
+        media_io_kwargs: other_struct(request, "media_io_kwargs")?,
         ..Default::default()
     })
 }
 
-fn structured_output(request: &ChatCompletionRequest) -> Result<Option<StructuredOutput>, String> {
+/// A JSON-object field carried as a protobuf `Struct`.
+pub(super) fn other_struct(
+    request: &ChatCompletionRequest,
+    key: &str,
+) -> Result<Option<prost_types::Struct>, String> {
+    match request.other.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value @ serde_json::Value::Object(_)) => json_to_proto_struct(value).map(Some),
+        Some(_) => Err(format!("{key} must be an object")),
+    }
+}
+
+fn wire_constraint(params: StructuredOutputsParams) -> StructuredOutput {
+    use pb::structured_output::StringChoices;
+    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputConstraint::*;
+    match params.constraint {
+        Json(schema) => StructuredOutput::Json(schema.to_string()),
+        JsonObject => StructuredOutput::JsonObject(true),
+        Regex(regex) => StructuredOutput::Regex(regex),
+        Grammar(grammar) => StructuredOutput::Grammar(grammar),
+        Choice(choices) => StructuredOutput::Choice(StringChoices { choices }),
+        StructuralTag(tag) => StructuredOutput::StructuralTag(tag),
+    }
+}
+
+/// Select one answer constraint for both vllm-chat and the gRPC wire.
+pub(crate) fn structured_output(
+    request: &ChatCompletionRequest,
+) -> Result<Option<StructuredOutputsParams>, String> {
     let mut selected = Vec::new();
     if let Some(regex) = &request.regex {
-        selected.push(StructuredOutput::Regex(regex.clone()));
+        selected.push(StructuredOutputsParams::regex(regex.clone()));
     }
     if let Some(ebnf) = &request.ebnf {
-        selected.push(StructuredOutput::Grammar(ebnf.clone()));
+        selected.push(StructuredOutputsParams::grammar(ebnf.clone()));
     }
     if let Some(format) = &request.response_format {
         match format {
             crate::protocols::spec::ResponseFormat::Text => {}
             crate::protocols::spec::ResponseFormat::JsonObject => {
-                selected.push(StructuredOutput::JsonObject(true));
+                selected.push(StructuredOutputsParams::json_object());
             }
             crate::protocols::spec::ResponseFormat::JsonSchema { json_schema } => {
-                selected.push(StructuredOutput::Json(json_schema.schema.to_string()));
+                selected.push(StructuredOutputsParams::json(json_schema.schema.clone()));
             }
         }
     }
     if let Some(params) = &request.structured_outputs {
         if let Some(json) = &params.json {
-            selected.push(StructuredOutput::Json(json.to_string()));
+            selected.push(StructuredOutputsParams::json(json.clone()));
         }
         if let Some(regex) = &params.regex {
-            selected.push(StructuredOutput::Regex(regex.clone()));
+            selected.push(StructuredOutputsParams::regex(regex.clone()));
         }
         if let Some(choices) = &params.choice {
-            selected.push(StructuredOutput::Choice(
-                pb::structured_output::StringChoices {
-                    choices: choices.clone(),
-                },
-            ));
+            selected.push(StructuredOutputsParams::choice(choices.clone()));
         }
         if let Some(grammar) = &params.grammar {
-            selected.push(StructuredOutput::Grammar(grammar.clone()));
+            selected.push(StructuredOutputsParams::grammar(grammar.clone()));
         }
         if params.json_object == Some(true) {
-            selected.push(StructuredOutput::JsonObject(true));
+            selected.push(StructuredOutputsParams::json_object());
         }
         if let Some(tag) = &params.structural_tag {
-            selected.push(StructuredOutput::StructuralTag(tag.clone()));
+            selected.push(StructuredOutputsParams::structural_tag(tag.clone()));
         }
     }
     match selected.len() {
@@ -325,9 +353,47 @@ pub fn set_kv_transfer_params(
     proto: &mut pb::GenerateRequest,
     params: &serde_json::Value,
 ) -> Result<(), String> {
+    // Send KV params as a protobuf Struct, the form vLLM 0.30 P/D reads.
+    // v0.36 accepts that Struct as well. EC params stay JSON because Rust
+    // gRPC EPD already requires 0.36.
     let kv = proto.kv.get_or_insert_with(Default::default);
     kv.kv_transfer_params_encoding = Some(KvTransferParams(json_to_proto_struct(params)?));
     Ok(())
+}
+
+pub fn set_ec_transfer_params(
+    proto: &mut pb::GenerateRequest,
+    params: &serde_json::Value,
+) -> Result<(), String> {
+    let object = params
+        .as_object()
+        .ok_or("ec_transfer_params must be a JSON object")?;
+    proto
+        .kv
+        .get_or_insert_with(Default::default)
+        .ec_transfer_params_encoding = Some(
+        pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson(
+            serde_json::Value::Object(object.clone()).to_string(),
+        ),
+    );
+    Ok(())
+}
+
+/// Transfer params from a finish message. The JSON form wins when both are
+/// set, because the `Struct` form cannot carry integers past 2^53.
+pub(super) fn finish_transfer_object(
+    json: Option<&str>,
+    strukt: Option<&prost_types::Struct>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(text) = json.filter(|text| !text.is_empty()) {
+        if let Ok(serde_json::Value::Object(object)) = serde_json::from_str(text) {
+            return object;
+        }
+    }
+    match strukt.map(proto_struct_to_json) {
+        Some(serde_json::Value::Object(object)) => object,
+        _ => serde_json::Map::new(),
+    }
 }
 
 /// protobuf `Struct` numbers are `f64`; integers above 2^53 lose precision.
@@ -705,6 +771,30 @@ mod tests {
     }
 
     #[test]
+    fn sampling_preserves_omission_and_explicit_zero() {
+        let mut request = chat(serde_json::json!({"messages": []}));
+        let defaults = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (defaults.top_k, defaults.top_p, defaults.min_p),
+            (None, None, None)
+        );
+        request.top_k = Some(0);
+        request.top_p = Some(1.0);
+        request.min_p = Some(0.0);
+        let explicit = chat_to_generate_request(&request, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (explicit.top_k, explicit.top_p, explicit.min_p),
+            (Some(0), Some(1.0), Some(0.0))
+        );
+    }
+
+    #[test]
     fn token_ids_only_no_text_prompt() {
         // This-version default: convert always emits TokenIds. Not a forever
         // ban on a text prompt field if that is added later.
@@ -793,6 +883,18 @@ mod tests {
 
     #[test]
     fn rejects_top_k_minus_one_for_grpc() {
+        let req = chat(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let sampling = chat_to_generate_request(&req, vec![1], "r".into())
+            .unwrap()
+            .sampling
+            .unwrap();
+        assert_eq!(
+            (sampling.top_k, sampling.top_p, sampling.min_p),
+            (None, None, None)
+        );
+
         let req = chat(serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "top_k": -1
