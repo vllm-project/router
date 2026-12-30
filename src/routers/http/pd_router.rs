@@ -157,6 +157,11 @@ async fn program_worker_labels(
 }
 
 impl PdRouterBase {
+    /// Worker API key configured on the router, if any.
+    pub(super) fn worker_api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     pub(super) fn probe_key(&self, url: &str) -> Option<&str> {
         if crate::backend::is_grpc_url(url) {
             self.worker_auth.grpc_key_for(url)

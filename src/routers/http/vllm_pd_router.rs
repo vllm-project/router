@@ -597,14 +597,7 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
 }
 
 fn response_is_encoded(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-        })
+    header_utils::has_non_identity_content_encoding(headers)
 }
 
 fn finalize_decode_body(
@@ -7419,6 +7412,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transparent_pd_forwards_client_headers_and_overrides_router_owned_ones() {
+        let request = json!({
+            "model": "test",
+            "input": "Hello",
+            "stream": false
+        });
+        for concurrent in [false, true] {
+            let prefill_headers = Arc::new(std::sync::Mutex::new(Vec::<HeaderMap>::new()));
+            let decode_headers = Arc::new(std::sync::Mutex::new(Vec::<HeaderMap>::new()));
+            let p_headers = prefill_headers.clone();
+            let d_headers = decode_headers.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                        let captured = p_headers.clone();
+                        async move {
+                            captured.lock().unwrap().push(headers);
+                            axum::Json(json!({"kv_transfer_params": {}}))
+                        }
+                    },
+                ),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                        let captured = d_headers.clone();
+                        async move {
+                            captured.lock().unwrap().push(headers);
+                            axum::Json(json!({"id": "resp_test", "status": "completed"}))
+                        }
+                    },
+                ),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let router = nixl_router_with_api_key(Some("router-key")).await;
+            if concurrent {
+                router.runtime.store_nixl_info(
+                    prefill.base_url(),
+                    None,
+                    json!({
+                        "transfer_mode": "push",
+                        "remote_engine_id": "prefill-engine",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 1234,
+                    }),
+                );
+            }
+            router.runtime.pd_router.worker_registry.register(prefill);
+            router.runtime.pd_router.worker_registry.register(decode);
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer client-key".parse().unwrap());
+            headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+            headers.insert("anthropic-beta", "messages-2024-01-01".parse().unwrap());
+            headers.insert("x-tenant", "acme".parse().unwrap());
+            headers.insert("x-request-id", "client-id".parse().unwrap());
+            headers.insert("connection", "x-private-hop".parse().unwrap());
+            headers.insert("x-private-hop", "secret".parse().unwrap());
+            headers.insert("content-encoding", "gzip".parse().unwrap());
+            headers.insert("content-digest", "sha-256=stale".parse().unwrap());
+            headers.insert("accept-encoding", "gzip, br".parse().unwrap());
+
+            let response = router
+                .route_transparent(
+                    Some(&headers),
+                    "/v1/responses",
+                    &Method::POST,
+                    request.clone(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "concurrent={concurrent}");
+
+            for (stage, captured) in [
+                ("prefill", prefill_headers.lock().unwrap().clone()),
+                ("decode", decode_headers.lock().unwrap().clone()),
+            ] {
+                assert_eq!(captured.len(), 1, "{stage}, concurrent={concurrent}");
+                let sent = &captured[0];
+                let context = format!("{stage}, concurrent={concurrent}: {sent:?}");
+                let authorization: Vec<_> = sent
+                    .get_all("authorization")
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect();
+                assert_eq!(authorization, ["Bearer router-key"], "{context}");
+                assert_eq!(sent["anthropic-version"], "2023-06-01", "{context}");
+                assert_eq!(sent["anthropic-beta"], "messages-2024-01-01", "{context}");
+                assert_eq!(sent["x-tenant"], "acme", "{context}");
+                assert_eq!(sent.get_all("accept-encoding").iter().count(), 1);
+                assert_eq!(sent["accept-encoding"], "identity", "{context}");
+                assert_eq!(sent.get_all("x-request-id").iter().count(), 1, "{context}");
+                assert_ne!(sent["x-request-id"], "client-id", "{context}");
+                for dropped in [
+                    "connection",
+                    "x-private-hop",
+                    "content-encoding",
+                    "content-digest",
+                ] {
+                    assert!(
+                        !sent.contains_key(dropped),
+                        "{dropped} forwarded; {context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn completions_with_several_prompts_skip_a_prefill_handoff_decode_would_copy() {
         let cases = [
             (json!({"prompt": "the cat sat"}), false),
@@ -7784,9 +7895,10 @@ mod tests {
 
     // --- NIXL transfer_id tests ---
 
-    async fn nixl_router() -> VllmPDRouter {
+    async fn nixl_router_with_api_key(api_key: Option<&str>) -> VllmPDRouter {
         let config = crate::config::RouterConfig {
             kv_connector: KvConnector::Nixl,
+            api_key: api_key.map(str::to_owned),
             ..Default::default()
         };
         let ctx = Arc::new(
@@ -7794,6 +7906,10 @@ mod tests {
                 .unwrap(),
         );
         VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
+    }
+
+    async fn nixl_router() -> VllmPDRouter {
+        nixl_router_with_api_key(None).await
     }
 
     fn nixl_prefill_worker() -> Arc<dyn Worker> {

@@ -3,7 +3,7 @@
 use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestError};
 use super::super::pd_types::{Loads, ProgramWork, Stage};
 use super::{
-    dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
+    grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, PdAttempt, PdEndpoint,
     PdRequestContext, PdRuntime, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
@@ -431,11 +431,26 @@ impl PdRuntime {
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
-        let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-        let builder = self.pd_router.client.post(url).bearer_auth(key);
-        let builder = builder.header("X-Request-Id", request_id).json(request);
+        let worker_api_key = self.worker_api_key();
+        let builder = self
+            .pd_router
+            .client
+            .post(url)
+            .header("X-Request-Id", request_id)
+            .json(request);
+        let builder = header_utils::apply_forwarded_request_headers(
+            builder,
+            headers,
+            header_utils::ForwardedRequestHeaders {
+                api_key: worker_api_key.as_deref(),
+                dp_rank: rank,
+                identity_encoding: true,
+                body_reencoded: true,
+                router_owned: &["x-request-id"],
+            },
+        );
         otel_http::prepare_client_request(
-            dp_utils::add_dp_rank_header(builder, rank),
+            builder,
             headers,
             ClientRequestOptions {
                 method: "POST",
