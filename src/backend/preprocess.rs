@@ -1,7 +1,7 @@
 //! HTTP input preparation and gRPC chat rendering/tokenization.
 //! Loaded models share optional L0 (exact) and L1 (prefix) encoding caches.
 
-use crate::core::Worker;
+use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::request_hash::ImagePrefix;
 use crate::metrics::RouterMetrics;
 use crate::policies::WorkerTokenInputs;
@@ -435,6 +435,7 @@ pub(crate) fn router_token_inputs(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_token_inputs(
     client: &Client,
+    registry: Option<&WorkerRegistry>,
     mut urls: Vec<String>,
     body: &serde_json::Value,
     route: &str,
@@ -487,6 +488,10 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
+    // A forwarded credential can change the response at the same URL.
+    let cache_scope = registry
+        .filter(|_| api_key.is_some() || !headers.is_some_and(|h| h.contains_key("authorization")))
+        .map(|registry| (registry, registry.revision()));
     // Probes run at most eight at a time under one shared deadline; a worker
     // whose probe starts after it, or never starts, is reported as a timeout.
     let mut inputs: std::collections::HashMap<_, _> = urls
@@ -506,11 +511,11 @@ pub(crate) async fn prepare_http_token_inputs(
                 let result = async {
                     let (prompts, source, image) = match http_input_json(
                         client,
+                        cache_scope,
                         &url,
                         path,
                         render_body,
-                        headers,
-                        api_key,
+                        (headers, api_key),
                         deadline,
                     )
                     .await
@@ -526,7 +531,13 @@ pub(crate) async fn prepare_http_token_inputs(
                                 .as_ref()
                                 .ok_or("render_unavailable")?;
                             let prompts = http_tokenize_prompts(
-                                client, &url, requests, headers, api_key, deadline,
+                                client,
+                                cache_scope,
+                                &url,
+                                requests,
+                                headers,
+                                api_key,
+                                deadline,
                             )
                             .await?;
                             (Arc::from(prompts), "tokenize", None)
@@ -572,6 +583,7 @@ fn settle_at_deadline<T>(
 /// deadline.
 async fn http_tokenize_prompts(
     client: &reqwest::Client,
+    cache_scope: Option<(&WorkerRegistry, u64)>,
     url: &str,
     requests: &[serde_json::Value],
     headers: Option<&http::HeaderMap>,
@@ -582,11 +594,11 @@ async fn http_tokenize_prompts(
     for request in requests {
         let tokenized = http_input_json(
             client,
+            cache_scope,
             url,
             "/tokenize",
             request,
-            headers,
-            api_key,
+            (headers, api_key),
             deadline,
         )
         .await?;
@@ -605,16 +617,20 @@ async fn http_tokenize_prompts(
 
 async fn http_input_json(
     client: &reqwest::Client,
+    cache_scope: Option<(&WorkerRegistry, u64)>,
     base: &str,
     path: &str,
     body: &(impl serde::Serialize + ?Sized),
-    headers: Option<&http::HeaderMap>,
-    api_key: Option<&str>,
+    (headers, api_key): (Option<&http::HeaderMap>, Option<&str>),
     deadline: tokio::time::Instant,
 ) -> Result<serde_json::Value, &'static str> {
-    let mut request = client
-        .post(format!("{}{path}", base.trim_end_matches('/')))
-        .json(body);
+    let endpoint = format!("{}{path}", base.trim_end_matches('/'));
+    if cache_scope.is_some_and(|(registry, revision)| {
+        registry.preparation_endpoint_missing(&endpoint, revision)
+    }) {
+        return Err("render_unavailable");
+    }
+    let mut request = client.post(endpoint.as_str()).json(body);
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
     } else if let Some(value) = headers.and_then(|headers| headers.get("authorization")) {
@@ -637,9 +653,20 @@ async fn http_input_json(
             }
         })?;
     match response.status() {
-        reqwest::StatusCode::NOT_FOUND
-        | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        | reqwest::StatusCode::NOT_IMPLEMENTED => return Err("render_unavailable"),
+        reqwest::StatusCode::NOT_FOUND => {
+            if let Some((registry, revision)) = cache_scope {
+                let original_url = reqwest::Url::parse(&endpoint);
+                if original_url.is_ok_and(|url| response.url() == &url)
+                    && is_missing_fastapi_route(response).await
+                {
+                    registry.remember_missing_preparation_endpoint(endpoint, revision);
+                }
+            }
+            return Err("render_unavailable");
+        }
+        reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED => {
+            return Err("render_unavailable")
+        }
         status if !status.is_success() => return Err("preparation_rejected"),
         _ => {}
     }
@@ -650,6 +677,20 @@ async fn http_input_json(
             "invalid_preparation_response"
         }
     })
+}
+
+/// FastAPI returns a small `detail` object for an unregistered route. vLLM
+/// reports an unknown model in an `error` object. An ambiguous 404 still
+/// allows fallback for this request but cannot disable later probes.
+async fn is_missing_fastapi_route(response: reqwest::Response) -> bool {
+    const MAX_ROUTE_ERROR_BYTES: u64 = 256;
+    response
+        .content_length()
+        .is_some_and(|len| len <= MAX_ROUTE_ERROR_BYTES)
+        && response.bytes().await.is_ok_and(|body| {
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .is_ok_and(|body| body == serde_json::json!({"detail": "Not Found"}))
+        })
 }
 
 /// Text of a Messages content value, mirroring vLLM's Anthropic conversion:
@@ -911,6 +952,7 @@ pub(crate) fn prepare_completion_direct_inputs(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_http_kv_inputs(
     client: &Client,
+    registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],
     headers: Option<&HeaderMap>,
     body: &serde_json::Value,
@@ -925,6 +967,7 @@ pub(crate) async fn prepare_http_kv_inputs(
         .collect();
     let results = prepare_http_token_inputs(
         client,
+        Some(registry),
         urls,
         body,
         route,
@@ -1942,6 +1985,7 @@ mod tests {
             "tools":[],"truncate_prompt_tokens":3});
         let results = prepare_http_token_inputs(
             &reqwest::Client::new(),
+            None,
             vec![good.clone(), bad.clone()],
             &body,
             "/v1/chat/completions",
@@ -1956,6 +2000,161 @@ mod tests {
             &[vec![7, 8, 9]]
         );
         assert!(results[&bad].is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn missing_preparation_routes_are_cached_by_path_until_expiry_or_replacement() {
+        use super::prepare_http_token_inputs;
+        use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+        use axum::{extract::OriginalUri, http::StatusCode, response::IntoResponse, Json, Router};
+        use reqwest::Client;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let hits = Arc::new([
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        ]);
+        let counts = hits.clone();
+        let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
+            let counts = counts.clone();
+            async move {
+                match uri.path() {
+                    "/v1/completions/render" => counts[0].fetch_add(1, Relaxed),
+                    "/tokenize" => counts[1].fetch_add(1, Relaxed),
+                    "/v1/chat/completions/render" => {
+                        counts[2].fetch_add(1, Relaxed);
+                        return Json(json!({"token_ids": [1, 2, 3]})).into_response();
+                    }
+                    path => panic!("unexpected probe: {path}"),
+                };
+                (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))).into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // URL parsing removes the leading zero. The same endpoint still caches.
+        let base = format!(
+            "http://127.0.0.1:{:06}",
+            listener.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let registry = WorkerRegistry::new();
+        let worker = || Arc::new(BasicWorker::new(base.clone(), WorkerType::Regular));
+        registry.register(worker());
+
+        let complete = json!({"model": "m", "prompt": "hello"});
+        let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
+        let probe = |body, route| {
+            prepare_http_token_inputs(
+                &client,
+                Some(&registry),
+                vec![base.clone()],
+                body,
+                route,
+                None,
+                None,
+                Duration::from_secs(1),
+                false,
+            )
+        };
+        let counters = || {
+            [
+                hits[0].load(Relaxed),
+                hits[1].load(Relaxed),
+                hits[2].load(Relaxed),
+            ]
+        };
+
+        for _ in 0..2 {
+            let result = probe(&complete, "/v1/completions").await;
+            assert_eq!(result[&base].as_ref().err(), Some(&"render_unavailable"));
+        }
+        assert_eq!(counters(), [1, 1, 0]);
+        let result = probe(&chat, "/v1/chat/completions").await;
+        assert_eq!(result[&base].as_ref().unwrap().source, "render");
+        assert_eq!(counters(), [1, 1, 1]);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::time::resume();
+        probe(&complete, "/v1/completions").await;
+        assert_eq!(counters(), [2, 2, 1]);
+
+        registry.remove_by_url(&base).unwrap();
+        registry.register(worker());
+        probe(&complete, "/v1/completions").await;
+        assert_eq!(counters(), [3, 3, 1]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn model_not_found_and_ambiguous_404s_do_not_disable_preparation() {
+        use super::prepare_http_token_inputs;
+        use crate::core::WorkerRegistry;
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use reqwest::Client;
+        use serde_json::{json, Value};
+        use std::time::Duration;
+
+        let app = Router::new().route(
+            "/v1/chat/completions/render",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                match body["model"].as_str().unwrap() {
+                    "missing" => (StatusCode::NOT_FOUND, Json(json!({"error": {
+                        "message": "The model `missing` does not exist.", "type": "NotFoundError", "code": 404,
+                    }}))).into_response(),
+                    "ambiguous" => StatusCode::NOT_FOUND.into_response(),
+                    "m" if headers.contains_key("authorization") => {
+                        (StatusCode::NOT_FOUND, Json(json!({"detail": "Not Found"}))).into_response()
+                    }
+                    "m" => Json(json!({"token_ids": [1, 2, 3]})).into_response(),
+                    model => panic!("unexpected model: {model}"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let registry = WorkerRegistry::new();
+        let mut forwarded_auth = HeaderMap::new();
+        forwarded_auth.insert("authorization", "Bearer caller-token".parse().unwrap());
+
+        for (model, headers) in [
+            ("missing", None),
+            ("ambiguous", None),
+            ("m", Some(&forwarded_auth)),
+            ("m", None),
+        ] {
+            let body = json!({"model": model, "messages": [{"role": "user", "content": "hello"}], "tools": []});
+            let inputs = prepare_http_token_inputs(
+                &client,
+                Some(&registry),
+                vec![base.clone()],
+                &body,
+                "/v1/chat/completions",
+                headers,
+                None,
+                Duration::from_secs(1),
+                false,
+            )
+            .await;
+            if model == "m" && headers.is_none() {
+                assert_eq!(inputs[&base].as_ref().unwrap().source, "render");
+            } else {
+                assert_eq!(inputs[&base].as_ref().err(), Some(&"render_unavailable"));
+            }
+        }
         server.abort();
     }
 
@@ -1990,6 +2189,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let results = prepare_http_token_inputs(
             &client,
+            None,
             vec![fast.clone(), slow.clone(), closed.clone()],
             &body,
             "/v1/completions",
@@ -2052,6 +2252,7 @@ mod tests {
 
         let preparation = prepare_http_token_inputs(
             &client,
+            None,
             urls.clone(),
             &body,
             "/v1/completions",
@@ -2118,12 +2319,13 @@ mod tests {
 
         // No time left: the fallback reports a timeout without contacting the worker.
         let spent = tokio::time::Instant::now();
-        let result = http_tokenize_prompts(&client, &url, &requests, None, None, spent).await;
+        let result = http_tokenize_prompts(&client, None, &url, &requests, None, None, spent).await;
         assert_eq!(result.err(), Some("preparation_timeout"));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        let preparation = http_tokenize_prompts(&client, &url, &requests, None, None, deadline);
+        let preparation =
+            http_tokenize_prompts(&client, None, &url, &requests, None, None, deadline);
         tokio::pin!(preparation);
         tokio::select! {
             () = second_prompt.notified() => {},
@@ -2200,11 +2402,11 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let result = http_input_json(
             &client,
+            None,
             &url,
             "/v1/completions/render",
             &SlowBody,
-            None,
-            None,
+            (None, None),
             deadline,
         )
         .await;
