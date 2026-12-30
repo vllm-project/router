@@ -61,8 +61,8 @@ pub(crate) struct ProgramDecisionState {
     pub(super) dispatch_source: Option<ObservationSource>,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
-    /// Once a turn uses a provisional ID count, keep request budgets separate
-    /// for this Program generation, including after fingerprint revocation.
+    /// Keep request budgets separate while provisional ID work is queued or
+    /// in flight, including when fingerprint revocation changes its count.
     pub(super) per_turn_id_budget: bool,
     pub(crate) output_token_reservation: Option<usize>,
     /// Remains true through the last attempt of a concurrent group.

@@ -520,6 +520,9 @@ impl Admission {
             }
             decision.overlapping_turns = still_executing;
             decision.output_token_reservation = next_output_reservation;
+            if context_is_quiescent {
+                decision.per_turn_id_budget = false;
+            }
         }
         self.adopt_front_context(&mut state, dispatch.program());
         if self.config.prediction_profile.mode != PredictionMode::Off {
@@ -787,7 +790,7 @@ impl Admission {
         }
     }
 
-    fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
+    pub(super) fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
         let Some(capacity) = self.config.progress_ttl.token_capacity else {
             return false;
         };

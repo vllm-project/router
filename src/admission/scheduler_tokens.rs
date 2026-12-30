@@ -1018,6 +1018,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_program_admission_review_repairs_capacity_before_later_text_dispatch() {
+        let retained = |name| {
+            super::super::ProgramIdentity::from_request(
+                None,
+                Some(&json!({"vllm_xargs": {"agentic_context": {
+                    "program_id": name,
+                    "expected_resume": true,
+                    "kv_retention_ttl_seconds": 5.0
+                }}})),
+                Some("model"),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for queued_during_id_turn in [false, true] {
+            let mut cfg = config(TokenCountMode::Exact, 60_000);
+            cfg.progress_ttl.decode_buffer_tokens = 10;
+            let scheduler = ProgramScheduler::new(cfg);
+            let fp = TokenizerFingerprint::from_parts(&["then-text"]);
+            let ids = scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(10_000, fp))),
+            );
+            let first = scheduler
+                .acquire(retained("mixed"), ids, &[target()], None)
+                .await
+                .unwrap();
+            let peer = scheduler
+                .acquire(retained("peer"), 40_000, &[target()], None)
+                .await
+                .unwrap();
+            scheduler.complete(&peer, true, false, Some(40_000), None);
+            let register_text = || {
+                scheduler
+                    .register(
+                        retained("mixed"),
+                        ContextTokens::estimated(30_000),
+                        None,
+                        None,
+                    )
+                    .unwrap()
+            };
+            let pending = queued_during_id_turn.then(register_text);
+            scheduler.complete(&first, true, false, Some(10_000), None);
+            let ledger = scheduler.test_ledger();
+            {
+                let state = ledger.state.lock();
+                assert_eq!(state.runtime.placement(peer.program()), Some("rank-0"));
+                assert_eq!(
+                    state.decisions[first.program()].per_turn_id_budget,
+                    queued_during_id_turn
+                );
+            }
+            let next = scheduler
+                .wait_dispatch(pending.unwrap_or_else(register_text), None)
+                .await
+                .unwrap();
+            {
+                let state = ledger.state.lock();
+                assert_eq!(state.runtime.placement(peer.program()), None);
+                assert_eq!(next.placement_epoch(), first.placement_epoch());
+                assert_eq!(
+                    state.observations["rank-0"].active_program_token_delta,
+                    30_010.0
+                );
+            }
+            scheduler.complete(&next, true, true, Some(30_000), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_review_equal_budget_cancel_keeps_placement() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        cfg.max_active_programs_per_target = 1;
+        cfg.resume_order = super::super::ProgramResumeOrder::Fcfs;
+        let scheduler = ProgramScheduler::new(cfg);
+        scheduler.sync_targets("model", &[target()]);
+        let fp = TokenizerFingerprint::from_parts(&["equal-budget"]);
+        let ids = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fp))),
+        );
+        let head = scheduler
+            .register(identity("placed"), ids, None, None)
+            .unwrap();
+        let next = scheduler
+            .register(identity("placed"), ids, None, None)
+            .unwrap();
+        let peer = scheduler
+            .register(identity("peer"), ids, None, None)
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        let program = next.handle().program().clone();
+        let before = ledger.state.lock().runtime.view(&program).unwrap();
+        assert_eq!(before.placement.as_deref(), Some("rank-0"));
+        drop(head);
+        {
+            let state = ledger.state.lock();
+            assert_eq!(state.runtime.placement(&program), Some("rank-0"));
+            assert_eq!(state.runtime.placement(peer.handle().program()), None);
+            assert_eq!(
+                state.observations["rank-0"].active_program_token_delta,
+                42_010.0
+            );
+        }
+        let next = scheduler.wait_dispatch(next, None).await.unwrap();
+        assert!(next.placement_start_request());
+        scheduler.complete(&next, true, true, Some(42_000), None);
+        let peer = scheduler.wait_dispatch(peer, None).await.unwrap();
+        scheduler.complete(&peer, true, true, Some(42_000), None);
+        assert_eq!(
+            ledger.state.lock().observations["rank-0"].active_program_token_delta,
+            0.0
+        );
+    }
+
+    #[tokio::test]
     async fn exact_mode_admits_with_engine_scale_demand() {
         let mut config = config(TokenCountMode::Exact, 100_000);
         config.token_count_verification_settlements = 0;

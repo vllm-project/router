@@ -585,9 +585,16 @@ impl Admission {
             // require more than the seat reserved for the cancelled turn.
             if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
                 let now = Instant::now();
-                // Binding-only placements bypass the capacity queue even
-                // when their first request is cancelled before dispatch.
-                let paused = !self.config.binding_only
+                let needs_capacity = !self.config.binding_only
+                    && self.config.progress_ttl.token_capacity.is_some()
+                    && before.as_ref().is_some_and(|(_, held)| {
+                        state.decisions[program].private_tokens_from_context(
+                            context.tokens(),
+                            self.decode_buffer_tokens(),
+                            output,
+                        ) > *held
+                    });
+                let paused = needs_capacity
                     && self.pause_idle(
                         &mut state,
                         program,
@@ -640,13 +647,13 @@ impl Admission {
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
             state.dequeue_bound(program);
-            if after.in_flight_requests == 0
-                && state
-                    .decisions
-                    .get(program)
-                    .is_some_and(|d| d.completed_requests == 0)
-            {
-                self.release_program(&mut state, program, Instant::now());
+            if after.in_flight_requests == 0 {
+                if let Some(decision) = state.decisions.get_mut(program) {
+                    decision.per_turn_id_budget = false;
+                    if decision.completed_requests == 0 {
+                        self.release_program(&mut state, program, Instant::now());
+                    }
+                }
             }
         } else if self.capacity_first() && was_front && after.placement.is_none() {
             self.queue_head(&mut state, program, Instant::now());
@@ -1455,6 +1462,42 @@ impl AdmissionTransaction<'_> {
                 freed_capacity = growth < 0.0;
             }
         }
+        let legacy_id_budget = !ledger.capacity_first()
+            && !config.pd_mode
+            && state
+                .decisions
+                .get(program)
+                .is_some_and(|d| d.per_turn_id_budget);
+        if legacy_id_budget {
+            let context = state.runtime.front_context(program)?;
+            let output = state
+                .runtime
+                .front_request_hints(program)?
+                .expected_output_tokens;
+            let decision = state.decisions.get_mut(program)?;
+            let buffer = ledger.decode_buffer_tokens();
+            let before = decision.private_tokens(buffer);
+            if context.tokens() > decision.context.tokens() {
+                decision.context = context;
+                decision.context_shrink_observations = 0;
+            }
+            decision.output_token_reservation = if live {
+                Some(
+                    output
+                        .unwrap_or(buffer)
+                        .max(decision.output_token_reservation.unwrap_or(buffer)),
+                )
+            } else {
+                output
+            };
+            let delta = decision.private_tokens(buffer) - before;
+            Admission::adjust_usage(state, &target, delta);
+            // This head is about to dispatch. Make its growth visible to
+            // legacy capacity repair while idle peers can still yield.
+            if !config.binding_only && delta > 0.0 {
+                freed_capacity = ledger.repair_capacity(state, Instant::now());
+            }
+        }
         let dispatch = state
             .runtime
             .take_dispatch(handle, target, Instant::now())?;
@@ -1473,30 +1516,7 @@ impl AdmissionTransaction<'_> {
             }
             decision.overlapping_turns = live;
             if !ledger.capacity_first() {
-                if !config.pd_mode && decision.per_turn_id_budget {
-                    // Unlike a pending tail, this turn now owns a live budget.
-                    // Account even when capacity repair will pause it at idle.
-                    let buffer = ledger.decode_buffer_tokens();
-                    let before = decision.private_tokens(buffer);
-                    // The same placement can retain a larger observed prompt
-                    // through its TTL, even with no other turn in flight.
-                    if dispatch.context_tokens() > decision.context.tokens() {
-                        decision.context = dispatch.context_facts();
-                        decision.context_shrink_observations = 0;
-                    }
-                    let output = dispatch.request_hints().expected_output_tokens;
-                    decision.output_token_reservation = if live {
-                        Some(
-                            output
-                                .unwrap_or(buffer)
-                                .max(decision.output_token_reservation.unwrap_or(buffer)),
-                        )
-                    } else {
-                        output
-                    };
-                    let delta = decision.private_tokens(buffer) - before;
-                    Admission::adjust_usage(state, &dispatch.target_id, delta);
-                } else if dispatch.context_tokens() > decision.context.tokens() {
+                if dispatch.context_tokens() > decision.context.tokens() {
                     decision.set_context_tokens(dispatch.context_tokens());
                 }
             } else if config.pd_mode || dispatch.context_tokens() > decision.context.tokens() {
