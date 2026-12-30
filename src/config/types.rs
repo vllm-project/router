@@ -545,9 +545,9 @@ pub struct ProgramSchedulingConfig {
     /// Matching settlements required before a fingerprint is applied exactly.
     ///
     /// `0` restores the legacy trust-on-first-use behaviour. The default `1`
-    /// uses an estimate until the first matching settlement. In exact mode
-    /// eligible client ID prompts use the post-truncation ID count as that
-    /// estimate. Other prompts continue to use the byte estimator.
+    /// uses an estimate until the first matching settlement. With
+    /// `capacity_first_binding` in exact mode, eligible client ID prompts
+    /// use the post-truncation ID count as that estimate.
     #[serde(default = "default_token_count_verification_settlements")]
     pub token_count_verification_settlements: usize,
     /// Optional text endpoints allowed to use Router-tokenized facts.

@@ -61,11 +61,6 @@ pub(crate) struct ProgramDecisionState {
     pub(super) dispatch_source: Option<ObservationSource>,
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
-    /// Retain request-scoped accounting across ID revocation. Re-evaluated
-    /// when a request arrives after the queue and active turns have drained.
-    pub(super) per_turn_id_budget: bool,
-    /// A provisional ID turn committed a reservation during this group of turns.
-    pub(super) id_budget_charged: bool,
     pub(crate) output_token_reservation: Option<usize>,
     /// Remains true through the last attempt of a concurrent group.
     pub(super) overlapping_turns: bool,
@@ -137,8 +132,6 @@ impl ProgramDecisionState {
             dispatch_source: None,
             home_target,
             context,
-            per_turn_id_budget: context.is_provisional_id_count(),
-            id_budget_charged: false,
             output_token_reservation: None,
             overlapping_turns: false,
             context_shrink_observations: 0,

@@ -185,7 +185,6 @@ impl Admission {
         let Some(decision_before) = state.decisions.get(dispatch.program()) else {
             return false;
         };
-        let per_turn_id_budget = decision_before.per_turn_id_budget;
         let accounted_tokens_before =
             decision_before.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
         let shared_prefix_for_cost = decision_before
@@ -238,7 +237,7 @@ impl Admission {
         // Finishing a short overlap must not shrink either part of another
         // live turn's reservation, even after repeated smaller observations.
         let (live_prompt, next_output_reservation) =
-            if !self.capacity_first() && !self.config.pd_mode && !per_turn_id_budget {
+            if !self.capacity_first() && !self.config.pd_mode {
                 (0, None)
             } else if still_executing {
                 state
@@ -594,23 +593,14 @@ impl Admission {
             let delta = state.decisions[dispatch.program()]
                 .private_tokens(self.decode_buffer_tokens())
                 - accounted_tokens_before;
-            if delta < 0.0 {
-                let protect_release = if self.capacity_first() {
-                    // A TTL handoff can release output budget before a scrape
-                    // accounts for the previous reservation.
-                    completion_action == Some(CompletionAction::StartActingTtl)
-                        && !acting_ttl.is_zero()
-                } else {
-                    // The sample may omit part of the completed turn's
-                    // reservation while another turn still owns the placement.
-                    !self.config.pd_mode
-                        && !self.config.binding_only
-                        && per_turn_id_budget
-                        && still_executing
-                };
-                if protect_release {
-                    self.protect_successor(&mut state, &target_id);
-                }
+            // Returning to the default output buffer during a TTL can itself
+            // release part of a reservation that has not reached the backend.
+            if self.capacity_first()
+                && delta < 0.0
+                && completion_action == Some(CompletionAction::StartActingTtl)
+                && !acting_ttl.is_zero()
+            {
+                self.protect_successor(&mut state, &target_id);
             }
             Self::adjust_usage(&mut state, &target_id, delta);
         }
@@ -796,7 +786,7 @@ impl Admission {
         }
     }
 
-    pub(super) fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
+    fn repair_capacity(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
         let Some(capacity) = self.config.progress_ttl.token_capacity else {
             return false;
         };

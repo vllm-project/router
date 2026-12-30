@@ -8446,6 +8446,7 @@ async fn cold_program_admission_counts_http_token_ids_without_training_on_the_la
 
     let mut router = router_pointing_at("127.0.0.1:15002".parse().unwrap());
     let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
         token_count_verification_settlements: 1,
         ..Default::default()
     }));
@@ -8505,7 +8506,10 @@ async fn cold_program_admission_counts_grpc_token_ids_after_truncation() {
         WorkerType::Regular,
     )));
     router.pin_test_token_ids(vec![9]);
-    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        ..Default::default()
+    }));
     router.program_scheduler = Some(scheduler.clone());
     let request: CompletionRequest = serde_json::from_value(serde_json::json!({
         "model": "qwen3",

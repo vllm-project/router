@@ -35,30 +35,9 @@ pub(crate) struct PendingProgramRequest {
     pub(crate) id: u64,
     pub(crate) arrived_at: Instant,
     pub(crate) context: ContextTokens,
-    /// Original ID accounting, even if verification replaces the context.
-    pub(crate) provisional_id_budget: bool,
-    text_budget: RetainedTextBudget,
     pub(crate) routing_text: Option<String>,
     pub(crate) hints: ProgramRequestHints,
     notifier: Arc<Notify>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum RetainedTextBudget {
-    #[default]
-    Ordinary,
-    /// An earlier ID request postponed this request's charge at arrival.
-    Deferred,
-    /// Ordinary arrival accounting on the current placement after deferred text.
-    Charged,
-    /// A new placement paid only its head, so ordinary charging is still due.
-    Uncharged,
-}
-
-impl RetainedTextBudget {
-    pub(super) fn needs_charge(self) -> bool {
-        matches!(self, Self::Deferred | Self::Uncharged)
-    }
 }
 
 /// Program-scoped FIFO request storage.
@@ -89,8 +68,6 @@ impl RequestPool {
                 id: request_id,
                 arrived_at,
                 context,
-                provisional_id_budget: context.is_provisional_id_count(),
-                text_budget: RetainedTextBudget::Ordinary,
                 routing_text: routing_text.map(str::to_string),
                 hints,
                 notifier: Arc::clone(&notifier),
@@ -169,61 +146,6 @@ impl RequestPool {
     /// Number of retained requests for an exact Program generation.
     pub(crate) fn program_len(&self, program: &ProgramRef) -> usize {
         self.requests.get(program).map_or(0, VecDeque::len)
-    }
-
-    pub(super) fn front_uses_id_budget(&self, program: &ProgramRef) -> bool {
-        self.requests
-            .get(program)
-            .and_then(VecDeque::front)
-            .is_some_and(|request| request.provisional_id_budget)
-    }
-
-    pub(super) fn has_provisional_id(&self, program: &ProgramRef) -> bool {
-        self.requests
-            .get(program)
-            .is_some_and(|queue| queue.iter().any(|request| request.provisional_id_budget))
-    }
-
-    pub(super) fn set_tail_text_budget(
-        &mut self,
-        program: &ProgramRef,
-        budget: RetainedTextBudget,
-    ) {
-        if let Some(request) = self.requests.get_mut(program).and_then(VecDeque::back_mut) {
-            request.text_budget = budget;
-        }
-    }
-
-    pub(super) fn front_text_budget(&self, program: &ProgramRef) -> RetainedTextBudget {
-        self.requests
-            .get(program)
-            .and_then(VecDeque::front)
-            .map_or(RetainedTextBudget::Ordinary, |request| request.text_budget)
-    }
-
-    pub(super) fn tail_text_budget(&self, program: &ProgramRef) -> RetainedTextBudget {
-        self.requests
-            .get(program)
-            .and_then(VecDeque::back)
-            .map_or(RetainedTextBudget::Ordinary, |request| request.text_budget)
-    }
-
-    pub(super) fn has_text_handoff(&self, program: &ProgramRef) -> bool {
-        self.requests.get(program).is_some_and(|queue| {
-            queue
-                .iter()
-                .any(|request| request.text_budget != RetainedTextBudget::Ordinary)
-        })
-    }
-
-    pub(super) fn reprice_ordinary_tails(&mut self, program: &ProgramRef) {
-        if let Some(queue) = self.requests.get_mut(program) {
-            for request in queue.iter_mut().skip(1) {
-                if !request.text_budget.needs_charge() {
-                    request.text_budget = RetainedTextBudget::Uncharged;
-                }
-            }
-        }
     }
 
     pub(crate) fn front_arrived_at(&self, program: &ProgramRef) -> Option<Instant> {

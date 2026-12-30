@@ -3,7 +3,6 @@
 //! Rank-local and global decision algorithms live in sibling modules. This
 //! file owns atomic state access, target discovery, and observation rebasing.
 
-use super::request_pool::RetainedTextBudget;
 use super::runtime::RuntimeProgramViewRef;
 use super::scheduler_admission::CapacityDemand;
 use super::scheduler_state::{
@@ -367,10 +366,9 @@ impl Admission {
             observation.estimated_active_program_tokens = estimated_active_program_tokens;
             observation.reserved_at_sample = checkpoint.active_reasoning_private_tokens
                 + checkpoint.active_acting_private_tokens;
-            // Rebase a scrape that started before a protected budget change
-            // on its reserved footprint before applying any released tokens.
-            if (self.capacity_first() && checkpoint.protect_reservations)
-                || checkpoint.reservation_revision != observation.reservation_revision
+            if self.capacity_first()
+                && (checkpoint.protect_reservations
+                    || checkpoint.reservation_revision != observation.reservation_revision)
             {
                 observation.protect_reservations();
             }
@@ -542,54 +540,15 @@ impl Admission {
             identity.parent_program_id(),
             identity.root_program_id(),
         );
+        let request_scoped = self.config.pd_mode || self.capacity_first();
         let runtime = state.runtime.view(&reference);
-        let has_prior_turn = runtime
-            .as_ref()
-            .is_some_and(|p| p.waiting_requests > 1 || p.in_flight_requests > 0);
-        let prior = state.decisions.get(&reference);
-        let had_id_budget = prior.is_some_and(|d| d.per_turn_id_budget);
-        // Revocation can strip the original ID facts from retained requests.
-        // Keep their accounting until the existing queue and attempts drain.
-        let per_turn_id_budget =
-            context.is_provisional_id_count() || (had_id_budget && has_prior_turn);
-        let protect_seat = self.capacity_first() || (!self.config.pd_mode && per_turn_id_budget);
-        // A paused Program may still carry a cancelled turn's demand.
-        // Reprice it once on reentry. Active placements retain their footprint.
-        let reprice_paused = had_id_budget
-            && runtime
-                .as_ref()
-                .is_some_and(|p| p.state == ProgramState::Paused);
-        let request_scoped = self.config.pd_mode || protect_seat || reprice_paused;
         // Keep the paid budget until the returning head passes its growth check.
-        let legacy_colocated = !self.capacity_first() && !self.config.pd_mode;
-        let follows_text_handoff =
-            legacy_colocated && !per_turn_id_budget && state.runtime.has_text_handoff(&reference);
-        // Until placement, or while capacity repair defers growth, an arrival
-        // has no ledger charge for a subsequent dispatch to inherit.
-        let uncharged_text = follows_text_handoff
-            && (runtime.as_ref().is_none_or(|p| p.placement.is_none())
-                || prior.is_some_and(|d| d.pause_when_idle));
-        let preserve_budget = (request_scoped
-            && (has_prior_turn
-                || (protect_seat && runtime.is_some_and(|p| p.state == ProgramState::Active))))
-            || uncharged_text;
-        if preserve_budget
-            && per_turn_id_budget
-            && legacy_colocated
-            && !context.is_provisional_id_count()
-            && !prior.is_some_and(|d| d.id_budget_charged)
-        {
-            state
-                .runtime
-                .set_tail_text_budget(&reference, RetainedTextBudget::Deferred);
-        } else if follows_text_handoff {
-            let budget = if uncharged_text {
-                RetainedTextBudget::Uncharged
-            } else {
-                RetainedTextBudget::Charged
-            };
-            state.runtime.set_tail_text_budget(&reference, budget);
-        }
+        let preserve_budget = request_scoped
+            && runtime.is_some_and(|p| {
+                p.waiting_requests > 1
+                    || p.in_flight_requests > 0
+                    || (self.capacity_first() && p.state == ProgramState::Active)
+            });
         if let Some(target) = home_target.as_deref() {
             state.bindings.commit(identity, target);
         }
@@ -631,8 +590,6 @@ impl Admission {
                 entry.insert(decision)
             }
         };
-        decision.per_turn_id_budget = per_turn_id_budget;
-        decision.id_budget_charged &= has_prior_turn;
         decision.task_id = identity.task_id().map(str::to_string);
         decision.session_id = identity.session_id().map(str::to_string);
         decision.agent_id = identity.agent_id().map(str::to_string);

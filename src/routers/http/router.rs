@@ -1109,11 +1109,13 @@ impl Router {
         if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
                 let fingerprint = prepared_chat_fingerprint(prepared);
-                return Some(if typed_exact_tokens.is_some() {
-                    TokenFacts::client_token_ids(tokens, fingerprint)
-                } else {
-                    TokenFacts::prepared_token_ids(tokens, fingerprint)
-                });
+                return Some(
+                    if scheduler.capacity_first() && typed_exact_tokens.is_some() {
+                        TokenFacts::prepared_client_token_ids(tokens, fingerprint)
+                    } else {
+                        TokenFacts::prepared_token_ids(tokens, fingerprint)
+                    },
+                );
             }
         }
         let tokens = typed_exact_tokens?;
@@ -1144,11 +1146,7 @@ impl Router {
         let arrival = ArrivalTokenFacts::new(estimated_context_tokens, tokens.prepared)
             .with_observability(tokens.observable);
         let context = scheduler.resolve_arrival_tokens(&model_pool.scheduler_key, arrival);
-        if context.fingerprint().is_some()
-            && tokens
-                .prepared
-                .is_some_and(|fact| fact.source() == TokenFactSource::ClientTokenIds)
-        {
+        if context.source() == TokenFactSource::Estimated && context.fingerprint().is_some() {
             calibration.skip_byte_feedback();
         }
         RouterMetrics::record_agent_aware_context_token_fact(
@@ -1761,7 +1759,11 @@ impl Router {
         // when add_special_tokens is unspecified. Keep HTTP's stricter gate.
         let client_tokens = match (typed_req.grpc_request(), prepared.as_ref()) {
             (Some(GrpcRequestRef::Completion(request)), Some(prepared))
-                if request.prompt.is_token_based() =>
+                if request.prompt.is_token_based()
+                    && self
+                        .program_scheduler
+                        .as_ref()
+                        .is_some_and(|scheduler| scheduler.capacity_first()) =>
             {
                 Some(prepared.tokenized.token_ids.len())
             }
