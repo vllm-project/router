@@ -176,6 +176,44 @@ def test_single_worker_launch_still_waits_for_health(child_processes, monkeypatc
         running.stop()
 
 
+def test_launch_worker_disables_transparent_huge_pages_by_default(
+    child_processes, monkeypatch
+):
+    monkeypatch.delenv("MIMALLOC_ALLOW_THP", raising=False)
+    monkeypatch.setattr(process_helpers, "_http_ok", lambda *args, **kwargs: True)
+    running = launch_worker([sys.executable, "worker"], ready_url="http://test/health")
+    try:
+        assert child_processes[0].env["MIMALLOC_ALLOW_THP"] == "0"
+    finally:
+        running.stop()
+
+
+def test_launch_worker_inherits_parent_huge_page_override(child_processes, monkeypatch):
+    monkeypatch.setenv("MIMALLOC_ALLOW_THP", "1")
+    monkeypatch.setattr(process_helpers, "_http_ok", lambda *args, **kwargs: True)
+    running = launch_worker([sys.executable, "worker"], ready_url="http://test/health")
+    try:
+        assert child_processes[0].env["MIMALLOC_ALLOW_THP"] == "1"
+    finally:
+        running.stop()
+
+
+def test_launch_worker_keeps_an_explicit_huge_page_override(
+    child_processes, monkeypatch
+):
+    monkeypatch.setenv("MIMALLOC_ALLOW_THP", "0")
+    monkeypatch.setattr(process_helpers, "_http_ok", lambda *args, **kwargs: True)
+    running = launch_worker(
+        [sys.executable, "worker"],
+        ready_url="http://test/health",
+        env={"MIMALLOC_ALLOW_THP": "1"},
+    )
+    try:
+        assert child_processes[0].env["MIMALLOC_ALLOW_THP"] == "1"
+    finally:
+        running.stop()
+
+
 @pytest.mark.parametrize("new_session", [False, True])
 def test_logged_process_inherits_environment_and_applies_overrides(
     child_processes, tmp_path, monkeypatch, new_session

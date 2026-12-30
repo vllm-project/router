@@ -20,11 +20,14 @@ ENV PATH="/opt/vllm-router-ci/.venv/bin:/root/.local/bin:${PATH}"
 
 # Use PyPI for the CUDA 13 wheels required by vLLM 0.36.0.
 # The cu130 index lacks torchaudio 2.11.1 and torchvision 0.29.2.
+# Mooncake needs the host GPU driver; check package metadata during the build.
+# The GPU fixture imports MooncakeDistributedStore on the runner.
 RUN uv pip install 'vllm==0.36.0' \
     && uv pip install nixl-cu13 \
     && uv pip install nixl --no-deps \
     && uv pip install requests pytest 'psutil>=6.0' openai hf_transfer 'lm-eval[api]==0.4.12' 'agentinfer==0.2.0' \
-    && python -c 'import torch, nixl, agentinfer; assert torch.version.cuda and torch.version.cuda.startswith("13."), torch.version.cuda; assert nixl._api.__name__.startswith("nixl_cu13."), nixl._api.__name__'
+    && uv pip install 'mooncake-transfer-engine-cuda13==0.3.14' pyzmq msgpack cbor2 prometheus-client setuptools wheel \
+    && python -c 'import torch, nixl, agentinfer; from importlib.metadata import version; assert version("mooncake-transfer-engine-cuda13") == "0.3.14"; assert version("vllm") == "0.36.0"; assert torch.version.cuda and torch.version.cuda.startswith("13."), torch.version.cuda; assert nixl._api.__name__.startswith("nixl_cu13."), nixl._api.__name__'
 
 # Set the mode on the host. Some BuildKit versions disable linking with
 # --chmod, and a later RUN would unpack the cached CUDA and vLLM layers.

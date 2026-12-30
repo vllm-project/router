@@ -215,13 +215,19 @@ pub trait Worker: Send + Sync + fmt::Debug {
 
     /// Record the outcome of a request to this worker
     fn record_outcome(&self, success: bool) {
+        self.record_outcome_from(self.circuit_breaker().times_opened(), success);
+    }
+
+    /// Record the outcome of a request sent when the circuit had opened
+    /// `times_opened` times
+    fn record_outcome_from(&self, times_opened: u64, success: bool) {
         with_metric_label(self, |label| {
             let worker = label.counter_label();
             let (before, after) = {
                 let _status = self.load_state().map(|load| load.status.lock());
                 let breaker = self.circuit_breaker();
                 let before = breaker.state();
-                breaker.record_outcome(success);
+                breaker.record_outcome_from(times_opened, success);
                 let after = breaker.state();
                 if matches!(label, MetricTarget::Active(_)) {
                     RouterMetrics::set_cb_state(worker, after.metric_code());
@@ -568,6 +574,9 @@ impl WorkerLoadGauge {
 /// The registry attaches the worker's metric binding at registration.
 #[derive(Default)]
 pub struct WorkerLoad {
+    /// Per-rank scheduler width reported at registration. Not a queue limit.
+    pub(crate) prefill_window: std::sync::OnceLock<usize>,
+    prefill_queue: parking_lot::Mutex<Option<PrefillQueue>>,
     counter: AtomicUsize,
     gauge: parking_lot::Mutex<Option<Arc<WorkerMetricBinding>>>,
     // Keep concurrent status publishers ordered without serializing counters.
@@ -575,7 +584,66 @@ pub struct WorkerLoad {
     discovery_load_key: Option<metrics::Key>,
 }
 
+#[derive(Clone, Copy)]
+struct PrefillQueue {
+    tick: std::time::Instant,
+    until: std::time::Instant,
+    waiting: bool,
+    idle: bool,
+    persistent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillActivity {
+    Available,
+    Hot,
+    Other,
+}
+
 impl WorkerLoad {
+    pub(crate) fn observe_prefill(
+        &self,
+        tick: std::time::Instant,
+        start: std::time::Instant,
+        interval: std::time::Duration,
+        running: usize,
+        waiting: usize,
+    ) {
+        let mut previous = self.prefill_queue.lock();
+        // Scheduled ticks detect missing samples even when wake-up jitter
+        // brings two nonconsecutive scrape starts close together.
+        let persistent = waiting > 0
+            && previous.is_some_and(|q| {
+                q.waiting
+                    && tick == q.tick + interval
+                    && start + interval / 2 >= q.until
+                    && start < q.until + interval / 2
+            });
+        *previous = Some(PrefillQueue {
+            tick,
+            until: start + interval,
+            waiting: waiting > 0,
+            idle: running == 0 && waiting == 0,
+            persistent,
+        });
+    }
+
+    pub(crate) fn prefill_activity(
+        &self,
+        requests: usize,
+        now: std::time::Instant,
+    ) -> PrefillActivity {
+        use PrefillActivity::*;
+        if let Some(&width) = self.prefill_window.get() {
+            return if requests < width { Available } else { Hot };
+        }
+        match *self.prefill_queue.lock() {
+            Some(q) if now < q.until && q.persistent => Hot,
+            Some(q) if now < q.until && q.idle && requests == 0 => Available,
+            _ => Other,
+        }
+    }
+
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -1417,6 +1485,41 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn prefill_pressure_requires_fresh_consecutive_waits_and_checks_local_load() {
+        use PrefillActivity::*;
+        let load = WorkerLoad::default();
+        let now = std::time::Instant::now();
+        let tick = Duration::from_secs(1);
+        assert_eq!(load.prefill_activity(0, now), Other);
+        load.observe_prefill(now, now, tick, 4, 2);
+        assert_eq!(load.prefill_activity(4, now), Other);
+        load.observe_prefill(now, now + tick / 4, tick, 4, 2);
+        assert_eq!(load.prefill_activity(4, now + tick / 4), Other);
+        load.observe_prefill(now + tick, now + tick, tick, 4, 3);
+        assert_eq!(load.prefill_activity(4, now + tick), Hot);
+        assert_eq!(load.prefill_activity(4, now + tick * 2), Other);
+        load.observe_prefill(now + tick * 3, now + tick * 3, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 3), Other);
+        load.observe_prefill(now + tick * 4, now + tick * 4, tick, 0, 0);
+        assert_eq!(load.prefill_activity(0, now + tick * 4), Available);
+        assert_eq!(load.prefill_activity(1, now + tick * 4), Other);
+    }
+
+    #[test]
+    fn missed_prefill_scrape_breaks_the_wait_streak_despite_jitter() {
+        use PrefillActivity::*;
+        let load = WorkerLoad::default();
+        let now = std::time::Instant::now();
+        let tick = Duration::from_secs(1);
+        // Tick 0 starts late, tick 1 fails. The next start is only 1.4 s later.
+        load.observe_prefill(now, now + Duration::from_millis(600), tick, 4, 1);
+        load.observe_prefill(now + tick * 2, now + tick * 2, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 2), Other);
+        load.observe_prefill(now + tick * 3, now + tick * 3, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 3), Hot);
+    }
 
     struct BlockingGauge {
         value: AtomicUsize,

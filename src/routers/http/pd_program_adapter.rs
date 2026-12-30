@@ -13,6 +13,7 @@ use crate::program_core::{
     ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
     VllmMetricsObservationProvider,
 };
+use crate::routers::header_utils;
 use crate::routers::program::ProgramScheduler;
 use crate::server::AppContext;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
@@ -109,10 +110,12 @@ impl PdProgramRuntime {
         let Some(config) = ctx.router_config.program_scheduling.as_ref() else {
             return Ok(None);
         };
-        let warm_remote = config
-            .pd
-            .warm_remote_enabled()
-            .then(|| Arc::new(PdWarmRemoteRuntime::new(config.pd.clone())));
+        let warm_remote = config.pd.warm_remote_enabled().then(|| {
+            Arc::new(
+                PdWarmRemoteRuntime::new(config.pd.clone())
+                    .with_worker_api_key(ctx.router_config.api_key.clone()),
+            )
+        });
         if let Some(warm_remote) = &warm_remote {
             warm_remote.set_event_tracking(config.pd.kv_events);
         }
@@ -535,20 +538,18 @@ pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<
     Some(total)
 }
 
-fn completion_prompt_count(request: &Value, path: &str) -> usize {
-    if path != "/v1/completions" {
-        return 1;
-    }
-    match request.get("prompt").and_then(Value::as_array) {
-        Some(prompts)
-            if prompts
-                .first()
-                .is_some_and(|prompt| prompt.is_string() || prompt.is_array()) =>
-        {
-            prompts.len()
-        }
+/// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
+/// as its own engine request; a string or a flat token-id list is one prompt.
+/// Program admission and P/D dispatch both use this count. A body with only
+/// `prompt_embeds` never reaches this helper: HTTP `CompletionRequest.prompt`
+/// is required.
+pub(super) fn completion_prompt_count(request: &Value) -> usize {
+    let count = |prompts: &Value| match prompts {
+        Value::Null => 0,
+        Value::Array(items) if !items.first().is_some_and(Value::is_number) => items.len(),
         _ => 1,
-    }
+    };
+    count(&request["prompt_embeds"]) + count(&request["prompt"])
 }
 
 fn reserve_output_budget(
@@ -581,7 +582,14 @@ fn reserve_output_budget(
     // Saturate instead of wrapping: an impossible budget must fail closed at
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
-    let prompt_count = completion_prompt_count(request, path);
+    // Decode runs one engine request per prompt and per `prompt_embeds`
+    // entry, on the P/D and Decode-only paths alike, so reserve an output
+    // budget for each.
+    let prompt_count = if path == "/v1/completions" {
+        completion_prompt_count(request).max(1)
+    } else {
+        1
+    };
     if wire_limit.is_some() || choices > 1 || prompt_count > 1 {
         identity.reserve_pd_output(
             wire_limit
@@ -827,6 +835,17 @@ pub(super) fn track_response_inner(
     route: &str,
     warm_remote: Option<Box<PdResponseContext>>,
 ) -> Response {
+    if response.status().is_success()
+        && header_utils::has_non_identity_content_encoding(response.headers())
+    {
+        completion.finish(false);
+        crate::metrics::RouterMetrics::record_request_error(route, "backend_error");
+        return (
+            StatusCode::BAD_GATEWAY,
+            "Backend ignored Accept-Encoding: identity for an observed response",
+        )
+            .into_response();
+    }
     let stream_end = if streaming {
         StreamEnd::for_http_route(route)
     } else {
@@ -1155,6 +1174,21 @@ mod tests {
                 json!({"prompt":["first","second","third"]}),
                 Some(300),
             ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":"AAAA","max_tokens":32}),
+                Some(64),
+            ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":["AAAA","BBBB"]}),
+                Some(300),
+            ),
+            (
+                completions,
+                json!({"prompt":[1,2],"max_tokens":32}),
+                Some(32),
+            ),
             (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
             (chat, json!({"n":4}), Some(400)),
             (chat, json!({"n":1}), None),
@@ -1297,6 +1331,29 @@ mod tests {
         assert_eq!(program.in_flight_requests, 0);
         assert_eq!(program.context_tokens, 120);
         assert_eq!(program.state, "active");
+    }
+
+    #[tokio::test]
+    async fn compressed_success_is_rejected_before_program_tracking() {
+        for streaming in [false, true] {
+            let (scheduler, completion) = completion().await;
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-encoding", "gzip")
+                .header("content-type", "application/json")
+                .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00]))
+                .unwrap();
+            let response = track_response(response, completion, streaming, "/v1/completions");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+            assert_eq!(
+                scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
+                0
+            );
+        }
     }
 
     #[tokio::test]

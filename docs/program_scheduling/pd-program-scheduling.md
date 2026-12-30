@@ -209,10 +209,13 @@ Rules enforced by the Router:
 2. Admit the FIFO head on a compatible D rank. Check the logical count,
    token budget and fresh backend observations. A serial successor can run
    after the previous attempt settles.
-3. Select P for the turn. Remote work waits for a P permit and releases
-   it after the P body ends. A local D-only attempt skips the P permit.
-   After a guarded local refusal, gRPC selects P again. Once both permits are held, gRPC rechecks the
-   selected P's KV cache to account for work saved during the wait.
+3. Select P for the turn. Remote work waits for a P permit and
+   releases it after the P body ends. A local D-only attempt skips the
+   P permit. After a guarded local refusal, gRPC selects P again. Once both
+   permits are held, gRPC rechecks the selected P's KV cache to account for
+   work saved during the wait. If that P is already unavailable, a turn on
+   the warm protocol returns HTTP 503 instead of joining the permit queue.
+   A turn declined to the cold path still waits.
 4. Hand off P→D. A completed D response can publish a verified warm prefix
    with a single-use lease. A successor checks the source epoch again before
    reuse. TTL retention keeps a Program seat independently of execution permits.
@@ -269,7 +272,7 @@ remain Router 503s.
 
 | Field | Default | Notes |
 | --- | --- | --- |
-| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target |
+| `max_prefill_requests_per_target` | `1` | P concurrency permits per prefill target. Decode-only multi-prompt `/v1/completions` skips this gate |
 | `max_decode_requests_per_target` | `0` | Maximum dispatched Program requests per D rank. Zero disables this gate. |
 | `decode_priority_max_wait_seconds` | `0` | Age at which waiting requests take FIFO precedence. Zero makes the gate FIFO. |
 | `decode_priority_chunk_tokens` | `0` | Optional Prefill chunk size for estimating request cost. |

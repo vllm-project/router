@@ -76,6 +76,8 @@ pub struct CircuitBreaker {
     total_successes: Arc<AtomicU64>,
     last_failure_time: Arc<RwLock<Option<Instant>>>,
     last_state_change: Arc<RwLock<Instant>>,
+    /// Number of times the circuit has opened.
+    times_opened: Arc<AtomicU64>,
     config: CircuitBreakerConfig,
 }
 
@@ -95,6 +97,7 @@ impl CircuitBreaker {
             total_successes: Arc::new(AtomicU64::new(0)),
             last_failure_time: Arc::new(RwLock::new(None)),
             last_state_change: Arc::new(RwLock::new(Instant::now())),
+            times_opened: Arc::new(AtomicU64::new(0)),
             config,
         }
     }
@@ -125,6 +128,30 @@ impl CircuitBreaker {
     /// Registration publishes the initial gauge without advancing the breaker.
     pub(super) fn observed_state(&self) -> CircuitState {
         *self.state.read().unwrap()
+    }
+
+    /// Number of times the circuit has opened. Read when a request is sent, to
+    /// pass to [`Self::record_outcome_from`].
+    pub(crate) fn times_opened(&self) -> u64 {
+        self.times_opened.load(Ordering::Acquire)
+    }
+
+    /// Record the outcome of a request sent when the circuit had opened
+    /// `times_opened` times. If it has opened again since, only the totals count
+    /// it: a stream from before says nothing about whether the worker has
+    /// recovered. Closing doesn't make an outcome stale, so a recovery probe that
+    /// fails after another probe closed the circuit still counts as a failure.
+    ///
+    /// Not atomic by itself: `Worker::record_outcome_from` holds the worker's
+    /// status lock around it, so outcomes for one worker are recorded in turn.
+    pub(crate) fn record_outcome_from(&self, times_opened: u64, success: bool) {
+        if self.times_opened() == times_opened {
+            self.record_outcome(success);
+        } else if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record the outcome of a request
@@ -226,6 +253,7 @@ impl CircuitBreaker {
                     self.consecutive_successes.store(0, Ordering::Release);
                 }
                 CircuitState::Open => {
+                    self.times_opened.fetch_add(1, Ordering::AcqRel);
                     self.consecutive_successes.store(0, Ordering::Release);
                 }
                 CircuitState::HalfOpen => {
@@ -328,6 +356,7 @@ impl Clone for CircuitBreaker {
             total_successes: Arc::clone(&self.total_successes),
             last_failure_time: Arc::clone(&self.last_failure_time),
             last_state_change: Arc::clone(&self.last_state_change),
+            times_opened: Arc::clone(&self.times_opened),
             config: self.config.clone(),
         }
     }
