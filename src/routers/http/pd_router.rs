@@ -4071,7 +4071,7 @@ mod admission_tests {
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
-    fn pd_prefill_shares_a_hot_prefix_only_while_a_compatible_rank_is_idle() {
+    fn pd_prefill_shares_a_hot_prefix_while_a_compatible_rank_has_room() {
         let p = build_dp_workers(
             "grpc://prefill",
             2,
@@ -4119,19 +4119,76 @@ mod admission_tests {
         restricted.worker_pairs = Some(&pairs);
         assert_eq!(admit(&restricted).0.prefill.worker_index, 1);
 
-        let (cold, lease) = admit(&ctx);
-        assert_eq!(cold.prefill.endpoint.dp_rank, Some(0));
-        assert_eq!(cold.prefill.new_prefill_tokens, Some(33));
-        assert_eq!(cold.prefill.credited_prefix_tokens, Some(0));
-        // Both ranks now have work. Do not cap or queue the next warm hit.
+        let mut peers: Vec<_> = (0..4)
+            .map(|_| {
+                let (cold, lease) = admit(&ctx);
+                assert_eq!(cold.prefill.endpoint.dp_rank, Some(0));
+                assert_eq!(cold.prefill.new_prefill_tokens, Some(33));
+                assert_eq!(cold.prefill.credited_prefix_tokens, Some(0));
+                lease
+            })
+            .collect();
+        // Both ranks now have a full batch. Do not cap or queue the next hit.
         let (hot, next) = admit(&ctx);
         assert_eq!(hot.prefill.endpoint.dp_rank, Some(1));
         assert_eq!(hot.prefill.credited_prefix_tokens, Some(32));
-        lease.finish_prefill();
+        // The peer still has a shorter queue even though both ranks are busy.
+        let (spill, extra) = admit(&ctx);
+        assert_eq!(spill.prefill.endpoint.dp_rank, Some(0));
+        assert_eq!(admit(&ctx).0.prefill.worker_index, 1);
+        drop(extra);
+        peers.pop().unwrap().finish_prefill();
         assert_eq!(admit(&ctx).0.prefill.worker_index, 0);
-        drop((warm, next, lease));
+        drop((warm, next, peers));
         assert!(manager.snapshot().is_empty());
         assert_eq!(admit(&ctx).0.prefill.worker_index, 1);
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn pd_hot_prefix_compares_only_eligible_peers() {
+        let d = pool("d", 1);
+        let tokens: Vec<u32> = (0..33).collect();
+        // P1 has the prefix. P2 is the cheapest cold peer but has no free
+        // slots. Among P0 and P3, token work favors P3 even for tied queues.
+        for (counts, last_width, expected) in [
+            ([1, 4, 4, 2], Some(4), 3),
+            ([4, 6, 5, 4], Some(4), 3),
+            ([4, 6, 5, 4], Some(3), 1),
+            ([4, 6, 5, 4], None, 1),
+        ] {
+            let p = pool("p", 4);
+            let policy = resident_prefix_policy(&p, &tokens);
+            let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+            let validated = prices.validate(&p);
+            let mut ctx = context();
+            ctx.prefill_inputs = Some(&inputs);
+            ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
+            let mut loads = Loads::new();
+            let widths = [Some(4), Some(4), Some(4), last_width];
+            for (i, worker) in p.iter().enumerate() {
+                if let Some(width) = widths[i] {
+                    worker
+                        .load_state()
+                        .unwrap()
+                        .prefill_window
+                        .set(width)
+                        .unwrap();
+                }
+                loads.insert(
+                    (Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())),
+                    PdLoadSample {
+                        prefill_requests: counts[i],
+                        active_prefill_tokens: [90, 6, 5, 40][i],
+                        ..Default::default()
+                    },
+                );
+            }
+            let pair = select_pair(&loads, &p, &d, &policy, &policy, &ctx, true).unwrap();
+            assert_eq!(pair.prefill.worker_index, expected);
+            let credit = if expected == 1 { 32 } else { 0 };
+            assert_eq!(pair.prefill.credited_prefix_tokens, Some(credit));
+        }
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]

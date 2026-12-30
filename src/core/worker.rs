@@ -557,7 +557,7 @@ struct PrefillQueue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefillActivity {
-    Idle,
+    Available,
     Hot,
     Other,
 }
@@ -591,15 +591,11 @@ impl WorkerLoad {
     ) -> PrefillActivity {
         use PrefillActivity::*;
         if let Some(&width) = self.prefill_window.get() {
-            return match requests {
-                0 => Idle,
-                n if n >= width => Hot,
-                _ => Other,
-            };
+            return if requests < width { Available } else { Hot };
         }
         match *self.prefill_queue.lock() {
             Some(q) if now < q.until && q.persistent => Hot,
-            Some(q) if now < q.until && q.idle && requests == 0 => Idle,
+            Some(q) if now < q.until && q.idle && requests == 0 => Available,
             _ => Other,
         }
     }
@@ -1463,7 +1459,7 @@ mod tests {
         load.observe_prefill(now + tick * 3, tick, 4, 1);
         assert_eq!(load.prefill_activity(4, now + tick * 3), Other);
         load.observe_prefill(now + tick * 4, tick, 0, 0);
-        assert_eq!(load.prefill_activity(0, now + tick * 4), Idle);
+        assert_eq!(load.prefill_activity(0, now + tick * 4), Available);
         assert_eq!(load.prefill_activity(1, now + tick * 4), Other);
     }
 

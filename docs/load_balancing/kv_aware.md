@@ -125,14 +125,17 @@ These examples use GPU workers with `NixlConnector`. Use the same checkpoint and
 #### Prefill hotspots
 
 With `--prefill-policy kv_aware`, a long shared prefix can keep one Prefill
-rank busy while another compatible rank is idle. For native P/D requests,
-the Router temporarily skips a busy rank receiving prefix credit when it
-has an idle alternative. Once every candidate has work, normal KV scoring
-resumes. A rank can still accept more requests than it can run at once.
+rank busy while another compatible rank has room. For native P/D requests,
+the Router temporarily skips a busy rank receiving prefix credit while
+another candidate has spare execution slots. If every rank reports the
+same running width and all slots are busy, a prefix winner with a longer
+local queue yields to the shortest queue. Equal loads keep the KV choice.
 
 - **gRPC** uses the per-rank `max_running_requests` hint from `GetServerInfo`
-  and this Router's in-flight Prefill count. A locally idle rank can have work
-  from another Router. An unpinned multi-rank frontend has no per-rank hint.
+  and this Router's in-flight Prefill count. A peer below its running width
+  can accept work by this estimate, even if it already has requests. The
+  estimate misses traffic from other Routers. An unpinned multi-rank
+  frontend has no per-rank hint.
 - **HTTP** uses two consecutive samples of waiting requests, preferring
   capacity waits when reported. The existing KV refresh polls `/metrics` once
   per second per eligible Prefill URL when there are multiple targets. An idle

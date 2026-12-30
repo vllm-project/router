@@ -135,52 +135,69 @@ pub(super) fn select_stage(
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
-            // Only break prefix affinity while a compatible P is idle. Once it
-            // receives work, give batching and cache reuse their normal weight.
-            // A scheduler width is not a limit on waiting + running requests.
-            let mut idle = false;
-            let mut keep = SmallVec::<[usize; 8]>::new();
-            if !context.probe
-                && indices.len() > 1
-                && occupancy.contains(&0)
-                && work.iter().any(|w| w.has_prefix)
-            {
-                let now = std::time::Instant::now();
-                for (i, &index) in indices.iter().enumerate() {
-                    let activity = workers[index]
-                        .load_state()
-                        .map(|load| load.prefill_activity(occupancy[i], now));
-                    idle |= activity == Some(PrefillActivity::Idle);
-                    if activity == Some(PrefillActivity::Hot) && work[i].has_prefix {
-                        // A physical hit can have zero credit after validation.
-                        let prompt = inputs[i].1.iter().map(|ids| ids.len() as u64).sum::<u64>();
-                        if work[i].new_prefill_tokens < prompt {
-                            continue;
+            if let Some(mut picked) = kv.pick_prefill(&costs, &occupancy) {
+                let credit = |i: usize| {
+                    inputs[i]
+                        .1
+                        .iter()
+                        .map(|ids| ids.len() as u64)
+                        .sum::<u64>()
+                        .saturating_sub(work[i].new_prefill_tokens)
+                };
+                // Only reconsider a busy prefix winner. Equal-width ranks can
+                // also share backlog once all execution slots are in use.
+                if !context.probe
+                    && indices.len() > 1
+                    && work[picked].has_prefix
+                    && credit(picked) > 0
+                {
+                    use PrefillActivity::{Available, Hot};
+
+                    let now = std::time::Instant::now();
+                    let activity = |i: usize| {
+                        workers[indices[i]]
+                            .load_state()
+                            .map(|load| load.prefill_activity(occupancy[i], now))
+                    };
+                    if activity(picked) == Some(Hot) {
+                        let mut peers: SmallVec<[_; 8]> = (0..indices.len())
+                            .filter(|&i| i != picked && activity(i) == Some(Available))
+                            .collect();
+                        if peers.is_empty() {
+                            let width = |i: usize| {
+                                workers[indices[i]]
+                                    .load_state()?
+                                    .prefill_window
+                                    .get()
+                                    .copied()
+                            };
+                            let limit = width(picked);
+                            let least = occupancy.iter().copied().min().unwrap_or_default();
+                            if least < occupancy[picked]
+                                && limit.is_some()
+                                && (0..indices.len()).all(|i| width(i) == limit)
+                            {
+                                peers.extend((0..indices.len()).filter(|&i| occupancy[i] == least));
+                            }
                         }
+                        picked = match peers.as_slice() {
+                            [] => picked,
+                            [only] => *only,
+                            _ => {
+                                let scores: SmallVec<[_; 8]> =
+                                    peers.iter().map(|&i| costs[i]).collect();
+                                let requests: SmallVec<[_; 8]> =
+                                    peers.iter().map(|&i| occupancy[i]).collect();
+                                kv.pick_prefill(&scores, &requests)
+                                    .map_or(picked, |i| peers[i])
+                            }
+                        };
                     }
-                    keep.push(i);
                 }
-            }
-            let picked = if idle && keep.len() < indices.len() {
-                let scores: SmallVec<[_; 8]> = keep.iter().map(|&i| costs[i]).collect();
-                let requests: SmallVec<[_; 8]> = keep.iter().map(|&i| occupancy[i]).collect();
-                debug!(
-                    ?keep,
-                    "P/D avoiding busy prefill ranks with an idle alternative"
-                );
-                kv.pick_prefill(&scores, &requests).map(|i| keep[i])
-            } else {
-                kv.pick_prefill(&costs, &occupancy)
-            };
-            if let Some(picked) = picked {
-                let (input, tokens, _) = &inputs[picked];
+                let (input, _, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
-                let credited_tokens = tokens
-                    .iter()
-                    .map(|ids| ids.len() as u64)
-                    .sum::<u64>()
-                    .saturating_sub(new_tokens);
+                let credited_tokens = credit(picked);
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
