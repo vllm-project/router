@@ -479,6 +479,7 @@ impl PdRuntime {
             return skip_bypass("ineligible");
         }
         let config = feature.config;
+        let (prefill, own) = attempt.bypass_prefill_load(prefill);
         let capacity = || {
             config.p_busy_token_ratio?;
             let budgets = feature.budgets.read();
@@ -487,7 +488,7 @@ impl PdRuntime {
                 sample.owners.iter().all(|w| w.strong_count() > 0)
             } else {
                 sample.revision == self.pd_router.worker_registry.revision()
-                    && state.is_current_worker(prefill)
+                    && state.is_current_worker(&prefill)
             };
             (live && sample.observed.elapsed() <= REFRESH * 2).then_some(sample.tokens)?
         };
@@ -534,8 +535,6 @@ impl PdRuntime {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
-        // No prefill has been sent yet. Read the charge before the reservation locks.
-        let own = attempt.prefill_token_charge();
         let allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
                 return false;

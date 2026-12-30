@@ -122,6 +122,10 @@ For gRPC text and chat, Router loads the tokenizer from the model path in the re
 
 These examples use GPU workers with `NixlConnector`. Use the same checkpoint and engine version on both stages. For separate hosts, set `VLLM_NIXL_SIDE_CHANNEL_HOST` to a reachable address on each worker. For NIXL Mamba transfers, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both workers. For other connectors, see [Router options](#routing-and-layout).
 
+For native P/D, set `--prefill-policy kv_aware`. With two or more compatible Prefill ranks, Router can automatically choose a less busy rank even when another rank holds the prefix.
+
+For HTTP hotspot avoidance, give Router access to each Prefill worker's `/metrics`. HTTP workers with [static KV events](#static-kv-events) and workers added through `--vllm-discovery-address` or the IGW management API keep normal KV-aware routing.
+
 #### Set worker ports and transfer parameters
 
 Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For HTTP hybrid attention, keep Program scheduling disabled and apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill. For [static gRPC Program routing](../program_scheduling/pd-program-scheduling.md#static-grpc-pd), hybrid attention requires NIXL, an explicit `--pd-pair` allowlist and a KV-aware Prefill policy.
