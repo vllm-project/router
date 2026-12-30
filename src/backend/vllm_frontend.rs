@@ -12,6 +12,8 @@ use vllm_chat::{
     LoadModelBackendsOptions, LoadedModelBackends, ModelRegistry, ResolvedToolContext,
     SamplingParams,
 };
+use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_text::backend::hf::{load_model_config, ResolvedModelFiles};
 use vllm_text::{Prompt, TextDecodeOptions};
 
 use super::encode_cache::{FrontendCache, PromptEncoder};
@@ -36,10 +38,21 @@ fn upstream_modality(modality: MediaModality) -> llm_multimodal::Modality {
     }
 }
 
+/// Encoded prompt and metadata from the same upstream rendering.
+pub struct TokenizedChat {
+    pub token_ids: Arc<[u32]>,
+    pub cached_tokens: usize,
+    pub template_ms: f64,
+    pub encode_ms: f64,
+    pub effective_template_kwargs: HashMap<String, Value>,
+    pub media_order: Option<Vec<MediaPartSource>>,
+}
+
 #[derive(Clone)]
 pub struct VllmFrontend {
     backends: Arc<LoadedModelBackends>,
     encoder: PromptEncoder,
+    uses_harmony: bool,
 }
 
 impl VllmFrontend {
@@ -79,6 +92,11 @@ impl VllmFrontend {
                 .await?
             }
         };
+        // The trait-object backend does not expose its parser mode. Read the
+        // cached config once, using the same resolver as the upstream backend.
+        let files = ResolvedModelFiles::new(model_id, None).await?;
+        let uses_harmony =
+            load_model_config(files.config_path.as_deref())?.model_type() == Some("gpt_oss");
         let cache = if cache.is_some() {
             match deterministic_model(model_id).await {
                 Ok(true) => cache,
@@ -117,6 +135,7 @@ impl VllmFrontend {
         Ok(Self {
             backends: Arc::new(backends),
             encoder,
+            uses_harmony,
         })
     }
 
@@ -150,13 +169,39 @@ impl VllmFrontend {
             .default_temperature)
     }
 
-    /// Returns IDs, cached token count, template ms, encode ms and the
-    /// renderer's media order (`None` means request order).
-    #[allow(clippy::type_complexity)]
-    pub fn chat_tokenize_with_media_order(
+    pub(crate) fn reasoning_parser_name(&self) -> Option<&str> {
+        self.backends.chat_backend.reasoning_parser_name()
+    }
+
+    /// Build request-local parsing state. Never cache or share it across attempts.
+    pub(crate) fn chat_output_processor(
         &self,
-        request: &ChatRequest,
-    ) -> vllm_chat::Result<(Arc<[u32]>, usize, f64, f64, Option<Vec<MediaPartSource>>)> {
+        request: &mut ChatRequest,
+    ) -> vllm_chat::Result<vllm_chat::DynChatOutputProcessor> {
+        if self.uses_harmony {
+            return Err(vllm_chat::Error::ParserDisabled { kind: "Harmony" });
+        }
+        let model_id = self.backends.text_backend.model_id();
+        if request.chat_options.reasoning_effort.is_some()
+            && self.backends.chat_backend.reasoning_parser_name().is_none()
+        {
+            // The upstream optional reasoning parser otherwise silently falls
+            // back to plain text. Do not claim reasoning support in that case.
+            return Err(vllm_chat::Error::ParserUnavailableForModel {
+                kind: "reasoning",
+                model_id: model_id.to_owned(),
+            });
+        }
+        self.backends.chat_backend.new_chat_output_processor(
+            request,
+            vllm_chat::NewChatOutputProcessorOptions {
+                tool_strict_level: None,
+            },
+        )
+    }
+
+    /// Render once, retaining the effective kwargs used by the engine reasoning gate.
+    pub fn chat_tokenize_timed(&self, request: &ChatRequest) -> vllm_chat::Result<TokenizedChat> {
         let t0 = Instant::now();
         let rendered = self.backends.chat_backend.chat_renderer().render(request)?;
         let template_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -170,13 +215,14 @@ impl VllmFrontend {
             )
             .map_err(|error| vllm_chat::Error::ChatTemplate(error.to_string()))?;
         let encode_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        Ok((
-            encoded.ids,
-            encoded.cached_tokens,
+        Ok(TokenizedChat {
+            token_ids: encoded.ids,
+            cached_tokens: encoded.cached_tokens,
             template_ms,
             encode_ms,
-            rendered.media_order,
-        ))
+            media_order: rendered.media_order,
+            effective_template_kwargs: rendered.effective_template_kwargs,
+        })
     }
 
     /// Encode one plain-text `/v1/completions` prompt through the same
@@ -212,8 +258,9 @@ pub struct OpenAiChatRequest {
     pub parallel_tool_calls: bool,
     pub reasoning_effort: Option<EffortValue>,
     pub response_format: Option<Value>,
+    pub structured_outputs: Option<StructuredOutputsParams>,
     pub add_special_tokens: bool,
-    pub documents: Option<Vec<Value>>,
+    pub documents: Option<Vec<vllm_chat::ChatDocument>>,
     pub priority: i32,
     pub cache_salt: Option<String>,
     pub data_parallel_rank: Option<u32>,
@@ -249,7 +296,10 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
     let request = ChatRequest {
         request_id: input.request_id,
         messages: input.messages,
-        sampling_params: SamplingParams::default(),
+        sampling_params: SamplingParams {
+            structured_outputs: input.structured_outputs,
+            ..SamplingParams::default()
+        },
         chat_options: ChatOptions {
             generation_prompt_mode,
             reasoning_effort: input.reasoning_effort,
@@ -262,16 +312,7 @@ pub fn chat_request_from_openai(input: OpenAiChatRequest) -> Result<ChatRequest>
         intermediate: true,
         prompt_truncation: None,
         priority: input.priority,
-        documents: input
-            .documents
-            .map(|documents| {
-                documents
-                    .into_iter()
-                    .map(serde_json::from_value)
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()
-            .map_err(|error| anyhow::anyhow!("invalid documents: {error}"))?,
+        documents: input.documents,
         cache_salt: input.cache_salt,
         add_special_tokens: input.add_special_tokens,
         data_parallel_rank: input.data_parallel_rank,

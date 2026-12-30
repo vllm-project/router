@@ -5,7 +5,7 @@ mod replacement;
 use super::runtime::hold_request_load_with_output_frame;
 use super::*;
 use crate::backend::outcome::EngineUsage;
-use crate::backend::stream_output::output_frame_tracking;
+use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS;
 use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
     kv_aware_policy, regular::SelectedWorker, select_with_kv_observation_and_history, AffinityKey,
@@ -18,6 +18,8 @@ use crate::routers::test_support::start_admin_auth_mock_server;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[test]
@@ -38,118 +40,6 @@ fn discover_pinned_workers_once_per_origin() {
     let url = "grpc://host:9000@0".to_owned();
     let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
     assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
-}
-
-/// A delayed upstream and a continuously reading client may outlive the
-/// per-hand-off budget. Only an individual wait for capacity may expire.
-#[tokio::test]
-async fn sse_forward_slow_reader_outlives_the_stall_budget() {
-    let budget = Duration::from_millis(500);
-    let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
-    let start = tokio::time::Instant::now();
-    tokio::time::sleep(budget + Duration::from_millis(100)).await;
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    let producer = async move {
-        for _ in 0..24 {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"b")).await,
-                HandOff::Sent
-            );
-        }
-    };
-    let consumer = async move {
-        let mut received = Vec::new();
-        while let Some(chunk) = body.next().await {
-            received.extend_from_slice(&chunk.expect("a reading client was timed out"));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        received
-    };
-    let (_, received) = tokio::join!(producer, consumer);
-    assert!(start.elapsed() > budget * 2);
-    assert_eq!(
-        received,
-        [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
-    );
-}
-
-#[tokio::test]
-async fn sse_forward_distinguishes_disconnect_from_stall() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"b")).await,
-        HandOff::StallTimeout
-    );
-    drop(forward);
-    let frames: Vec<_> = body.collect().await;
-    assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
-    assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
-    assert!(frames
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap_err()
-        .contains("hand-off timeout"));
-
-    let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
-    drop(body);
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"a")).await,
-        HandOff::ClientGone
-    );
-    assert!(forward.state.take_error().is_none());
-    let rendered = handle.render();
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
-    ));
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
-    ));
-}
-
-#[tokio::test]
-async fn sse_forward_timeout_does_not_publish_output_marker() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"metadata")).await,
-            HandOff::Sent
-        );
-    }
-    let (mut producer, _consumer) = output_frame_tracking();
-    assert_eq!(
-        forward
-            .send_with_output(
-                bytes::Bytes::from_static(b"output"),
-                Some(&mut producer),
-                true
-            )
-            .await,
-        HandOff::StallTimeout
-    );
-    assert_eq!(producer.first_output_frame_index(), 0);
-    // The queue is still full when the response is dropped after a stall.
-    drop(Response::new(Body::from_stream(body)).into_body());
-    let rendered = handle.render();
-    assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
-    assert!(!rendered.contains("reason=\"client_gone\""));
 }
 
 const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
@@ -5624,14 +5514,15 @@ async fn http_completion_output_frame_marker_prevents_first_byte_decode() {
         emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
         HandOff::Sent
     );
-    assert!(
-        producer
-            .send_bounded(
-                &forward.tx,
+    assert_eq!(
+        forward
+            .send_with_output(
                 bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                Some(&mut producer),
                 true
             )
-            .await
+            .await,
+        HandOff::Sent
     );
     let response = hold_request_load_with_output_frame(
         Response::new(Body::from_stream(body_stream)),

@@ -539,7 +539,7 @@ impl Router {
                 }
                 // A clean EOF resolves a pending CR at the observation limit.
                 // The delimiter itself was already handed to the client queue.
-                if stream_succeeded && !forward.tx.is_closed() {
+                if stream_succeeded && !forward.is_closed() {
                     let output = if let Some(attempt) = &mut history {
                         let (output, ready) = attempt.observe(None);
                         if ready {

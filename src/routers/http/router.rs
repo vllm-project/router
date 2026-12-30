@@ -10,6 +10,7 @@ use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
 use crate::backend::health::check_grpc_health_within;
 use crate::backend::preprocess::{http_cache_read_fallback, prepare_http_kv_inputs};
+use crate::backend::sse::{sse_forward_channel, HandOff, SseForward};
 use crate::backend::token_count::{
     client_token_ids_fingerprint, exact_prompt_tokens_from_json, prepared_chat_fingerprint,
 };
@@ -66,83 +67,9 @@ use runtime::WorkerAttempt;
 use runtime::{hold_request_load_until_body_done, RequestLoadGuard};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info, warn, Instrument};
-
-/// Number of upstream body chunks the Router is willing to hold on behalf of a
-/// client that is not reading.
-///
-/// The forwarding task hands bytes over one chunk at a time, so this queue is
-/// the only Router-owned buffer on a streaming response. When it is unbounded
-/// the task pulls from the worker as fast as the worker produces, no matter how
-/// fast the client reads, and a stalled reader turns into unbounded memory.
-///
-/// This bounds the number of held chunks, not bytes: Router-owned memory on a
-/// stalled stream is up to `SSE_FORWARD_QUEUE_CHUNKS * max_chunk_size` plus the
-/// socket buffers, and nothing here caps how large a single upstream chunk can
-/// be. Size it as a queue depth, not as an RSS ceiling.
-const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
-
-/// The forwarding outcome, shared by the producer and the response body.
-///
-/// The forwarder can be parked on a full queue when the worker's stream fails,
-/// and it must not wait for a slot: the request is over, so its accounting has
-/// to finish. Recording the failure in a slot that never blocks lets the
-/// forwarder end immediately while the body still reports a truncated stream
-/// rather than a clean end of body. The body reads the slot only once the queue
-/// is drained, so the frames already handed over still reach the client first.
-/// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
-/// the body, which does not have a separate waker for this slot.
-struct SseForwardState {
-    terminal: Mutex<Option<String>>,
-    route: String,
-    stop_recorded: AtomicBool,
-}
-
-impl SseForwardState {
-    fn set_error(&self, message: String) {
-        let mut slot = self.terminal.lock();
-        if slot.is_none() {
-            *slot = Some(message);
-        }
-    }
-
-    fn take_error(&self) -> Option<String> {
-        self.terminal.lock().take()
-    }
-
-    fn record_stop(&self, reason: &'static str) {
-        if !self.stop_recorded.swap(true, Ordering::Relaxed) {
-            RouterMetrics::record_sse_forward_stop(&self.route, reason);
-        }
-    }
-}
-
-/// Result of handing a frame to the downstream response body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandOff {
-    Sent,
-    ClientGone,
-    StallTimeout,
-}
-
-/// Hand-off from a forwarding task to the body of a streaming response: data
-/// goes through the bounded queue, the terminal error goes around it.
-pub(crate) struct SseForward {
-    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    /// Maximum wait for capacity on each hand-off, independent of stream age.
-    /// This does not replace the HTTP client's upstream request timeout.
-    stall_timeout: Duration,
-    worker: String,
-    bytes_enqueued: AtomicU64,
-}
 
 impl SseForward {
     // Detached producers must release the traffic guard even if the worker
@@ -159,140 +86,12 @@ impl SseForward {
         tokio::select! {
             biased;
             chunk = stream.next() => chunk,
-            _ = self.tx.closed() => {
+            _ = self.closed() => {
                 *succeeded = false;
                 None
             }
         }
     }
-
-    /// Waits for capacity for at most `stall_timeout`. Stop forwarding on either
-    /// `ClientGone` or `StallTimeout`; only the latter produces a terminal error.
-    pub(crate) async fn send(&self, chunk: bytes::Bytes) -> HandOff {
-        let len = chunk.len();
-        self.wait_for_capacity(async { self.tx.send(chunk).await.is_ok() }, len)
-            .await
-    }
-
-    pub(crate) async fn send_with_output(
-        &self,
-        chunk: bytes::Bytes,
-        output_frame: Option<&mut OutputFrameProducer>,
-        has_output: bool,
-    ) -> HandOff {
-        match output_frame {
-            Some(frame) => {
-                let len = chunk.len();
-                // Cancelling mid-reservation leaves the output marker unpublished.
-                self.wait_for_capacity(frame.send_bounded(&self.tx, chunk, has_output), len)
-                    .await
-            }
-            None => self.send(chunk).await,
-        }
-    }
-
-    async fn wait_for_capacity(&self, send: impl Future<Output = bool>, len: usize) -> HandOff {
-        tokio::select! {
-            // Prefer a ready send (or receiver closure) when the timer and the
-            // channel both become ready before the task is polled again.
-            biased;
-            sent = send => self.record_send(sent, len),
-            _ = tokio::time::sleep(self.stall_timeout) => self.expire(),
-        }
-    }
-
-    fn record_send(&self, sent: bool, len: usize) -> HandOff {
-        if sent {
-            self.bytes_enqueued.fetch_add(len as u64, Ordering::Relaxed);
-            HandOff::Sent
-        } else {
-            self.state.record_stop("client_gone");
-            HandOff::ClientGone
-        }
-    }
-
-    /// Records the error without waiting for capacity. The caller must then
-    /// return and drop this forwarder so the body wakes to read the error.
-    pub(crate) fn fail(&self, message: String) {
-        self.state.set_error(message);
-    }
-
-    fn expire(&self) -> HandOff {
-        self.state.record_stop("stall_timeout");
-        warn!(
-            worker = %self.worker,
-            route = %self.state.route,
-            bytes_enqueued = self.bytes_enqueued.load(Ordering::Relaxed),
-            stall_timeout_secs = self.stall_timeout.as_secs_f64(),
-            "SSE forwarding stopped while waiting for downstream capacity",
-        );
-        self.fail("Stream error: downstream queue stalled past the hand-off timeout".to_string());
-        HandOff::StallTimeout
-    }
-}
-
-/// Body of a forwarded streaming response: every frame the worker produced,
-/// then the error that ended it, if there was one.
-pub(crate) struct SseForwardBody {
-    rx: ReceiverStream<bytes::Bytes>,
-    state: Arc<SseForwardState>,
-    read_terminal: bool,
-}
-
-impl Stream for SseForwardBody {
-    type Item = Result<bytes::Bytes, String>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match Pin::new(&mut this.rx).poll_next(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(chunk))),
-            // The queue is drained, which is the first moment the client can be
-            // told the stream failed without losing frames it is owed.
-            Poll::Ready(None) if !this.read_terminal => {
-                this.read_terminal = true;
-                Poll::Ready(this.state.take_error().map(Err))
-            }
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-impl Drop for SseForwardBody {
-    fn drop(&mut self) {
-        let rx = self.rx.as_ref();
-        // The HTTP server may drop a fully delivered body without polling EOF.
-        if !self.read_terminal && (!rx.is_closed() || !rx.is_empty()) {
-            self.state.record_stop("client_gone");
-        }
-    }
-}
-
-pub(crate) fn sse_forward_channel(
-    stall_timeout: Duration,
-    worker: &str,
-    route: &str,
-) -> (SseForward, SseForwardBody) {
-    let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
-    let state = Arc::new(SseForwardState {
-        terminal: Mutex::new(None),
-        route: route.to_owned(),
-        stop_recorded: AtomicBool::new(false),
-    });
-    (
-        SseForward {
-            tx,
-            state: state.clone(),
-            stall_timeout,
-            worker: worker.to_owned(),
-            bytes_enqueued: AtomicU64::new(0),
-        },
-        SseForwardBody {
-            rx: ReceiverStream::new(rx),
-            state,
-            read_terminal: false,
-        },
-    )
 }
 
 pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
@@ -570,7 +369,10 @@ impl Router {
             crate::backend::EngineFrontend::from_env(request_timeout)
                 .map_err(|error| format!("tokenizer cache: {error}"))?
         }
-        .with_worker_auth(worker_auth.clone());
+        .with_worker_auth(worker_auth.clone())
+        .with_sse_stall_timeout(Duration::from_secs(
+            ctx.router_config.sse_forward_stall_timeout_secs,
+        ));
         // Wait for workers to be healthy (skip if empty - for service discovery mode)
         if !worker_urls.is_empty() {
             Self::wait_for_healthy_workers_with_auth(
@@ -1306,10 +1108,7 @@ impl Router {
         let exact = prepared.and_then(|prepared| Some((prepared, prepared.exact_prompt_tokens()?)));
         if let Some((prepared, tokens)) = exact {
             if tokens > 0 {
-                let fingerprint = prepared_chat_fingerprint(
-                    prepared.request.as_ref(),
-                    prepared.tokenized.encode_backend,
-                );
+                let fingerprint = prepared_chat_fingerprint(prepared);
                 return Some(TokenFacts::prepared_token_ids(tokens, fingerprint));
             }
         }
@@ -2119,8 +1918,6 @@ impl Router {
                     .instrument(runtime::dispatch_span(decision_trace.as_ref()))
                     .await;
 
-                // Client errors (4xx) are not worker failures - only server errors (5xx)
-                // should count against the circuit breaker.
                 let status = response.status();
                 if response
                     .extensions()
@@ -2129,7 +1926,14 @@ impl Router {
                 {
                     return response;
                 }
-                if let Some(outcome) = outcome {
+                // A capability mismatch only rules this worker out for the
+                // current request. Keep its existing circuit-breaker state.
+                if let Some(outcome) = outcome.filter(|_| {
+                    response
+                        .extensions()
+                        .get::<crate::backend::grpc::ChatCapabilityMismatch>()
+                        .is_none()
+                }) {
                     outcome.record_status(status);
                 }
                 if is_retryable_status(status)
