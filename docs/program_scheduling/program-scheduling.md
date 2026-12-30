@@ -50,12 +50,12 @@ vllm-router \
 
 The enable flag selects `ProgramSchedulingConfig` with every field defaulted; omitting the flag disables Program scheduling. The JSON option is configuration only: pass it together with the enable flag for overrides, and the Router reports a configuration error if JSON is supplied without explicit enablement. The defaults use the Program-count guard because token capacity is unset and emit a calibration warning because the built-in performance coefficients are reference values. For a production deployment, save the calibrated configuration above as `program-scheduling.json`, compact it into one CLI argument, and start the Router with the backend API endpoints. One Worker URL may expose multiple internal DP Ranks; `--intra-node-data-parallel-size` is the number of internal Ranks behind each Worker URL.
 
-Input-token counting defaults to `exact`: available prepared
-counts are verified against Engine usage before use, with estimation as the
-fallback. No token-count override is required. HTTP chat tokenization remains
-a separate opt-in. Use `"token_count_mode": "estimated"` for the supported
-compatibility mode. See [Input-token facts](#input-token-facts) for the HTTP
-override and advanced diagnostics.
+Input-token counting defaults to `exact`. During Engine usage verification,
+eligible client token-ID prompts use the number of IDs after truncation.
+Other prepared counts use the byte estimate until verification succeeds.
+HTTP chat tokenization remains a separate opt-in. The supported compatibility
+mode is `"token_count_mode": "estimated"`. See [Input-token facts](#input-token-facts)
+for fallback behavior and diagnostics.
 
 ```bash
 export PROGRAM_CONFIG_JSON="$(python -c \
@@ -291,7 +291,7 @@ maps gRPC targets to their Engine HTTP metrics endpoints for capacity accounting
 
 Every prepared count carries a fingerprint of the token-equivalence inputs (request model, Router frontend asset overrides, template options, encode backend). Per-request identity, sampling knobs and credentials are excluded. At completion the Router compares the prepared count with Engine `prompt_tokens`:
 
-- equal counts advance that fingerprint's probation; once `token_count_verification_settlements` matches have accumulated, exact mode applies its count to later requests;
+- equal counts advance that fingerprint's probation. Once `token_count_verification_settlements` matches have accumulated, exact mode uses the verified source for later requests. Eligible client IDs already use their count during probation with the `estimated` source.
 - any difference records `vllm_router_agent_aware_context_token_observation_delta_ratio`, revokes that fingerprint once, and returns its later requests to estimation **until the Router restarts**. There is no automatic cooldown or re-verification of revoked fingerprints in this implementation; later matching settlements do not restore trust or reinsert the fingerprint into the verified cache. After correcting the tokenizer/template mismatch, restart the Router to begin fresh probation. The revoked set is bounded; when it fills, that model pool falls back to estimation until restart while other pools keep their exact facts;
 - an Engine-observed count may replace a trusted prepared context immediately when the Program has no other in-flight or retained attempt; estimated inputs and overlapping attempts keep the two-observation shrink confirmation.
 

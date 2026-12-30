@@ -559,6 +559,10 @@ impl Admission {
         let Some(after) = state.runtime.view(program) else {
             return;
         };
+        let per_turn_id_budget = state
+            .decisions
+            .get(program)
+            .is_some_and(|d| d.per_turn_id_budget);
         if was_front && (!self.config.pd_mode || after.in_flight_requests == 0) {
             state.runtime.notify_front(program);
         }
@@ -573,14 +577,7 @@ impl Admission {
                 self.adopt_front_context(&mut state, program);
             }
         }
-        if was_front
-            && !self.capacity_first()
-            && !self.config.pd_mode
-            && state
-                .decisions
-                .get(program)
-                .is_some_and(|d| d.per_turn_id_budget)
-        {
+        if was_front && !self.capacity_first() && !self.config.pd_mode && per_turn_id_budget {
             // Recheck the replacement's prompt and output together. It may
             // require more than the seat reserved for the cancelled turn.
             if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
@@ -606,6 +603,9 @@ impl Admission {
                 decision.context_shrink_observations = 0;
                 decision.output_token_reservation = output;
                 if paused {
+                    if let Some((target, _)) = before.as_ref() {
+                        self.protect_successor(&mut state, target);
+                    }
                     self.queue_head(&mut state, program, now);
                     self.reschedule_waiters(&mut state, now);
                     return;
@@ -637,10 +637,15 @@ impl Admission {
             } else {
                 decision.private_tokens(self.decode_buffer_tokens())
             };
-            // A pending prompt may not yet appear in a fresh KV scrape.
-            // Its cancellation must not erase the live turn's reservation.
-            if !self.config.pd_mode && remaining > 0.0 && remaining < tokens {
-                self.protect_successor(&mut state, &target);
+            // A partial scrape may omit the pending reservation being released.
+            if !self.config.pd_mode && remaining < tokens {
+                if per_turn_id_budget || (self.capacity_first() && remaining > 0.0) {
+                    self.protect_successor(&mut state, &target);
+                } else if remaining > 0.0 {
+                    if let Some(sample) = state.observations.get_mut(&target) {
+                        sample.protect_reservations();
+                    }
+                }
             }
             Self::adjust_usage(&mut state, &target, remaining - tokens);
         }

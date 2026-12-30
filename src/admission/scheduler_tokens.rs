@@ -110,15 +110,22 @@ impl Admission {
         });
         let now = Instant::now();
         for (program, context) in changes {
+            let per_turn_id_budget = state
+                .decisions
+                .get(&program)
+                .is_some_and(|d| d.per_turn_id_budget);
+            let mut placement = state.runtime.placement(&program).map(str::to_string);
             // Recheck committed but unclaimed admissions. Once admit_front has
             // claimed an attempt, it is in flight and cannot be recalled here,
             // even if the transport has not sent its request yet.
             if !self.config.binding_only
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
+                if let Some(target) = placement.take().filter(|_| per_turn_id_budget) {
+                    self.protect_successor(state, &target);
+                }
                 self.queue_head(state, &program, now);
             }
-            let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {
                 let before = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                 if decision.per_turn_id_budget {
@@ -134,6 +141,9 @@ impl Admission {
                 }
                 let after = decision.private_tokens(self.config.progress_ttl.decode_buffer_tokens);
                 if let Some(target) = placement {
+                    if per_turn_id_budget && after < before {
+                        self.protect_successor(state, &target);
+                    }
                     Self::adjust_usage(state, &target, after - before);
                 }
             }
@@ -1134,6 +1144,113 @@ mod tests {
             ledger.state.lock().observations["rank-0"].active_program_token_delta,
             0.0
         );
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_partial_prefill_cancel_preserves_peer_capacity() {
+        for scrape_in_flight in [false, true] {
+            check_partial_prefill_budget_release(false, scrape_in_flight).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_partial_prefill_revocation_preserves_peer_capacity() {
+        for scrape_in_flight in [false, true] {
+            check_partial_prefill_budget_release(true, scrape_in_flight).await;
+        }
+    }
+
+    async fn check_partial_prefill_budget_release(revoke: bool, scrape_in_flight: bool) {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10;
+        // Leave a third slot free so only the token budget can block the peer.
+        cfg.max_active_programs_per_target = 3;
+        cfg.resume_order = super::super::ProgramResumeOrder::Fcfs;
+        let scheduler = ProgramScheduler::new(cfg);
+        let targets = [target()];
+        let fingerprint = TokenizerFingerprint::from_parts(&["partial-prefill-release"]);
+        let ids = |tokens| {
+            scheduler.resolve_arrival_tokens(
+                "model",
+                ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(tokens, fingerprint))),
+            )
+        };
+        let first = if revoke {
+            Some(
+                scheduler
+                    .acquire(identity("running"), ids(39_999), &targets, None)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let running = scheduler
+            .acquire(identity("running"), 40_000, &targets, None)
+            .await
+            .unwrap();
+        let head = scheduler
+            .register(identity("unclaimed"), ids(40_000), None, None)
+            .unwrap();
+        let program = head.handle().program().clone();
+        let ledger = scheduler.test_ledger();
+        assert_eq!(
+            ledger.state.lock().runtime.placement(&program),
+            Some("rank-0")
+        );
+        let epoch = scheduler.begin_observation(&targets);
+        let sample = crate::admission::BackendObservation {
+            target_id: targets[0].id.clone(),
+            base_url: targets[0].base_url.clone(),
+            dp_rank: targets[0].dp_rank,
+            kv_cache_usage: Some(0.30),
+            running_requests: Some(1),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        };
+        let mut observation = Some((epoch, sample));
+        if !scrape_in_flight {
+            let (epoch, sample) = observation.take().unwrap();
+            scheduler.apply_observations(epoch, [sample]);
+        }
+        let third = scheduler
+            .register(
+                identity("third"),
+                ContextTokens::estimated(75_000),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(scheduler.claim_dispatch(third.handle()).is_none());
+
+        let successor = if let Some(first) = first {
+            scheduler.complete(&first, true, false, Some(40_000), None);
+            let state = ledger.state.lock();
+            assert_eq!(state.runtime.front_context(&program).unwrap().tokens(), 4);
+            head
+        } else {
+            let successor = scheduler
+                .register(identity("unclaimed"), ids(90_000), None, None)
+                .unwrap();
+            drop(head);
+            successor
+        };
+        if let Some((epoch, sample)) = observation {
+            scheduler.apply_observations(epoch, [sample]);
+            scheduler.tick();
+        }
+        assert!(
+            scheduler.claim_dispatch(third.handle()).is_none(),
+            "the third Program must wait while the 40,010-token peer reservation is live"
+        );
+        let usage = ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
+        assert_eq!(usage, if revoke { 40_024.0 } else { 40_010.0 });
+        scheduler.complete(&running, true, true, Some(40_000), None);
+        let dispatch = scheduler
+            .claim_dispatch(third.handle())
+            .expect("the third Program fits after the running peer releases");
+        scheduler.complete(&third.finish(dispatch), true, true, Some(75_000), None);
+        drop(successor);
     }
 
     #[tokio::test]

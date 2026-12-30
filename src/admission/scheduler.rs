@@ -366,9 +366,10 @@ impl Admission {
             observation.estimated_active_program_tokens = estimated_active_program_tokens;
             observation.reserved_at_sample = checkpoint.active_reasoning_private_tokens
                 + checkpoint.active_acting_private_tokens;
-            if self.capacity_first()
-                && (checkpoint.protect_reservations
-                    || checkpoint.reservation_revision != observation.reservation_revision)
+            // Rebase a scrape that started before a protected budget change
+            // on its reserved footprint before applying any released tokens.
+            if (self.capacity_first() && checkpoint.protect_reservations)
+                || checkpoint.reservation_revision != observation.reservation_revision
             {
                 observation.protect_reservations();
             }
