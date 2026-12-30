@@ -1,5 +1,8 @@
 use crate::{
-    config::{HistoryBackend, RouterConfig, TraceConfig},
+    config::{
+        HistoryBackend, PinSetting, RouterConfig, SessionAffinityMode, StageSessionAffinity,
+        TraceConfig,
+    },
     core::{WorkerRegistry, WorkerType},
     data_connector::{MemoryResponseStorage, NoOpResponseStorage, SharedResponseStorage},
     logging::{self, LoggingConfig},
@@ -7,6 +10,7 @@ use crate::{
     middleware::{self, QueuedRequest, TokenBucket},
     policies::PolicyRegistry,
     protocols::{
+        anthropic::{anthropic_error_body, MessagesRequest},
         spec::{
             ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
             InferenceGenerateRequest, RerankRequest, V1RerankReqInput,
@@ -15,9 +19,10 @@ use crate::{
     },
     routers::{
         router_manager::{RouterId, RouterManager},
-        RouterFactory, RouterTrait,
+        RouterFactory, RouterTrait, WorkerResponse,
     },
     service_discovery::{start_service_discovery, ServiceDiscoveryConfig},
+    session_affinity::{SessionAffinity, StagePins},
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
@@ -75,37 +80,32 @@ impl AppContext {
                 source.validate(worker).map_err(|error| error.to_string())?;
             }
         }
+        if router_config.kv_aware_completion_history {
+            if let Err(reason) = router_config.regular_history_support() {
+                warn!(reason, "Completion history disabled");
+            }
+        }
         let rate_limit_tokens = rate_limit_tokens_per_second.unwrap_or(max_concurrent_requests);
         let rate_limiter = Arc::new(TokenBucket::new(max_concurrent_requests, rate_limit_tokens));
 
-        let worker_registry = Arc::new(WorkerRegistry::new());
+        let worker_registry = Arc::new(WorkerRegistry::with_metric_label(
+            router_config
+                .metrics
+                .as_ref()
+                .map(|m| m.worker_metric_label)
+                .unwrap_or_default(),
+        ));
         let policy_registry = PolicyRegistry::new_with_affinity_ttl(
             router_config.policy.clone(),
             router_config
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
         );
-        let policy_registry = Arc::new(match router_config.session_affinity {
-            crate::config::SessionAffinityMode::Hard if router_config.mode.is_pd_mode() => {
-                warn!("session affinity is not used by the P/D router yet");
-                policy_registry
-            }
-            crate::config::SessionAffinityMode::Hard
-                if matches!(
-                    router_config.mode,
-                    crate::config::RoutingMode::OpenAI { .. }
-                ) =>
-            {
-                warn!("session affinity is not used by the OpenAI router");
-                policy_registry
-            }
-            crate::config::SessionAffinityMode::Hard => policy_registry.with_session_affinity(
-                Arc::new(crate::session_affinity::SessionAffinity::hard(
-                    router_config.session_affinity_ttl_secs,
-                )),
-            ),
-            crate::config::SessionAffinityMode::Off => policy_registry,
-        });
+        let policy_registry = Arc::new(
+            policy_registry
+                .with_session_affinity(regular_session_pin(&router_config))
+                .with_stage_pins(stage_session_pins(&router_config)),
+        );
 
         let router_manager = None;
 
@@ -127,6 +127,79 @@ impl AppContext {
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
     }
+}
+
+fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
+    Arc::new(match setting.mode {
+        SessionAffinityMode::Off => SessionAffinity::off(),
+        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
+        SessionAffinityMode::Soft => SessionAffinity::soft(setting.ttl_secs),
+    })
+}
+
+/// The pin of the regular router. P/D pins each stage on its own instead.
+fn regular_session_pin(config: &RouterConfig) -> Arc<SessionAffinity> {
+    let requested = config.session_affinity != SessionAffinityMode::Off;
+    let openai = matches!(config.mode, crate::config::RoutingMode::OpenAI { .. });
+    if requested && openai {
+        warn!("session affinity is not used by the OpenAI router");
+    }
+    if openai || config.mode.is_pd_mode() {
+        return Arc::new(SessionAffinity::off());
+    }
+    let pin = session_pin(PinSetting {
+        mode: config.session_affinity,
+        ttl_secs: config.session_affinity_ttl_secs,
+    });
+    // Each request asks for its own model's policy, so other models can still
+    // be pinned under a default policy that is not.
+    if requested && pin.for_policy(config.policy.name()).is_none() {
+        warn!(
+            policy = config.policy.name(),
+            "session affinity skips models on this policy; it keeps its own placement"
+        );
+    }
+    pin
+}
+
+fn stage_session_pins(config: &RouterConfig) -> StagePins {
+    let stages = StageSessionAffinity::resolve(config);
+    for warning in &stages.warnings {
+        warn!("{warning}");
+    }
+    let pins = StagePins {
+        prefill: session_pin(stages.prefill),
+        decode: session_pin(stages.decode),
+    };
+    let (prefill_policy, decode_policy) = config.stage_policies();
+    for (stage, setting, pin, policy) in [
+        (
+            "prefill",
+            stages.prefill,
+            &pins.prefill,
+            prefill_policy.name(),
+        ),
+        ("decode", stages.decode, &pins.decode, decode_policy.name()),
+    ] {
+        if setting.mode == SessionAffinityMode::Off {
+            continue;
+        }
+        if pin.for_policy(policy).is_some() {
+            info!(
+                stage,
+                policy,
+                mode = ?setting.mode,
+                ttl_secs = setting.ttl_secs,
+                "session affinity is on for this P/D stage"
+            );
+        } else {
+            warn!(
+                stage,
+                policy, "session affinity is off for this stage policy; it keeps its own placement"
+            );
+        }
+    }
+    pins
 }
 
 #[derive(Clone)]
@@ -417,6 +490,98 @@ async fn v1_embeddings(
         .await
 }
 
+/// Max size of a router generated error body rewritten for `/v1/messages`.
+/// Router errors are short; worker responses never reach the rewrite.
+const MESSAGES_ERROR_BODY_LIMIT: usize = 64 * 1024;
+
+/// Message text of a router generated error body. Some router errors are
+/// already json (`{"error": {"message": ...}}` or `{"message": ...}`); use
+/// their message instead of nesting the json text. Plain text is used as is.
+fn router_error_message(bytes: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let message = value
+            .pointer("/error/message")
+            .or_else(|| value.get("message"))
+            .or_else(|| value.get("error"))
+            .and_then(serde_json::Value::as_str);
+        if let Some(message) = message {
+            return message.to_string();
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Rewrite router generated errors on `/v1/messages` into the anthropic
+/// error shape. Worker responses carry [`WorkerResponse`] and pass through
+/// unchanged whatever their content type, as do successful responses.
+async fn anthropic_error_response(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success() || response.extensions().get::<WorkerResponse>().is_some() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let message = match axum::body::to_bytes(body, MESSAGES_ERROR_BODY_LIMIT).await {
+        Ok(bytes) if !bytes.is_empty() => router_error_message(&bytes),
+        _ => status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string(),
+    };
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    let mut out = Json(anthropic_error_body(status.as_u16(), &message)).into_response();
+    *out.status_mut() = status;
+    for (name, value) in parts.headers.iter() {
+        if name != http::header::CONTENT_TYPE {
+            out.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+    out
+}
+
+async fn v1_messages(
+    State(state): State<Arc<AppState>>,
+    headers: http::HeaderMap,
+    body: Result<Json<MessagesRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Err(response) = authorize_request(&state, &headers).await {
+        return response;
+    }
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => {
+            // Size limits keep their own status; every other body problem
+            // is an invalid request. `anthropic_error_middleware` shapes it.
+            let status = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return (status, rejection.body_text()).into_response();
+        }
+    };
+    state
+        .router
+        .route_messages(Some(&headers), &body, None)
+        .await
+}
+
+/// Sits outside the body limit layer: rewrites router generated errors on
+/// `/v1/messages` (including invalid bodies, body limit, concurrency limit
+/// and wasm rejects) into the Anthropic error shape. A trailing slash counts
+/// as the same path. Other routes pass through untouched.
+async fn anthropic_error_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_messages = req.uri().path().trim_end_matches('/') == "/v1/messages";
+    let response = next.run(req).await;
+    if is_messages {
+        anthropic_error_response(response).await
+    } else {
+        response
+    }
+}
+
 async fn v1_responses_get(
     State(state): State<Arc<AppState>>,
     Path(response_id): Path<String>,
@@ -519,14 +684,12 @@ async fn authorize_request(
 
     let mut validated = false;
     for url in validation_urls {
-        match state
+        let request = state
             .context
             .client
             .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
+            .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        match crate::otel_http::send_request(request).await {
             Ok(response) if response.status() == StatusCode::OK => {
                 validated = true;
                 break;
@@ -574,8 +737,9 @@ async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderM
         return response;
     }
 
-    let worker_list = state.router.get_worker_urls();
-    Json(serde_json::json!({ "urls": worker_list })).into_response()
+    let (urls, worker_load_slots) = state.router.list_workers_with_slots();
+    Json(serde_json::json!({ "urls": urls, "worker_load_slots": worker_load_slots }))
+        .into_response()
 }
 
 async fn remove_worker(
@@ -823,6 +987,33 @@ pub const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 2;
 /// at `net.core.somaxconn`.
 pub const DEFAULT_LISTEN_BACKLOG: u32 = 128;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum PdPrefillBypassPolicy {
+    ShortSuffix,
+    BusyPrefill,
+    ShortSuffixOrBusyPrefill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PdPrefillBypassConfig {
+    pub max_tokens: usize,
+    pub max_ratio: f64,
+    pub policy: Option<PdPrefillBypassPolicy>,
+    pub p_busy_token_ratio: Option<f64>,
+}
+
+impl Default for PdPrefillBypassConfig {
+    fn default() -> Self {
+        Self {
+            max_tokens: 2048,
+            max_ratio: 0.7,
+            policy: None,
+            p_busy_token_ratio: None,
+        }
+    }
+}
+
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -904,7 +1095,15 @@ pub fn build_app_with_wasm_middleware(
         .route("/inference/v1/generate", post(inference_generate))
         .route(
             "/v1/chat/completions",
-            if app_state.context.router_config.epd.is_some() {
+            // HTTP EPD rewrites the raw JSON body; experimental gRPC EPD stays
+            // on the typed handler, whose gRPC path calls the encoders.
+            if app_state
+                .context
+                .router_config
+                .epd
+                .as_ref()
+                .is_some_and(|epd| !epd.is_grpc())
+            {
                 post(epd_chat_completions)
             } else {
                 post(v1_chat_completions)
@@ -915,6 +1114,7 @@ pub fn build_app_with_wasm_middleware(
         .route("/v1/rerank", post(v1_rerank))
         .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
+        .route("/v1/messages", post(v1_messages))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
             "/v1/responses/{response_id}/cancel",
@@ -984,7 +1184,10 @@ pub fn build_app_with_wasm_middleware(
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             max_payload_size,
-        ));
+        ))
+        // Wraps the body limit so oversized `/v1/messages` requests still get
+        // the Anthropic error shape. Other paths pass through untouched.
+        .layer(axum::middleware::from_fn(anthropic_error_middleware));
 
     let base_app = if enable_request_tracing {
         base_app.layer(middleware::create_logging_layer())
@@ -998,7 +1201,28 @@ pub fn build_app_with_wasm_middleware(
         .with_state(app_state)
 }
 
+/// Start the server with worker generation canaries disabled.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_worker_canary(config, Duration::ZERO).await
+}
+
+/// Start the server with idle worker probes at the given interval. Zero disables probes.
+pub async fn startup_with_worker_canary(
+    config: ServerConfig,
+    canary_interval: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
+    startup_with_prefill_bypass(config, canary_interval, Default::default()).await
+}
+
+/// Start the server with an explicit P/D prefill bypass configuration.
+pub async fn startup_with_prefill_bypass(
+    config: ServerConfig,
+    canary_interval: Duration,
+    bypass: PdPrefillBypassConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Fail before starting services. WorkerCanary::start also checks direct callers.
+    crate::core::worker_canary::WorkerCanary::validate_interval(canary_interval)?;
+
     println!("DEBUG: Server startup function called");
 
     // Only initialize logging if not already done (for Python bindings support)
@@ -1037,6 +1261,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         None
     };
     println!("DEBUG: Logging initialized");
+    let prefill_bypass = bypass.prepare(&config.router_config)?;
 
     // Initialize prometheus metrics exporter
     println!("DEBUG: Initializing Prometheus metrics");
@@ -1119,17 +1344,7 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             }
 
             // 2. HTTP vLLM PD Router
-            match RouterFactory::create_vllm_pd_router(
-                &[],
-                &[],
-                None,
-                None,
-                None,
-                &config.router_config.policy,
-                &app_context,
-            )
-            .await
-            {
+            match RouterFactory::create_igw_pd_router(&app_context).await {
                 Ok(http_pd) => {
                     info!("Created HTTP vLLM PD router");
                     router_manager
@@ -1156,6 +1371,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
                 None,
             )
         };
+    if let Some(feature) = prefill_bypass {
+        feature.install(router.as_ref())?;
+    }
 
     // Start health checker for all workers in the registry
     let _health_checker = app_context
@@ -1165,6 +1383,20 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         "Started health checker for workers with {}s interval",
         config.router_config.health_check.check_interval_secs
     );
+
+    let worker_canary = if matches!(
+        config.router_config.mode,
+        crate::config::RoutingMode::Regular { .. }
+    ) && config.router_config.epd.is_none()
+    {
+        crate::core::worker_canary::WorkerCanary::start(
+            app_context.worker_registry.clone(),
+            canary_interval,
+            &config.router_config.health_check,
+        )?
+    } else {
+        None
+    };
 
     // Set up concurrency limiter with queue if configured
     let (limiter, processor) = middleware::ConcurrencyLimiter::new(
@@ -1291,12 +1523,13 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     let addr = format!("{}:{}", config.host, config.port);
     let listener = bind_listener(&addr, config.listen_backlog).await?;
     info!("Starting server on {}", addr);
-    serve(listener, app)
+    let result = serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-    Ok(())
+        .await;
+    if let Some(canary) = worker_canary {
+        canary.shutdown().await;
+    }
+    result.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
 /// Bind the client-facing listener with `TCP_NODELAY` on every accepted connection.
@@ -1409,6 +1642,10 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
 
     cors.max_age(Duration::from_secs(3600))
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod handler_tests;
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

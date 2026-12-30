@@ -408,10 +408,7 @@ fn release_frame(queued_by_seq: &mut HashMap<i64, QueuedSequence>, seq: i64) {
 }
 
 fn valid_live_seq(frames: &[Vec<u8>], topic: &[u8]) -> Option<i64> {
-    live_sequence(frames, topic)
-        .ok()
-        .flatten()
-        .filter(|seq| (0..i64::MAX).contains(seq))
+    live_sequence(frames, topic).ok().flatten()
 }
 
 fn frame_bytes(frames: &[Vec<u8>]) -> usize {

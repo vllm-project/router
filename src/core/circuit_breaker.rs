@@ -48,6 +48,24 @@ impl std::fmt::Display for CircuitState {
     }
 }
 
+impl CircuitState {
+    pub(super) fn metric_label(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half_open",
+        }
+    }
+
+    pub(super) fn metric_code(self) -> u8 {
+        match self {
+            Self::Closed => 0,
+            Self::Open => 1,
+            Self::HalfOpen => 2,
+        }
+    }
+}
+
 /// Circuit breaker implementation
 #[derive(Debug)]
 pub struct CircuitBreaker {
@@ -58,6 +76,8 @@ pub struct CircuitBreaker {
     total_successes: Arc<AtomicU64>,
     last_failure_time: Arc<RwLock<Option<Instant>>>,
     last_state_change: Arc<RwLock<Instant>>,
+    /// Number of times the circuit has opened.
+    times_opened: Arc<AtomicU64>,
     config: CircuitBreakerConfig,
 }
 
@@ -77,8 +97,13 @@ impl CircuitBreaker {
             total_successes: Arc::new(AtomicU64::new(0)),
             last_failure_time: Arc::new(RwLock::new(None)),
             last_state_change: Arc::new(RwLock::new(Instant::now())),
+            times_opened: Arc::new(AtomicU64::new(0)),
             config,
         }
+    }
+
+    pub(super) fn shares_state_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     /// Check if a request can be executed
@@ -97,7 +122,36 @@ impl CircuitBreaker {
     /// Get the current state
     pub fn state(&self) -> CircuitState {
         self.check_and_update_state();
+        self.observed_state()
+    }
+
+    /// Registration publishes the initial gauge without advancing the breaker.
+    pub(super) fn observed_state(&self) -> CircuitState {
         *self.state.read().unwrap()
+    }
+
+    /// Number of times the circuit has opened. Read when a request is sent, to
+    /// pass to [`Self::record_outcome_from`].
+    pub(crate) fn times_opened(&self) -> u64 {
+        self.times_opened.load(Ordering::Acquire)
+    }
+
+    /// Record the outcome of a request sent when the circuit had opened
+    /// `times_opened` times. If it has opened again since, only the totals count
+    /// it: a stream from before says nothing about whether the worker has
+    /// recovered. Closing doesn't make an outcome stale, so a recovery probe that
+    /// fails after another probe closed the circuit still counts as a failure.
+    ///
+    /// Not atomic by itself: `Worker::record_outcome_from` holds the worker's
+    /// status lock around it, so outcomes for one worker are recorded in turn.
+    pub(crate) fn record_outcome_from(&self, times_opened: u64, success: bool) {
+        if self.times_opened() == times_opened {
+            self.record_outcome(success);
+        } else if success {
+            self.total_successes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_failures.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record the outcome of a request
@@ -199,6 +253,7 @@ impl CircuitBreaker {
                     self.consecutive_successes.store(0, Ordering::Release);
                 }
                 CircuitState::Open => {
+                    self.times_opened.fetch_add(1, Ordering::AcqRel);
                     self.consecutive_successes.store(0, Ordering::Release);
                 }
                 CircuitState::HalfOpen => {
@@ -207,17 +262,11 @@ impl CircuitBreaker {
                 }
             }
 
-            let from = match old_state {
-                CircuitState::Closed => "closed",
-                CircuitState::Open => "open",
-                CircuitState::HalfOpen => "half_open",
-            };
-            let to = match new_state {
-                CircuitState::Closed => "closed",
-                CircuitState::Open => "open",
-                CircuitState::HalfOpen => "half_open",
-            };
-            info!("Circuit breaker state transition: {} -> {}", from, to);
+            info!(
+                "Circuit breaker state transition: {} -> {}",
+                old_state.metric_label(),
+                new_state.metric_label()
+            );
             // Transition metrics are recorded at the worker level where the worker label is known
         }
     }
@@ -307,6 +356,7 @@ impl Clone for CircuitBreaker {
             total_successes: Arc::clone(&self.total_successes),
             last_failure_time: Arc::clone(&self.last_failure_time),
             last_state_change: Arc::clone(&self.last_state_change),
+            times_opened: Arc::clone(&self.times_opened),
             config: self.config.clone(),
         }
     }
