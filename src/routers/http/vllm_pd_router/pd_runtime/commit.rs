@@ -216,6 +216,8 @@ impl PdRuntime {
             decode_cache: decode_cache.as_ref(),
             headers: None,
             affinity_key: input.affinity_key.clone(),
+            session: self
+                .stage_session_held(input.session_key.as_deref(), input.session_hold.as_ref()),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt: input.cache_salt.as_deref(),
             prefill_pricing: None,

@@ -59,11 +59,15 @@ async fn start_worker_auth_mock_server(
     let ok = || async { StatusCode::OK };
     let app = Router::new()
         .route("/health", get(ok))
+        .route(
+            "/v1/models",
+            get(Json(serde_json::json!({"data":[{"id":"test"}]}))),
+        )
         .route("/kv_event_sources", get(Json(serde_json::json!({}))))
         .route("/flush_cache", post(ok))
         .route(
-            "/get_load",
-            get(|| async { Json(serde_json::json!({"load": 7})) }),
+            "/load",
+            get(|| async { Json(serde_json::json!({"server_load": 7})) }),
         )
         .route_layer(middleware::from_fn(authorize));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
