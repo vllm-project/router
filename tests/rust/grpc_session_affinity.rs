@@ -252,13 +252,13 @@ async fn wave(f: Fixture, modes: &[Mode], stage: usize) {
 }
 
 macro_rules! pd_cases {
-    ($($name:ident: $p:ident,$d:ident,$np:literal,$nd:literal;)*)=>{$(
+    ($($name:ident: $p:ident,$d:ident,$prefill_count:literal,$decode_count:literal;)*)=>{$(
         #[tokio::test]
         async fn $name(){
             let modes=[$p,$d];
             for stage in 0..2{
                 if modes[stage]!=Off || (stage==0 && modes==[Off,Off]){
-                    wave(Fixture::pd(modes,[$np,$nd],stage).await,&modes,stage).await;
+                    wave(Fixture::pd(modes,[$prefill_count,$decode_count],stage).await,&modes,stage).await;
                 }
             }
         }

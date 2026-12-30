@@ -108,7 +108,7 @@ def pd_turn(url, prefill, decode):
 
 
 @pytest.mark.parametrize(
-    "p,d,np,nd",
+    "p,d,prefill_count,decode_count",
     [
         ("hard", "hard", 2, 2),
         ("soft", "soft", 2, 2),
@@ -124,7 +124,9 @@ def pd_turn(url, prefill, decode):
         ("hard", "soft", 2, 4),
     ],
 )
-def test_pd(mock_worker_manager, router_manager, tmp_path, p, d, np, nd):
+def test_pd(
+    mock_worker_manager, router_manager, tmp_path, p, d, prefill_count, decode_count
+):
     # Each hold wave has a fresh router. A P hold must never block a D probe.
     stages = [i for i, mode in enumerate((p, d)) if mode != "off"]
     for stage in stages or [None]:
@@ -134,7 +136,7 @@ def test_pd(mock_worker_manager, router_manager, tmp_path, p, d, np, nd):
                 n,
                 tmp_path / f"release-{i}" if stage == i else None,
             )
-            for i, n in enumerate((np, nd))
+            for i, n in enumerate((prefill_count, decode_count))
         ]
         prefill, decode = pools
         extra = {"session_affinity": p if p == d else "off"}
@@ -312,10 +314,14 @@ def test_worker_change(regular, router_manager, mode, action):
             policy="round_robin",
             extra={"session_affinity": mode},
         ).url
-        # The first unkeyed pick advances the new policy's cursor.
-        other = turn(restarted, None)
-        assert other == first
-        assert turn(restarted) != first
+        # Learn the new cycle, then leave the cursor pointing away from the old pin.
+        cycle = [turn(restarted, None) for _ in pool.ids]
+        assert set(cycle) == set(pool.ids)
+        if cycle[0] == first:
+            assert turn(restarted, None) == first
+        expected = pool.ids[1 - index]
+        assert turn(restarted) == expected
+        assert turn(restarted) == expected
         return
     if action == "crash":
         pool.procs[index].kill()
