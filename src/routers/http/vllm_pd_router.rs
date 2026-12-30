@@ -541,6 +541,7 @@ fn finalize_decode_stream(
     decode_response: reqwest::Response,
     prefill_response_json: Option<&Value>,
     path: &str,
+    multi_prompt: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
@@ -572,6 +573,7 @@ fn finalize_decode_stream(
                 stream,
                 cached,
                 prefill_response_json.and_then(usage_merge::usage_snapshot),
+                multi_prompt,
                 observer,
             ))
         } else {
@@ -2622,7 +2624,7 @@ mod tests {
         logprobs: bool,
     ) -> Result<Response, PdRequestError> {
         if streaming {
-            finalize_decode_stream(response, prefill, path, None)
+            finalize_decode_stream(response, prefill, path, false, None)
         } else {
             let status = response.status();
             let headers = response.headers().clone();
@@ -3592,7 +3594,8 @@ mod tests {
                 let path = "/v1/chat/completions";
                 let response = if streaming {
                     let res = reqwest::get(&server).await.unwrap();
-                    finalize_decode_stream(res, Some(&prefill), path, Some(&attempt)).unwrap()
+                    finalize_decode_stream(res, Some(&prefill), path, false, Some(&attempt))
+                        .unwrap()
                 } else {
                     finalize_decode_body(
                         StatusCode::OK,
@@ -3656,6 +3659,7 @@ mod tests {
                         reqwest::get(&server).await.unwrap(),
                         Some(&prefill),
                         "/v1/completions",
+                        false,
                         attempt.as_ref(),
                     )
                 } else {
@@ -3729,6 +3733,7 @@ mod tests {
             reqwest::get(server).await.unwrap(),
             Some(&prefill),
             "/v1/completions",
+            false,
             Some(&attempt),
         )
         .unwrap();

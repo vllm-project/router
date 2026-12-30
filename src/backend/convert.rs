@@ -91,6 +91,15 @@ pub fn chat_to_generate_request(
                 .to_string(),
         );
     }
+    if request.stream_options.as_ref().is_some_and(|options| {
+        // vLLM ignores continuous_usage_stats unless include_usage is on.
+        options.include_usage == Some(true) && options.continuous_usage_stats == Some(true)
+    }) {
+        return Err(
+            "stream_options.continuous_usage_stats is not supported by the gRPC response adapter"
+                .to_string(),
+        );
+    }
     ensure_supported_other(request.other.keys().map(String::as_str), "chat")?;
     other_bool(request, "add_special_tokens")?;
     // Validate types before using the same scope as routing.
@@ -1088,6 +1097,46 @@ mod tests {
             .chat
             .echo
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn rejects_only_enabled_continuous_usage_stats() {
+        for (value, accepted) in [
+            (
+                r#""include_usage": true, "continuous_usage_stats": true"#,
+                false,
+            ),
+            (
+                r#""include_usage": true, "continuous_usage_stats": false"#,
+                true,
+            ),
+            (
+                r#""include_usage": true, "continuous_usage_stats": null"#,
+                true,
+            ),
+            (
+                r#""include_usage": false, "continuous_usage_stats": true"#,
+                true,
+            ),
+            (r#""continuous_usage_stats": true"#, true),
+        ] {
+            let options = format!(r#""stream": true, "stream_options": {{{value}}}"#);
+            let chat: ChatCompletionRequest = serde_json::from_str(&format!(
+                r#"{{"model": "m", "messages": [{{"role": "user", "content": "hi"}}], {options}}}"#
+            ))
+            .unwrap();
+            let completion: CompletionRequest =
+                serde_json::from_str(&format!(r#"{{"model": "m", "prompt": [1], {options}}}"#))
+                    .unwrap();
+            let prepared = prepare_grpc_completion(&completion).unwrap();
+            for request in [&chat, &prepared.chat] {
+                let result = chat_to_generate_request(request, vec![1], "r".into());
+                assert_eq!(result.is_ok(), accepted, "{value}");
+                if let Err(error) = result {
+                    assert!(error.contains("continuous_usage_stats"), "{error}");
+                }
+            }
+        }
     }
 
     #[test]
