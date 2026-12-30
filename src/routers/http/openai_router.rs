@@ -395,7 +395,7 @@ impl super::super::RouterTrait for OpenAIRouter {
             // pull from the worker faster than the client reads.
             let stream = resp.bytes_stream();
             // Bound each wait for downstream capacity, independently of stream age.
-            let (forward, body_stream) = super::router::sse_forward_channel(
+            let (forward, body_stream) = crate::backend::sse::sse_forward_channel(
                 self.sse_forward_stall_timeout,
                 &self.base_url,
                 "/v1/chat/completions",
@@ -410,7 +410,7 @@ impl super::super::RouterTrait for OpenAIRouter {
                     let chunk = tokio::select! {
                         biased;
                         chunk = s.next() => chunk,
-                        _ = forward.client_gone() => break None,
+                        _ = forward.closed() => break None,
                         _ = std::future::poll_fn(|cx| match limit.as_mut() {
                             Some(limit) => limit.poll_silent(cx),
                             None => std::task::Poll::Pending,
@@ -437,7 +437,7 @@ impl super::super::RouterTrait for OpenAIRouter {
                                     }
                                 }
                             }
-                            if forward.send(bytes).await != super::router::HandOff::Sent {
+                            if forward.send(bytes).await != crate::backend::sse::HandOff::Sent {
                                 break None;
                             }
                         }

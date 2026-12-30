@@ -5,7 +5,7 @@ mod replacement;
 use super::runtime::hold_request_load_with_output_frame;
 use super::*;
 use crate::backend::outcome::EngineUsage;
-use crate::backend::stream_output::output_frame_tracking;
+use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS;
 use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
     kv_aware_policy, regular::SelectedWorker, select_with_kv_observation_and_history, AffinityKey,
@@ -18,6 +18,8 @@ use crate::routers::test_support::start_admin_auth_mock_server;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[test]
@@ -38,118 +40,6 @@ fn discover_pinned_workers_once_per_origin() {
     let url = "grpc://host:9000@0".to_owned();
     let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
     assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
-}
-
-/// A delayed upstream and a continuously reading client may outlive the
-/// per-hand-off budget. Only an individual wait for capacity may expire.
-#[tokio::test]
-async fn sse_forward_slow_reader_outlives_the_stall_budget() {
-    let budget = Duration::from_millis(500);
-    let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
-    let start = tokio::time::Instant::now();
-    tokio::time::sleep(budget + Duration::from_millis(100)).await;
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    let producer = async move {
-        for _ in 0..24 {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"b")).await,
-                HandOff::Sent
-            );
-        }
-    };
-    let consumer = async move {
-        let mut received = Vec::new();
-        while let Some(chunk) = body.next().await {
-            received.extend_from_slice(&chunk.expect("a reading client was timed out"));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        received
-    };
-    let (_, received) = tokio::join!(producer, consumer);
-    assert!(start.elapsed() > budget * 2);
-    assert_eq!(
-        received,
-        [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
-    );
-}
-
-#[tokio::test]
-async fn sse_forward_distinguishes_disconnect_from_stall() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"b")).await,
-        HandOff::StallTimeout
-    );
-    drop(forward);
-    let frames: Vec<_> = body.collect().await;
-    assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
-    assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
-    assert!(frames
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap_err()
-        .contains("hand-off timeout"));
-
-    let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
-    drop(body);
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"a")).await,
-        HandOff::ClientGone
-    );
-    assert!(forward.state.take_error().is_none());
-    let rendered = handle.render();
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
-    ));
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
-    ));
-}
-
-#[tokio::test]
-async fn sse_forward_timeout_does_not_publish_output_marker() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"metadata")).await,
-            HandOff::Sent
-        );
-    }
-    let (mut producer, _consumer) = output_frame_tracking();
-    assert_eq!(
-        forward
-            .send_with_output(
-                bytes::Bytes::from_static(b"output"),
-                Some(&mut producer),
-                true
-            )
-            .await,
-        HandOff::StallTimeout
-    );
-    assert_eq!(producer.first_output_frame_index(), 0);
-    // The queue is still full when the response is dropped after a stall.
-    drop(Response::new(Body::from_stream(body)).into_body());
-    let rendered = handle.render();
-    assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
-    assert!(!rendered.contains("reason=\"client_gone\""));
 }
 
 const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
@@ -5624,14 +5514,15 @@ async fn http_completion_output_frame_marker_prevents_first_byte_decode() {
         emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
         HandOff::Sent
     );
-    assert!(
-        producer
-            .send_bounded(
-                &forward.tx,
+    assert_eq!(
+        forward
+            .send_with_output(
                 bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                Some(&mut producer),
                 true
             )
-            .await
+            .await,
+        HandOff::Sent
     );
     let response = hold_request_load_with_output_frame(
         Response::new(Body::from_stream(body_stream)),
@@ -9942,14 +9833,22 @@ async fn grpc_client_stall_does_not_fail_the_probe() {
     use crate::core::CircuitState;
 
     let router = create_test_regular_router();
-    for (paused, stalled) in [(10, true), (3700, true), (10, false), (3700, false)] {
-        let case = format!("paused={paused} stalled={stalled}");
+    // A parsed chat stream reports the stall without a failure.
+    for (paused, stalled, failed) in [
+        (10, true, true),
+        (3700, true, true),
+        (10, true, false),
+        (3700, true, false),
+        (10, false, true),
+        (3700, false, true),
+    ] {
+        let case = format!("paused={paused} stalled={stalled} failed={failed}");
         let worker = half_open_worker("grpc://worker:50051".to_string());
         let admission = worker.circuit_breaker().try_admit().unwrap();
         let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
         let (upstream, body) =
             tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
-        let (_failed, failed) = tokio::sync::watch::channel(true);
+        let (_failed, failed) = tokio::sync::watch::channel(failed);
         let mut response = Response::new(Body::from_stream(
             tokio_stream::wrappers::UnboundedReceiverStream::new(body),
         ));
@@ -9976,6 +9875,52 @@ async fn grpc_client_stall_does_not_fail_the_probe() {
         } else {
             assert_eq!(breaker.state(), CircuitState::Open, "{case}");
         }
+    }
+}
+
+/// Output that the client is not sent, such as reasoning it asked to leave out,
+/// shows that the worker is generating. The limit still fails a worker whose
+/// last output is a full limit old.
+#[tokio::test(start_paused = true)]
+async fn unsent_grpc_output_keeps_the_probe_alive() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::backend::grpc::{GrpcStreamTask, LastOutput};
+    use crate::core::CircuitState;
+
+    // half_open_worker's limit is an hour; output comes every 1000 s.
+    let router = create_test_regular_router();
+    for (outputs, expected) in [
+        (0, CircuitState::Open),
+        (3, CircuitState::Open),
+        (4, CircuitState::Closed),
+    ] {
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let last_output = LastOutput::default();
+        let mut response = Response::new(Body::from_stream(futures_util::stream::pending::<
+            Result<&str, std::io::Error>,
+        >()));
+        response.extensions_mut().insert(
+            GrpcStreamTask::new(tokio::spawn(async {})).with_last_output(last_output.clone()),
+        );
+        let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
+            .into_body()
+            .into_data_stream();
+        let worker_output = async {
+            for _ in 0..outputs {
+                tokio::time::sleep(Duration::from_secs(1000)).await;
+                *last_output.lock() = Some(tokio::time::Instant::now());
+            }
+            std::future::pending::<()>().await
+        };
+        let read = tokio::time::timeout(Duration::from_secs(7100), stream.next());
+        tokio::select! {
+            read = read => assert!(read.is_err()),
+            () = worker_output => {}
+        }
+        let state = worker.circuit_breaker().state();
+        assert_eq!(state, expected, "{outputs} outputs");
     }
 }
 

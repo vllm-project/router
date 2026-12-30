@@ -373,24 +373,37 @@ where
     type Item = Result<T, E>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = Pin::new(&mut self.inner).poll_next(cx);
-        let Some((_, limit)) = self.probe.as_mut() else {
+        let Self {
+            inner,
+            probe,
+            grpc_task,
+        } = &mut *self;
+        let item = Pin::new(inner).poll_next(cx);
+        let Some((_, limit)) = probe.as_mut() else {
             return item;
         };
+        let task = grpc_task.as_ref();
         let verdict = match &item {
             Poll::Ready(None) => ProbeVerdict::Outcome(true),
             Poll::Ready(Some(Err(_))) => ProbeVerdict::Outcome(false),
+            // The worker can be generating with nothing to send the client.
+            Poll::Pending
+                if task
+                    .and_then(|task| task.last_output())
+                    .is_some_and(|at| limit.on_unsent_output(at)) =>
+            {
+                ProbeVerdict::Outcome(true)
+            }
             item => poll_probe_limit(limit, item, cx),
         };
         if matches!(verdict, ProbeVerdict::Undecided) {
             return item;
         }
-        let task = self.grpc_task.as_ref();
         let failed = task.is_some_and(|task| task.has_failed());
         let client_ended = task.is_some_and(|task| task.client_ended());
-        if let Some((outcome, _)) = self.probe.take() {
+        if let Some((outcome, _)) = probe.take() {
             match verdict {
-                _ if failed && client_ended => {}
+                _ if client_ended => {}
                 _ if failed => outcome.record(false),
                 ProbeVerdict::Outcome(success) => outcome.record(success),
                 _ => {}

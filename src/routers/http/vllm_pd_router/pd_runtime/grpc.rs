@@ -30,6 +30,30 @@ pub(super) struct GrpcProgram<'a> {
     deadline: tokio::time::Instant,
 }
 
+/// While Prefill owns the response, drain enough of the bounded parsed SSE
+/// queue to observe a trailing Decode failure. The caller replays the prefix
+/// when either leg resolves. A full buffer starts the stall timer. EOF and
+/// unparsed responses leave the ordinary Prefill deadline in control.
+async fn stage_parsed_decode(
+    stream: Option<&mut futures_util::stream::Fuse<axum::body::BodyDataStream>>,
+    prefix: &mut Vec<Result<Bytes, axum::Error>>,
+    stall_timeout: std::time::Duration,
+) {
+    let Some(stream) = stream else {
+        return std::future::pending().await;
+    };
+    // Bound staging by bytes plus at most one indivisible frame.
+    let mut remaining = 256 * 1024usize;
+    while remaining > 0 {
+        let Some(frame) = stream.next().await else {
+            return std::future::pending().await;
+        };
+        remaining = remaining.saturating_sub(frame.as_ref().map_or(0, |b| b.len()));
+        prefix.push(frame);
+    }
+    tokio::time::sleep(stall_timeout).await;
+}
+
 impl PdRuntime {
     /// Prompts the deferred Decode commit scores. After the encoder stage this
     /// is the expanded prompt when the stage published one.
@@ -124,7 +148,10 @@ impl PdRuntime {
                 headers,
                 true,
                 Some(&router_prompts),
-                self.decode_commit_can_defer(&prefill_workers),
+                // Bind the actual Decode worker before either Generate RPC.
+                // A late schema rejection would strand KV on Prefill.
+                !prepared.requires_chat_preflight()
+                    && self.decode_commit_can_defer(&prefill_workers),
             )
             .await
         else {
@@ -178,8 +205,6 @@ impl PdRuntime {
         } else {
             decode_tokens
         };
-        // The gRPC handshake carries the same connector JSON as HTTP, so a
-        // connector that tolerates a late decode choice gets one here too.
         let mut commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
@@ -388,6 +413,24 @@ impl PdRuntime {
         Ok(settle_grpc_response(result, streaming, completion))
     }
 
+    /// Capability probes are preparation. Bound them by the Program queue
+    /// deadline without imposing it on Generate or the response stream.
+    pub(in crate::routers::http::vllm_pd_router) async fn preflight_grpc(
+        &self,
+        prepared: &mut crate::backend::PreparedRequest,
+        prefill: Option<&str>,
+        decode: &str,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), Response> {
+        let check = self.grpc_frontend.preflight_chat(prepared, prefill, decode);
+        match deadline {
+            Some(deadline) => pd_program_adapter::within_queue_deadline(deadline, check)
+                .await
+                .map_err(pd_program_adapter::error_response)?,
+            None => check.await,
+        }
+    }
+
     /// P/D dispatch on `grpc://` pools for chat and token-id completions. The connector JSON is the same as on the
     /// HTTP path; it travels in `GenerateRequest.kv.kv_transfer_params` and
     /// comes back in `FinishInfo.kv_transfer_params`. P finishes before D
@@ -408,13 +451,37 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
         program: Option<GrpcProgram<'_>>,
     ) -> Response {
-        if program
-            .as_ref()
-            .is_some_and(|turn| tokio::time::Instant::now() >= turn.deadline)
-        {
-            return pd_program_adapter::error_response(ScheduleError::QueueTimeout);
-        }
         let start_time = Instant::now();
+        if let Err(response) = self
+            .preflight_grpc(
+                &mut prepared,
+                Some(prefill_worker.url()),
+                decode_worker.url(),
+                program.as_ref().map(|turn| turn.deadline),
+            )
+            .await
+        {
+            attempt.release();
+            return response;
+        }
+        if prepared.requires_chat_preflight() {
+            // Registrations can change while the control RPCs are in flight.
+            // The checked channels belong to the originally selected pair.
+            let registry = &self.pd_router.worker_registry;
+            if !registry.is_current(&prefill_worker)
+                || !registry.is_current(&decode_worker)
+                || program
+                    .as_ref()
+                    .is_some_and(|turn| !turn.observations.dispatch_is_current(turn.dispatch))
+            {
+                attempt.release();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "P/D target changed during preflight",
+                )
+                    .into_response();
+            }
+        }
         let prefill_base_url = prefill_worker.base_url().to_string();
         let decode_base_url = decode_worker.base_url().to_string();
         let request_id = Self::generate_vllm_request_id(
@@ -752,21 +819,44 @@ impl PdRuntime {
                     Err(response) => return fail(response, true),
                 }
             }
-            (response, decode_failed, decode_outcome) = &mut decode => {
+            (mut response, decode_failed, decode_outcome) = &mut decode => {
                 if !response.status().is_success() {
                     return fail(response, false);
                 }
                 // D's stream can fail after it opened, while P is still
-                // running. Its error frame reaches the client in `response`.
+                // running. The failure signal can precede the error frame
+                // when the response queue is full.
                 let decode_failed = async {
                     match decode_failed {
                         Some(failed) => failed.await,
                         None => std::future::pending().await,
                     }
                 };
-                let prefill_result = tokio::select! {
-                    prefill_result = &mut prefill => prefill_result,
-                    () = decode_failed => return fail(response, false),
+                let mut stream = prepared.parsed_sse().then(|| {
+                    let arm = crate::backend::grpc::GrpcSseHandoff::defer(&mut response);
+                    let stream = std::mem::take(response.body_mut()).into_data_stream().fuse();
+                    (stream, arm)
+                });
+                let mut prefix = Vec::new();
+                let result = tokio::select! {
+                    prefill_result = &mut prefill => Some(prefill_result),
+                    () = decode_failed => None,
+                    () = stage_parsed_decode(
+                        stream.as_mut().map(|(stream, _)| stream), &mut prefix, self.sse_forward_stall_timeout,
+                    ) => return fail((
+                        StatusCode::GATEWAY_TIMEOUT, "gRPC Decode stalled waiting for Prefill",
+                    ).into_response(), false),
+                };
+                if let Some((rest, arm)) = stream {
+                    // A staged frame may be the only frame the client ever polls.
+                    let replay = futures_util::stream::once(async move {
+                        if let Some(arm) = arm { arm.arm(); }
+                        futures_util::stream::iter(prefix).chain(rest)
+                    });
+                    *response.body_mut() = Body::from_stream(replay.flatten());
+                }
+                let Some(prefill_result) = result else {
+                    return fail(response, false);
                 };
                 match prefill_result {
                     Ok(reply) => { attempt.finish_prefill(); (reply, response, decode_outcome) },

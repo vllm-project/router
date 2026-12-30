@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- gRPC chat supports parsed tool calls and reasoning in JSON and SSE.
+  See [worker requirements](docs/backend/grpc.md#capability-boundaries).
+  Rust callers constructing `protocols::spec::Function` literals should
+  add `strict: None` to keep the previous tool schema behavior.
 - vLLM HTTP P/D with NIXL pull, Mooncake, MooncakeV2 or MoRI-IO now runs a
   `/v1/completions` request with more than one prompt on Decode alone, instead of
   decoding every prompt after the first from the first prompt's KV (#820). NIXL

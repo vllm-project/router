@@ -145,6 +145,16 @@ impl ProbeLimit {
         }
     }
 
+    /// Call while the stream is read and no chunk is ready, with the time of the
+    /// worker's latest output, which may have produced no chunk. It counts like a
+    /// chunk that arrived then; returns whether that passes the probe.
+    pub fn on_unsent_output(&mut self, at: tokio::time::Instant) -> bool {
+        if at + self.limit > self.silence.deadline() {
+            self.silence.as_mut().reset(at + self.limit);
+        }
+        at.duration_since(self.started) >= self.limit
+    }
+
     /// Ready once no chunk has arrived for the whole limit, a failed probe.
     pub fn poll_silent(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.silence.as_mut().poll(cx)
