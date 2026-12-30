@@ -71,6 +71,9 @@ def rust_options():
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"),
             "WorkerMetricLabel",
         ),
+        "PdHeldKvMode": rust_enum(
+            (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "PdHeldKvMode"
+        ),
         "KvConnector": rust_enum(
             (ROOT / "src/config/types.rs").read_text(encoding="utf-8"), "KvConnector"
         ),

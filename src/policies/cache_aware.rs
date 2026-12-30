@@ -99,6 +99,33 @@ pub struct PreparedCacheSelection {
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
 }
 
+/// Defers prefix tree updates and request accounting until commit.
+pub(super) struct CacheSelectionPlan<'a> {
+    pub(super) index: usize,
+    placement: Option<&'a PreparedCacheSelection>,
+    stage: &'static str,
+    outcome: &'static str,
+    probe: bool,
+    imbalance: Option<(usize, usize)>,
+}
+
+impl CacheSelectionPlan<'_> {
+    pub(super) fn commit(self, worker: &dyn Worker) {
+        if let Some(prepared) = self.placement {
+            prepared.record_selected(worker.url());
+        }
+        if !self.probe {
+            if let Some((min, max)) = self.imbalance {
+                RouterMetrics::record_load_balancing_event();
+                RouterMetrics::set_load_range(max, min);
+            }
+            RouterMetrics::record_prefix_routing_decision("cache_aware", self.stage, self.outcome);
+        }
+        worker.increment_processed();
+        worker.record_processed_policy_decision("cache_aware");
+    }
+}
+
 impl PreparedCacheSelection {
     /// Insert the keys already prepared for one rank. The candidate map is
     /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
@@ -395,28 +422,37 @@ impl CacheAwarePolicy {
         stage: &'static str,
         probe: bool,
     ) -> Option<usize> {
+        let plan = self.plan_prepared(workers, prepared, stage, probe)?;
+        let index = plan.index;
+        plan.commit(workers[index].as_ref());
+        Some(index)
+    }
+
+    pub(super) fn plan_prepared<'a>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&'a PreparedCacheSelection>,
+        stage: &'static str,
+        probe: bool,
+    ) -> Option<CacheSelectionPlan<'a>> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
-        if imbalanced && !probe {
-            RouterMetrics::record_load_balancing_event();
-            RouterMetrics::set_load_range(max_load, min_load);
-        }
+        let plan = |index, placement, outcome| CacheSelectionPlan {
+            index,
+            placement,
+            stage,
+            outcome,
+            probe,
+            imbalance: imbalanced.then_some((min_load, max_load)),
+        };
         let matches: Option<Vec<_>> = healthy
             .iter()
             .map(|&i| prepared?.candidates.get(workers[i].url()))
             .collect();
         let Some((prepared, matches)) = prepared.zip(matches) else {
-            if !probe {
-                RouterMetrics::record_prefix_routing_decision(
-                    "cache_aware",
-                    stage,
-                    "missing_tokens",
-                );
-            }
             let index = Self::least_loaded(workers, &healthy)?;
-            Self::record_selection(workers, index);
-            return Some(index);
+            return Some(plan(index, None, "missing_tokens"));
         };
         let best_rate = matches
             .iter()
@@ -429,31 +465,21 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
-        for key in &matches[position].0 {
-            prepared.tree.insert(key, workers[index].url());
-        }
-        if !probe {
-            RouterMetrics::record_prefix_routing_decision(
-                "cache_aware",
-                stage,
-                if imbalanced {
-                    "load_imbalance"
-                } else if use_prefix {
-                    "prefix_hit"
-                } else {
-                    "prefix_miss"
-                },
-            );
-        }
+        let outcome = if imbalanced {
+            "load_imbalance"
+        } else if use_prefix {
+            "prefix_hit"
+        } else {
+            "prefix_miss"
+        };
         debug!(
             stage,
             selected = workers[index].url(),
             match_rate = matches[position].1,
             batch_prompts = matches[position].0.len(),
-            "Cache prefix decision"
+            "Planned cache prefix decision"
         );
-        Self::record_selection(workers, index);
-        Some(index)
+        Some(plan(index, Some(prepared), outcome))
     }
 
     fn select_worker_min_load(
@@ -517,7 +543,7 @@ impl CacheAwarePolicy {
     /// and returns the `id` of the chosen candidate.
     ///
     /// The `id` is opaque here: `least_loaded()` passes worker indices, while
-    /// `select_prepared()` passes indices into `healthy`.
+    /// `plan_prepared()` passes indices into `healthy`.
     ///
     /// Each load is read once so that concurrent updates cannot change
     /// which candidates count as tied.

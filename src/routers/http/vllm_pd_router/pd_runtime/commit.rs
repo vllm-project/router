@@ -22,12 +22,93 @@ impl PdRuntime {
         request: &Value,
         headers: Option<&HeaderMap>,
         pin_to_provisional: bool,
-    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+        lease_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Arc<dyn Worker>, DecodeCommitError> {
+        let mut refresh = DecodeCommitRefresh {
+            tokens: input.decode_tokens.clone(),
+            deadline: lease_deadline,
+        };
+        match self
+            .try_commit_decode(
+                attempt,
+                input,
+                request,
+                headers,
+                pin_to_provisional,
+                &mut refresh,
+            )
+            .await
+        {
+            Err(DecodeCommitError::NoEligibleWorker) => {}
+            result => return result,
+        }
+        let now = tokio::time::Instant::now();
+        let wait = lease_deadline.map_or(self.pd_decode_commit_wait, |deadline| {
+            self.pd_decode_commit_wait
+                .min(deadline.saturating_duration_since(now))
+        });
+        if !wait.is_zero() {
+            let _wait = HeldKvWait(Instant::now());
+            let deadline = now
+                .checked_add(wait)
+                .ok_or(DecodeCommitError::InvalidDeadline)?;
+            refresh.deadline = Some(deadline);
+            let mut retry_delay = Duration::from_millis(10).min(wait / 2);
+            let timer_resolution = Duration::from_millis(1);
+            loop {
+                if retry_delay < timer_resolution {
+                    // A sub-millisecond timer can wake at the deadline. Yield once first.
+                    tokio::task::yield_now().await;
+                    retry_delay = timer_resolution;
+                } else {
+                    tokio::time::sleep_until(
+                        (tokio::time::Instant::now() + retry_delay).min(deadline),
+                    )
+                    .await;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                let result = tokio::time::timeout_at(
+                    deadline,
+                    self.try_commit_decode(
+                        attempt,
+                        input,
+                        request,
+                        headers,
+                        pin_to_provisional,
+                        &mut refresh,
+                    ),
+                )
+                .await;
+                match result {
+                    Ok(Err(DecodeCommitError::NoEligibleWorker)) => {}
+                    Ok(result) => return result,
+                    Err(_) => break,
+                }
+            }
+        }
+        RouterMetrics::record_pd_decode_commit("empty");
+        Err(DecodeCommitError::NoEligibleWorker)
+    }
+
+    async fn try_commit_decode(
+        &self,
+        attempt: &PdAttempt,
+        input: &DecodeCommitInput,
+        request: &Value,
+        headers: Option<&HeaderMap>,
+        pin_to_provisional: bool,
+        refresh: &mut DecodeCommitRefresh,
+    ) -> Result<Arc<dyn Worker>, DecodeCommitError> {
+        if !attempt.decode_pending_commit() {
+            return Err(DecodeCommitError::AttemptClosed);
+        }
         let decode_policy = self.policy_registry.get_decode_policy();
         // Rebuild the candidates: a worker removed while Prefill ran still
         // reports its last availability on the admission-time handle, and a
         // replacement registered in the meantime is invisible from it.
-        let mut candidates = self.live_decode_candidates(input.pool);
+        let mut candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
         let pin = pin_to_provisional.then_some(&input.provisional_endpoint);
         // Price only what could actually be selected: an unavailable member of the live
         // pool made the whole pool refuse credit, because pricing requires every candidate
@@ -37,11 +118,10 @@ impl PdRuntime {
         // live candidate immediately before selecting against the current
         // loads. An unavailable or model-mismatched worker must not consume the
         // preparation budget while a healthy Decode is ready.
-        let mut tokens = input.decode_tokens.clone();
-        if let Some(tokens) = tokens.as_mut() {
+        if let Some(prepared) = refresh.tokens.as_mut() {
             let missing: Vec<_> = candidates
                 .iter()
-                .filter(|worker| !tokens.contains_key(worker.base_url()))
+                .filter(|worker| !prepared.tokens.contains_key(worker.base_url()))
                 .cloned()
                 .collect();
             if !missing.is_empty() {
@@ -56,23 +136,14 @@ impl PdRuntime {
                     )
                     .await
                 {
-                    tokens.merge(new_tokens);
+                    prepared.tokens.merge(new_tokens);
                 }
                 // The pool can change while that await runs: re-read it and
                 // reapply the same health/model/pin filters used above.
-                candidates = self.live_decode_candidates(input.pool);
+                candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
                 pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
             }
         }
-        let decode_cache = tokens.as_ref().and_then(|tokens| {
-            decode_policy.prepare_cache_selection(
-                &candidates,
-                tokens,
-                input.model_id.as_deref(),
-                None,
-                input.cache_salt.as_deref(),
-            )
-        });
         // Price the marginal Decode context here, not at admission: #500 defers
         // Decode selection until Prefill completes, and the cheap placeholder
         // figure taken then is stale by the time a candidate is actually picked.
@@ -95,13 +166,32 @@ impl PdRuntime {
         };
         // Pricing can wait on a slow backend. Re-read the pool so a removed
         // worker cannot be committed and a new one has no stale price.
-        candidates = self.live_decode_candidates(input.pool);
+        candidates = self.live_decode_candidates(input.pool, refresh.tokens.as_mut());
         pd::retain_commit_candidates(&mut candidates, input.model_id.as_deref(), pin);
+        // A same-URL replacement during either await must not inherit a
+        // prefix score calculated for the previous registration.
+        let decode_cache = refresh.tokens.as_ref().and_then(|prepared| {
+            decode_policy.prepare_cache_selection(
+                &candidates,
+                &prepared.tokens,
+                input.model_id.as_deref(),
+                None,
+                input.cache_salt.as_deref(),
+            )
+        });
         let pricing = (&decode_policy, decode_cache, decode_prices);
-        self.commit_decode(attempt, input, request, &candidates, pricing, |_, _| true)
-            .inspect_err(|_| RouterMetrics::record_pd_decode_commit("empty"))
+        self.commit_decode(
+            attempt,
+            input,
+            request,
+            &candidates,
+            pricing,
+            refresh.deadline,
+            |_, _| true,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::routers::http::vllm_pd_router) fn commit_decode(
         &self,
         attempt: &PdAttempt,
@@ -113,8 +203,9 @@ impl PdRuntime {
             Option<crate::policies::PreparedCacheSelection>,
             Option<crate::policies::PdWorkPrices>,
         ),
+        deadline: Option<tokio::time::Instant>,
         allow: impl FnOnce(&crate::routers::http::pd_types::Loads, &PdRequestContext<'_>) -> bool,
-    ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
+    ) -> Result<Arc<dyn Worker>, DecodeCommitError> {
         let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
             worker_pairs: None,
@@ -138,7 +229,9 @@ impl PdRuntime {
             // Keep the source guards until the deferred Decode commit finishes.
             let mut validated = None;
             self.pd_router.pd_load.commit_decode(attempt, |loads| {
-                if !allow(loads, &context) {
+                let deadline_reached =
+                    || deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                if deadline_reached() || !allow(loads, &context) {
                     return None;
                 }
                 let context = PdRequestContext {
@@ -147,31 +240,32 @@ impl PdRuntime {
                         .map(|prices| prices.validate(candidates, &mut validated)),
                     ..context
                 };
-                pd::select_decode(loads, candidates, decode_policy.as_ref(), &context)
+                pd::select_decode_if(loads, candidates, decode_policy.as_ref(), &context, || {
+                    !deadline_reached()
+                })
             })
         };
         let Some(decision) = committed else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No eligible decode worker at dispatch".to_owned(),
-            ));
+            return Err(if attempt.decode_pending_commit() {
+                DecodeCommitError::NoEligibleWorker
+            } else {
+                DecodeCommitError::AttemptClosed
+            });
         };
         let outcome = if decision.endpoint == input.provisional_endpoint {
             "same"
         } else {
             "changed"
         };
-        RouterMetrics::record_pd_decode_commit(outcome);
         if let Some(affinity) = decision.affinity_outcome {
             RouterMetrics::record_pd_affinity_decision("decode", affinity);
         }
-        let Some(worker) = candidates.get(decision.worker_index).cloned() else {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Committed decode worker left the pool".to_owned(),
-            ));
-        };
+        let worker = candidates
+            .get(decision.worker_index)
+            .cloned()
+            .ok_or(DecodeCommitError::InvalidSelection)?;
         attempt.attach_decode_worker(worker.clone());
+        RouterMetrics::record_pd_decode_commit(outcome);
         debug!(
             version = 1,
             decode = %worker.url(),

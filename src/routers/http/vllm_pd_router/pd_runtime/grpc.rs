@@ -68,13 +68,13 @@ impl PdRuntime {
             return;
         }
         input.router_prompts = Some(prompts.clone());
-        if input.decode_tokens.is_some() {
-            let candidates = self.live_decode_candidates(input.pool);
-            input.decode_tokens = self
+        if let Some(prepared) = input.decode_tokens.as_mut() {
+            let candidates = self.live_decode_candidates(input.pool, Some(prepared));
+            prepared.tokens = self
                 .pd_router
                 .prepare_decode_inputs(&candidates, request, &input.route, headers, Some(&prompts))
                 .await
-                .or_else(|| input.decode_tokens.clone());
+                .unwrap_or_default();
         }
     }
 
@@ -124,6 +124,7 @@ impl PdRuntime {
                 headers,
                 true,
                 Some(&router_prompts),
+                None,
                 self.decode_commit_can_defer(&prefill_workers),
             )
             .await
@@ -158,41 +159,26 @@ impl PdRuntime {
                 }
             }
         }
-        // Admission may have scored the marker prompt: Mooncake encodes only
-        // after the pair is chosen. The deferred Decode commit runs after that
-        // encode, so it prices the prompt PD will actually see.
-        let commit_prompts = self.grpc_pd_prompts(&prepared);
-        let commit_decode_tokens = if attempt.decode_pending_commit()
-            && commit_prompts.as_ref() != router_prompts.as_ref()
-        {
-            self.pd_router
-                .prepare_decode_inputs(
-                    &decode_workers,
-                    &request_json,
-                    path,
-                    headers,
-                    Some(&commit_prompts),
-                )
-                .await
-                .or(decode_tokens)
-        } else {
-            decode_tokens
-        };
         // The gRPC handshake carries the same connector JSON as HTTP, so a
         // connector that tolerates a late decode choice gets one here too.
         let mut commit = attempt.decode_pending_commit().then(|| {
             DecodeCommitInput::for_request(
                 DecodePoolSource::Registry,
                 selection.decode.endpoint.clone(),
-                commit_decode_tokens,
+                decode_tokens,
                 affinity_key,
                 session_key,
                 session_hold,
                 &request_json,
                 path,
-                Some(commit_prompts),
+                Some(router_prompts.clone()),
             )
         });
+        // Mooncake encodes after admission, so refresh any marker prompt now.
+        if let Some(input) = commit.as_mut() {
+            self.refresh_grpc_decode_commit_from_prepared(input, &prepared, &request_json, headers)
+                .await;
+        }
         let request = (&request_json, path, headers);
         let workers = (&prefill_worker, &decode_worker);
         let grpc = Some((&prepared, &router_prompts));
@@ -486,7 +472,7 @@ impl PdRuntime {
             .unzip();
         let prefill = self
             .grpc_frontend
-            .prefill_streaming(
+            .prefill_streaming_with_arrival(
                 prefill_worker.url(),
                 &prepared,
                 request_id.clone(),
@@ -511,8 +497,11 @@ impl PdRuntime {
             attempt.finish_prefill();
             result
         };
-        let prefill_reply = match prefill_result {
-            Ok(reply) => reply,
+        let (prefill_reply, received) = match prefill_result {
+            Ok(reply) => {
+                attempt.prefill_completed(self.pd_held_kv_mode);
+                reply
+            }
             Err(response) => {
                 attempt.release();
                 RouterMetrics::record_pd_prefill_error(&prefill_base_url);
@@ -550,12 +539,17 @@ impl PdRuntime {
         };
         // Program turns require a pull handoff. Never let Decode silently
         // recompute a rejected local prefill, or seed the native push cache.
-        if (observer.is_some() || self.kv_connector == KvConnector::MooncakeV2)
+        if observer.is_some()
+            && self.kv_connector != KvConnector::MooncakeV2
             && !self.valid_pull_handoff(&prefill_response_json["kv_transfer_params"])
         {
             attempt.release();
             return self.invalid_grpc_handoff(&prefill_base_url, path, start_time);
         }
+        let Ok(dispatch_by) = self.decode_lease_deadline(&prefill_response_json, received) else {
+            attempt.release();
+            return self.invalid_grpc_handoff(&prefill_base_url, path, start_time);
+        };
 
         // Prefill is done, so the decode pool can be read live. The committed
         // worker replaces the admission-time pick for dispatch and metrics;
@@ -568,16 +562,15 @@ impl PdRuntime {
                     Some(&prefill_response_json),
                 );
                 match self
-                    .select_and_commit_decode(attempt, &*input, request, headers, pinned)
+                    .select_and_commit_decode(attempt, input, request, headers, pinned, dispatch_by)
                     .await
                 {
-                    Ok(worker) => worker,
-                    Err((status, message)) => {
-                        attempt.release();
+                    Ok(selected) => selected,
+                    Err(error) => {
                         RouterMetrics::record_pd_error("server_selection");
                         RouterMetrics::record_pd_request(path);
                         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-                        return (status, message).into_response();
+                        return error.response(attempt);
                     }
                 }
             }
@@ -622,6 +615,7 @@ impl PdRuntime {
                 EpdHandoff::decode_request(prepared),
                 request_id,
                 decode_params,
+                dispatch_by,
                 observer,
             )
             .instrument(attempt.dispatch_span(KvDecisionStage::Decode));
@@ -630,6 +624,15 @@ impl PdRuntime {
         } else {
             rpc.await
         };
+        if response
+            .extensions()
+            .get::<crate::backend::grpc::KvHandoffExpired>()
+            .is_some()
+        {
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            return DecodeCommitError::NoEligibleWorker.response(attempt);
+        }
         let decode_outcome = grpc_decode_outcome(&response);
         let response = if program {
             crate::routers::http::producer_stream::own_grpc_producer(response)
@@ -642,7 +645,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_prefill_request(&prefill_base_url);
         RouterMetrics::record_pd_decode_request(&decode_base_url);
         if response.status().is_success() {
-            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
+            record_grpc_decode_stream_failure(decode_outcome, &decode_base_url, attempt);
         } else {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
         }
@@ -743,6 +746,7 @@ impl PdRuntime {
                 match prefill_result {
                     Ok(reply) => {
                         attempt.finish_prefill();
+                        attempt.prefill_completed(self.pd_held_kv_mode);
                         let (response, _, decode_outcome) = decode.await;
                         if !response.status().is_success() {
                             return fail(response, false);
@@ -769,7 +773,11 @@ impl PdRuntime {
                     () = decode_failed => return fail(response, false),
                 };
                 match prefill_result {
-                    Ok(reply) => { attempt.finish_prefill(); (reply, response, decode_outcome) },
+                    Ok(reply) => {
+                        attempt.finish_prefill();
+                        attempt.prefill_completed(self.pd_held_kv_mode);
+                        (reply, response, decode_outcome)
+                    },
                     Err(prefill_response) => return fail(prefill_response, true),
                 }
             }
@@ -786,7 +794,7 @@ impl PdRuntime {
         }
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
-        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url);
+        record_grpc_decode_stream_failure(decode_outcome, &decode_base_url, attempt);
         response
     }
 }

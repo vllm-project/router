@@ -371,7 +371,7 @@ impl SessionAffinity {
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, AffinityOutcome)> {
-        self.select_pin(policy, request, first_pick, prompt)
+        self.select_pin(policy, request, first_pick, prompt, &|| true)
             .map(|(idx, outcome)| (idx, outcome.published()))
     }
 
@@ -381,6 +381,7 @@ impl SessionAffinity {
         request: PinRequest<'_>,
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
+        can_commit: &dyn Fn() -> bool,
     ) -> Option<(usize, RouteResult)> {
         // P/D candidates report the stage sample. Regular candidates report
         // in-flight load. Fair share reads that same sample, and only in soft
@@ -403,6 +404,7 @@ impl SessionAffinity {
             RouteHold {
                 held: request.hold,
                 loads: load_view,
+                can_commit,
             },
             |counts, avoid| {
                 let base = retry_exclusions(request.candidates, request.excluded);
@@ -498,6 +500,7 @@ impl SessionAffinity {
             RouteHold {
                 held: None,
                 loads: None,
+                can_commit: &|| true,
             },
             |counts, _avoid| first_pick(counts),
         )
@@ -517,6 +520,11 @@ impl SessionAffinity {
         F: FnOnce(Option<&SessionCounts>, Option<usize>) -> Option<usize>,
     {
         let held = route.held;
+        // Check after ranking but before publishing a new pin. A sticky hit
+        // skips ranking, so it checks the same deadline before touching its TTL.
+        let first_pick = |counts: Option<&SessionCounts>, avoid| {
+            first_pick(counts, avoid).filter(|_| (route.can_commit)())
+        };
         // Soft fair share must see one load sample per worker. Public `route`
         // does not pass a snapshot, so take one here instead of reading
         // `Worker::load` again inside the share check.
@@ -590,6 +598,9 @@ impl SessionAffinity {
                 // may already have moved it off the worker this attempt failed
                 // on; soft fair share must not overwrite that newer pin.
                 if self.mode != Mode::Soft || !excluded.is_empty() {
+                    if !(route.can_commit)() {
+                        return None;
+                    }
                     touch(&mut store, key, self.ttl, now);
                     return Some((idx, RouteResult::StickyHit));
                 }
@@ -606,6 +617,9 @@ impl SessionAffinity {
                     .get(key)
                     .is_some_and(|current| Arc::ptr_eq(current, &binder));
                 if holds && same_binder && live_pin(&store, key, workers) == Some(idx) {
+                    if !(route.can_commit)() {
+                        return None;
+                    }
                     touch(&mut store, key, self.ttl, Instant::now());
                     return Some((idx, RouteResult::StickyHit));
                 }
@@ -695,6 +709,7 @@ impl SessionAffinity {
 
 /// Optional decode hold and the load sample used by soft fair share.
 struct RouteHold<'a> {
+    can_commit: &'a dyn Fn() -> bool,
     held: Option<&'a SessionHold>,
     loads: Option<&'a [usize]>,
 }

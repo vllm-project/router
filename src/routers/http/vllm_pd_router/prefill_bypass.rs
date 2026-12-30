@@ -397,6 +397,7 @@ impl PdRuntime {
                 "do_remote_decode": false,
                 "max_local_prefill_tokens": worker_limit,
             })),
+            None,
             Some(turn.engine_observer()),
         );
         let response = attempt.program_decode(rpc).await;
@@ -408,7 +409,11 @@ impl PdRuntime {
             if !response.status().is_success() {
                 RouterMetrics::record_pd_decode_error(decode.base_url());
             }
-            record_grpc_decode_stream_failure(grpc_decode_outcome(&response), decode.base_url());
+            record_grpc_decode_stream_failure(
+                grpc_decode_outcome(&response),
+                decode.base_url(),
+                &attempt,
+            );
             "dispatched"
         };
         metrics::counter!("vllm_router_pd_program_bypass_total", "outcome" => outcome).increment(1);
@@ -416,12 +421,12 @@ impl PdRuntime {
     }
 
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
-    pub(super) async fn send_http_decode(
+    pub(super) fn prepare_http_decode(
         &self,
         (url, rank): (&str, Option<usize>),
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> otel_http::PreparedClientRequest {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
         let builder = self.pd_router.client.post(url).bearer_auth(key);
         let builder = builder.header("X-Request-Id", request_id).json(request);
@@ -436,8 +441,6 @@ impl PdRuntime {
             },
         )
         .with_error_description(pd_error_description)
-        .send()
-        .await
     }
 
     pub(super) async fn try_prefill_bypass(
@@ -536,7 +539,7 @@ impl PdRuntime {
                     })
             };
             let pricing = (&policy, None, None);
-            self.commit_decode(attempt, input, request, workers, pricing, guard)
+            self.commit_decode(attempt, input, request, workers, pricing, None, guard)
                 .is_ok()
         } else {
             attempt.check_decode_reservation(reserved, allows)
@@ -570,8 +573,9 @@ impl PdRuntime {
             let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
             let target = (url.as_str(), decode.dp_rank());
-            let sent = self.send_http_decode(target, &id, (request, path, headers));
-            let response = sent.instrument(dispatch).await;
+            let prepared = dispatch
+                .in_scope(|| self.prepare_http_decode(target, &id, (request, path, headers)));
+            let response = prepared.send().instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
             let local = local_http_response(response, request["stream"] == true, attempt, base);
@@ -607,7 +611,7 @@ impl PdRuntime {
                 RouterMetrics::pd_bypass(if *failed { "stream_failed" } else { "accepted" })
                     .increment(1)
             });
-            record_grpc_decode_stream_failure(Some(outcome), base);
+            record_grpc_decode_stream_failure(Some(outcome), base, attempt);
         } else if grpc.is_some() {
             RouterMetrics::pd_bypass("accepted").increment(1);
         }

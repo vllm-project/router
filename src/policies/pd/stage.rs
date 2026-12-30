@@ -4,7 +4,9 @@ use super::types::{
 use super::worker::with_sampled_load;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
-use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
+use crate::policies::cache_aware::CacheSelectionPlan;
+use crate::policies::kv_aware::kv_aware_policy;
+use crate::policies::{cache_aware_policy, KvAwareOps, LoadBalancingPolicy};
 use crate::session_affinity::{PinRequest, RouteResult};
 use std::sync::Arc;
 use tracing::debug;
@@ -16,19 +18,25 @@ fn stage_label(stage: Stage) -> &'static str {
     }
 }
 
-fn stateless_stage_pick(
+fn stateless_stage_pick<'a>(
     stage: Stage,
     projected: &[Arc<dyn Worker>],
     policy: &dyn LoadBalancingPolicy,
-    context: &PdRequestContext<'_>,
+    context: &PdRequestContext<'a>,
+    cache_plan: &mut Option<CacheSelectionPlan<'a>>,
 ) -> Option<usize> {
     match cache_aware_policy(policy) {
-        Some(cache) => cache.select_prepared(
-            projected,
-            context.stage_cache(stage),
-            stage_label(stage),
-            context.probe,
-        ),
+        Some(cache) => {
+            let plan = cache.plan_prepared(
+                projected,
+                context.stage_cache(stage),
+                stage_label(stage),
+                context.probe,
+            )?;
+            let index = plan.index;
+            *cache_plan = Some(plan);
+            Some(index)
+        }
         None => policy.select_worker_with_headers(
             projected,
             context.legacy_policy_input,
@@ -40,15 +48,16 @@ fn stateless_stage_pick(
 /// Rank the stage pool after dropping URLs the pin asked to skip.
 /// Soft over-share appends the pinned worker to that list. The returned
 /// index is into `projected`, not into the filtered subset.
-fn stage_pick_excluding(
+fn stage_pick_excluding<'a>(
     stage: Stage,
     projected: &[Arc<dyn Worker>],
     policy: &dyn LoadBalancingPolicy,
-    context: &PdRequestContext<'_>,
+    context: &PdRequestContext<'a>,
+    cache_plan: &mut Option<CacheSelectionPlan<'a>>,
     skip: &[String],
 ) -> Option<usize> {
     if skip.is_empty() {
-        return stateless_stage_pick(stage, projected, policy, context);
+        return stateless_stage_pick(stage, projected, policy, context, cache_plan);
     }
     let allowed: Vec<usize> = projected
         .iter()
@@ -63,10 +72,11 @@ fn stage_pick_excluding(
         .iter()
         .map(|&idx| Arc::clone(&projected[idx]))
         .collect();
-    let chosen = stateless_stage_pick(stage, &subset, policy, context)?;
+    let chosen = stateless_stage_pick(stage, &subset, policy, context, cache_plan)?;
     allowed.get(chosen).copied()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
     stage: Stage,
@@ -75,8 +85,10 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
+    can_commit: impl Fn() -> bool,
 ) -> Option<ObservedStageDecision> {
-    let kv_aware = kv_aware_ops(policy).is_some();
+    let kv = kv_aware_policy(policy);
+    let kv_aware = kv.is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
     // order, which is the --prefill / --decode order. Sorting by endpoint URL
@@ -103,7 +115,7 @@ pub(super) fn select_stage(
         .collect();
     let unknown_backlog = stage == Stage::Prefill && unknown_work;
     let mut prefill_fallback = "pool_estimate_unavailable";
-    if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
+    if let (Stage::Prefill, Some(kv), false) = (stage, kv, unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
             .iter()
             .map(|worker| {
@@ -208,7 +220,8 @@ pub(super) fn select_stage(
             session.hold.filter(|_| stage == Stage::Decode),
         ))
     });
-    let (picked, affinity_outcome, affinity_binding) = if let Some((key, pin, hold)) = pinned {
+    let mut cache_plan = None;
+    let (picked, affinity_outcome, decode_plan) = if let Some((key, pin, hold)) = pinned {
         let registered: Vec<_> = indices
             .iter()
             .map(|&index| workers[index].clone())
@@ -225,27 +238,35 @@ pub(super) fn select_stage(
                 hold,
             },
             |skip| {
-                stage_pick_excluding(stage, &projected, policy, context, skip).or_else(|| {
+                let mut pick = |excluded| {
+                    stage_pick_excluding(
+                        stage,
+                        &projected,
+                        policy,
+                        context,
+                        &mut cache_plan,
+                        excluded,
+                    )
+                };
+                pick(skip).or_else(|| {
                     // Soft avoidance can empty the healthy set after a worker
                     // leaves. Rank again without that skip so the pin can stay.
-                    (!skip.is_empty())
-                        .then(|| stage_pick_excluding(stage, &projected, policy, context, retry))
-                        .flatten()
+                    (!skip.is_empty()).then(|| pick(retry)).flatten()
                 })
             },
             |_| context.stage_cache(stage),
+            &can_commit,
         )?;
         (
             picked,
             (outcome == RouteResult::StickyHit).then_some("sticky_hit"),
             None,
         )
-    } else if stage == Stage::Decode && kv_aware {
+    } else if let (Stage::Decode, Some(kv)) = (stage, kv) {
         // Decode never queries placement or applies the P temperature:
         // deterministic minimum occupancy with rotating equal-load ties, and
         // the optional decode session binding on top.
-        let kv = kv_aware_ops(policy)?;
-        // `select_decode` itself discards a table that misses any eligible
+        // The planner discards a table that misses any eligible
         // candidate; this mirror exists so `decode_prices_used` reports what the
         // selector actually acted on.
         //
@@ -262,7 +283,7 @@ pub(super) fn select_stage(
             })
         };
         decode_prices_used = decode_prices.is_some();
-        let pick = kv.select_decode_with_pool(
+        let plan = kv.plan_decode_with_pool(
             &projected,
             context.affinity_key.as_ref(),
             context.lora_name,
@@ -270,11 +291,7 @@ pub(super) fn select_stage(
             decode_prices.map(|prices| prices.tokens()),
             decode_prices.and_then(|prices| prices.decode_pool_credits()),
         )?;
-        (
-            pick.index,
-            context.affinity_key.is_some().then_some(pick.outcome),
-            pick.binding,
-        )
+        (plan.index, None, Some(plan))
     } else if stage == Stage::Prefill && kv_aware {
         // Unknown token work or refused costs use projected occupancy,
         // without session binding or a request-count affinity limit on P.
@@ -289,12 +306,12 @@ pub(super) fn select_stage(
         (picked, None, None)
     } else {
         (
-            stateless_stage_pick(stage, &projected, policy, context)?,
+            stateless_stage_pick(stage, &projected, policy, context, &mut cache_plan)?,
             None,
             None,
         )
     };
-    let decision_outcome = if affinity_outcome == Some("sticky_hit") {
+    let decision_outcome = if decode_plan.as_ref().is_some_and(|plan| plan.is_sticky()) {
         "sticky_hit"
     } else if stage == Stage::Prefill {
         "load_fallback"
@@ -322,14 +339,7 @@ pub(super) fn select_stage(
             );
         }
     }
-    // A held binding reference must never leak on a late selection failure:
-    // release it before any bail-out below.
-    let Some((&worker_index, worker)) = indices.get(picked).zip(projected.get(picked)) else {
-        if let Some(record) = &affinity_binding {
-            record.release_ref();
-        }
-        return None;
-    };
+    let (&worker_index, worker) = indices.get(picked).zip(projected.get(picked))?;
     if kv_aware {
         worker.record_policy_decision(policy.name());
     }
@@ -371,7 +381,7 @@ pub(super) fn select_stage(
     } else {
         None
     };
-    Some((
+    let (mut decision, receipt) = (
         StageDecision {
             fallback_reason,
             credited_prefix_tokens: selected_tokens.map(|_| 0),
@@ -396,7 +406,7 @@ pub(super) fn select_stage(
             }),
             new_prefill_tokens: selected_tokens,
             affinity_outcome,
-            affinity: affinity_binding,
+            affinity: None,
         },
         decision_started.map(|started| {
             KvDecisionReceipt::new(
@@ -412,5 +422,19 @@ pub(super) fn select_stage(
                 started,
             )
         }),
-    ))
+    );
+    // A stage pin checked the deadline under its binder lock. Other paths
+    // check here before committing cache history or KV session affinity.
+    if pinned.is_none() && !can_commit() {
+        return None;
+    }
+    if let Some(plan) = cache_plan {
+        plan.commit(worker.as_ref());
+    }
+    if let Some(plan) = decode_plan {
+        let pick = plan.commit();
+        decision.affinity_outcome = context.affinity_key.is_some().then_some(pick.outcome);
+        decision.affinity = pick.binding;
+    }
+    Some((decision, receipt))
 }

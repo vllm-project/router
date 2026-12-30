@@ -336,6 +336,7 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
+        let headers_received = tokio::time::Instant::now();
         let prefill_bytes = self
             .finish_prefill_response(
                 prefill_response,
@@ -347,12 +348,13 @@ impl PdRuntime {
             .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+        let Ok(dispatch_by) = self.decode_lease_deadline(&prefill_response_json, headers_received)
+        else {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             return Ok(PdRequestError::InvalidMooncakeHandoff.into_response());
-        }
+        };
 
         if self.epd.is_some()
             && !matches!(self.kv_connector, KvConnector::Mooncake)
@@ -376,14 +378,14 @@ impl PdRuntime {
             // output; without EPD the two are the same value.
             let request = commit_scoring_body(client_request.as_ref(), &original_request);
             match self
-                .select_and_commit_decode(&attempt, commit, request, headers, pinned)
+                .select_and_commit_decode(&attempt, commit, request, headers, pinned, dispatch_by)
                 .await
             {
                 Ok(worker) => decode_worker = worker,
-                Err((status, message)) => {
+                Err(error) => {
                     RouterMetrics::record_pd_error("server_selection");
                     request_metrics.record();
-                    return Ok((status, message).into_response());
+                    return Ok(error.response(&attempt));
                 }
             }
         }
@@ -449,13 +451,20 @@ impl PdRuntime {
         // Start profiling on decode server
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
-        attempt.begin_decode();
         let target = (decode_url.as_str(), decode_dp_rank);
-        let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
-        let decode_response = match sent
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
-            .await
-        {
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
+        let prepared = dispatch.in_scope(|| {
+            self.prepare_http_decode(target, &request_id, (&decode_request, path, headers))
+        });
+        // Profiling and request serialization can consume the last of the lease.
+        if dispatch_by.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            self.profiler
+                .stop_detached(&decode_base_url, profiling.decode.take());
+            request_metrics.record();
+            return Ok(DecodeCommitError::NoEligibleWorker.response(&attempt));
+        }
+        attempt.begin_decode();
+        let decode_response = match prepared.send().instrument(dispatch).await {
             Ok(resp) => resp,
             Err(e) => {
                 attempt.finish_decode();
@@ -539,19 +548,19 @@ impl PdRuntime {
         let prepared = prepare_before_dispatch(deadline, async {
             if let Some(commit) = commit {
                 decode_worker = self
-                    .select_and_commit_decode(attempt, commit, &request, headers, false)
+                    .select_and_commit_decode(attempt, commit, &request, headers, false, None)
                     .await?;
             }
             profiling.decode = self.profiler.start(decode_worker.base_url()).await;
-            Ok::<_, (StatusCode, String)>(())
+            Ok::<_, DecodeCommitError>(())
         })
         .await;
         match prepared {
             Ok(Ok(())) => {}
-            Ok(Err((status, message))) => {
+            Ok(Err(error)) => {
                 RouterMetrics::record_pd_error("server_selection");
                 request_metrics.record();
-                return Ok((status, message).into_response());
+                return Ok(error.response(attempt));
             }
             Err(error) => {
                 self.profiler
@@ -564,9 +573,11 @@ impl PdRuntime {
         attempt.begin_decode();
         let id = Uuid::new_v4().to_string();
         let target = (url.as_str(), decode_worker.dp_rank());
-        let response = self
-            .send_http_decode(target, &id, (&request, path, headers))
-            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
+        let dispatch = attempt.dispatch_span(KvDecisionStage::Decode);
+        let response = dispatch
+            .in_scope(|| self.prepare_http_decode(target, &id, (&request, path, headers)))
+            .send()
+            .instrument(dispatch)
             .await
             .map_err(|error| {
                 attempt.finish_decode();
@@ -615,8 +626,16 @@ impl PdRuntime {
     {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
+        let held_kv_mode = self.pd_held_kv_mode;
         let mut p = Box::pin(async move {
-            Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit).await
+            Self::consume_prefill_response(
+                prefill.await,
+                &base,
+                &pending,
+                prefill_permit,
+                held_kv_mode,
+            )
+            .await
         });
         let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {

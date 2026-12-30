@@ -12,7 +12,8 @@ use super::pd_request_error::{
 };
 use super::pd_router::PdRouterBase;
 use super::pd_types::{
-    PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
+    DecodeOutcome, PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage,
+    StagePricing,
 };
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
@@ -22,7 +23,7 @@ use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
 use crate::backend::preprocess::{ADAPTER_FIELDS, NAMED_LORA_FIELD};
-use crate::config::KvConnector;
+use crate::config::{KvConnector, PdHeldKvMode};
 use crate::core::{Worker, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
@@ -45,8 +46,8 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Once, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Once, RwLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::{debug, error, info, warn, Instrument};
 use uuid::Uuid;
@@ -61,6 +62,7 @@ type ProgramPrefillCandidate = (String, Arc<dyn Worker>);
 type MooncakePrefillTable = HashMap<u16, HashMap<String, MooncakePrefillInfo>>;
 
 const MOONCAKE_DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+const MOONCAKE_V2_DISPATCH_BUFFER: Duration = Duration::from_secs(1);
 
 /// Sessions actually started by this HTTP attempt; provisional workers own none.
 #[derive(Default)]
@@ -144,6 +146,8 @@ struct PdRuntime {
     intra_node_data_parallel_size: usize,
     /// KV connector type
     kv_connector: KvConnector,
+    pd_decode_commit_wait: Duration,
+    pd_held_kv_mode: PdHeldKvMode,
     prefill_bypass: std::sync::OnceLock<Arc<prefill_bypass::PrefillBypass>>,
     /// Startup-only bootstrap table keyed by port and transport base URL.
     /// Ranks sharing both keys use the engine IDs reported by that bootstrap.
@@ -153,6 +157,114 @@ struct PdRuntime {
     nixl_prefill_info: RwLock<HashMap<String, HashMap<usize, Value>>>,
     /// Tokenizer and tonic clients for `grpc://` prefill and decode pools.
     grpc_frontend: crate::backend::EngineFrontend,
+}
+
+/// A refused selection can be retried; a closed attempt cannot.
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeCommitError {
+    NoEligibleWorker,
+    AttemptClosed,
+    InvalidSelection,
+    InvalidDeadline,
+}
+
+impl DecodeCommitError {
+    fn response(self, attempt: &PdAttempt) -> Response {
+        let (status, reason, message) = match self {
+            Self::NoEligibleWorker => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                if attempt.has_unreclaimable_hold() {
+                    "held_kv_unreclaimable"
+                } else {
+                    "no_eligible_decode_worker"
+                },
+                "No eligible decode worker before the commitment deadline",
+            ),
+            Self::AttemptClosed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "decode_attempt_closed",
+                "Decode attempt already closed",
+            ),
+            Self::InvalidSelection => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "decode_commit_inconsistent",
+                "Committed decode worker missing from selection",
+            ),
+            Self::InvalidDeadline => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "decode_commit_invalid_deadline",
+                "Decode commitment wait exceeds the supported clock range",
+            ),
+        };
+        attempt.release();
+        (
+            status,
+            axum::Json(json!({"error": {"message": message, "reason": reason}})),
+        )
+            .into_response()
+    }
+}
+
+/// A discovered worker can retain its session pin across an engine restart.
+/// Rendered tokens are valid only for the sender that produced them.
+#[derive(Clone)]
+enum DecodeRegistration {
+    Static(Weak<dyn Worker>),
+    Discovery(Weak<[u8]>),
+}
+
+type DecodeRegistrations = HashMap<String, DecodeRegistration>;
+
+fn static_registrations(workers: &[Arc<dyn Worker>]) -> DecodeRegistrations {
+    workers
+        .iter()
+        .map(|worker| {
+            (
+                worker.url().to_owned(),
+                DecodeRegistration::Static(Arc::downgrade(worker)),
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+struct PreparedDecodeTokens {
+    tokens: WorkerTokenInputs,
+    registrations: DecodeRegistrations,
+}
+
+impl PreparedDecodeTokens {
+    fn revalidate(&mut self, workers: &[Arc<dyn Worker>], current: DecodeRegistrations) {
+        use DecodeRegistration::{Discovery, Static};
+        // Ranks share a single render. A changed rank invalidates the entire
+        // origin, including when the next render fails or times out.
+        let mut unchanged = HashMap::new();
+        for worker in workers {
+            let url = worker.url();
+            let same = match (self.registrations.get(url), current.get(url)) {
+                (Some(Static(a)), Some(Static(b))) => a.ptr_eq(b),
+                (Some(Discovery(a)), Some(Discovery(b))) => a.ptr_eq(b),
+                _ => false,
+            };
+            *unchanged.entry(worker.base_url()).or_insert(true) &= same;
+        }
+        self.tokens
+            .retain_origins(|url| unchanged.get(url) == Some(&true));
+        self.registrations = current;
+    }
+}
+
+struct DecodeCommitRefresh {
+    tokens: Option<PreparedDecodeTokens>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+/// Includes cancellation while sleeping or preparing newly discovered workers.
+struct HeldKvWait(Instant);
+impl Drop for HeldKvWait {
+    fn drop(&mut self) {
+        RouterMetrics::record_pd_held_kv_wait(self.0.elapsed());
+    }
 }
 
 /// Everything the deferred decode commitment needs at dispatch time.
@@ -165,7 +277,7 @@ pub(super) struct DecodeCommitInput {
     /// Admission-time provisional pick, used only for the changed counter.
     pub provisional_endpoint: PdEndpoint,
     /// Admission-time token inputs, reused to refresh cache matches at dispatch.
-    pub decode_tokens: Option<WorkerTokenInputs>,
+    decode_tokens: Option<PreparedDecodeTokens>,
     /// Prompts admission already tokenized for the policy.
     pub router_prompts: Option<Arc<[Vec<u32>]>>,
     pub affinity_key: Option<AffinityKey>,
@@ -188,7 +300,7 @@ impl DecodeCommitInput {
     fn for_request(
         pool: DecodePoolSource,
         provisional_endpoint: PdEndpoint,
-        decode_tokens: Option<WorkerTokenInputs>,
+        decode_tokens: Option<PreparedDecodeTokens>,
         affinity_key: Option<AffinityKey>,
         session_key: Option<String>,
         session_hold: Option<crate::session_affinity::SessionHold>,
@@ -240,7 +352,7 @@ struct AdmittedPair {
 struct Admission {
     selection: super::pd_types::ObservedPdSelection,
     attempt: PdAttempt,
-    decode_tokens: Option<WorkerTokenInputs>,
+    decode_tokens: Option<PreparedDecodeTokens>,
     /// Resolved once at admission so the commitment does not re-read the
     /// headers and body.
     affinity_key: Option<AffinityKey>,
@@ -487,8 +599,10 @@ fn own_grpc_decode(response: Response, attempt: &PdAttempt) -> Response {
         .get::<crate::backend::grpc::GrpcStreamTask>()
         .is_some()
     {
+        attempt.expect_decode_outcome();
         super::producer_stream::own_grpc_producer(response)
     } else {
+        attempt.record_decode_outcome(DecodeOutcome::from_success(response.status().is_success()));
         attempt.finish_decode();
         response
     }
@@ -509,13 +623,17 @@ fn grpc_decode_outcome(
 fn record_grpc_decode_stream_failure(
     outcome: Option<impl std::future::Future<Output = bool> + Send + 'static>,
     decode_base_url: &str,
+    attempt: &PdAttempt,
 ) {
     let Some(outcome) = outcome else {
         return;
     };
     let decode_base_url = decode_base_url.to_string();
+    let attempt = attempt.clone();
     tokio::spawn(async move {
-        if outcome.await {
+        let failed = outcome.await;
+        attempt.record_decode_outcome(DecodeOutcome::from_success(!failed));
+        if failed {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
         }
     });
@@ -543,14 +661,10 @@ fn finalize_decode_stream(
     observation: Option<&Arc<KvRouteAttempt>>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
-    let is_encoded = response_is_encoded(decode_response.headers());
+    let is_encoded = header_utils::response_is_encoded(decode_response.headers());
     let mut headers = header_utils::preserve_response_headers(decode_response.headers());
     headers.remove(http::header::CONTENT_LENGTH);
-    let is_sse = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
+    let is_sse = header_utils::response_is_sse(&headers);
     let stream = decode_stream(decode_response.bytes_stream());
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
@@ -595,15 +709,9 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
     .collect()
 }
 
-fn response_is_encoded(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-        })
+struct FinalizedDecode {
+    response: Response,
+    outcome: DecodeOutcome,
 }
 
 fn finalize_decode_body(
@@ -614,10 +722,20 @@ fn finalize_decode_body(
     path: &str,
     needs_logprobs: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
-) -> Result<Response, PdRequestError> {
-    let is_encoded = response_is_encoded(&headers);
+) -> Result<FinalizedDecode, PdRequestError> {
+    let is_encoded = header_utils::response_is_encoded(&headers);
     let mut headers = header_utils::preserve_response_headers(&headers);
     headers.remove(http::header::CONTENT_LENGTH);
+    let passthrough = |bytes: Bytes| {
+        Ok(FinalizedDecode {
+            response: response_with_body(status, &headers, Body::from(bytes))?,
+            outcome: if status.is_success() {
+                DecodeOutcome::Unobservable
+            } else {
+                DecodeOutcome::Failure
+            },
+        })
+    };
     let reconcile_cache = usage_stream::is_supported_path(path);
     if !status.is_success()
         || is_encoded
@@ -627,7 +745,7 @@ fn finalize_decode_body(
         if let Some(attempt) = observation {
             observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
         }
-        return response_with_body(status, &headers, Body::from(original));
+        return passthrough(original);
     }
     let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
     let mut json: Value = match serde_json::from_slice(&original) {
@@ -637,11 +755,12 @@ fn finalize_decode_body(
                 observe_unavailable(attempt, status, UnavailableReason::MalformedJson);
             }
             warn!("Cannot parse successful PD Decode response for cached-token reconciliation: {error}");
-            return response_with_body(status, &headers, Body::from(original));
+            return passthrough(original);
         }
         Err(_) => return Err(PdRequestError::protocol(PdPhase::Decode)),
     };
 
+    let failed = is_failed_response(&json);
     let mut changed = false;
     if needs_logprobs {
         let empty_json = Value::Null;
@@ -656,7 +775,7 @@ fn finalize_decode_body(
     }
     if reconcile_cache {
         if let Some(attempt) = observation {
-            let actual = if is_failed_response(&json) {
+            let actual = if failed {
                 Err(UnavailableReason::ResponseError)
             } else if usage_merge::usage_object(&json).is_none_or(|usage| usage.is_empty()) {
                 Err(UnavailableReason::MissingUsage)
@@ -680,15 +799,19 @@ fn finalize_decode_body(
         observe_unavailable(attempt, status, UnavailableReason::PdUsageNotComparable);
     }
 
-    if changed {
+    let body = if changed {
         drop(original);
         let encoded = serde_json::to_vec(&json)
             .map_err(|_| PdRequestError::Internal(InternalErrorReason::SerializeResponse))?;
         headers.remove(axum::http::header::CONTENT_ENCODING);
-        response_with_body(status, &headers, Body::from(encoded))
+        Body::from(encoded)
     } else {
-        response_with_body(status, &headers, Body::from(original))
-    }
+        Body::from(original)
+    };
+    Ok(FinalizedDecode {
+        response: response_with_body(status, &headers, body)?,
+        outcome: DecodeOutcome::from_success(!failed),
+    })
 }
 
 impl VllmPDRouter {
@@ -984,11 +1107,6 @@ impl PdRuntime {
         }
     }
 
-    fn missing_mooncake_v2_handoff(&self, prefill_response: &Value) -> bool {
-        self.kv_connector == KvConnector::MooncakeV2
-            && !self.valid_pull_handoff(&prefill_response["kv_transfer_params"])
-    }
-
     fn invalid_grpc_handoff(&self, prefill: &str, path: &str, started: Instant) -> Response {
         let message = if self.kv_connector == KvConnector::Nixl {
             "Program Prefill returned no valid NIXL pull handoff"
@@ -1000,6 +1118,40 @@ impl PdRuntime {
         RouterMetrics::record_pd_request(path);
         RouterMetrics::record_pd_request_duration(path, started.elapsed());
         (StatusCode::BAD_GATEWAY, message).into_response()
+    }
+
+    /// Validate the V2 handoff before using its lease for Decode selection.
+    fn decode_lease_deadline(
+        &self,
+        response: &Value,
+        received: tokio::time::Instant,
+    ) -> Result<Option<tokio::time::Instant>, PdRequestError> {
+        if self.kv_connector != KvConnector::MooncakeV2 {
+            return Ok(None);
+        }
+        let params = &response["kv_transfer_params"];
+        if !self.valid_pull_handoff(params) {
+            return Err(PdRequestError::InvalidMooncakeHandoff);
+        }
+        if !params["remote_block_ids"].as_array().is_some_and(|groups| {
+            groups
+                .iter()
+                .any(|group| group.as_array().is_some_and(|ids| !ids.is_empty()))
+        }) {
+            return Ok(None);
+        }
+        let seconds = params["remote_kv_lease_duration"]
+            .as_u64()
+            .ok_or(PdRequestError::InvalidMooncakeHandoff)?;
+        // Reserve one heartbeat batch interval plus time for dispatch and admission.
+        let usable = Duration::from_secs(seconds - seconds / 6) - MOONCAKE_V2_DISPATCH_BUFFER;
+        // V2 omits the issue timestamp. Use the first observable handoff
+        // (HTTP headers or gRPC finish frame) for both selection and retries.
+        // Transit before receipt can consume part of the reserved margin.
+        received
+            .checked_add(usable)
+            .map(Some)
+            .ok_or(PdRequestError::InvalidMooncakeHandoff)
     }
 
     fn valid_pull_handoff(&self, params: &Value) -> bool {
@@ -1289,20 +1441,53 @@ impl PdRuntime {
         request
     }
 
-    /// Decode candidates as they stand now, from the same source admission used.
-    fn live_decode_candidates(&self, source: DecodePoolSource) -> Vec<Arc<dyn Worker>> {
-        match source {
-            DecodePoolSource::Registry => self.pd_router.worker_registry.get_decode_workers(),
+    fn discovered_decodes(
+        &self,
+        registrations: Option<&mut DecodeRegistrations>,
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        let Some(registrations) = registrations else {
+            return self.native_discovery_candidates(ServiceType::Decode);
+        };
+        self.discovery_workers.workers_with(
+            || self.service_registry.decode_registrations(),
+            ServiceType::Decode,
+            self.discovery_min_dp(),
+            |(generation, _)| *generation,
+            |url, (_, sender)| {
+                registrations.insert(
+                    url.to_owned(),
+                    DecodeRegistration::Discovery(sender.clone()),
+                );
+            },
+        )
+    }
+
+    /// Validate tokens against the same pool snapshot used for selection.
+    fn live_decode_candidates(
+        &self,
+        source: DecodePoolSource,
+        prepared: Option<&mut PreparedDecodeTokens>,
+    ) -> Vec<Arc<dyn Worker>> {
+        let mut registrations = DecodeRegistrations::new();
+        let workers = match source {
+            DecodePoolSource::Registry => {
+                let workers = self.pd_router.worker_registry.get_decode_workers();
+                if prepared.is_some() {
+                    registrations = static_registrations(&workers);
+                }
+                workers
+            }
             DecodePoolSource::Discovery => self
-                .native_discovery_candidates(ServiceType::Decode)
+                .discovered_decodes(prepared.is_some().then_some(&mut registrations))
                 .unwrap_or_else(|error| {
-                    // A malformed registration is a configuration error that
-                    // admission already reported; at commit it can only mean
-                    // "no candidate", which the caller surfaces as a 503.
                     warn!(%error, "Could not rebuild the discovered decode pool");
                     Vec::new()
                 }),
+        };
+        if let Some(prepared) = prepared {
+            prepared.revalidate(&workers, registrations);
         }
+        workers
     }
 
     fn discovery_candidates(
@@ -1983,6 +2168,9 @@ impl VllmPDRouter {
         // reqwest::Client::new() would let a stalled encoder hold the
         // request and its concurrency permit indefinitely.
         let http_client = ctx.client.clone();
+        info!(wait_ms = ctx.router_config.pd_decode_commit_wait_ms,
+            held_kv_mode = ?ctx.router_config.pd_held_kv_mode,
+            "P/D held-KV mitigation configured; engine reclamation is unsupported");
 
         if let Some(ref addr) = discovery_address {
             // Discovery mode
@@ -2034,6 +2222,10 @@ impl VllmPDRouter {
                     discovery_workers: DiscoveredWorkerCache::default(),
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
+                    pd_decode_commit_wait: Duration::from_millis(
+                        ctx.router_config.pd_decode_commit_wait_ms,
+                    ),
+                    pd_held_kv_mode: ctx.router_config.pd_held_kv_mode,
                     prefill_bypass: Default::default(),
                     // No static prefills in discovery mode; this stays empty.
                     // Runtime Mooncake registration is tracked in #209.
@@ -2164,6 +2356,10 @@ impl VllmPDRouter {
                     discovery_workers: DiscoveredWorkerCache::default(),
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
+                    pd_decode_commit_wait: Duration::from_millis(
+                        ctx.router_config.pd_decode_commit_wait_ms,
+                    ),
+                    pd_held_kv_mode: ctx.router_config.pd_held_kv_mode,
                     prefill_bypass: Default::default(),
                     mooncake_prefill_info: Arc::new(mooncake_prefill_info),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
@@ -2627,6 +2823,7 @@ mod tests {
             {
                 ResponseBody::Buffered(bytes) => {
                     finalize_decode_body(status, headers, bytes, prefill, path, logprobs, None)
+                        .map(|result| result.response)
                 }
                 ResponseBody::Passthrough(body) => {
                     let mut headers = header_utils::preserve_response_headers(&headers);
@@ -2656,6 +2853,935 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         url
+    }
+
+    struct PendingCommitTest {
+        router: Arc<VllmPDRouter>,
+        prefill: Arc<dyn Worker>,
+        decode: Arc<dyn Worker>,
+        finish: Arc<tokio::sync::Semaphore>,
+        prefill_calls: Arc<std::sync::atomic::AtomicUsize>,
+        decode_calls: Arc<std::sync::atomic::AtomicUsize>,
+        response: tokio::task::JoinHandle<Response>,
+    }
+
+    impl PendingCommitTest {
+        async fn start(wait_ms: u64) -> Self {
+            Self::start_with_handoff(wait_ms, KvConnector::Nixl, json!({"transfer_mode": "pull"}))
+                .await
+        }
+
+        async fn start_with_handoff(wait_ms: u64, connector: KvConnector, handoff: Value) -> Self {
+            use axum::routing::post;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::sync::Semaphore;
+            let entered = Arc::new(Semaphore::new(0));
+            let finish = Arc::new(Semaphore::new(0));
+            let prefill_calls = Arc::new(AtomicUsize::new(0));
+            let decode_calls = Arc::new(AtomicUsize::new(0));
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                post({
+                    let entered = entered.clone();
+                    let finish = finish.clone();
+                    let calls = prefill_calls.clone();
+                    move || {
+                        let handoff = handoff.clone();
+                        let entered = entered.clone();
+                        let finish = finish.clone();
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            entered.add_permits(1);
+                            finish.acquire().await.unwrap().forget();
+                            axum::Json(json!({"kv_transfer_params": handoff}))
+                        }
+                    }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                post({
+                    let calls = decode_calls.clone();
+                    move || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async { axum::Json(json!({"choices": []})) }
+                    }
+                }),
+            ))
+            .await;
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.kv_connector = connector;
+            router.runtime.pd_decode_commit_wait = Duration::from_millis(wait_ms);
+            router
+                .runtime
+                .policy_registry
+                .set_decode_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+            router.pin_test_token_ids(vec![1, 2, 3]);
+            let router = Arc::new(router);
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            router
+                .runtime
+                .pd_router
+                .worker_registry
+                .register(prefill.clone());
+            router
+                .runtime
+                .pd_router
+                .worker_registry
+                .register(decode.clone());
+            let response = tokio::spawn({
+                let router = router.clone();
+                async move {
+                    router
+                        .route_transparent(
+                            None,
+                            "/v1/completions",
+                            &Method::POST,
+                            json!({"model": "test", "prompt": "hello"}),
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            router
+                .runtime
+                .pd_router
+                .worker_registry
+                .remove_by_url(decode.url())
+                .unwrap();
+            Self {
+                router,
+                prefill,
+                decode,
+                finish,
+                prefill_calls,
+                decode_calls,
+                response,
+            }
+        }
+
+        async fn finish_prefill(&self) {
+            self.finish.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.prefill.load() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(self.decode.load(), 0);
+            assert!(self.router.runtime.pd_router.pd_load.snapshot().is_empty());
+        }
+    }
+
+    fn p2_counter(
+        handle: &metrics_exporter_prometheus::PrometheusHandle,
+        name: &str,
+        result: &str,
+    ) -> usize {
+        let prefix = format!("{name}{{result=\"{result}\"}} ");
+        handle
+            .render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(&prefix)
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_refusal_reports_unreclaimable_hold() {
+        let test = PendingCommitTest::start(0).await;
+        test.finish.add_permits(1);
+        let response = tokio::time::timeout(Duration::from_secs(5), test.response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes)
+            .expect("commit refusal must carry a machine-readable reason");
+        assert_eq!(error["error"]["reason"], "held_kv_unreclaimable");
+        assert_eq!(test.prefill.load(), 0);
+        assert_eq!(test.decode.load(), 0);
+        assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mooncake_v2_deferred_decode_respects_lease_on_recovery() {
+        use std::sync::atomic::Ordering;
+        // A six-second lease leaves four seconds after reserving a heartbeat
+        // interval and dispatch time. The configured wait alone allows ten.
+        for (prefill_secs, recovery_secs, blocks, expected) in [
+            (0, 8, json!([[], [0]]), StatusCode::SERVICE_UNAVAILABLE),
+            (0, 4, json!([[], [0]]), StatusCode::SERVICE_UNAVAILABLE),
+            // Even a Prefill longer than the lease leaves the full retry window.
+            (7, 3, json!([[], [0]]), StatusCode::OK),
+            (0, 2, json!([[], [0]]), StatusCode::OK),
+            (0, 8, json!([[], []]), StatusCode::OK),
+        ] {
+            let mut handoff = mooncake_v2_handoff();
+            handoff["remote_block_ids"] = blocks;
+            handoff["remote_kv_lease_duration"] = json!(6);
+            let test =
+                PendingCommitTest::start_with_handoff(10_000, KvConnector::MooncakeV2, handoff)
+                    .await;
+            if prefill_secs > 0 {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(prefill_secs)).await;
+                tokio::time::resume();
+            }
+            test.finish_prefill().await;
+            assert!(!test.response.is_finished());
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(recovery_secs)).await;
+            test.router.worker_registry().register(test.decode.clone());
+            tokio::time::resume();
+            let response = tokio::time::timeout(Duration::from_secs(1), test.response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "response after {prefill_secs}s, recovery {recovery_secs}s later"
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(test.prefill_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                test.decode_calls.load(Ordering::Relaxed),
+                usize::from(expected.is_success())
+            );
+            assert_eq!(test.decode.load(), 0);
+            assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_wait_recovers_without_repeating_prefill() {
+        use std::sync::atomic::Ordering;
+        for replacement in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
+            let test = PendingCommitTest::start(1000).await;
+            test.finish_prefill().await;
+            assert!(!test.response.is_finished());
+            let worker = if replacement {
+                let calls = test.decode_calls.clone();
+                let url = spawn_test_server(axum::Router::new().route(
+                    "/v1/completions",
+                    axum::routing::post(move || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async { axum::Json(json!({"choices": []})) }
+                    }),
+                ))
+                .await;
+                Arc::new(BasicWorker::new(url, WorkerType::Decode)) as Arc<dyn Worker>
+            } else {
+                test.decode.clone()
+            };
+            test.router
+                .runtime
+                .pd_router
+                .worker_registry
+                .register(worker.clone());
+            let response = tokio::time::timeout(Duration::from_secs(5), test.response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(test.prefill_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(test.decode_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(worker.load(), 0);
+            assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_decode_commit_total", "empty"),
+                0
+            );
+            assert_eq!(
+                p2_counter(
+                    &handle,
+                    "vllm_router_pd_decode_commit_total",
+                    if replacement { "changed" } else { "same" }
+                ),
+                1
+            );
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+                0
+            );
+            assert!(handle
+                .render()
+                .contains("vllm_router_pd_held_kv_wait_seconds_count 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_wait_expiry_and_cancellation_report_once() {
+        use std::sync::atomic::Ordering;
+        for cancelled in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
+            let test = PendingCommitTest::start(if cancelled { 1000 } else { 30 }).await;
+            let started = Instant::now();
+            test.finish_prefill().await;
+            if cancelled {
+                test.response.abort();
+                assert!(test.response.await.unwrap_err().is_cancelled());
+                // Returning capacity later must not revive the cancelled future.
+                test.router
+                    .runtime
+                    .pd_router
+                    .worker_registry
+                    .register(test.decode.clone());
+                tokio::task::yield_now().await;
+            } else {
+                let response = tokio::time::timeout(Duration::from_secs(5), test.response)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(started.elapsed() >= Duration::from_millis(30));
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            assert_eq!(test.prefill_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(test.decode_calls.load(Ordering::Relaxed), 0);
+            assert_eq!(test.prefill.load(), 0);
+            assert_eq!(test.decode.load(), 0);
+            assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+                1
+            );
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_decode_commit_total", "empty"),
+                usize::from(!cancelled)
+            );
+            assert!(handle
+                .render()
+                .contains("vllm_router_pd_held_kv_wait_seconds_count 1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_wait_rechecks_health_and_model() {
+        use std::sync::atomic::Ordering;
+        for wrong_model in [false, true] {
+            let test = PendingCommitTest::start(if wrong_model { 30 } else { 1000 }).await;
+            let worker: Arc<dyn Worker> = if wrong_model {
+                Arc::new(
+                    BasicWorker::new(test.decode.url().to_owned(), WorkerType::Decode)
+                        .with_labels(HashMap::from([("model_id".into(), "other-model".into())])),
+                )
+            } else {
+                test.decode.set_healthy(false);
+                test.decode.clone()
+            };
+            test.router
+                .runtime
+                .pd_router
+                .worker_registry
+                .register(worker.clone());
+            test.finish_prefill().await;
+            if !wrong_model {
+                assert!(!test.response.is_finished());
+                worker.set_healthy(true);
+            }
+            let response = tokio::time::timeout(Duration::from_secs(5), test.response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if wrong_model {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                }
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                test.decode_calls.load(Ordering::Relaxed),
+                usize::from(!wrong_model)
+            );
+            assert_eq!(worker.load(), 0);
+            assert!(test.router.runtime.pd_router.pd_load.snapshot().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_decode_wait_recovers_within_short_budget() {
+        for wait_ms in [5, 10, 1] {
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.pd_decode_commit_wait = Duration::from_millis(wait_ms);
+            router
+                .runtime
+                .policy_registry
+                .set_decode_policy(Arc::new(crate::policies::KvAwarePolicy::default()));
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                "http://prefill".into(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode));
+            let request = json!({"model": "test", "prompt": "hello"});
+            let admission = router
+                .runtime
+                .admit_pair(
+                    &[prefill],
+                    std::slice::from_ref(&decode),
+                    &request,
+                    "/v1/completions",
+                    None,
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            let input = DecodeCommitInput::for_request(
+                DecodePoolSource::Registry,
+                admission.selection.decode.endpoint,
+                admission.decode_tokens,
+                admission.affinity_key,
+                admission.session_key,
+                admission.session_hold,
+                &request,
+                "/v1/completions",
+                None,
+            );
+            let attempt = admission.attempt;
+            attempt.finish_prefill();
+            assert!(attempt.decode_pending_commit());
+            let started = tokio::time::Instant::now();
+            let committed = router
+                .runtime
+                .select_and_commit_decode(&attempt, &input, &request, None, false, None);
+            tokio::pin!(committed);
+            assert!(futures_util::poll!(committed.as_mut()).is_pending());
+
+            // Register the worker only after the first selection found an empty pool.
+            if wait_ms > 1 {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+            router
+                .runtime
+                .pd_router
+                .worker_registry
+                .register(decode.clone());
+            let worker = committed.await.unwrap_or_else(|err| {
+                panic!("Decode failed to retry within {wait_ms} ms: {err:?}")
+            });
+            assert!(Arc::ptr_eq(&worker, &decode));
+            assert!(started.elapsed() < router.runtime.pd_decode_commit_wait);
+            attempt.release();
+        }
+    }
+
+    #[test]
+    fn deferred_decode_replacement_invalidates_only_the_shared_origin() {
+        let rank = |i| -> Arc<dyn Worker> {
+            Arc::new(DPAwareWorker::new(
+                "http://shared".into(),
+                i,
+                2,
+                WorkerType::Decode,
+            ))
+        };
+        let other: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://other".into(), WorkerType::Decode));
+        let mut workers = [rank(0), rank(1), other];
+        let mut prepared = PreparedDecodeTokens {
+            tokens: workers
+                .iter()
+                .map(|worker| (worker.base_url().to_owned(), Arc::from([vec![1]])))
+                .collect(),
+            registrations: static_registrations(&workers),
+        };
+        workers[1] = rank(1);
+        prepared.revalidate(&workers, static_registrations(&workers));
+        assert!(!prepared.tokens.contains_key("http://shared"));
+        assert!(prepared.tokens.contains_key("http://other"));
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_reuses_tokens_only_for_the_same_registration() {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        use crate::protocols::spec::cache_routing::token_ids;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Change {
+            Unchanged,
+            Replace,
+            RenderFails,
+            ReplaceDuringRender,
+        }
+        use Change::*;
+        use DecodePoolSource::{Discovery, Registry};
+        for (pool, change) in [
+            (Registry, Unchanged),
+            (Registry, Replace),
+            (Registry, RenderFails),
+            (Registry, ReplaceDuringRender),
+            (Discovery, Unchanged),
+            (Discovery, Replace),
+        ] {
+            let mut router = test_vllm_pd_router().await;
+            let runtime = &mut router.runtime;
+            runtime.kv_connector = KvConnector::Mooncake;
+            runtime.use_discovery = matches!(pool, Discovery);
+            runtime.pd_decode_commit_wait = Duration::from_secs(2);
+            let policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+                eviction_interval_secs: 0,
+                ..Default::default()
+            }));
+            runtime.policy_registry.set_decode_policy(policy.clone());
+            let registry = &runtime.pd_router.worker_registry;
+            let renders = Arc::new(AtomicUsize::new(0));
+            let render = {
+                let registry = registry.clone();
+                let renders = renders.clone();
+                move || {
+                    let id = renders.fetch_add(1, Ordering::Relaxed) + 1;
+                    if id == 2 && change == ReplaceDuringRender {
+                        let url = registry.get_decode_workers()[0].url().to_owned();
+                        registry.register(Arc::new(BasicWorker::new(url, WorkerType::Decode)));
+                    }
+                    async move {
+                        if id == 2 && change == RenderFails {
+                            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                        }
+                        axum::Json(json!([{"token_ids": [id], "features": null}])).into_response()
+                    }
+                }
+            };
+            let url = spawn_test_server(
+                axum::Router::new().route("/v1/completions/render", axum::routing::post(render)),
+            )
+            .await;
+            let register = || match pool {
+                Registry => {
+                    registry.register(Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode)));
+                }
+                Discovery => runtime.service_registry.register_service(
+                    url.clone(),
+                    "tcp://decode:5557".into(),
+                    ServiceType::Decode,
+                ),
+            };
+            register();
+            let request = json!({"model": "test", "prompt": "hello"});
+            let route = "/v1/completions";
+            let admission = match pool {
+                Registry => {
+                    let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        "http://prefill".into(),
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    ));
+                    runtime
+                        .admit_pair(
+                            &[prefill],
+                            &registry.get_decode_workers(),
+                            &request,
+                            route,
+                            None,
+                            true,
+                            true,
+                        )
+                        .await
+                        .unwrap()
+                }
+                Discovery => {
+                    runtime.service_registry.register_service(
+                        "prefill:8000".into(),
+                        "tcp://prefill:5557".into(),
+                        ServiceType::Prefill,
+                    );
+                    runtime
+                        .admit_discovered_pair(&request, route, None)
+                        .await
+                        .unwrap()
+                        .admission
+                }
+            };
+            assert_eq!(renders.load(Ordering::Relaxed), 1);
+            let input = DecodeCommitInput::for_request(
+                pool,
+                admission.selection.decode.endpoint,
+                admission.decode_tokens,
+                admission.affinity_key,
+                admission.session_key,
+                admission.session_hold,
+                &request,
+                route,
+                None,
+            );
+            // Only credit inserted by the final selection should be visible.
+            policy.remove_worker_by_url(&url);
+            admission.attempt.finish_prefill();
+            let commit = runtime.select_and_commit_decode(
+                &admission.attempt,
+                &input,
+                &request,
+                None,
+                false,
+                None,
+            );
+            tokio::pin!(commit);
+            if matches!(pool, Registry) {
+                // Force a retry, then recover or replace the exact same address.
+                let worker = registry.get_decode_workers().remove(0);
+                worker.set_healthy(false);
+                assert!(futures_util::poll!(commit.as_mut()).is_pending());
+                if change == Unchanged {
+                    worker.set_healthy(true);
+                } else {
+                    register();
+                }
+            } else if change == Replace {
+                register();
+            }
+            let selected = commit.await.unwrap();
+            assert_eq!(
+                renders.load(Ordering::Relaxed),
+                1 + usize::from(change != Unchanged),
+                "{change:?}"
+            );
+            let credit = |id| {
+                let key = token_ids(&[id]);
+                policy.tenant_prefix_credit(&key, selected.url()) == key.len()
+            };
+            assert_eq!(credit(1), change == Unchanged, "{change:?}");
+            assert_eq!(credit(2), change == Replace, "{change:?}");
+            admission.attempt.release();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_decode_timeout_preserves_cache_history_and_accounting() {
+        check_cache_commit_timeout(false).await;
+        check_cache_commit_timeout(true).await;
+    }
+
+    async fn check_cache_commit_timeout(pinned: bool) {
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy};
+        use crate::protocols::spec::cache_routing::token_ids;
+
+        let router = if pinned {
+            router_for(pinned_pd_router_config(
+                crate::config::PolicyConfig::RoundRobin,
+            ))
+            .await
+        } else {
+            test_vllm_pd_router().await
+        };
+        let runtime = &router.runtime;
+        let cache = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        }));
+        let policy: Arc<dyn LoadBalancingPolicy> = cache.clone();
+        runtime.policy_registry.set_decode_policy(policy.clone());
+        let prefill = Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let registry = &runtime.pd_router.worker_registry;
+        registry.register(Arc::new(BasicWorker::new(
+            "http://d".into(),
+            WorkerType::Decode,
+        )));
+        let decode = registry.get_decode_workers();
+        let request = json!({"model": "test", "prompt": "hello"});
+        let mut session = HeaderMap::new();
+        session.insert("x-session-id", "cache-timeout".parse().unwrap());
+        let pin = &runtime.policy_registry.stage_pins().decode;
+        let route = "/v1/completions";
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3]]);
+        let key = token_ids(&prompts[0]);
+        let admission = runtime
+            .admit_pair_with_tokens(
+                &[prefill],
+                &decode,
+                &request,
+                route,
+                pinned.then_some(&session),
+                true,
+                Some(&prompts),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let attempt = admission.attempt;
+        attempt.finish_prefill();
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            admission.selection.decode.endpoint,
+            admission.decode_tokens,
+            admission.affinity_key,
+            admission.session_key,
+            admission.session_hold,
+            &request,
+            route,
+            Some(prompts),
+        );
+        let prepared = cache
+            .prepare_cache_selection(
+                &decode,
+                &input.decode_tokens.as_ref().unwrap().tokens,
+                input.model_id.as_deref(),
+                None,
+                None,
+            )
+            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        // The recorder only observes this Decode, regardless of its metric slot.
+        let processed = "vllm_router_processed_requests_total{";
+        let budget = Duration::from_millis(10);
+        // Both the prefix path and the missing-token fallback must be discardable.
+        for selection in [Some(prepared), None] {
+            let result = runtime.commit_decode(
+                &attempt,
+                &input,
+                &request,
+                &decode,
+                (&policy, selection, None),
+                Some(tokio::time::Instant::now() + budget),
+                |_, _| {
+                    // Expire between the two checks while the load lock is held.
+                    let _ = futures::FutureExt::now_or_never(tokio::time::advance(budget));
+                    true
+                },
+            );
+            assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
+            assert!(attempt.decode_pending_commit());
+            assert_eq!(pin.active_sessions(decode[0].as_ref()), 0);
+            assert_eq!(cache.tenant_prefix_credit(&key, decode[0].url()), 0);
+            let scrape = handle.render();
+            assert!(!scrape.contains(processed), "{scrape}");
+            assert!(
+                !scrape.contains("vllm_router_policy_decisions_total{"),
+                "{scrape}"
+            );
+            assert!(
+                !scrape.contains("vllm_router_prefix_routing_decisions_total"),
+                "{scrape}"
+            );
+        }
+
+        let selected = runtime
+            .select_and_commit_decode(&attempt, &input, &request, None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(cache.tenant_prefix_credit(&key, selected.url()), key.len());
+        assert_eq!(selected.processed_requests(), 1);
+        assert_eq!(pin.active_sessions(selected.as_ref()), usize::from(pinned));
+        let scrape = handle.render();
+        assert!(
+            scrape
+                .lines()
+                .any(|line| line.starts_with(processed) && line.ends_with("} 1")),
+            "{scrape}"
+        );
+        attempt.release();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deferred_decode_timed_out_rebind_keeps_previous_target() {
+        use crate::policies::{KvAffinityTable, KvAwarePolicy};
+
+        let router = test_vllm_pd_router().await;
+        let runtime = &router.runtime;
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(KvAwarePolicy::default().with_shared_affinity(Arc::new(
+                KvAffinityTable::with_ttl(Some(Duration::from_secs(60))),
+            )));
+        runtime.policy_registry.set_decode_policy(policy.clone());
+        let prefill = [Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )) as Arc<dyn Worker>];
+        let decode = ["http://a", "http://b"].map(|url| {
+            Arc::new(BasicWorker::new(url.into(), WorkerType::Decode)) as Arc<dyn Worker>
+        });
+        let request = json!({"model": "test", "session_id": "session", "prompt": "hello"});
+        let route = "/v1/completions";
+        let admit =
+            |defer| runtime.admit_pair(&prefill, &decode, &request, route, None, true, defer);
+
+        // Keep A occupied so the next request for this session must pick B.
+        let first = admit(false).await.unwrap();
+        let original = first.selection.decode.affinity.unwrap();
+        let retry = admit(true).await.unwrap();
+        retry.attempt.finish_prefill();
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            retry.selection.decode.endpoint,
+            retry.decode_tokens,
+            retry.affinity_key,
+            retry.session_key,
+            retry.session_hold,
+            &request,
+            route,
+            None,
+        );
+        let budget = Duration::from_millis(10);
+        let result = runtime.commit_decode(
+            &retry.attempt,
+            &input,
+            &request,
+            &decode,
+            (&policy, None, None),
+            Some(tokio::time::Instant::now() + budget),
+            |_, _| {
+                // Expire after the initial deadline check, before the final one.
+                // advance moves the paused clock on its first poll, then yields.
+                let _ = futures::FutureExt::now_or_never(tokio::time::advance(budget));
+                true
+            },
+        );
+        assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
+        assert!(retry.attempt.decode_pending_commit());
+        drop((retry.attempt, first.attempt));
+        assert_eq!(original.in_flight(), 0);
+
+        // Both workers are idle. A sticky hit must reuse the exact original record.
+        let next = admit(false).await.unwrap();
+        assert_eq!(next.selection.decode.affinity_outcome, Some("sticky_hit"));
+        assert!(Arc::ptr_eq(
+            &original,
+            &next.selection.decode.affinity.unwrap()
+        ));
+        next.attempt.release();
+        assert!(runtime.pd_router.pd_load.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deferred_decode_retry_preparation_obeys_deadline() {
+        use crate::config::PolicyConfig;
+        use crate::policies::PolicyFactory;
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let url = spawn_test_server(axum::Router::new().fallback({
+            let entered = entered.clone();
+            move || {
+                let entered = entered.clone();
+                async move {
+                    entered.add_permits(1);
+                    std::future::pending::<Response>().await
+                }
+            }
+        }))
+        .await;
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.pd_decode_commit_wait = Duration::from_millis(100);
+        router
+            .runtime
+            .policy_registry
+            .set_decode_policy(PolicyFactory::create_from_config(
+                &PolicyConfig::CacheAware {
+                    cache_threshold: 0.5,
+                    balance_abs_threshold: 32,
+                    balance_rel_threshold: 1.1,
+                    eviction_interval_secs: 3600,
+                    max_tree_size: 10000,
+                },
+                None,
+            ));
+        let p: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://p".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let old_d: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://old-decode".into(),
+            WorkerType::Decode,
+        ));
+        let d: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Decode));
+        let request = json!({"model": "test", "prompt": "hello"});
+        let prompts: Arc<[Vec<u32>]> = Arc::from([vec![1, 2, 3]]);
+        let admission = router
+            .runtime
+            .admit_pair_with_tokens(
+                &[p],
+                std::slice::from_ref(&old_d),
+                &request,
+                "/v1/completions",
+                None,
+                true,
+                Some(&prompts),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let input = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            admission.selection.decode.endpoint,
+            admission.decode_tokens,
+            admission.affinity_key,
+            admission.session_key,
+            admission.session_hold,
+            &request,
+            "/v1/completions",
+            None,
+        );
+        admission.attempt.finish_prefill();
+        admission.attempt.prefill_completed(PdHeldKvMode::Prefill);
+        let attempt = admission.attempt;
+        let committed = router
+            .runtime
+            .select_and_commit_decode(&attempt, &input, &request, None, false, None);
+        tokio::pin!(committed);
+        // Poll to the first retry sleep before introducing the new worker.
+        assert!(futures_util::poll!(committed.as_mut()).is_pending());
+        router.runtime.pd_router.worker_registry.register(d);
+        let result = tokio::time::timeout(Duration::from_millis(500), committed)
+            .await
+            .expect("input preparation must not extend the commitment budget");
+        assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
+        assert!(
+            entered.try_acquire().is_ok(),
+            "the retry must prepare the new worker"
+        );
+        assert!(attempt.decode_pending_commit());
+        attempt.release();
+        assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
     }
 
     use super::*;
@@ -3505,7 +4631,8 @@ mod tests {
                         false,
                         Some(&attempt),
                     )
-                    .unwrap();
+                    .unwrap()
+                    .response;
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
@@ -3599,6 +4726,7 @@ mod tests {
                         Some(&attempt),
                     )
                     .unwrap()
+                    .response
                 };
                 let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -3663,6 +4791,7 @@ mod tests {
                         false,
                         attempt.as_ref(),
                     )
+                    .map(|result| result.response)
                 }
                 .unwrap();
                 bodies.push(
@@ -4097,6 +5226,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_decode_tracks_2xx_outcomes_without_kv_observation() {
+        let router = test_vllm_pd_router().await;
+        let decode = Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode));
+        let request = json!({"stream": false});
+        for (path, body, encoding, expected) in [
+            (
+                "/v1/responses",
+                br#"{"status":"failed"}"#.as_slice(),
+                None,
+                Some("unsupported"),
+            ),
+            (
+                "/v1/completions",
+                br#"{"choices":[{"finish_reason":"abort"}]}"#,
+                None,
+                Some("unsupported"),
+            ),
+            (
+                "/v1/chat/completions",
+                br#"{"error":{"message":"failed"}}"#,
+                None,
+                Some("unsupported"),
+            ),
+            ("/v1/responses", br#"{"status":"completed"}"#, None, None),
+            (
+                "/v1/completions",
+                GZIP_JSON,
+                Some("gzip"),
+                Some("unobservable"),
+            ),
+            ("/v1/completions", b"not-json", None, Some("unobservable")),
+        ] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
+            let attempt = router
+                .runtime
+                .pd_router
+                .pd_load
+                .admit_bound(nixl_prefill_worker(), decode.clone());
+            assert!(attempt.kv_observation().is_none());
+            attempt.prefill_completed(PdHeldKvMode::Prefill);
+            attempt.finish_prefill();
+            attempt.begin_decode();
+            let mut upstream = http::Response::builder();
+            if let Some(encoding) = encoding {
+                upstream = upstream.header("content-encoding", encoding);
+            }
+            let response = router
+                .runtime
+                .handle_decode_response(
+                    upstream.body(body).unwrap().into(),
+                    None,
+                    DecodeResponseContext {
+                        path,
+                        prefill_http: "prefill",
+                        decode_http: "decode",
+                        decode_base_url: "decode",
+                        profiling: &mut None,
+                        request: &request,
+                    },
+                    &attempt,
+                    &mut RequestMetrics::new(path),
+                )
+                .await
+                .unwrap();
+            let response = attempt.track_response(response);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("content-encoding")
+                    .map(|v| v.to_str().unwrap()),
+                encoding
+            );
+            assert_eq!(decode.load(), 0);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+                body
+            );
+            for result in ["unsupported", "unobservable"] {
+                assert_eq!(
+                    p2_counter(&handle, "vllm_router_pd_held_kv_total", result),
+                    usize::from(expected == Some(result)),
+                    "{path} {encoding:?} {result}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn large_decode_responses_preserve_success_and_hold_load_until_eof_or_drop() {
         let router = test_vllm_pd_router().await;
         let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
@@ -4112,6 +5334,9 @@ mod tests {
         let payload = Bytes::from(vec![b'x'; PD_BUFFERED_BODY_LIMIT_BYTES + 1]);
         let request = json!({"stream":false, "logprobs":true});
         for drop_body in [false, true] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _local = metrics::set_default_local_recorder(&recorder);
             let Admission { attempt, .. } = router
                 .runtime
                 .admit_pair(
@@ -4126,6 +5351,7 @@ mod tests {
                 .await
                 .unwrap();
             attempt.begin_decode();
+            attempt.prefill_completed(PdHeldKvMode::Prefill);
             attempt.finish_prefill();
             let upstream = http::Response::builder()
                 .status(StatusCode::OK)
@@ -4156,6 +5382,10 @@ mod tests {
             assert_eq!(response.headers()["x-worker"], "decode");
             assert_eq!(decode.load(), 1);
             let response = attempt.clone().track_response(response);
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unobservable"),
+                0
+            );
             if drop_body {
                 drop(response);
             } else {
@@ -4168,6 +5398,15 @@ mod tests {
                 }
                 assert_eq!(received, payload.len());
             }
+            drop(attempt);
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unobservable"),
+                usize::from(!drop_body)
+            );
+            assert_eq!(
+                p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+                usize::from(drop_body)
+            );
             assert_eq!(decode.load(), 0);
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
         }
@@ -5110,7 +6349,7 @@ mod tests {
         let mut raw = vec![b' '; MAX_JSON_REWRITE_BYTES + 1];
         raw.extend_from_slice(b"{}");
         let raw = Bytes::from(raw);
-        let response = finalize_decode_body(
+        let result = finalize_decode_body(
             StatusCode::OK,
             HeaderMap::new(),
             raw.clone(),
@@ -5120,7 +6359,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), raw.len())
+        assert_eq!(result.outcome, DecodeOutcome::Unobservable);
+        let bytes = axum::body::to_bytes(result.response.into_body(), raw.len())
             .await
             .unwrap();
         assert_eq!(bytes, raw);
@@ -6174,7 +7414,7 @@ mod tests {
         let busy = pick();
         let decode = router
             .runtime
-            .live_decode_candidates(DecodePoolSource::Discovery)
+            .live_decode_candidates(DecodePoolSource::Discovery, None)
             .remove(0);
         let held: Vec<_> = (0..40)
             .map(|_| {
@@ -7910,6 +9150,20 @@ mod tests {
         }
     }
 
+    fn mooncake_v2_handoff() -> Value {
+        json!({
+            "do_remote_prefill": true,
+            "remote_block_ids": [[], [0, 1]],
+            "remote_engine_id": "prefill",
+            "remote_request_id": "request",
+            "remote_host": "127.0.0.1",
+            "remote_port": 9000,
+            "remote_num_prompt_tokens": 65,
+            "remote_kv_lease_duration": 120,
+            "last_token_id": 42
+        })
+    }
+
     #[tokio::test]
     async fn mooncake_v2_forwards_the_prefill_handoff() {
         let mut router = test_vllm_pd_router().await;
@@ -7927,19 +9181,13 @@ mod tests {
                 bootstrap_port: None,
             },
         );
-        let handoff = json!({
-            "do_remote_prefill": true,
-            "remote_block_ids": [[], [0, 1]],
-            "remote_engine_id": "prefill",
-            "remote_request_id": "request",
-            "remote_host": "127.0.0.1",
-            "remote_port": 9000,
-            "remote_num_prompt_tokens": 65,
-            "remote_kv_lease_duration": 120,
-            "last_token_id": 42
-        });
-        let response = json!({"kv_transfer_params": handoff});
-        assert!(!router.runtime.missing_mooncake_v2_handoff(&response));
+        let response = json!({"kv_transfer_params": mooncake_v2_handoff()});
+        let received = tokio::time::Instant::now() - Duration::from_secs(2);
+        let deadline = |body: &Value| router.runtime.decode_lease_deadline(body, received);
+        assert_eq!(
+            deadline(&response).unwrap(),
+            Some(received + Duration::from_secs(99))
+        );
         let params =
             router
                 .runtime
@@ -7959,13 +9207,10 @@ mod tests {
         ] {
             let mut invalid = response.clone();
             invalid["kv_transfer_params"][field] = Value::Null;
-            assert!(
-                router.runtime.missing_mooncake_v2_handoff(&invalid),
-                "null {field}"
-            );
+            assert!(deadline(&invalid).is_err(), "null {field}");
             invalid["kv_transfer_params"][field] = invalid_value;
             assert!(
-                router.runtime.missing_mooncake_v2_handoff(&invalid),
+                deadline(&invalid).is_err(),
                 "invalid {field}: {}",
                 invalid["kv_transfer_params"][field]
             );
@@ -7974,7 +9219,7 @@ mod tests {
         let mut no_transfer = response;
         no_transfer["kv_transfer_params"]["remote_block_ids"] = json!([[], []]);
         no_transfer["kv_transfer_params"]["remote_kv_lease_duration"] = Value::Null;
-        assert!(!router.runtime.missing_mooncake_v2_handoff(&no_transfer));
+        assert_eq!(deadline(&no_transfer).unwrap(), None);
     }
 
     // --- MoRI-IO WRITE mode parameter tests ---
@@ -8678,6 +9923,9 @@ mod tests {
 
     #[tokio::test]
     async fn prefill_parse_error_releases_decode_reservation() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
         let prefill_url = spawn_test_server(
             axum::Router::new().fallback(|| async { (StatusCode::OK, "not JSON") }),
         )
@@ -8711,10 +9959,17 @@ mod tests {
         .unwrap();
         assert!(response.status().is_server_error());
         assert_eq!(decode.load(), 0);
+        assert_eq!(
+            p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+            1
+        );
     }
 
     #[tokio::test]
     async fn buffered_logprobs_cancellation_releases_decode_reservation() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
         use axum::{http::header::CONTENT_TYPE, routing::post};
         use bytes::Bytes;
         use std::{convert::Infallible, task::Poll};
@@ -8782,6 +10037,10 @@ mod tests {
         let _ = task.await;
         assert_eq!(decode_load, 1);
         assert_eq!(decode.load(), 0);
+        assert_eq!(
+            p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+            1
+        );
     }
     #[tokio::test]
     async fn ordinary_decode_dispatch_reuses_reservation() {
@@ -8906,6 +10165,10 @@ mod tests {
                 "decode_transport",
                 "decode_timeout",
             ] {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _local = metrics::set_default_local_recorder(&recorder);
                 let prefill_url = if mode == "prefill_transport" {
                     "http://127.0.0.1:1".to_string()
                 } else if mode == "prefill_http" {
@@ -8975,6 +10238,11 @@ mod tests {
                     decode.load(),
                     1,
                     "response drop must not release again: {path} {mode}"
+                );
+                assert_eq!(
+                    p2_counter(&handle, "vllm_router_pd_held_kv_total", "unsupported"),
+                    usize::from(mode.starts_with("decode_")),
+                    "{path} {mode}"
                 );
                 decode.decrement_load();
             }
@@ -9382,6 +10650,7 @@ mod tests {
                     Some(&session),
                     false,
                     Some(&prompts),
+                    None,
                     true,
                 )
                 .await
@@ -9404,7 +10673,7 @@ mod tests {
             // Headers stay off: the commitment must use the key admission stored.
             let worker = router
                 .runtime
-                .select_and_commit_decode(&attempt, &input, &request, None, false)
+                .select_and_commit_decode(&attempt, &input, &request, None, false, None)
                 .await
                 .unwrap();
             assert_eq!(pin.active_sessions(worker.as_ref()), 1);
@@ -9475,6 +10744,7 @@ mod tests {
                 Some(&session),
                 false,
                 Some(&prompts),
+                None,
                 true,
             )
             .await
@@ -9496,7 +10766,7 @@ mod tests {
         );
         let worker = router
             .runtime
-            .select_and_commit_decode(&attempt, &input, &request, None, false)
+            .select_and_commit_decode(&attempt, &input, &request, None, false, None)
             .await
             .unwrap();
         let pin = &router.runtime.policy_registry.stage_pins().decode;
@@ -9840,9 +11110,10 @@ mod tests {
                 .runtime
                 .native_discovery_candidates(ServiceType::Prefill)
                 .unwrap();
+            let mut registrations = DecodeRegistrations::new();
             let decode = router
                 .runtime
-                .native_discovery_candidates(ServiceType::Decode)
+                .discovered_decodes(Some(&mut registrations))
                 .unwrap();
             let Admission {
                 selection,
@@ -9861,6 +11132,7 @@ mod tests {
                     Some(&headers),
                     false,
                     Some(&prompts),
+                    Some(registrations),
                     true,
                 )
                 .await
@@ -9879,7 +11151,7 @@ mod tests {
             );
             let worker = router
                 .runtime
-                .select_and_commit_decode(&attempt, &input, &request, None, false)
+                .select_and_commit_decode(&attempt, &input, &request, None, false, None)
                 .await
                 .unwrap();
             committed.push(worker.url().to_string());

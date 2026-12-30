@@ -547,7 +547,7 @@ async fn read_bounded(
     }
     Ok(bytes)
 }
-#[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn prefill(
     client: &reqwest::Client,
     p: &ProgramTarget,
@@ -556,7 +556,10 @@ async fn prefill(
     params: Option<&Value>,
     config: &PdProgramSchedulingConfig,
     deadline: tokio::time::Instant,
+    attempt: &super::pd_types::PdAttempt,
+    held_kv_mode: crate::config::PdHeldKvMode,
 ) -> Result<Value, PrefillError> {
+    attempt.restart_prefill_hold();
     let mut r = request.clone();
     r["max_tokens"] = json!(1);
     r["stream"] = json!(false);
@@ -583,6 +586,7 @@ async fn prefill(
     let bytes = read_bounded(response, config.max_response_bytes, Some("prefill"))
         .await
         .map_err(PrefillError::Failed)?;
+    attempt.prefill_completed(held_kv_mode);
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| PrefillError::Failed("Invalid PD prefill JSON".into()))?;
     if value.get("error").is_some()

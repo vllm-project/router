@@ -3708,98 +3708,15 @@ impl KvAwareOps for KvAwarePolicy {
         new_context: Option<&HashMap<String, u64>>,
         pool_credits: Option<&HashMap<String, u64>>,
     ) -> Option<StagePick> {
-        if workers.is_empty() {
-            return None;
-        }
-        // A partial table would compare candidates in different units: a missing
-        // entry read as zero makes the recovered worker look free. Enforce the
-        // documented contract here instead of trusting every caller to filter.
-        let new_context = new_context.filter(|context| {
-            workers
-                .iter()
-                .all(|worker| context.contains_key(worker.url()))
-        });
-        // Occupancy is the caller's sample; the marginal context is ours. A
-        // candidate that reuses its prefix adds only the remainder, so the two
-        // are added in tokens rather than compared as separate rankings.
-        let mut loads = Vec::with_capacity(workers.len());
-        let mut additional_tokens = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let occupancy = worker.load();
-            let additional = new_context
-                .and_then(|context| context.get(worker.url()).copied())
-                .unwrap_or(0);
-            additional_tokens.push(additional);
-            loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
-        }
-        let pick = || {
-            self.pick_decode_tied(&loads, &additional_tokens, |index| {
-                new_context
-                    .and(pool_credits)
-                    .and_then(|credits| credits.get(workers[index].url()).copied())
-                    .unwrap_or_default()
-            })
-        };
-        let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
-            let index = pick()?;
-            return Some(StagePick {
-                index,
-                outcome: "no_session",
-                binding: None,
-            });
-        };
-        // Bindings validate against live registrations: an unregistered
-        // target has no generation, so a stale binding could survive a
-        // restart. Register missing candidates up front (P workers also
-        // register through the KV refresh loop; D workers only ever get
-        // their load-only registration here).
-        for worker in workers {
-            if !self.targets.contains_key(worker.url()) {
-                self.register_target(worker.url(), self.target_for_worker(worker.as_ref()));
-            }
-        }
-        let digest = session.staged_digest("decode", lora_name, cache_salt);
-        // Use the same projected request counts as P/D admission. Including
-        // the incoming request allows one idle session to retain locality,
-        // while simultaneous requests cannot pin an overloaded endpoint.
-        // u128 keeps the sum and incoming +1 safe at usize::MAX loads.
-        let fair_share = (loads.iter().map(|&load| load as u128).sum::<u128>() + 1)
-            .div_ceil(workers.len() as u128);
-        let mut rebind = false;
-        if let Some(record) = self.affinity.acquire(&digest) {
-            if let Some(index) = self.binding_position(&record, workers) {
-                if (loads[index] as u128) < fair_share {
-                    return Some(StagePick {
-                        index,
-                        outcome: "sticky_hit",
-                        binding: Some(record),
-                    });
-                }
-                rebind = true;
-            }
-            // Release this lookup's ref; existing attempts still own their
-            // original record even when bind replaces the table entry.
-            record.release_ref();
-        }
-        // A minimum-load worker always fits the rounded-up share.
-        let index = pick()?;
-        let binding = self.targets.get(workers[index].url()).and_then(|entry| {
-            self.affinity
-                .bind(digest, entry.target.clone(), entry.generation)
-        });
-        Some(StagePick {
-            index,
-            outcome: if binding.is_some() {
-                if rebind {
-                    "rebind"
-                } else {
-                    "bind"
-                }
-            } else {
-                "capacity_bypass"
-            },
-            binding,
-        })
+        let plan = self.plan_decode_with_pool(
+            workers,
+            session,
+            lora_name,
+            cache_salt,
+            new_context,
+            pool_credits,
+        )?;
+        Some(plan.commit())
     }
 
     fn register_worker(
@@ -3838,6 +3755,163 @@ impl KvAwareOps for KvAwarePolicy {
             affinity_key,
             excluded_workers,
         )
+    }
+}
+
+/// Selection may still be rejected by the deferred Decode deadline. Keep new
+/// bindings private until commit and release any acquired hit on rejection.
+pub(super) struct DecodePlan<'a> {
+    pub(super) index: usize,
+    affinity: DecodeAffinity<'a>,
+}
+
+enum DecodeAffinity<'a> {
+    None,
+    Sticky(Arc<AffinityRecord>),
+    Bind {
+        policy: &'a KvAwarePolicy,
+        worker_url: &'a str,
+        digest: [u8; 32],
+        rebind: bool,
+    },
+}
+
+impl DecodePlan<'_> {
+    pub(super) fn is_sticky(&self) -> bool {
+        matches!(self.affinity, DecodeAffinity::Sticky(_))
+    }
+
+    pub(super) fn commit(mut self) -> StagePick {
+        let (outcome, binding) = match std::mem::replace(&mut self.affinity, DecodeAffinity::None) {
+            DecodeAffinity::None => ("no_session", None),
+            DecodeAffinity::Sticky(record) => ("sticky_hit", Some(record)),
+            DecodeAffinity::Bind {
+                policy,
+                worker_url,
+                digest,
+                rebind,
+            } => {
+                let binding = policy.targets.get(worker_url).and_then(|entry| {
+                    policy
+                        .affinity
+                        .bind(digest, entry.target.clone(), entry.generation)
+                });
+                let outcome = match (&binding, rebind) {
+                    (None, _) => "capacity_bypass",
+                    (Some(_), true) => "rebind",
+                    (Some(_), false) => "bind",
+                };
+                (outcome, binding)
+            }
+        };
+        StagePick {
+            index: self.index,
+            outcome,
+            binding,
+        }
+    }
+}
+
+impl Drop for DecodePlan<'_> {
+    fn drop(&mut self) {
+        if let DecodeAffinity::Sticky(record) = &self.affinity {
+            record.release_ref();
+        }
+    }
+}
+
+impl KvAwarePolicy {
+    pub(super) fn plan_decode_with_pool<'a>(
+        &'a self,
+        workers: &'a [Arc<dyn Worker>],
+        session: Option<&AffinityKey>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+        new_context: Option<&HashMap<String, u64>>,
+        pool_credits: Option<&HashMap<String, u64>>,
+    ) -> Option<DecodePlan<'a>> {
+        if workers.is_empty() {
+            return None;
+        }
+        // A partial table would compare candidates in different units: a missing
+        // entry read as zero makes the recovered worker look free. Enforce the
+        // documented contract here instead of trusting every caller to filter.
+        let new_context = new_context.filter(|context| {
+            workers
+                .iter()
+                .all(|worker| context.contains_key(worker.url()))
+        });
+        // Occupancy is the caller's sample; the marginal context is ours. A
+        // candidate that reuses its prefix adds only the remainder, so the two
+        // are added in tokens rather than compared as separate rankings.
+        let mut loads = Vec::with_capacity(workers.len());
+        let mut additional_tokens = Vec::with_capacity(workers.len());
+        for worker in workers {
+            let occupancy = worker.load();
+            let additional = new_context
+                .and_then(|context| context.get(worker.url()).copied())
+                .unwrap_or(0);
+            additional_tokens.push(additional);
+            loads.push(occupancy.saturating_add(usize::try_from(additional).unwrap_or(usize::MAX)));
+        }
+        let pick = || {
+            self.pick_decode_tied(&loads, &additional_tokens, |index| {
+                new_context
+                    .and(pool_credits)
+                    .and_then(|credits| credits.get(workers[index].url()).copied())
+                    .unwrap_or_default()
+            })
+        };
+        let Some(session) = session.filter(|_| self.session_affinity_enabled()) else {
+            let index = pick()?;
+            return Some(DecodePlan {
+                index,
+                affinity: DecodeAffinity::None,
+            });
+        };
+        // Bindings validate against live registrations: an unregistered
+        // target has no generation, so a stale binding could survive a
+        // restart. Register missing candidates up front (P workers also
+        // register through the KV refresh loop; D workers only ever get
+        // their load-only registration here).
+        for worker in workers {
+            if !self.targets.contains_key(worker.url()) {
+                self.register_target(worker.url(), self.target_for_worker(worker.as_ref()));
+            }
+        }
+        let digest = session.staged_digest("decode", lora_name, cache_salt);
+        // Use the same projected request counts as P/D admission. Including
+        // the incoming request allows one idle session to retain locality,
+        // while simultaneous requests cannot pin an overloaded endpoint.
+        // u128 keeps the sum and incoming +1 safe at usize::MAX loads.
+        let fair_share = (loads.iter().map(|&load| load as u128).sum::<u128>() + 1)
+            .div_ceil(workers.len() as u128);
+        let mut rebind = false;
+        if let Some(record) = self.affinity.acquire(&digest) {
+            if let Some(index) = self.binding_position(&record, workers) {
+                if (loads[index] as u128) < fair_share {
+                    return Some(DecodePlan {
+                        index,
+                        affinity: DecodeAffinity::Sticky(record),
+                    });
+                }
+                rebind = true;
+            }
+            // Release this lookup's ref; existing attempts still own their
+            // original record even when bind replaces the table entry.
+            record.release_ref();
+        }
+        // A minimum-load worker always fits the rounded-up share.
+        let index = pick()?;
+        Some(DecodePlan {
+            index,
+            affinity: DecodeAffinity::Bind {
+                policy: self,
+                worker_url: workers[index].url(),
+                digest,
+                rebind,
+            },
+        })
     }
 }
 
@@ -8352,6 +8426,28 @@ mod tests {
         assert_eq!((hit.index, hit.outcome), (0, "sticky_hit"));
         first.binding.unwrap().release_ref();
         hit.binding.unwrap().release_ref();
+    }
+
+    #[test]
+    fn discarded_decode_plan_neither_binds_nor_leaks_a_sticky_reference() {
+        let policy = stage_policy();
+        let key = affinity_key("s1");
+        let workers = decode_pool(&["http://d0", "http://d1"]);
+        let plan = || {
+            policy
+                .plan_decode_with_pool(&workers, Some(&key), None, None, None, None)
+                .unwrap()
+        };
+        drop(plan());
+        assert!(policy.affinity.is_empty());
+
+        let binding = plan().commit().binding.unwrap();
+        let hit = plan();
+        assert!(hit.is_sticky());
+        assert_eq!(binding.in_flight(), 2);
+        drop(hit);
+        assert_eq!(binding.in_flight(), 1);
+        binding.release_ref();
     }
 
     #[test]

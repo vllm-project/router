@@ -133,6 +133,25 @@ impl DiscoveredWorkerCache {
         service_type: ServiceType,
         min_dp: usize,
     ) -> Result<Vec<Arc<dyn Worker>>, String> {
+        self.workers_with(
+            snapshot,
+            service_type,
+            min_dp,
+            |generation| *generation,
+            |_, _| {},
+        )
+    }
+
+    /// Report each rank with its registration from the same snapshot that
+    /// supplied the generation used for the worker cache.
+    pub(super) fn workers_with<T: Clone>(
+        &self,
+        snapshot: impl FnOnce() -> Vec<Snapshot<T>>,
+        service_type: ServiceType,
+        min_dp: usize,
+        generation: impl Fn(&T) -> u64,
+        mut register: impl FnMut(&str, &T),
+    ) -> Result<Vec<Arc<dyn Worker>>, String> {
         let prefill = matches!(service_type, ServiceType::Prefill);
         let mut cache = self.workers.lock().unwrap();
         // Snapshot and expand under the lock, and only then mutate. A bad rank
@@ -141,14 +160,14 @@ impl DiscoveredWorkerCache {
         let planned = planned_specs(snapshot(), service_type, min_dp)?;
         let mut live = HashSet::new();
         let mut workers = Vec::with_capacity(planned.len());
-        for (spec, generation) in planned {
-            let key = (spec, generation);
+        for (spec, registration) in planned {
+            let key = (spec, generation(&registration));
             live.insert(key.clone());
-            workers.push(Arc::clone(
-                cache
-                    .entry(key)
-                    .or_insert_with_key(|(spec, _)| spec.build()),
-            ));
+            let worker = cache
+                .entry(key)
+                .or_insert_with_key(|(spec, _)| spec.build());
+            register(worker.url(), &registration);
+            workers.push(Arc::clone(worker));
         }
         workers.sort_by(|left, right| {
             PdEndpoint::for_worker(left.as_ref()).cmp(&PdEndpoint::for_worker(right.as_ref()))

@@ -80,6 +80,25 @@ fn connection_named_fields(headers: &HeaderMap) -> Vec<&str> {
         .collect()
 }
 
+pub(super) fn response_is_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+pub(super) fn response_is_encoded(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| {
+            !value
+                .to_str()
+                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
+        })
+}
+
 /// Convert headers from reqwest Response to axum HeaderMap
 /// Filters out hop-by-hop headers that shouldn't be forwarded
 /// Retains Content-Encoding for unchanged encoded bytes. If reqwest decodes a

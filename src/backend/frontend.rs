@@ -652,6 +652,7 @@ impl EngineFrontend {
                 None::<fn(u64)>,
             )
             .await
+            .map(|(reply, _)| reply)
     }
 
     /// P/D prefill leg as a stream, reporting each prefill progress update.
@@ -664,6 +665,26 @@ impl EngineFrontend {
         kv_transfer_params: &serde_json::Value,
         on_progress: impl FnMut(u64),
     ) -> Result<PrefillReply, Response> {
+        self.prefill_streaming_with_arrival(
+            worker_url,
+            prepared,
+            engine_request_id,
+            kv_transfer_params,
+            on_progress,
+        )
+        .await
+        .map(|(reply, _)| reply)
+    }
+
+    /// Sequential P/D needs the finish frame's arrival time to bound Decode retries.
+    pub(crate) async fn prefill_streaming_with_arrival(
+        &self,
+        worker_url: &str,
+        prepared: &PreparedRequest,
+        engine_request_id: String,
+        kv_transfer_params: &serde_json::Value,
+        on_progress: impl FnMut(u64),
+    ) -> Result<(PrefillReply, tokio::time::Instant), Response> {
         self.grpc
             .prefill_prepared(
                 worker_url,
@@ -690,6 +711,7 @@ impl EngineFrontend {
             engine_request_id,
             kv_transfer_params,
             None,
+            None,
         )
         .await
     }
@@ -700,11 +722,13 @@ impl EngineFrontend {
         prepared: PreparedRequest,
         engine_request_id: String,
         kv_transfer_params: Option<serde_json::Value>,
+        dispatch_by: Option<tokio::time::Instant>,
         observer: Option<Arc<super::EngineOutcomeObserver>>,
     ) -> Response {
         let handoff = KvHandoff {
             engine_request_id: Some(engine_request_id),
             kv_transfer_params,
+            dispatch_by,
         };
         self.grpc
             .dispatch_prepared(worker_url, prepared, None, None, handoff, observer)

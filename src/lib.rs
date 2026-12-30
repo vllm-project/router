@@ -161,6 +161,8 @@ struct Router {
     otlp_traces_endpoint: Option<String>,
     // KV connector for P/D disaggregation.
     kv_connector: String,
+    pd_decode_commit_wait_ms: u64,
+    pd_held_kv_mode: String,
     // Explicit Program-level scheduling feature switch and optional overrides.
     enable_program_scheduling: bool,
     program_scheduling_config_json: Option<String>,
@@ -347,6 +349,19 @@ impl Router {
             history_backend: config::HistoryBackend::Memory,
             enable_profiling: false, // Profiling disabled in Python binding by default
             profile_timeout_secs: 10, // Default profiling timeout
+            pd_decode_commit_wait_ms: self.pd_decode_commit_wait_ms,
+            pd_held_kv_mode: match self.pd_held_kv_mode.as_str() {
+                "unknown" => config::PdHeldKvMode::Unknown,
+                "prefill" => config::PdHeldKvMode::Prefill,
+                "transferred" => config::PdHeldKvMode::Transferred,
+                other => {
+                    return Err(config::ConfigError::ValidationFailed {
+                        reason: format!(
+                            "Invalid pd_held_kv_mode '{other}': expected unknown, prefill, or transferred"
+                        ),
+                    });
+                }
+            },
             kv_connector: parse_kv_connector(&self.kv_connector)?,
             program_scheduling: config::ProgramSchedulingConfig::resolve(
                 self.enable_program_scheduling,
@@ -482,7 +497,9 @@ impl Router {
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
-        epd_config = None
+        epd_config = None,
+        pd_decode_commit_wait_ms = 0,
+        pd_held_kv_mode = String::from("unknown")
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -583,6 +600,8 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
+        pd_decode_commit_wait_ms: u64,
+        pd_held_kv_mode: String,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -719,6 +738,8 @@ impl Router {
             enable_trace,
             otlp_traces_endpoint,
             kv_connector,
+            pd_decode_commit_wait_ms,
+            pd_held_kv_mode,
             program_scheduling_config_json,
             epd_config,
         })
@@ -825,6 +846,7 @@ mod tests {
             prefill_policy: Some(PolicyType::CacheAware),
             decode_policy: Some(PolicyType::ConsistentHash),
             kv_connector: "nixl".into(),
+            pd_held_kv_mode: "unknown".into(),
             ..Router::default()
         };
         let config = router.to_router_config().unwrap();
@@ -859,6 +881,7 @@ mod tests {
             epd_config: Some(r#"{"encoder_urls":["http://e0:8000"]}"#.into()),
             worker_urls: vec!["http://pd0:8000".into()],
             kv_connector: "nixl".into(),
+            pd_held_kv_mode: "unknown".into(),
             ..Router::default()
         };
         let config = router.to_router_config().unwrap();
@@ -873,6 +896,7 @@ mod tests {
         let router = Router {
             epd_config: Some("{".into()),
             kv_connector: "nixl".into(),
+            pd_held_kv_mode: "unknown".into(),
             ..Router::default()
         };
         let error = router.to_router_config().unwrap_err().to_string();

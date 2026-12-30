@@ -548,6 +548,14 @@ impl ServiceRegistry {
         self.snapshots(service_type, |registered| registered.generation)
     }
 
+    /// Session pins follow the generation, but prepared tokens also need to
+    /// notice an engine restart before expiry. Read both under the same lock.
+    pub(super) fn decode_registrations(&self) -> Vec<Snapshot<(u64, Weak<[u8]>)>> {
+        self.snapshots(ServiceType::Decode, |entry| {
+            (entry.generation, Arc::downgrade(&entry.sender))
+        })
+    }
+
     pub(super) fn registrations(&self, role: ServiceType) -> Vec<Snapshot<Weak<[u8]>>> {
         self.snapshots(role, |registered| Arc::downgrade(&registered.sender))
     }
