@@ -400,6 +400,10 @@ impl KvIndexSupervisor {
         self
     }
 
+    pub(crate) fn has_static_pd_source(&self, base: &str) -> bool {
+        self.static_pd_sources.contains_key(base)
+    }
+
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
         if self
             .static_pd_sources

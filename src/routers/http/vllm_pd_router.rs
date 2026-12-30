@@ -3981,6 +3981,7 @@ mod tests {
                             Some((
                                 ObservedPdSelection {
                                     prefill: decision(&prefill),
+                                    diverted_from: None,
                                     decode: decision(&decode),
                                     prefill_trace: None,
                                     decode_trace: None,

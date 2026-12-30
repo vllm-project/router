@@ -134,13 +134,24 @@ local queue yields to the shortest queue. Equal loads keep the KV choice.
 - **gRPC** uses the per-rank `max_running_requests` hint from `GetServerInfo`
   and this Router's in-flight Prefill count. A peer below its running width
   can accept work by this estimate, even if it already has requests. The
-  estimate misses traffic from other Routers. An unpinned multi-rank
-  frontend has no per-rank hint.
+  estimate misses traffic from other Routers. A URL without a rank suffix
+  can use this hint if the frontend serves one local engine. Re-register
+  the worker if its running width changes.
 - **HTTP** uses two consecutive samples of waiting requests, preferring
-  capacity waits when reported. The existing KV refresh polls `/metrics` once
-  per second per eligible Prefill URL when there are multiple targets. An idle
-  rank must have no running, waiting or locally reserved requests. Static KV
-  sources skip this polling. Missing or stale samples do not trigger diversion.
+  capacity waits when reported. A separate task polls `/metrics` once per
+  second per eligible Prefill URL when there are multiple targets. For hybrid
+  DP, the global engine IDs must form a complete, contiguous range matching
+  the frontend's DP size. An idle rank must have no running, waiting or locally
+  reserved requests. Static KV sources skip polling. Missing, ambiguous or
+  stale samples do not trigger diversion.
+
+This preference applies to registered workers. Workers supplied by
+`--vllm-discovery-address` keep normal KV selection because discovery
+provides neither pressure samples nor a running width. With Program scheduling
+enabled, polling starts only on the first native HTTP request. If
+`busy_prefill` is enabled, its load check uses the original prefix winner.
+A successful bypass goes directly to Decode. Otherwise, the selected
+Prefill peer handles the request.
 
 This preference does not enforce a queue limit or prevent a shared frontend
 from rejecting requests. Decode and Program placement are unchanged.

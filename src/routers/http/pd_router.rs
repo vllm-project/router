@@ -170,12 +170,13 @@ async fn probe_pd_worker(
         };
         (HashMap::new(), server)
     };
-    // An unpinned frontend that balances across ranks has no single rank load.
+    // An unpinned frontend may serve just one local engine in a larger DP group.
     let per_rank = dp_size > 1
         || crate::backend::parse_dp_rank(url).is_some()
-        || server
-            .parallelism
-            .is_some_and(|p| p.data_parallel_size == 1);
+        || server.parallelism.is_some_and(|p| {
+            p.data_parallel_size_local == 1
+                || (p.data_parallel_size_local == 0 && p.data_parallel_size == 1)
+        });
     let running = usize::try_from(server.max_running_requests)
         .ok()
         .filter(|&n| n > 0 && per_rank && matches!(role, WorkerType::Prefill { .. }));

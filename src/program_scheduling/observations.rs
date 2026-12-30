@@ -54,7 +54,8 @@ pub struct VllmMetricsObservationProvider {
     client: reqwest::Client,
     api_key: Option<String>,
     request_timeout: Duration,
-    prefill_pressure: bool,
+    /// Discovered frontend size by target ID, only for native P routing.
+    prefill_dp_sizes: Option<HashMap<String, usize>>,
     /// Metrics endpoint override keyed by Program target base URL.
     ///
     /// A gRPC target's base URL is not an HTTP address, so deployments must map
@@ -71,7 +72,7 @@ impl VllmMetricsObservationProvider {
             client,
             api_key,
             request_timeout: Duration::from_secs(2),
-            prefill_pressure: false,
+            prefill_dp_sizes: None,
             metrics_base_urls: BTreeMap::new(),
         }
     }
@@ -109,8 +110,8 @@ impl VllmMetricsObservationProvider {
     }
 
     /// Prefer capacity waits for P routing. Program admission still uses all waits.
-    pub(crate) fn for_prefill_pressure(mut self) -> Self {
-        self.prefill_pressure = true;
+    pub(crate) fn for_prefill_pressure(mut self, dp_sizes: HashMap<String, usize>) -> Self {
+        self.prefill_dp_sizes = Some(dp_sizes);
         self
     }
 }
@@ -166,7 +167,7 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
                 Ok(text) => observations.extend(observations_from_metrics(
                     &targets,
                     &text,
-                    self.prefill_pressure,
+                    self.prefill_dp_sizes.as_ref(),
                 )),
                 Err(error) => failures.push(BackendObservationFailure { base_url, error }),
             }
@@ -186,18 +187,35 @@ struct VllmEngineMetrics {
 fn observations_from_metrics(
     targets: &[ProgramTarget],
     text: &str,
-    prefill_pressure: bool,
+    prefill_dp_sizes: Option<&HashMap<String, usize>>,
 ) -> Vec<BackendObservation> {
+    let prefill_pressure = prefill_dp_sizes.is_some();
     let parsed = parse_vllm_metrics(text, prefill_pressure.then_some(targets));
+    // Hybrid vLLM accepts local indices into a contiguous range of global
+    // engine IDs. Verify the entire range, even for a single pinned target.
+    let first = if prefill_pressure {
+        let Some(&first) = parsed.keys().min() else {
+            return Vec::new();
+        };
+        if parsed.keys().any(|&id| id - first >= parsed.len()) {
+            return Vec::new();
+        }
+        first
+    } else {
+        0
+    };
     let observed_at = Instant::now();
     targets
         .iter()
         .filter_map(|target| {
-            if prefill_pressure && target.dp_rank.is_none() && parsed.len() > 1 {
-                // A frontend routing its own DP traffic cannot be identified with P0.
-                return None;
+            if let Some(sizes) = prefill_dp_sizes {
+                if sizes.get(&target.id) != Some(&parsed.len())
+                    || (target.dp_rank.is_none() && parsed.len() > 1)
+                {
+                    return None;
+                }
             }
-            let engine = target.dp_rank.unwrap_or(0);
+            let engine = first.checked_add(target.dp_rank.unwrap_or(0))?;
             let metrics = parsed.get(&engine)?;
             Some(BackendObservation {
                 target_id: target.id.clone(),
@@ -237,9 +255,18 @@ fn parse_vllm_metrics(
             continue;
         };
         let (name, labels) = parse_series(series);
+        if prefill.is_some() && !name.starts_with("vllm:") {
+            continue;
+        }
         let engine = match labels.get("engine").and_then(|v| v.parse().ok()) {
             Some(rank) => rank,
-            None if require_rank || (prefill.is_some() && labels.contains_key("engine")) => {
+            // Unlabelled process gauges must not invent engine zero on an
+            // external DP frontend. Accept unlabelled counts only when unpinned.
+            None if prefill.is_some()
+                && (require_rank
+                    || labels.contains_key("engine")
+                    || !name.starts_with("vllm:num_requests_")) =>
+            {
                 continue
             }
             None => 0,
@@ -354,7 +381,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
                 dp_rank: Some(1),
             },
         ];
-        let observations = observations_from_metrics(&targets, METRICS, false);
+        let observations = observations_from_metrics(&targets, METRICS, None);
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].target_id, "worker@0");
         assert_eq!(observations[0].kv_cache_usage, Some(0.25));
@@ -367,11 +394,69 @@ vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 0
 vllm:num_requests_waiting_by_reason{engine="1",reason="deferred"} 3
 "#;
         let text = format!("{by_reason}{METRICS}");
-        let prefill = observations_from_metrics(&targets, &text, true);
+        let sizes = HashMap::from([("worker@0".into(), 2), ("worker@1".into(), 2)]);
+        let prefill = observations_from_metrics(&targets, &text, Some(&sizes));
         assert_eq!(prefill[0].waiting_requests, Some(1));
         assert_eq!(prefill[1].waiting_requests, None);
-        let program = observations_from_metrics(&targets, &text, false);
+        let program = observations_from_metrics(&targets, &text, None);
         assert_eq!(program[1].waiting_requests, Some(3));
+    }
+
+    #[test]
+    fn prefill_maps_local_indices_only_with_a_complete_global_range() {
+        let targets = [0, 1].map(|rank| ProgramTarget {
+            id: format!("worker@{rank}"),
+            base_url: "http://worker".into(),
+            dp_rank: Some(rank),
+        });
+        let sizes = HashMap::from([("worker@0".into(), 2), ("worker@1".into(), 2)]);
+        let idle = r#"vllm:num_requests_running{engine="1"} 0
+vllm:num_requests_waiting{engine="1"} 0"#;
+        let busy = r#"vllm:num_requests_running{engine="2"} 8
+vllm:num_requests_waiting{engine="2"} 4"#;
+        let scrape = format!("{busy}\n{idle}");
+        let samples = observations_from_metrics(&targets, &scrape, Some(&sizes));
+        assert_eq!(samples[0].running_requests, Some(0));
+        assert_eq!(samples[1].target_id, "worker@1");
+        assert_eq!(samples[1].dp_rank, Some(1));
+        assert_eq!(samples[1].running_requests, Some(8));
+        assert_eq!(samples[1].waiting_requests, Some(4));
+
+        // Only @1 is a candidate. Its sibling's sample alone proves nothing.
+        let pinned = &targets[1..];
+        assert_eq!(
+            observations_from_metrics(pinned, &scrape, Some(&sizes))[0].running_requests,
+            Some(8)
+        );
+        assert!(observations_from_metrics(pinned, idle, Some(&sizes)).is_empty());
+        let gap = scrape.replace("engine=\"2\"", "engine=\"3\"");
+        assert!(observations_from_metrics(pinned, &gap, Some(&sizes)).is_empty());
+        assert!(observations_from_metrics(pinned, &scrape, Some(&HashMap::new())).is_empty());
+        // Program targets retain their existing direct engine lookup.
+        assert_eq!(
+            observations_from_metrics(pinned, &scrape, None)[0].running_requests,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn prefill_maps_a_single_external_engine_to_the_only_local_slot() {
+        let mut targets = [ProgramTarget {
+            id: "worker".into(),
+            base_url: "http://worker".into(),
+            dp_rank: None,
+        }];
+        let sizes = HashMap::from([("worker".into(), 1)]);
+        let scrape = r#"process_cpu_seconds_total 100
+vllm:cache_config_info 1
+vllm:num_requests_running{engine="3"} 2
+vllm:num_requests_waiting{engine="3"} 1"#;
+        for rank in [None, Some(0)] {
+            targets[0].dp_rank = rank;
+            let samples = observations_from_metrics(&targets, scrape, Some(&sizes));
+            assert_eq!(samples[0].running_requests, Some(2));
+            assert_eq!(samples[0].waiting_requests, Some(1));
+        }
     }
 
     #[test]
@@ -382,14 +467,20 @@ vllm:num_requests_waiting_by_reason{engine="1",reason="deferred"} 3
             dp_rank: Some(0),
         }];
         let aggregate = "vllm:num_requests_waiting 10";
-        assert!(observations_from_metrics(&targets, aggregate, true).is_empty());
+        let sizes = HashMap::from([("worker@0".into(), 1)]);
+        assert!(observations_from_metrics(&targets, aggregate, Some(&sizes)).is_empty());
         let invalid = "vllm:num_requests_running{engine=\"0\"} NaN";
         assert_eq!(
-            observations_from_metrics(&targets, invalid, true)[0].running_requests,
+            observations_from_metrics(&targets, invalid, Some(&sizes))[0].running_requests,
             None
         );
         targets[0].dp_rank = None;
-        assert!(observations_from_metrics(&targets, METRICS, true).is_empty());
+        assert_eq!(
+            observations_from_metrics(&targets, aggregate, Some(&sizes))[0].waiting_requests,
+            Some(10)
+        );
+        let sizes = HashMap::from([("worker@0".into(), 2)]);
+        assert!(observations_from_metrics(&targets, METRICS, Some(&sizes)).is_empty());
     }
 
     #[test]
@@ -413,7 +504,7 @@ vllm:num_requests_waiting_by_reason{engine="1",reason="deferred"} 3
             base_url: "http://worker".into(),
             dp_rank: Some(2),
         }];
-        assert!(observations_from_metrics(&targets, METRICS, false).is_empty());
+        assert!(observations_from_metrics(&targets, METRICS, None).is_empty());
     }
 
     #[test]

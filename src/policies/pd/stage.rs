@@ -1,6 +1,4 @@
-use super::types::{
-    ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
-};
+use super::types::{PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision};
 use super::worker::with_sampled_load;
 use crate::core::worker::PrefillActivity;
 use crate::core::Worker;
@@ -69,6 +67,7 @@ fn stage_pick_excluding(
     allowed.get(chosen).copied()
 }
 
+/// The optional index identifies the preferred Prefill before hotspot diversion.
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
     stage: Stage,
@@ -77,7 +76,7 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<ObservedStageDecision> {
+) -> Option<(StageDecision, Option<KvDecisionReceipt>, Option<usize>)> {
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
@@ -136,6 +135,7 @@ pub(super) fn select_stage(
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
             if let Some(mut picked) = kv.pick_prefill(&costs, &occupancy) {
+                let preferred = picked;
                 let credit = |i: usize| {
                     inputs[i]
                         .1
@@ -240,6 +240,7 @@ pub(super) fn select_stage(
                             started,
                         )
                     }),
+                    (picked != preferred).then(|| indices[preferred]),
                 ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -466,5 +467,6 @@ pub(super) fn select_stage(
                 started,
             )
         }),
+        None,
     ))
 }
