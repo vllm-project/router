@@ -594,14 +594,23 @@ impl Admission {
             let delta = state.decisions[dispatch.program()]
                 .private_tokens(self.decode_buffer_tokens())
                 - accounted_tokens_before;
-            // Returning to the default output buffer during a TTL can itself
-            // release part of a reservation that has not reached the backend.
-            if self.capacity_first()
-                && delta < 0.0
-                && completion_action == Some(CompletionAction::StartActingTtl)
-                && !acting_ttl.is_zero()
-            {
-                self.protect_successor(&mut state, &target_id);
+            if delta < 0.0 {
+                let protect_release = if self.capacity_first() {
+                    // A TTL handoff can release output budget before a scrape
+                    // accounts for the previous reservation.
+                    completion_action == Some(CompletionAction::StartActingTtl)
+                        && !acting_ttl.is_zero()
+                } else {
+                    // The sample may omit part of the completed turn's
+                    // reservation while another turn still owns the placement.
+                    !self.config.pd_mode
+                        && !self.config.binding_only
+                        && per_turn_id_budget
+                        && still_executing
+                };
+                if protect_release {
+                    self.protect_successor(&mut state, &target_id);
+                }
             }
             Self::adjust_usage(&mut state, &target_id, delta);
         }

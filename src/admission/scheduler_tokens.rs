@@ -1199,16 +1199,7 @@ mod tests {
             Some("rank-0")
         );
         let epoch = scheduler.begin_observation(&targets);
-        let sample = crate::admission::BackendObservation {
-            target_id: targets[0].id.clone(),
-            base_url: targets[0].base_url.clone(),
-            dp_rank: targets[0].dp_rank,
-            kv_cache_usage: Some(0.30),
-            running_requests: Some(1),
-            waiting_requests: Some(0),
-            observed_at: Instant::now(),
-        };
-        let mut observation = Some((epoch, sample));
+        let mut observation = Some((epoch, partial_prefill_sample(&targets[0])));
         if !scrape_in_flight {
             let (epoch, sample) = observation.take().unwrap();
             scheduler.apply_observations(epoch, [sample]);
@@ -1251,6 +1242,114 @@ mod tests {
             .expect("the third Program fits after the running peer releases");
         scheduler.complete(&third.finish(dispatch), true, true, Some(75_000), None);
         drop(successor);
+    }
+
+    fn partial_prefill_sample(target: &ProgramTarget) -> crate::admission::BackendObservation {
+        crate::admission::BackendObservation {
+            target_id: target.id.clone(),
+            base_url: target.base_url.clone(),
+            dp_rank: target.dp_rank,
+            kv_cache_usage: Some(0.30),
+            running_requests: Some(1),
+            waiting_requests: Some(0),
+            observed_at: Instant::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_handoff_dispatch_protects_partial_prefill() {
+        for scrape_in_flight in [false, true] {
+            check_partial_prefill_handoff(false, scrape_in_flight).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_handoff_settlement_protects_partial_prefill() {
+        for scrape_in_flight in [false, true] {
+            check_partial_prefill_handoff(true, scrape_in_flight).await;
+        }
+    }
+
+    async fn check_partial_prefill_handoff(settle_overlap: bool, scrape_in_flight: bool) {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10_000;
+        // Leave a third slot free so only the token budget can block admission.
+        cfg.max_active_programs_per_target = 3;
+        let scheduler = ProgramScheduler::new(cfg);
+        let targets = [target()];
+        let fingerprint = TokenizerFingerprint::from_parts(&["partial-prefill-handoff"]);
+        let ids = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(40_000, fingerprint))),
+        );
+        let first = scheduler
+            .acquire(identity("owner"), ids, &targets, None)
+            .await
+            .unwrap();
+        let running = scheduler
+            .acquire(identity("running"), 40_000, &targets, None)
+            .await
+            .unwrap();
+        let successor = scheduler
+            .register(
+                with_output("owner", 1),
+                ContextTokens::estimated(40_000),
+                None,
+                None,
+            )
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        let third = scheduler
+            .register(
+                identity("third"),
+                ContextTokens::estimated(35_000),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(scheduler.claim_dispatch(third.handle()).is_none());
+        let observe_before_shrink = || {
+            assert_eq!(
+                ledger.state.lock().observations["rank-0"].active_program_token_delta,
+                100_000.0
+            );
+            let epoch = scheduler.begin_observation(&targets);
+            let sample = partial_prefill_sample(&targets[0]);
+            if scrape_in_flight {
+                Some((epoch, sample))
+            } else {
+                scheduler.apply_observations(epoch, [sample]);
+                None
+            }
+        };
+
+        let (successor, observation) = if settle_overlap {
+            let dispatch = scheduler.wait_dispatch(successor, None).await.unwrap();
+            let observation = observe_before_shrink();
+            scheduler.complete(&first, true, false, Some(40_000), None);
+            (dispatch, observation)
+        } else {
+            scheduler.complete(&first, true, false, Some(40_000), None);
+            let observation = observe_before_shrink();
+            let dispatch = scheduler.wait_dispatch(successor, None).await.unwrap();
+            (dispatch, observation)
+        };
+        if let Some((epoch, sample)) = observation {
+            scheduler.apply_observations(epoch, [sample]);
+        }
+        scheduler.tick();
+        assert!(
+            scheduler.claim_dispatch(third.handle()).is_none(),
+            "the third Program must wait after the temporary output budget shrinks"
+        );
+        let usage = ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
+        assert_eq!(usage, 90_001.0);
+        scheduler.complete(&running, true, true, Some(40_000), None);
+        let dispatch = scheduler
+            .claim_dispatch(third.handle())
+            .expect("the third Program fits after the live peer releases capacity");
+        scheduler.complete(&third.finish(dispatch), true, true, Some(35_000), None);
+        scheduler.complete(&successor, true, true, Some(40_000), None);
     }
 
     #[tokio::test]

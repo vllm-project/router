@@ -1496,6 +1496,9 @@ impl AdmissionTransaction<'_> {
                 output
             };
             let delta = decision.private_tokens(buffer) - before;
+            if !config.binding_only && delta < 0.0 {
+                ledger.protect_successor(state, &target);
+            }
             Admission::adjust_usage(state, &target, delta);
             // This head is about to dispatch. Make its growth visible to
             // legacy capacity repair while idle peers can still yield.
