@@ -269,13 +269,10 @@ impl Admission {
                 let targets = state.model_targets.get(waiter.model_pool())?;
                 let demand = self.capacity_demand(state, waiter, d, None, now);
                 let plan = self.capacity_plan(state, program, &target_id, now, Some(demand))?;
-                let fits_without_yield = targets.iter().any(|rank| {
-                    self.rank_admission_plan(state, waiter, rank, now)
-                        .is_some_and(|plan| {
-                            self.binding_reservation_fits(state, rank, now, plan.required_tokens)
-                        })
-                });
-                (!fits_without_yield).then_some(plan.required_tokens)
+                (!targets
+                    .iter()
+                    .any(|rank| self.rank_admission_plan(state, waiter, rank, now).is_some()))
+                .then_some(plan.required_tokens)
             });
         let Some(waiter_required) = waiter_required else {
             return false;
