@@ -23,7 +23,7 @@ use crate::routers::http::{
 use axum::{
     body::Body,
     http::{
-        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -640,11 +640,14 @@ impl Router {
         };
 
         let observe_usage = program_completion.is_some() || kv_attempt.is_some();
-        let body_reencoded = !body.is_null();
-        if body_reencoded {
+        let has_body = !body.is_null();
+        if has_body {
             request_builder = request_builder.json(&body);
         }
 
+        // Transparent dispatch never relays the original bytes: a non-null
+        // Value is re-serialized and a null Value is dropped. Body metadata
+        // from the client is stale in both cases.
         request_builder = header_utils::apply_forwarded_request_headers(
             request_builder,
             headers,
@@ -652,7 +655,7 @@ impl Router {
                 api_key: self.api_key.as_deref(),
                 dp_rank: worker.dp_rank(),
                 identity_encoding: observe_usage,
-                body_reencoded,
+                body_reencoded: true,
                 router_owned: &[],
             },
         );
@@ -685,11 +688,7 @@ impl Router {
                 );
                 if status.is_success()
                     && observe_usage
-                    && response
-                        .headers()
-                        .get_all(CONTENT_ENCODING)
-                        .iter()
-                        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+                    && header_utils::has_non_identity_content_encoding(response.headers())
                 {
                     if let Some(attempt) = &kv_attempt {
                         observe_unavailable(attempt, status, UnavailableReason::ResponseError);

@@ -596,14 +596,7 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
 }
 
 fn response_is_encoded(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-        })
+    header_utils::has_non_identity_content_encoding(headers)
 }
 
 fn finalize_decode_body(

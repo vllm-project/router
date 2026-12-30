@@ -2742,13 +2742,23 @@ async fn transparent_echoed_headers_for(
     path: &str,
     headers: &HeaderMap,
 ) -> HashMap<String, Vec<String>> {
+    transparent_echoed_headers_for_body(
+        router,
+        path,
+        headers,
+        serde_json::json!({"model": "m", "messages": [], "input": "hi"}),
+    )
+    .await
+}
+
+async fn transparent_echoed_headers_for_body(
+    router: &Router,
+    path: &str,
+    headers: &HeaderMap,
+    body: serde_json::Value,
+) -> HashMap<String, Vec<String>> {
     let response = router
-        .route_transparent(
-            Some(headers),
-            path,
-            &Method::POST,
-            serde_json::json!({"model": "m", "messages": [], "input": "hi"}),
-        )
+        .route_transparent(Some(headers), path, &Method::POST, body)
         .await;
     assert_eq!(response.status(), StatusCode::OK, "{path}");
     let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
@@ -3081,6 +3091,32 @@ async fn test_route_transparent_rejects_compressed_observed_response() {
         assert_eq!(
             received.iter().map(String::as_str).collect::<Vec<_>>(),
             ["identity", "identity"]
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_drops_stale_body_headers_without_a_body() {
+    let (router, server) = header_echo_router(None, false, None).await;
+    let mut headers = client_request_headers();
+    headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+    headers.insert("content-digest", HeaderValue::from_static("sha-256=stale"));
+    headers.insert("content-md5", HeaderValue::from_static("stale-md5"));
+    for body in [serde_json::Value::Null, serde_json::json!({})] {
+        let echoed = transparent_echoed_headers_for_body(&router, "/custom", &headers, body).await;
+        let context = format!("{echoed:?}");
+        for dropped in ["content-encoding", "content-digest", "content-md5"] {
+            assert!(
+                !echoed.contains_key(dropped),
+                "{dropped} forwarded; {context}"
+            );
+        }
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer client-key"],
+            "{context}"
         );
     }
     server.abort();
