@@ -582,6 +582,12 @@ pub(crate) fn chat_render_endpoints_missing(
     headers: Option<&HeaderMap>,
     api_key: Option<&str>,
 ) -> bool {
+    // Typed chat forwards the caller's Authorization and never installs the
+    // configured worker key on the inference request. A probe made with that
+    // key therefore cannot establish that the real request sees the same 404.
+    if api_key.is_some() {
+        return false;
+    }
     preparation_cache_scope(Some(registry), headers, api_key).is_some_and(|(registry, revision)| {
         !workers.is_empty()
             && workers.iter().all(|worker| {
@@ -2151,6 +2157,15 @@ mod tests {
         record_missing(workers[1].as_ref());
         assert!(chat_render_endpoints_missing(
             &registry, &workers, None, None
+        ));
+
+        // Typed chat does not install the configured worker key on the
+        // inference request, so a probe made with it proves nothing.
+        assert!(!chat_render_endpoints_missing(
+            &registry,
+            &workers,
+            None,
+            Some("router-key")
         ));
 
         let mut headers = HeaderMap::new();

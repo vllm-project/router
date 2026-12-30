@@ -273,6 +273,8 @@ match text-only conversations when no prompt tokens are available and every
 candidate has a confirmed missing `/v1/chat/completions/render` route.
 This applies to the first attempt with session affinity off. If the router
 forwards the client's `Authorization` header, it cannot cache a missing route.
+A configured worker `--api-key` also disables this fallback because typed chat
+does not install that key on the inference request.
 Timeouts, unknown models and ambiguous 404s do not qualify. Transparent proxy
 requests (including Responses), LoRA overrides, multimodal inputs and prompt
 modifiers such as `truncate_prompt_tokens` stay on load-based routing when
