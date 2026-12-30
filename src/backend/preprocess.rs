@@ -1098,9 +1098,13 @@ fn model_resolution(request_model: Option<&str>) -> Result<(String, String)> {
 #[derive(Clone)]
 pub struct FrontendHandle {
     frontend: Frontend,
-    /// Experimental gRPC EPD only. Stored here so [`super::frontend::PreparedRequest`]
-    /// keeps the public field set from before that handoff.
+    // Only `frontend` is cached. Each resolve creates a fresh handle for
+    // request-local state, preserving the public PreparedRequest fields.
     pub(crate) media: Option<super::frontend::MediaState>,
+    pub(crate) output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    pub(crate) engine_reasoning_gate: Option<Arc<super::pb::EngineReasoningGate>>,
+    // Pin the checked connection(s) only on this attempt's copy.
+    pub(crate) checked_channels: Option<Arc<[(String, tonic::transport::Channel)]>>,
 }
 
 impl FrontendHandle {
@@ -1108,6 +1112,9 @@ impl FrontendHandle {
         Self {
             frontend,
             media: None,
+            output_chat: None,
+            engine_reasoning_gate: None,
+            checked_channels: None,
         }
     }
 
@@ -1116,6 +1123,102 @@ impl FrontendHandle {
             Frontend::Vllm(frontend) => Some(frontend.tokenizer()),
             Frontend::TestIds(_) => None,
         }
+    }
+
+    pub(crate) fn reasoning_parser_name(&self) -> Option<&str> {
+        match &self.frontend {
+            Frontend::Vllm(frontend) => frontend.reasoning_parser_name(),
+            Frontend::TestIds(_) => None,
+        }
+    }
+
+    pub(crate) fn chat_output_processor(
+        &self,
+        mut request: vllm_chat::ChatRequest,
+        prompt_token_ids: &[u32],
+    ) -> Result<vllm_chat::DynChatOutputProcessor> {
+        match &self.frontend {
+            Frontend::Vllm(frontend) => {
+                let mut processor = frontend.chat_output_processor(&mut request)?;
+                processor.initialize(prompt_token_ids)?;
+                Ok(processor)
+            }
+            Frontend::TestIds(_) => Err(anyhow!(
+                "structured gRPC chat requires model frontend assets"
+            )),
+        }
+    }
+
+    /// Build constraints from the final prompt, after any truncation.
+    pub(crate) fn apply_chat_output_grammar(
+        &self,
+        request: &mut ChatCompletionRequest,
+        chat: &vllm_chat::ChatRequest,
+        prompt_token_ids: &[u32],
+    ) -> Result<Option<bool>> {
+        use vllm_engine_core_client::protocol::structured_outputs::{
+            StructuredOutputBackend, StructuredOutputConstraint,
+        };
+
+        let answer = chat.sampling_params.structured_outputs.as_ref();
+        if let Some(answer) = answer {
+            // Without active tools the worker applies the original constraint
+            // after reasoning. Only auto tools need a composed grammar.
+            if !chat.tool_context.parsing_enabled() {
+                return Ok(None);
+            }
+            if !matches!(chat.tool_choice(), ChatToolChoice::Auto) {
+                return Err(anyhow!("an answer constraint requires auto tool choice"));
+            }
+            if matches!(
+                answer.constraint,
+                StructuredOutputConstraint::StructuralTag(_)
+            ) {
+                return Err(anyhow!("cannot combine a custom structural tag with tools"));
+            }
+            answer.validate()?;
+            StructuredOutputBackend::Xgrammar.check_supported(&answer.constraint)?;
+        }
+        let grammar = self
+            .chat_output_processor(chat.clone(), prompt_token_ids)?
+            .build_output_grammar()?;
+        let Some(grammar) = grammar else {
+            if answer.is_some() {
+                return Err(anyhow!(
+                    "this parser cannot combine tools and an answer constraint"
+                ));
+            }
+            let required = chat.tool_context.parsing_enabled()
+                && (matches!(
+                    chat.tool_choice(),
+                    ChatToolChoice::Required | ChatToolChoice::Function { .. }
+                ) || chat
+                    .callable_tools()
+                    .iter()
+                    .any(|tool| tool.strict == Some(true)));
+            if required {
+                return Err(anyhow!(
+                    "this model's gRPC parser cannot enforce required, named or strict tool calls"
+                ));
+            }
+            return Ok(None);
+        };
+        // Send only the composed structural tag on the wire.
+        request.response_format = None;
+        request.regex = None;
+        request.ebnf = None;
+        let reasoning_ended = matches!(
+            grammar.coverage,
+            vllm_parser::output_grammar::GrammarCoverage::FromTokenZero
+        )
+        .then_some(true);
+        let tag =
+            xgrammar_structural_tag::format::StructuralTag::new(grammar.format).to_json_string()?;
+        request.structured_outputs = Some(crate::protocols::spec::StructuredOutputsParams {
+            structural_tag: Some(tag),
+            ..Default::default()
+        });
+        Ok(reasoning_ended)
     }
 
     pub fn default_temperature(&self) -> Result<Option<f32>> {
@@ -1156,32 +1259,17 @@ impl TokenizeOut {
     }
 }
 
-/// Reject request shapes whose output the gRPC response adapter cannot parse.
-///
-/// This governs *dispatch* for a `grpc://` pool, where the Router has to parse
-/// the Engine stream into the client response. It does not affect rendering or
-/// tokenization: `tokenize_chat_request_for_count_timed` deliberately skips it,
-/// because an exact input-token count only needs the rendered prompt.
-pub(crate) fn check_output_adapter_support(request: &ChatCompletionRequest) -> Result<()> {
-    if request
+/// Whether this chat needs structured output rather than the legacy text adapter.
+pub(crate) fn needs_chat_output(request: &ChatCompletionRequest) -> bool {
+    (request
         .tools
         .as_ref()
         .is_some_and(|tools| !tools.is_empty())
         && !matches!(
             request.tool_choice,
             Some(SpecToolChoice::Value(ToolChoiceValue::None))
-        )
-    {
-        return Err(anyhow!(
-            "active tool calling requires vllm-chat output parsing, which the gRPC response adapter does not yet expose; tool history and tool_choice=none are supported"
-        ));
-    }
-    if request.reasoning_effort.is_some() {
-        return Err(anyhow!(
-            "reasoning_effort requires vllm-chat output parsing, which the gRPC response adapter does not yet expose"
-        ));
-    }
-    Ok(())
+        ))
+        || request.reasoning_effort.is_some()
 }
 
 fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>> {
@@ -1202,23 +1290,22 @@ fn pinned_test_tokenize(frontend: &FrontendHandle) -> Option<Result<TokenizeOut>
     }
 }
 
-/// Tokenize for gRPC dispatch: output-adapter support is a precondition.
+/// Tokenize for the plain gRPC adapter. Parsed chat also needs request-local
+/// processor state, so use `EngineFrontend::prepare` for tools and reasoning.
 pub fn tokenize_chat_request_timed(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
 ) -> Result<TokenizeOut> {
-    if let Some(pinned) = pinned_test_tokenize(frontend) {
-        return pinned;
+    if needs_chat_output(request) && !matches!(frontend.frontend, Frontend::TestIds(_)) {
+        return Err(anyhow!(
+            "active tools or reasoning_effort require EngineFrontend::prepare"
+        ));
     }
-    check_output_adapter_support(request)?;
-    match &frontend.frontend {
-        Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
-        Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, false).map(|(out, _)| out),
-    }
+    tokenize_chat_request_for_count_timed(request, frontend)
 }
 
-/// gRPC EPD only: user media parts render as the template's markers, one per
-/// item. Also returns the renderer's media order (`None` = request order).
+/// gRPC EPD only: user media parts render as template markers. Also returns
+/// the renderer's media order (`None` = request order).
 pub fn tokenize_chat_request_with_media(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
@@ -1226,11 +1313,71 @@ pub fn tokenize_chat_request_with_media(
     if let Some(pinned) = pinned_test_tokenize(frontend) {
         return pinned.map(|out| (out, None));
     }
-    check_output_adapter_support(request)?;
+    if needs_chat_output(request) {
+        return Err(anyhow!(
+            "active tools or reasoning_effort require EngineFrontend::prepare_with_media"
+        ));
+    }
     match &frontend.frontend {
         Frontend::TestIds(_) => unreachable!("pinned frontend handled above"),
         Frontend::Vllm(vllm) => tokenize_vllm(request, vllm, true),
     }
+}
+
+type TemplateKwargs = std::collections::HashMap<String, serde_json::Value>;
+
+/// Keep rendering parameters only until the engine gate is built.
+pub(crate) struct ChatPreparation {
+    pub tokenized: TokenizeOut,
+    pub output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+    pub template_kwargs: TemplateKwargs,
+    pub media_order: Option<Vec<MediaPartSource>>,
+}
+
+/// Prepare structured parsing before rendering, retaining the existing encoder caches.
+pub(crate) fn prepare_chat_request_timed(
+    request: &mut ChatCompletionRequest,
+    frontend: &FrontendHandle,
+    allow_media: bool,
+) -> Result<ChatPreparation> {
+    if !needs_chat_output(request) {
+        let (tokenized, media_order) = if allow_media {
+            tokenize_chat_request_with_media(request, frontend)?
+        } else {
+            (
+                tokenize_chat_request_for_count_timed(request, frontend)?,
+                None,
+            )
+        };
+        return Ok(ChatPreparation {
+            tokenized,
+            output_chat: None,
+            template_kwargs: TemplateKwargs::default(),
+            media_order,
+        });
+    }
+    let Frontend::Vllm(vllm) = &frontend.frontend else {
+        return Err(anyhow!(
+            "structured gRPC chat requires model frontend assets"
+        ));
+    };
+    let started = Instant::now();
+    let answer = super::convert::structured_output(request).map_err(|e| anyhow!(e))?;
+    let mut upstream = upstream_chat_request(request, allow_media, answer)?;
+    upstream.decode_options.skip_special_tokens = Some(request.skip_special_tokens);
+    // Validate before dispatch; recreate state per generation attempt (including retries).
+    let original = Arc::new(upstream.clone());
+    let _processor = vllm.chat_output_processor(&mut upstream)?;
+    request.skip_special_tokens = upstream
+        .decode_options
+        .skip_special_tokens
+        .unwrap_or(request.skip_special_tokens);
+    tokenize_upstream(
+        &upstream,
+        vllm,
+        started.elapsed().as_secs_f64() * 1000.0,
+        Some(original),
+    )
 }
 
 /// Tokenize only, for an exact input-token count.
@@ -1238,7 +1385,7 @@ pub fn tokenize_chat_request_with_media(
 /// The HTTP passthrough path never parses the Engine output in the Router, so a
 /// request with active tool calling (or `reasoning_effort`) can still be counted
 /// exactly; only the rendered prompt matters here. Dispatch paths that do parse
-/// the output must use `tokenize_chat_request_timed`.
+/// the output must use `EngineFrontend::prepare`.
 pub fn tokenize_chat_request_for_count_timed(
     request: &ChatCompletionRequest,
     frontend: &FrontendHandle,
@@ -1295,12 +1442,13 @@ pub fn tokenize_completion_text(
     }
 }
 
-fn tokenize_vllm(
+fn upstream_chat_request(
     request: &ChatCompletionRequest,
-    frontend: &VllmFrontend,
     allow_media: bool,
-) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
-    let t0 = Instant::now();
+    structured_outputs: Option<
+        vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams,
+    >,
+) -> Result<vllm_chat::ChatRequest> {
     let kwargs = request.chat_template_kwargs.clone().unwrap_or_default();
     if request.other.contains_key("chat_template") {
         return Err(anyhow!(
@@ -1345,6 +1493,7 @@ fn tokenize_vllm(
         tool_choice: spec_tool_choice_to_upstream(request.tool_choice.as_ref())?,
         parallel_tool_calls: request.parallel_tool_calls.unwrap_or(true),
         reasoning_effort: spec_reasoning_effort(request)?,
+        structured_outputs,
         response_format: request
             .response_format
             .as_ref()
@@ -1365,24 +1514,52 @@ fn tokenize_vllm(
         data_parallel_rank,
         session_id,
     })?;
-    let adapt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let (token_ids, cached_tokens, template_ms, encode_ms, media_order) = frontend
-        .chat_tokenize_with_media_order(&upstream)
+    Ok(upstream)
+}
+
+fn tokenize_vllm(
+    request: &ChatCompletionRequest,
+    frontend: &VllmFrontend,
+    allow_media: bool,
+) -> Result<(TokenizeOut, Option<Vec<MediaPartSource>>)> {
+    let started = Instant::now();
+    // Prompt-only rendering also serves HTTP token counts. It must not
+    // validate or compose the worker's output constraints.
+    let upstream = upstream_chat_request(request, allow_media, None)?;
+    tokenize_upstream(
+        &upstream,
+        frontend,
+        started.elapsed().as_secs_f64() * 1000.0,
+        None,
+    )
+    .map(|chat| (chat.tokenized, chat.media_order))
+}
+
+fn tokenize_upstream(
+    upstream: &vllm_chat::ChatRequest,
+    frontend: &VllmFrontend,
+    adapt_ms: f64,
+    output_chat: Option<Arc<vllm_chat::ChatRequest>>,
+) -> Result<ChatPreparation> {
+    let encoded = frontend
+        .chat_tokenize_timed(upstream)
         .map_err(|e| anyhow!("vllm-chat tokenize: {e}"))?;
-    if token_ids.is_empty() {
+    if encoded.token_ids.is_empty() {
         return Err(anyhow!("vllm-chat produced empty token_ids"));
     }
-    Ok((
-        TokenizeOut {
-            token_ids,
+    Ok(ChatPreparation {
+        tokenized: TokenizeOut {
+            token_ids: encoded.token_ids,
             adapt_ms,
-            template_ms,
-            encode_ms,
+            template_ms: encoded.template_ms,
+            encode_ms: encoded.encode_ms,
             encode_backend: "vllm-tokenizer",
-            cached_tokens,
+            cached_tokens: encoded.cached_tokens,
         },
-        media_order,
-    ))
+        template_kwargs: encoded.effective_template_kwargs,
+        media_order: encoded.media_order,
+        output_chat,
+    })
 }
 
 fn spec_messages_to_upstream(
@@ -1492,7 +1669,7 @@ fn spec_tools_to_upstream(request: &ChatCompletionRequest) -> Result<Vec<ChatToo
                     .parameters
                     .clone()
                     .unwrap_or_else(|| serde_json::json!({})),
-                strict: None,
+                strict: tool.function.strict,
                 defer_loading: None,
             })
         })
@@ -2626,6 +2803,7 @@ mod tests {
             parallel_tool_calls: true,
             reasoning_effort: None,
             response_format: None,
+            structured_outputs: None,
             add_special_tokens: false,
             documents: None,
             priority: 0,
@@ -2648,7 +2826,7 @@ mod tests {
             "messages": [{"role": "user", "content": "time?"}],
             "tools": [{
                 "type": "function",
-                "function": {"name": "get_current_time"}
+                "function": {"name": "get_current_time", "strict": true}
             }]
         }))
         .unwrap();
@@ -2661,6 +2839,7 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "get_current_time");
         assert_eq!(tools[0].parameters, serde_json::json!({}));
+        assert_eq!(tools[0].strict, Some(true));
     }
 
     #[tokio::test]
@@ -2739,5 +2918,27 @@ mod tests {
             err.to_string().contains("missing a string `text` field"),
             "unexpected error: {err}"
         );
+    }
+    #[test]
+    fn documents_preserve_strings_and_reject_non_string_values() {
+        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role":"user", "content":"Question"}],
+            "documents": [{"title":"Fact", "text":"北京"}]
+        }))
+        .unwrap();
+        let documents = upstream_chat_request(&request, false, None)
+            .unwrap()
+            .documents
+            .unwrap();
+        assert_eq!(documents[0]["title"], "Fact");
+        assert_eq!(documents[0]["text"], "北京");
+        request
+            .other
+            .insert("documents".into(), serde_json::json!([{"text": 4}]));
+        let error = upstream_chat_request(&request, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid documents"), "{error}");
+        assert!(error.contains("expected a string"), "{error}");
     }
 }
