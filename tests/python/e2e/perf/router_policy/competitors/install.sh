@@ -24,7 +24,7 @@ for name in names:
         pass
 Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
 PY
-uv pip install --python "$(command -v python)" --torch-backend=cu130 \
+uv pip install --python "$(command -v python)" \
     --constraint "$constraints" vllm agentinfer "${packages[@]}"
 
 if [[ "$1" == smg ]]; then
