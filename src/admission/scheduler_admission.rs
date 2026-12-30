@@ -4,6 +4,7 @@
 //! and capacity checks. Global Queue placement is implemented separately.
 
 use super::output_length;
+use super::request_pool::RetainedTextBudget;
 use super::runtime::RuntimeProgramViewRef;
 use super::scheduler::{Admission, CandidateScope};
 use super::scheduler_state::{ProgramDecisionState, ProgramPauseReason, ProgramSchedulerState};
@@ -553,6 +554,8 @@ impl Admission {
         let mut state = self.state.lock();
         let program = handle.program();
         let before = self.active_charge(&state, program);
+        let front_text_budget = state.runtime.front_text_budget(program);
+        let deferred_head = front_text_budget.needs_charge();
         let Some(was_front) = state.runtime.withdraw_request(handle) else {
             return;
         };
@@ -562,12 +565,22 @@ impl Admission {
         let legacy_colocated = !self.capacity_first() && !self.config.pd_mode;
         let decision = state.decisions.get(program);
         let per_turn_id_budget = decision.is_some_and(|d| d.per_turn_id_budget);
-        // Already queued turns may still need their deferred growth charged
-        // at dispatch. A paused Program reprices stale demand on its next arrival.
+        // Keep deferred charging on the existing requests. A paused, empty
+        // Program still uses the ordinary reentry path to replace stale demand.
         let clear_unpaid_id_budget = legacy_colocated
             && decision.is_some_and(|d| d.per_turn_id_budget && !d.id_budget_charged)
-            && after.state == ProgramState::Active
-            && after.waiting_requests == 0;
+            && (after.state == ProgramState::Active || after.waiting_requests > 0)
+            && !state.runtime.has_provisional_id(program);
+        if clear_unpaid_id_budget {
+            state.decisions.get_mut(program).unwrap().per_turn_id_budget = false;
+        } else if was_front
+            && front_text_budget != RetainedTextBudget::Ordinary
+            && after.state == ProgramState::Paused
+            && after.waiting_requests == 0
+        {
+            // The next arrival must replace the cancelled turn's stale demand.
+            state.decisions.get_mut(program).unwrap().per_turn_id_budget = true;
+        }
         if was_front && (!self.config.pd_mode || after.in_flight_requests == 0) {
             state.runtime.notify_front(program);
         }
@@ -582,11 +595,23 @@ impl Admission {
                 self.adopt_front_context(&mut state, program);
             }
         }
-        if was_front && legacy_colocated && per_turn_id_budget {
+        if was_front && legacy_colocated && (per_turn_id_budget || deferred_head) {
             // Recheck the replacement's prompt and output together. It may
             // require more than the seat reserved for the cancelled turn.
             if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
                 let now = Instant::now();
+                let decision = &state.decisions[program];
+                let (context, output) = if !per_turn_id_budget
+                    && after.placement.is_some()
+                    && state.runtime.tail_text_budget(program) == RetainedTextBudget::Charged
+                {
+                    (
+                        decision.context.max_with(context),
+                        decision.output_token_reservation,
+                    )
+                } else {
+                    (context, output)
+                };
                 let needs_capacity = !self.config.binding_only
                     && self.config.progress_ttl.token_capacity.is_some()
                     && before.as_ref().is_some_and(|(_, held)| {
@@ -649,7 +674,10 @@ impl Admission {
             };
             // A partial scrape may omit the pending reservation being released.
             if !self.config.pd_mode && remaining < tokens {
-                if per_turn_id_budget || (self.capacity_first() && remaining > 0.0) {
+                if per_turn_id_budget
+                    || (was_front && deferred_head)
+                    || (self.capacity_first() && remaining > 0.0)
+                {
                     self.protect_successor(&mut state, &target);
                 } else if remaining > 0.0 {
                     if let Some(sample) = state.observations.get_mut(&target) {
@@ -658,9 +686,6 @@ impl Admission {
                 }
             }
             Self::adjust_usage(&mut state, &target, remaining - tokens);
-        }
-        if clear_unpaid_id_budget {
-            state.decisions.get_mut(program).unwrap().per_turn_id_budget = false;
         }
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
@@ -1000,12 +1025,14 @@ impl Admission {
             .runtime
             .front_request_hints(program)
             .and_then(|hints| hints.expected_output_tokens);
-        let expected_output_tokens =
-            if self.capacity_first() || (!self.config.pd_mode && decision.per_turn_id_budget) {
-                expected_output_tokens
-            } else {
-                expected_output_tokens.or(decision.output_token_reservation)
-            };
+        let expected_output_tokens = if self.capacity_first()
+            || (!self.config.pd_mode
+                && (decision.per_turn_id_budget || state.runtime.has_text_handoff(program)))
+        {
+            expected_output_tokens
+        } else {
+            expected_output_tokens.or(decision.output_token_reservation)
+        };
         let context_tokens = context_override.unwrap_or_else(|| {
             state
                 .runtime
@@ -1184,7 +1211,9 @@ impl Admission {
             // A queued successor can still be cancelled. Keep the resident
             // context until dispatch, when we can charge the actual turn.
             if self.config.pd_mode
-                || (!decision.per_turn_id_budget && tokens > decision.context.tokens())
+                || (!decision.per_turn_id_budget
+                    && !state.runtime.front_text_budget(program).needs_charge()
+                    && tokens > decision.context.tokens())
             {
                 decision.set_context_tokens(tokens);
             }
@@ -1206,10 +1235,16 @@ impl Admission {
             return false;
         }
         self.adopt_front_context(state, program);
+        let text_handoff = state.runtime.has_text_handoff(program);
+        if text_handoff {
+            // Activation charges the head on the new placement. Older arrival
+            // charges on a previous placement cannot fund queued ordinary text.
+            state.runtime.reprice_ordinary_tails(program);
+        }
         let decision = state.decisions.get_mut(program).unwrap();
         let legacy_id_budget =
             !self.capacity_first() && !self.config.pd_mode && decision.per_turn_id_budget;
-        let charge_head = self.capacity_first() || legacy_id_budget;
+        let charge_head = self.capacity_first() || legacy_id_budget || text_handoff;
         if legacy_id_budget {
             decision.id_budget_charged |= state.runtime.front_uses_id_budget(program);
         }
@@ -1490,7 +1525,8 @@ impl AdmissionTransaction<'_> {
                 .decisions
                 .get(program)
                 .is_some_and(|d| d.per_turn_id_budget);
-        if legacy_id_budget {
+        let text_budget = state.runtime.front_text_budget(program);
+        if legacy_id_budget || text_budget.needs_charge() {
             let context = state.runtime.front_context(program)?;
             let output = state
                 .runtime
@@ -1504,15 +1540,22 @@ impl AdmissionTransaction<'_> {
                 decision.context = context;
                 decision.context_shrink_observations = 0;
             }
-            decision.output_token_reservation = if live {
-                Some(
-                    output
-                        .unwrap_or(buffer)
-                        .max(decision.output_token_reservation.unwrap_or(buffer)),
-                )
-            } else {
-                output
-            };
+            // A later text arrival has already set the ordinary output budget.
+            // Charge any older prompt growth without replacing that reservation.
+            if legacy_id_budget
+                || state.runtime.tail_text_budget(program) != RetainedTextBudget::Charged
+            {
+                decision.output_token_reservation =
+                    if live && (legacy_id_budget || text_budget == RetainedTextBudget::Deferred) {
+                        Some(
+                            output
+                                .unwrap_or(buffer)
+                                .max(decision.output_token_reservation.unwrap_or(buffer)),
+                        )
+                    } else {
+                        output
+                    };
+            }
             let delta = decision.private_tokens(buffer) - before;
             if !config.binding_only && delta < 0.0 {
                 ledger.protect_successor(state, &target);
@@ -1534,14 +1577,6 @@ impl AdmissionTransaction<'_> {
         // now the Program's active turn, and later admission must account for
         // its real prompt rather than the previous front's smaller one.
         if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
-            // Finish charging the deferred queue before restoring the
-            // ordinary path for new arrivals to an uncharged ID group.
-            if legacy_id_budget
-                && !decision.id_budget_charged
-                && state.runtime.front_context(program).is_none()
-            {
-                decision.per_turn_id_budget = false;
-            }
             if config.pd_mode {
                 decision.dispatch_source = state
                     .observations

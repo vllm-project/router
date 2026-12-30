@@ -3,7 +3,7 @@
 //! ProgramRuntime mutates lifecycle facts but makes no scheduling decisions.
 //! A policy decides when to call admit, resume, pause, or release.
 
-use super::request_pool::RequestPool;
+use super::request_pool::{RequestPool, RetainedTextBudget};
 use super::{
     ContextTokens, ProgramDispatch, ProgramIdentity, ProgramRef, ProgramRequestHandle,
     ProgramRequestHints, ProgramState, ProgramStatus, ProgramUsageObservation,
@@ -440,6 +440,34 @@ impl ProgramRuntime {
 
     pub(super) fn front_uses_id_budget(&self, program: &ProgramRef) -> bool {
         self.request_pool.front_uses_id_budget(program)
+    }
+
+    pub(super) fn has_provisional_id(&self, program: &ProgramRef) -> bool {
+        self.request_pool.has_provisional_id(program)
+    }
+
+    pub(super) fn set_tail_text_budget(
+        &mut self,
+        program: &ProgramRef,
+        budget: RetainedTextBudget,
+    ) {
+        self.request_pool.set_tail_text_budget(program, budget);
+    }
+
+    pub(super) fn front_text_budget(&self, program: &ProgramRef) -> RetainedTextBudget {
+        self.request_pool.front_text_budget(program)
+    }
+
+    pub(super) fn tail_text_budget(&self, program: &ProgramRef) -> RetainedTextBudget {
+        self.request_pool.tail_text_budget(program)
+    }
+
+    pub(super) fn has_text_handoff(&self, program: &ProgramRef) -> bool {
+        self.request_pool.has_text_handoff(program)
+    }
+
+    pub(super) fn reprice_ordinary_tails(&mut self, program: &ProgramRef) {
+        self.request_pool.reprice_ordinary_tails(program);
     }
 
     /// Refresh only queued or unclaimed work. An active turn still owns
