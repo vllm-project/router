@@ -137,6 +137,8 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    # JSON encoder orchestration. Appended so existing positional slots stay put.
+    epd_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -191,6 +193,15 @@ class RouterArgs:
             help=(
                 "JSON object overriding Program-level scheduling defaults (requires the enable flag). "
                 'For compatible byte-estimated counts, use {"token_count_mode":"estimated"}; HTTP text tokenization is opt-in'
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}epd-config",
+            type=str,
+            default=None,
+            help=(
+                "JSON encoder orchestration for E+PD or E/P/D routing. "
+                "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later."
             ),
         )
 

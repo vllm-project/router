@@ -55,7 +55,7 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
 | `--listen-backlog` | `u32` | `128` | `integer` | `128` | `listen(2)` backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at `net.core.somaxconn`. Raise it for clients that open many connections at once. Accepted range: 1 to 2147483647 in both CLIs. |
-| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
+| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP or parsed gRPC SSE hand-off and for Prefill once the parsed gRPC Decode buffer fills in concurrent P/D. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
@@ -144,7 +144,7 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration configuration for Rust E+PD or E/P/D routing. |
+| `--epd-config` | `string` | `unset` | `string` | `unset` | JSON encoder orchestration for Rust E+PD or E/P/D routing. Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. Startup and later worker adds refuse a gRPC encoder or consumer older than that, or whose engine version is empty or unreadable. See [EPD routing](epd.md). |
 | `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable vLLM prefill/decode (PD) routing. |
 | `--prefill` | `URL [PORT or none] (repeatable)` | `[]` | `string [1..] (repeatable)` | `unset` | Add one prefill URL and optional bootstrap port: `--prefill URL [PORT]`. Omit the port or pass `none` for no bootstrap port. |
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |
@@ -299,9 +299,9 @@ requests to workers, including health checks, cache flushes, and load queries
 (`GET /load`). For P/D, flush and load probes send it only to workers
 configured at startup. Health checks for workers registered through
 `--enable-igw` remain anonymous. With `--allow-plaintext-grpc-worker-auth`,
-configured `grpc://` transports use the token for health, inference and
-control RPCs. Clients authenticate to the router separately with
-`--api-key-validation-urls`.
+configured `grpc://` transports, including encoder URLs from `--epd-config`,
+use the token for health, inference and control RPCs. Clients authenticate to
+the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.

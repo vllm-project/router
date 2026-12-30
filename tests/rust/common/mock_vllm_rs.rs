@@ -32,6 +32,8 @@ use vllm_router_rs::backend::pb::{
 
 #[derive(Clone, Default)]
 pub struct CapturedGrpcGenerate {
+    /// The whole request, for fields without a shortcut below.
+    pub request: GenerateRequest,
     pub token_ids: Vec<u32>,
     pub had_text_prompt: bool,
     pub model: String,
@@ -113,10 +115,18 @@ pub struct MockVllmRs {
     /// Discovery RPC name and whether its metadata matched the credential gate.
     pub(crate) control_calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
     pub server_info: pb::ServerInfo,
+    /// Transient GetServerInfo failures before a successful reply. Health
+    /// still reports SERVING so startup can pass the shared host probe.
+    pub server_info_failures_remaining: Arc<AtomicUsize>,
+    /// Install after startup to hold subsequent GetModelInfo calls.
+    pub model_info_gate: Arc<std::sync::OnceLock<HoldGate>>,
     pub served_model_name: String,
+    pub reasoning_parser: String,
     pub served_model_aliases: Vec<String>,
     pub supports_token_ids_input: bool,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Keep answering with `next_generate` instead of using it once.
+    pub repeat_generate: bool,
     /// Remaining prefill tokens to stream before the output frames.
     pub progress: Vec<u64>,
     /// Hold the output until the test has observed the progress frames.
@@ -190,12 +200,17 @@ impl Default for MockVllmRs {
             control_calls: Default::default(),
             server_info: pb::ServerInfo {
                 engine_version: "0.30.0".into(),
+                proto_version: "0.6.0".into(),
                 ..Default::default()
             },
+            server_info_failures_remaining: Arc::new(AtomicUsize::new(0)),
+            model_info_gate: Default::default(),
             served_model_name: String::new(),
+            reasoning_parser: "qwen3".into(),
             served_model_aliases: Vec::new(),
             supports_token_ids_input: true,
             next_generate: Default::default(),
+            repeat_generate: false,
         }
     }
 }
@@ -238,6 +253,16 @@ pub struct MockVllmRsServer {
 }
 
 impl MockVllmRsServer {
+    pub fn control_count(&self, method: &str) -> usize {
+        self.state
+            .control_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| *name == method)
+            .count()
+    }
+
     pub fn assert_control_authorization(&self, expected: &[&str]) {
         let calls = self.state.control_calls.lock().unwrap();
         for (method, authorized) in calls.iter() {
@@ -405,6 +430,7 @@ impl Inference for MockVllmRs {
             .map(str::to_string);
         self.authorization.verify(&request)?;
         let req = request.into_inner();
+        let request = req.clone();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
             Some(generate_request::Prompt::Text(_)) => (Vec::new(), true),
@@ -415,6 +441,7 @@ impl Inference for MockVllmRs {
             if captured.len() < self.capture_limit {
                 let stopping = req.stopping.unwrap_or_default();
                 captured.push(CapturedGrpcGenerate {
+                    request,
                     token_ids: token_ids.clone(),
                     had_text_prompt,
                     model: req.model,
@@ -447,7 +474,15 @@ impl Inference for MockVllmRs {
         {
             return Err(Status::unavailable("retry test"));
         }
-        if let Some(reply) = self.next_generate.lock().unwrap().take() {
+        let reply = {
+            let mut next = self.next_generate.lock().unwrap();
+            if self.repeat_generate {
+                next.clone()
+            } else {
+                next.take()
+            }
+        };
+        if let Some(reply) = reply {
             return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
         }
         if let Some(hold) = &self.hold {
@@ -470,11 +505,11 @@ impl Inference for MockVllmRs {
         let cancelled = self.cancelled.clone();
         let fail_stream = self
             .stream_failures_remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok();
         let finish_reason = if self
             .aborted_finishes_remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
         {
             finish_info::FinishReason::Aborted
@@ -554,6 +589,12 @@ impl Inference for MockVllmRs {
 }
 
 impl MockVllmRs {
+    pub fn with_proto_version(version: &str) -> Self {
+        let mut state = Self::default();
+        state.server_info.proto_version = version.into();
+        state
+    }
+
     fn verify_control<T>(&self, method: &'static str, request: &Request<T>) -> Result<(), Status> {
         let result = self.authorization.verify(request);
         self.control_calls
@@ -588,9 +629,13 @@ macro_rules! mock_control {
                 request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 self.verify_control("GetModelInfo", &request)?;
+                if let Some(gate) = self.model_info_gate.get() {
+                    gate.wait().await;
+                }
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),
+                    reasoning_parser: self.reasoning_parser.clone(),
                     served_model_aliases: self.served_model_aliases.clone(),
                     supports_token_ids_input: self.supports_token_ids_input,
                     ..Default::default()
@@ -602,6 +647,13 @@ macro_rules! mock_control {
                 request: Request<pb::GetServerInfoRequest>,
             ) -> Result<Response<pb::ServerInfo>, Status> {
                 self.verify_control("GetServerInfo", &request)?;
+                if self
+                    .server_info_failures_remaining
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(Status::unavailable("encoder still loading"));
+                }
                 Ok(Response::new(self.server_info.clone()))
             }
 
@@ -628,9 +680,6 @@ macro_rules! mock_control {
 
 mock_control! {
     shutdown(ShutdownRequest) -> ShutdownResponse;
-    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse;
-    start_profile(StartProfileRequest) -> StartProfileResponse;
-    stop_profile(StopProfileRequest) -> StopProfileResponse;
     load_lora(LoadLoraRequest) -> LoadLoraResponse;
     unload_lora(UnloadLoraRequest) -> UnloadLoraResponse;
     list_loras(ListLorasRequest) -> ListLorasResponse;
@@ -647,4 +696,7 @@ mock_control! {
     finish_weight_update(FinishWeightUpdateRequest) -> FinishWeightUpdateResponse;
     update_weight_version(UpdateWeightVersionRequest) -> UpdateWeightVersionResponse;
     get_weight_version(GetWeightVersionRequest) -> GetWeightVersionResponse;
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse;
+    start_profile(StartProfileRequest) -> StartProfileResponse;
+    stop_profile(StopProfileRequest) -> StopProfileResponse;
 }

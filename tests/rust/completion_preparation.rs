@@ -80,6 +80,7 @@ impl Tokenizer for CountingTokenizer {
         add_special_tokens: bool,
         added_tokens: vllm_tokenizer::AddedTokens,
     ) -> vllm_tokenizer::Result<Vec<u32>> {
+        assert!(matches!(added_tokens, vllm_tokenizer::AddedTokens::All));
         self.encodes.fetch_add(1, Ordering::Relaxed);
         self.inner
             .encode_with(text, add_special_tokens, added_tokens)

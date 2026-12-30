@@ -253,7 +253,7 @@ mod tests {
             &self,
             text: &str,
             special: bool,
-            _: vllm_tokenizer::AddedTokens,
+            added_tokens: vllm_tokenizer::AddedTokens,
         ) -> vllm_tokenizer::Result<Vec<u32>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if text == "fail" {
@@ -261,7 +261,7 @@ mod tests {
                     message: "test failure".into(),
                 });
             }
-            let mut ids = self.inner.encode(text, special)?;
+            let mut ids = self.inner.encode_with(text, special, added_tokens)?;
             ids.extend([self.suffix, u32::from(special)]);
             Ok(ids)
         }

@@ -140,6 +140,7 @@ struct PdRuntime {
     discovery_workers: DiscoveredWorkerCache,
     /// Opt-in profiling sessions on vLLM workers
     profiler: PdProfiler,
+    sse_forward_stall_timeout: std::time::Duration,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -1445,9 +1446,8 @@ impl PdRuntime {
     /// Prefill response returns. That holds for Mooncake and for NIXL in pull
     /// mode; it does not hold once a NIXL push identity is cached for any
     /// prefill endpoint, nor for MoRI-IO, whose Prefill parameters embed the
-    /// decode DP size. Nothing here is user-configurable: a connector whose
-    /// handshake tolerates a late decode choice simply always gets the better
-    /// decision.
+    /// decode DP size. Gated gRPC requests also require a fixed pair for
+    /// capability checks, even if the connector allows a late choice.
     fn decode_commit_can_defer(&self, prefill_workers: &[Arc<dyn Worker>]) -> bool {
         match self.kv_connector {
             // A discovered Nixl fleet may run P2pNccl, whose `PUT_ASYNC` pushes
@@ -1749,8 +1749,17 @@ impl VllmPDRouter {
             Err(response) => return *response,
         };
         // Tokenize before admission so kv_aware and cache_aware score the
-        // exact ids P will prefill.
-        let prepared = match self.runtime.grpc_frontend.prepare(body.clone()).await {
+        // exact ids P will prefill. EPD keeps the media items so the encoder
+        // stage can replace the markers before the pair is scored.
+        let prepared = if self.runtime.epd.is_some() {
+            self.runtime
+                .grpc_frontend
+                .prepare_with_media(body.clone())
+                .await
+        } else {
+            self.runtime.grpc_frontend.prepare(body.clone()).await
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return (prepare_error_status(&error), error.to_string()).into_response();
@@ -1816,8 +1825,8 @@ impl VllmPDRouter {
         prepared: crate::backend::PreparedRequest,
         workers: GrpcPdWorkers,
     ) -> Response {
-        let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
         if let Some(runtime) = &self.program_runtime {
+            let prompts: Arc<[Vec<u32>]> = Arc::from([prepared.tokenized.token_ids.to_vec()]);
             match self
                 .acquire_program_turn(runtime, headers, &request, path, Some(&prompts))
                 .await
@@ -1833,11 +1842,7 @@ impl VllmPDRouter {
                 Err(error) => return pd_program_adapter::error_response(error),
             }
         }
-        let start = PdStart::Grpc {
-            prepared,
-            workers,
-            prompts,
-        };
+        let start = PdStart::Grpc { prepared, workers };
         self.runtime.execute(request, path, headers, start).await
     }
 }
@@ -1952,6 +1957,8 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        let sse_forward_stall_timeout =
+            std::time::Duration::from_secs(ctx.router_config.sse_forward_stall_timeout_secs);
         if let Some(program) = &ctx.router_config.program_scheduling {
             program.validate_pd_transport(
                 !prefill_urls.is_empty()
@@ -2027,6 +2034,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: true,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2034,7 +2042,8 @@ impl VllmPDRouter {
                     // Runtime Mooncake registration is tracked in #209.
                     mooncake_prefill_info: Arc::new(HashMap::new()),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
-                    grpc_frontend: crate::backend::EngineFrontend::new(),
+                    grpc_frontend: crate::backend::EngineFrontend::new()
+                        .with_sse_stall_timeout(sse_forward_stall_timeout),
                 },
             })
         } else {
@@ -2055,7 +2064,8 @@ impl VllmPDRouter {
                     .map_err(|error| format!("tokenizer cache: {error}"))?
             } else {
                 crate::backend::EngineFrontend::with_request_timeout(request_timeout)
-            };
+            }
+            .with_sse_stall_timeout(sse_forward_stall_timeout);
 
             // Create underlying PD router with provided worker lists
             let grpc_workers: Vec<String> = prefill_urls
@@ -2157,6 +2167,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: false,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2207,6 +2218,12 @@ impl VllmPDRouter {
     /// This allows access to worker information for refresh operations
     pub fn worker_registry(&self) -> &crate::core::WorkerRegistry {
         &self.runtime.pd_router.worker_registry
+    }
+
+    /// Bound ZMQ discovery endpoint, including the assigned port for a wildcard
+    /// bind. Direct URL mode has no discovery listener.
+    pub fn discovery_endpoint(&self) -> Option<&str> {
+        self.runtime.service_registry.bound_endpoint.as_deref()
     }
 
     /// Test hook: pin token ids so gRPC P/D tests do not load a model.
@@ -7401,6 +7418,294 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn completions_with_several_prompts_skip_a_prefill_handoff_decode_would_copy() {
+        let cases = [
+            (json!({"prompt": "the cat sat"}), false),
+            (json!({"prompt": ["the cat sat"]}), false),
+            (json!({"prompt": [1, 2, 3]}), false),
+            (json!({"prompt": [[1, 2, 3]]}), false),
+            (json!({"prompt": ["the cat sat", "two plus two"]}), true),
+            (json!({"prompt": [[1, 2, 3], [4, 5]]}), true),
+            (
+                json!({"prompt": "the cat sat", "prompt_embeds": "AAAA"}),
+                true,
+            ),
+            (
+                json!({"prompt": ["a", "b"], "kv_transfer_params": {"remote_request_id": "x"}}),
+                true,
+            ),
+            (json!({"prompt": ["a", "b"], "stream": true}), true),
+        ];
+        let usage = json!({"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6,
+            "prompt_tokens_details": {"cached_tokens": 3}});
+        // NIXL pull copies the Prefill response into Decode; NIXL push pairs by
+        // transfer_id, which vLLM gives each prompt of a batch.
+        for push in [false, true] {
+            for (fields, several) in &cases {
+                let pair = Arc::new(std::sync::OnceLock::<[Arc<dyn Worker>; 2]>::new());
+                let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let p_bodies = prefill_bodies.clone();
+                let d_bodies = decode_bodies.clone();
+                let prefill_url = spawn_test_server(axum::Router::new().route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let bodies = p_bodies.clone();
+                        async move {
+                            bodies.lock().unwrap().push(body);
+                            axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+                        }
+                    }),
+                ))
+                .await;
+                let decode_response = json!({"object": "text_completion", "usage": usage});
+                let loads = pair.clone();
+                let decode_url = spawn_test_server(axum::Router::new().route(
+                    "/v1/completions",
+                    axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                        let bodies = d_bodies.clone();
+                        let response = decode_response.clone();
+                        let loads = loads.get().map(|pair| pair.each_ref().map(|w| w.load()));
+                        async move {
+                            bodies.lock().unwrap().push((body, loads));
+                            axum::Json(response)
+                        }
+                    }),
+                ))
+                .await;
+                let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                    prefill_url,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                let decode: Arc<dyn Worker> =
+                    Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+                let _ = pair.set([prefill.clone(), decode.clone()]);
+                let router = nixl_router().await;
+                if push {
+                    router.runtime.store_nixl_info(
+                        prefill.base_url(),
+                        None,
+                        nixl_push_prefill_response()["kv_transfer_params"].clone(),
+                    );
+                }
+                let registry = &router.runtime.pd_router.worker_registry;
+                registry.register(prefill.clone());
+                registry.register(decode.clone());
+
+                let mut body = json!({"model": "test", "max_tokens": 8});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                let request = serde_json::from_value(body).unwrap();
+                let response = router.route_completion(None, &request, None).await;
+                let case = format!("{fields} push={push}");
+                assert_eq!(response.status(), StatusCode::OK, "{case}");
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let client: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!((prefill.load(), decode.load()), (0, 0), "{case}");
+
+                let decode_only = *several && !push;
+                let prefill_bodies = prefill_bodies.lock().unwrap().clone();
+                let decode_bodies = decode_bodies.lock().unwrap().clone();
+                assert_eq!(prefill_bodies.len(), usize::from(!decode_only), "{case}");
+                assert_eq!(decode_bodies.len(), 1, "{case}");
+                let (decode, loads) = &decode_bodies[0];
+                assert_eq!(decode["prompt"], fields["prompt"], "{case}");
+                if decode_only {
+                    assert_eq!(decode.get("kv_transfer_params"), None, "{case}");
+                    assert_eq!(*loads, Some([0, 1]), "P released, D charged: {case}");
+                    assert_eq!(client["usage"], usage, "Decode usage stands: {case}");
+                } else {
+                    assert!(decode["kv_transfer_params"].is_object(), "{case}");
+                }
+                if push {
+                    let transfer_id = &prefill_bodies[0]["kv_transfer_params"]["transfer_id"];
+                    assert!(transfer_id.is_string(), "{case}");
+                    assert_eq!(
+                        &decode["kv_transfer_params"]["transfer_id"], transfer_id,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mooncake_and_moriio_write_batches_skip_prefill_until_version_check() {
+        for connector in [KvConnector::Mooncake, KvConnector::MoriIO] {
+            let prefill_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let decode_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let p_bodies = prefill_bodies.clone();
+            let d_bodies = decode_bodies.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = p_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"kv_transfer_params": {"remote_request_id": "p-0"}}))
+                    }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let bodies = d_bodies.clone();
+                    async move {
+                        bodies.lock().unwrap().push(body);
+                        axum::Json(json!({"object": "text_completion"}))
+                    }
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let mut router = nixl_router().await;
+            router.runtime.kv_connector = connector;
+            if connector == KvConnector::MoriIO {
+                assert!(router
+                    .runtime
+                    .service_registry
+                    .moriio_transfer_mode
+                    .set(MoriIOTransferMode::Write)
+                    .is_ok());
+            }
+            let registry = &router.runtime.pd_router.worker_registry;
+            registry.register(prefill.clone());
+            registry.register(decode.clone());
+
+            let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
+            let request = serde_json::from_value(request).unwrap();
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::OK, "{connector:?}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                prefill_bodies.lock().unwrap().is_empty(),
+                "Prefill must not run: {connector:?}"
+            );
+            let decode_bodies = decode_bodies.lock().unwrap();
+            assert_eq!(decode_bodies.len(), 1, "{connector:?}");
+            assert_eq!(
+                decode_bodies[0].get("kv_transfer_params"),
+                None,
+                "{connector:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn completions_with_several_prompts_release_both_stages_on_decode_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // A Decode error at the headers, and one after a buffered body started.
+        for (fails_mid_body, status) in [
+            (false, StatusCode::SERVICE_UNAVAILABLE),
+            (true, StatusCode::BAD_GATEWAY),
+        ] {
+            let prefill_calls = Arc::new(AtomicUsize::new(0));
+            let calls = prefill_calls.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    async { axum::Json(json!({"kv_transfer_params": {}})) }
+                }),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/completions",
+                axum::routing::post(move || async move {
+                    if !fails_mid_body {
+                        let error = json!({"error": {"message": "busy"}});
+                        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(error))
+                            .into_response();
+                    }
+                    let head = futures_util::stream::once(async {
+                        Ok(Bytes::from_static(b"{\"object\":"))
+                    });
+                    let failure = futures_util::stream::once(async {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        Err(std::io::Error::other("decode stopped"))
+                    });
+                    Body::from_stream(head.chain(failure)).into_response()
+                }),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let router = nixl_router().await;
+            let registry = &router.runtime.pd_router.worker_registry;
+            registry.register(prefill.clone());
+            registry.register(decode.clone());
+
+            let request = json!({"model": "test", "prompt": ["a", "b"], "max_tokens": 8});
+            let request = serde_json::from_value(request).unwrap();
+            let response = router.route_completion(None, &request, None).await;
+            assert_eq!(response.status(), status, "fails_mid_body={fails_mid_body}");
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(prefill_calls.load(Ordering::Relaxed), 0);
+            assert_eq!((prefill.load(), decode.load()), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn several_prompts_skip_prefill_only_where_decode_copies_its_handoff() {
+        let prefill = nixl_prefill_worker();
+        let mut router = test_vllm_pd_router().await;
+        let runtime = &mut router.runtime;
+        for (connector, copied) in [
+            (KvConnector::Nixl, true),
+            (KvConnector::MooncakeV2, true),
+            (KvConnector::Mooncake, true),
+        ] {
+            runtime.kv_connector = connector;
+            let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
+            assert_eq!(copies, copied, "{connector:?}");
+        }
+        runtime.kv_connector = KvConnector::Nixl;
+        let identity = nixl_push_prefill_response()["kv_transfer_params"].clone();
+        runtime.store_nixl_info(prefill.base_url(), None, identity);
+        let copies = runtime.decode_copies_prefill_handoff(prefill.as_ref());
+        assert!(!copies, "NIXL push");
+        // MoRI-IO WRITE also copies on older vLLM (one shared transfer_id);
+        // Decode-only until a version check can restore per-prompt pairing.
+        for (mode, copied) in [
+            (MoriIOTransferMode::Read, true),
+            (MoriIOTransferMode::Write, true),
+        ] {
+            let mut router = test_vllm_pd_router().await;
+            router.runtime.kv_connector = KvConnector::MoriIO;
+            let registered = &router.runtime.service_registry.moriio_transfer_mode;
+            assert!(registered.set(mode).is_ok());
+            let copies = router
+                .runtime
+                .decode_copies_prefill_handoff(prefill.as_ref());
+            assert_eq!(copies, copied, "MoRI-IO {mode:?}");
+        }
+    }
+
     // --- Generate API endpoint tests (inference/v1/generate) ---
 
     #[test]
@@ -8686,6 +8991,134 @@ mod tests {
                 decode.decrement_load();
             }
         }
+    }
+
+    /// Mooncake admission scores the marker prompt. After encode, the deferred
+    /// Decode commit must score the expanded ids, not that marker snapshot.
+    /// This fails if `PdRuntime::grpc_pd_decode_commit_prompts` returns the tokenized
+    /// marker prompt after `routing_token_ids` has been filled.
+    #[tokio::test]
+    async fn grpc_decode_commit_prompts_follow_encoder_expansion() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+        assert_eq!(
+            PdRuntime::grpc_pd_decode_commit_prompts(&prepared).as_ref(),
+            std::slice::from_ref(&marker)
+        );
+
+        let expanded = crate::backend::frontend::GrpcMedia::from_prefill(
+            crate::backend::pb::PromptInfo {
+                token_ids: vec![50, 1, 1, 1, 51],
+                media: vec![crate::backend::pb::MediaItem {
+                    source: Some(crate::backend::pb::media_item::Source::Features(
+                        crate::backend::pb::PreprocessedMediaFeatures {
+                            kwargs: Some(b"grid".to_vec()),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
+        prepared.set_media(expanded);
+        let commit = PdRuntime::grpc_pd_decode_commit_prompts(&prepared);
+        assert_eq!(commit.as_ref(), &[vec![50, 1, 1, 1, 51]]);
+        assert_ne!(commit.as_ref(), &[marker]);
+    }
+
+    /// Encoder unavailable: P is the first place the expanded prompt is known.
+    /// The deferred Decode commit still holds the marker snapshot until this
+    /// refresh. Distinct marker and P-expanded ids; fails if the refresh is
+    /// removed or still scores the marker prompt.
+    #[tokio::test]
+    async fn grpc_decode_commit_refreshes_after_prefill_raw_fallback() {
+        let frontend = crate::backend::EngineFrontend::new();
+        frontend.pin_test_token_ids(vec![50, 1, 51]);
+        let request: crate::protocols::spec::ChatCompletionRequest =
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
+                    {"type": "text", "text": "describe"},
+                ]}],
+            }))
+            .unwrap();
+        let mut prepared = frontend.prepare_with_media(request).await.unwrap();
+        let marker = prepared.routing_token_ids().to_vec();
+        assert_eq!(marker, vec![50, 1, 51]);
+
+        let mut commit = DecodeCommitInput::for_request(
+            DecodePoolSource::Registry,
+            PdEndpoint {
+                http_url: "grpc://decode:50051".into(),
+                dp_rank: None,
+            },
+            None,
+            None,
+            None,
+            None,
+            &json!({"model": "m"}),
+            "/v1/chat/completions",
+            Some(Arc::from([marker.clone()])),
+        );
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([marker.clone()].as_slice())
+        );
+
+        prepared.set_media(
+            crate::backend::frontend::GrpcMedia::from_prefill(
+                crate::backend::pb::PromptInfo {
+                    token_ids: vec![50, 1, 1, 1, 51],
+                    media: vec![crate::backend::pb::MediaItem {
+                        source: Some(crate::backend::pb::media_item::Source::Features(
+                            crate::backend::pb::PreprocessedMediaFeatures {
+                                kwargs: Some(b"grid".to_vec()),
+                                identifier: "img".into(),
+                                offset: 1,
+                                length: 3,
+                                mm_hash: Some("mm-img".into()),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap(),
+        );
+        let router = test_vllm_pd_router().await;
+        router
+            .runtime
+            .refresh_grpc_decode_commit_from_prepared(
+                &mut commit,
+                &prepared,
+                &json!({"model": "m"}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            commit.router_prompts.as_deref(),
+            Some([vec![50, 1, 1, 1, 51]].as_slice())
+        );
+        assert_ne!(commit.router_prompts.as_deref(), Some([marker].as_slice()));
     }
 
     fn pd_mode() -> crate::config::RoutingMode {
