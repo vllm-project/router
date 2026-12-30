@@ -537,6 +537,9 @@ impl WorkerLoadGauge {
 /// The registry attaches the worker's metric binding at registration.
 #[derive(Default)]
 pub struct WorkerLoad {
+    /// Per-rank scheduler width reported at registration. Not a queue limit.
+    pub(crate) prefill_window: std::sync::OnceLock<usize>,
+    prefill_queue: parking_lot::Mutex<Option<PrefillQueue>>,
     counter: AtomicUsize,
     gauge: parking_lot::Mutex<Option<Arc<WorkerMetricBinding>>>,
     // Keep concurrent status publishers ordered without serializing counters.
@@ -544,7 +547,63 @@ pub struct WorkerLoad {
     discovery_load_key: Option<metrics::Key>,
 }
 
+#[derive(Clone, Copy)]
+struct PrefillQueue {
+    until: std::time::Instant,
+    waiting: bool,
+    idle: bool,
+    persistent: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillActivity {
+    Idle,
+    Hot,
+    Other,
+}
+
 impl WorkerLoad {
+    pub(crate) fn observe_prefill(
+        &self,
+        start: std::time::Instant,
+        interval: std::time::Duration,
+        running: usize,
+        waiting: usize,
+    ) {
+        let mut previous = self.prefill_queue.lock();
+        // Two distinct refreshes within half a tick of the expected cadence.
+        let persistent = waiting > 0
+            && previous.is_some_and(|q| {
+                q.waiting && start + interval / 2 >= q.until && start < q.until + interval / 2
+            });
+        *previous = Some(PrefillQueue {
+            until: start + interval,
+            waiting: waiting > 0,
+            idle: running == 0 && waiting == 0,
+            persistent,
+        });
+    }
+
+    pub(crate) fn prefill_activity(
+        &self,
+        requests: usize,
+        now: std::time::Instant,
+    ) -> PrefillActivity {
+        use PrefillActivity::*;
+        if let Some(&width) = self.prefill_window.get() {
+            return match requests {
+                0 => Idle,
+                n if n >= width => Hot,
+                _ => Other,
+            };
+        }
+        match *self.prefill_queue.lock() {
+            Some(q) if now < q.until && q.persistent => Hot,
+            Some(q) if now < q.until && q.idle && requests == 0 => Idle,
+            _ => Other,
+        }
+    }
+
     fn current(&self) -> usize {
         self.counter.load(Ordering::Relaxed)
     }
@@ -1386,6 +1445,27 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn prefill_pressure_requires_fresh_consecutive_waits_and_checks_local_load() {
+        use PrefillActivity::*;
+        let load = WorkerLoad::default();
+        let now = std::time::Instant::now();
+        let tick = Duration::from_secs(1);
+        assert_eq!(load.prefill_activity(0, now), Other);
+        load.observe_prefill(now, tick, 4, 2);
+        assert_eq!(load.prefill_activity(4, now), Other);
+        load.observe_prefill(now + tick / 4, tick, 4, 2);
+        assert_eq!(load.prefill_activity(4, now + tick / 4), Other);
+        load.observe_prefill(now + tick, tick, 4, 3);
+        assert_eq!(load.prefill_activity(4, now + tick), Hot);
+        assert_eq!(load.prefill_activity(4, now + tick * 2), Other);
+        load.observe_prefill(now + tick * 3, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 3), Other);
+        load.observe_prefill(now + tick * 4, tick, 0, 0);
+        assert_eq!(load.prefill_activity(0, now + tick * 4), Idle);
+        assert_eq!(load.prefill_activity(1, now + tick * 4), Other);
+    }
 
     struct BlockingGauge {
         value: AtomicUsize,

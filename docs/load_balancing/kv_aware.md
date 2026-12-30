@@ -122,6 +122,26 @@ For gRPC text and chat, Router loads the tokenizer from the model path in the re
 
 These examples use GPU workers with `NixlConnector`. Use the same checkpoint and engine version on both stages. For separate hosts, set `VLLM_NIXL_SIDE_CHANNEL_HOST` to a reachable address on each worker. For NIXL Mamba transfers, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both workers. For other connectors, see [Router options](#routing-and-layout).
 
+#### Prefill hotspots
+
+With `--prefill-policy kv_aware`, a long shared prefix can keep one Prefill
+rank busy while another compatible rank is idle. For native P/D requests,
+the Router temporarily skips a busy rank receiving prefix credit when it
+has an idle alternative. Once every candidate has work, normal KV scoring
+resumes. A rank can still accept more requests than it can run at once.
+
+- **gRPC** uses the per-rank `max_running_requests` hint from `GetServerInfo`
+  and this Router's in-flight Prefill count. A locally idle rank can have work
+  from another Router. An unpinned multi-rank frontend has no per-rank hint.
+- **HTTP** uses two consecutive samples of waiting requests, preferring
+  capacity waits when reported. The existing KV refresh polls `/metrics` once
+  per second per eligible Prefill URL when there are multiple targets. An idle
+  rank must have no running, waiting or locally reserved requests. Static KV
+  sources skip this polling. Missing or stale samples do not trigger diversion.
+
+This preference does not enforce a queue limit or prevent a shared frontend
+from rejecting requests. Decode and Program placement are unchanged.
+
 #### Set worker ports and transfer parameters
 
 Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For HTTP hybrid attention, keep Program scheduling disabled and apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill. For [static gRPC Program routing](../program_scheduling/pd-program-scheduling.md#static-grpc-pd), hybrid attention requires NIXL, an explicit `--pd-pair` allowlist and a KV-aware Prefill policy.

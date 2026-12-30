@@ -109,7 +109,8 @@ impl PdKvState {
                 "Initial PD KV binding timed out; using no-credit fallback until refresh"
             );
         }
-        state.spawn_refresh();
+        let static_sources = config.pd_kv_event_sources.keys().cloned().collect();
+        state.spawn_refresh(static_sources);
         state
     }
 
@@ -192,16 +193,70 @@ impl PdKvState {
 
     /// Refresh both stages together so one stage cannot retire a source
     /// still used by the other.
-    fn spawn_refresh(self: &Arc<Self>) {
+    fn spawn_refresh(self: &Arc<Self>, static_sources: HashSet<String>) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(REFRESH_TICK);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 let Some(state) = weak.upgrade() else { break };
-                state.bind_refresh().await;
+                tokio::join!(state.bind_refresh(), state.observe_prefill(&static_sources));
             }
         });
+    }
+
+    async fn observe_prefill(&self, static_sources: &HashSet<String>) {
+        use crate::program_scheduling::{
+            BackendObservationProvider, ProgramTarget, VllmMetricsObservationProvider,
+        };
+        let Some(registry) = &self.registry else {
+            return;
+        };
+        if self.prefill_policy.is_none() {
+            return;
+        }
+        // Explicit KV sources opt out of endpoint discovery. Never guess a
+        // metrics address for a gRPC worker or forward a global credential.
+        let revision = registry.revision();
+        let workers = registry.get_prefill_workers();
+        let targets: Vec<_> = workers
+            .iter()
+            .filter(|w| {
+                w.is_healthy()
+                    && !crate::backend::is_grpc_url(w.base_url())
+                    && !static_sources.contains(w.base_url())
+            })
+            .map(|w| ProgramTarget {
+                id: w.url().to_owned(),
+                base_url: w.base_url().to_owned(),
+                dp_rank: w.dp_rank(),
+            })
+            .collect();
+        if targets.len() < 2 {
+            return;
+        }
+        let start = Instant::now();
+        let (samples, _) = VllmMetricsObservationProvider::new(self.client.clone(), None)
+            .with_request_timeout(REFRESH_TICK / 2)
+            .for_prefill_pressure()
+            .observe(&targets)
+            .await;
+        for sample in samples {
+            let Some(worker) = registry.get_by_url(&sample.target_id) else {
+                continue;
+            };
+            if registry.revision() != revision {
+                break;
+            }
+            if let (Some(load), Some(running), Some(waiting)) = (
+                worker.load_state(),
+                sample.running_requests,
+                sample.waiting_requests,
+            ) {
+                load.observe_prefill(start, REFRESH_TICK, running, waiting);
+            }
+        }
     }
 
     pub(super) fn track_zmq_decodes(&self, source: Box<DiscoveredDecodes>) {

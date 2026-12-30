@@ -2,10 +2,12 @@ use super::types::{
     ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
 };
 use super::worker::with_sampled_load;
+use crate::core::worker::PrefillActivity;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
 use crate::session_affinity::{PinRequest, RouteResult};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -133,9 +135,44 @@ pub(super) fn select_stage(
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
-            // P follows actual token work across the full eligible pool;
-            // decode session affinity must never filter or pin prefill.
-            if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
+            // Only break prefix affinity while a compatible P is idle. Once it
+            // receives work, give batching and cache reuse their normal weight.
+            // A scheduler width is not a limit on waiting + running requests.
+            let mut idle = false;
+            let mut keep = SmallVec::<[usize; 8]>::new();
+            if !context.probe
+                && indices.len() > 1
+                && occupancy.contains(&0)
+                && work.iter().any(|w| w.has_prefix)
+            {
+                let now = std::time::Instant::now();
+                for (i, &index) in indices.iter().enumerate() {
+                    let activity = workers[index]
+                        .load_state()
+                        .map(|load| load.prefill_activity(occupancy[i], now));
+                    idle |= activity == Some(PrefillActivity::Idle);
+                    if activity == Some(PrefillActivity::Hot) && work[i].has_prefix {
+                        // A physical hit can have zero credit after validation.
+                        let prompt = inputs[i].1.iter().map(|ids| ids.len() as u64).sum::<u64>();
+                        if work[i].new_prefill_tokens < prompt {
+                            continue;
+                        }
+                    }
+                    keep.push(i);
+                }
+            }
+            let picked = if idle && keep.len() < indices.len() {
+                let scores: SmallVec<[_; 8]> = keep.iter().map(|&i| costs[i]).collect();
+                let requests: SmallVec<[_; 8]> = keep.iter().map(|&i| occupancy[i]).collect();
+                debug!(
+                    ?keep,
+                    "P/D avoiding busy prefill ranks with an idle alternative"
+                );
+                kv.pick_prefill(&scores, &requests).map(|i| keep[i])
+            } else {
+                kv.pick_prefill(&costs, &occupancy)
+            };
+            if let Some(picked) = picked {
                 let (input, tokens, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;

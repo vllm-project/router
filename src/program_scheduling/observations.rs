@@ -54,6 +54,7 @@ pub struct VllmMetricsObservationProvider {
     client: reqwest::Client,
     api_key: Option<String>,
     request_timeout: Duration,
+    prefill_pressure: bool,
     /// Metrics endpoint override keyed by Program target base URL.
     ///
     /// A gRPC target's base URL is not an HTTP address, so deployments must map
@@ -70,6 +71,7 @@ impl VllmMetricsObservationProvider {
             client,
             api_key,
             request_timeout: Duration::from_secs(2),
+            prefill_pressure: false,
             metrics_base_urls: BTreeMap::new(),
         }
     }
@@ -103,6 +105,12 @@ impl VllmMetricsObservationProvider {
     /// Override the per-scrape timeout, primarily for controlled deployments.
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Prefer capacity waits for P routing. Program admission still uses all waits.
+    pub(crate) fn for_prefill_pressure(mut self) -> Self {
+        self.prefill_pressure = true;
         self
     }
 }
@@ -155,7 +163,11 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
         let mut failures = unresolved;
         for (base_url, targets, result) in join_all(scrapes).await {
             match result {
-                Ok(text) => observations.extend(observations_from_metrics(&targets, &text)),
+                Ok(text) => observations.extend(observations_from_metrics(
+                    &targets,
+                    &text,
+                    self.prefill_pressure,
+                )),
                 Err(error) => failures.push(BackendObservationFailure { base_url, error }),
             }
         }
@@ -168,14 +180,23 @@ struct VllmEngineMetrics {
     kv_cache_usage: Option<f64>,
     running_requests: Option<usize>,
     waiting_requests: Option<usize>,
+    capacity_waiting: Option<usize>,
 }
 
-fn observations_from_metrics(targets: &[ProgramTarget], text: &str) -> Vec<BackendObservation> {
-    let parsed = parse_vllm_metrics(text);
+fn observations_from_metrics(
+    targets: &[ProgramTarget],
+    text: &str,
+    prefill_pressure: bool,
+) -> Vec<BackendObservation> {
+    let parsed = parse_vllm_metrics(text, prefill_pressure.then_some(targets));
     let observed_at = Instant::now();
     targets
         .iter()
         .filter_map(|target| {
+            if prefill_pressure && target.dp_rank.is_none() && parsed.len() > 1 {
+                // A frontend routing its own DP traffic cannot be identified with P0.
+                return None;
+            }
             let engine = target.dp_rank.unwrap_or(0);
             let metrics = parsed.get(&engine)?;
             Some(BackendObservation {
@@ -184,7 +205,16 @@ fn observations_from_metrics(targets: &[ProgramTarget], text: &str) -> Vec<Backe
                 dp_rank: target.dp_rank,
                 kv_cache_usage: metrics.kv_cache_usage,
                 running_requests: metrics.running_requests,
-                waiting_requests: metrics.waiting_requests,
+                waiting_requests: if prefill_pressure {
+                    // Deferred work alone proves neither spare capacity nor a backlog.
+                    match (metrics.capacity_waiting, metrics.waiting_requests) {
+                        (Some(0), Some(0)) => Some(0),
+                        (Some(0), _) => None,
+                        (capacity, total) => capacity.or(total),
+                    }
+                } else {
+                    metrics.waiting_requests
+                },
                 observed_at,
             })
         })
@@ -192,7 +222,11 @@ fn observations_from_metrics(targets: &[ProgramTarget], text: &str) -> Vec<Backe
 }
 
 /// Parse only the stable vLLM metric families consumed by Program scheduling.
-fn parse_vllm_metrics(text: &str) -> HashMap<usize, VllmEngineMetrics> {
+fn parse_vllm_metrics(
+    text: &str,
+    prefill: Option<&[ProgramTarget]>,
+) -> HashMap<usize, VllmEngineMetrics> {
+    let require_rank = prefill.is_some_and(|targets| targets.iter().any(|t| t.dp_rank.is_some()));
     let mut engines: HashMap<usize, VllmEngineMetrics> = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -203,18 +237,29 @@ fn parse_vllm_metrics(text: &str) -> HashMap<usize, VllmEngineMetrics> {
             continue;
         };
         let (name, labels) = parse_series(series);
-        let engine = labels
-            .get("engine")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
+        let engine = match labels.get("engine").and_then(|v| v.parse().ok()) {
+            Some(rank) => rank,
+            None if require_rank || (prefill.is_some() && labels.contains_key("engine")) => {
+                continue
+            }
+            None => 0,
+        };
+        let count = || {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| prefill.is_none() || (n.is_finite() && *n >= 0.0 && n.fract() == 0.0))
+                .map(|n| n as usize)
+        };
         let entry = engines.entry(engine).or_default();
         match name {
             "vllm:kv_cache_usage_perc" => entry.kv_cache_usage = value.parse().ok(),
-            "vllm:num_requests_running" => {
-                entry.running_requests = value.parse::<f64>().ok().map(|value| value as usize)
-            }
-            "vllm:num_requests_waiting" => {
-                entry.waiting_requests = value.parse::<f64>().ok().map(|value| value as usize)
+            "vllm:num_requests_running" => entry.running_requests = count(),
+            "vllm:num_requests_waiting" => entry.waiting_requests = count(),
+            "vllm:num_requests_waiting_by_reason"
+                if prefill.is_some() && labels.get("reason").is_some_and(|r| r == "capacity") =>
+            {
+                entry.capacity_waiting = count()
             }
             _ => {}
         }
@@ -285,7 +330,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
 
     #[test]
     fn parses_only_required_series_per_engine() {
-        let parsed = parse_vllm_metrics(METRICS);
+        let parsed = parse_vllm_metrics(METRICS, None);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[&0].kv_cache_usage, Some(0.25));
         assert_eq!(parsed[&0].running_requests, Some(2));
@@ -309,13 +354,42 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
                 dp_rank: Some(1),
             },
         ];
-        let observations = observations_from_metrics(&targets, METRICS);
+        let observations = observations_from_metrics(&targets, METRICS, false);
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].target_id, "worker@0");
         assert_eq!(observations[0].kv_cache_usage, Some(0.25));
         assert_eq!(observations[1].target_id, "worker@1");
         assert_eq!(observations[1].waiting_requests, Some(3));
         assert_eq!(observations[0].observed_at, observations[1].observed_at);
+
+        let by_reason = r#"
+vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 0
+vllm:num_requests_waiting_by_reason{engine="1",reason="deferred"} 3
+"#;
+        let text = format!("{by_reason}{METRICS}");
+        let prefill = observations_from_metrics(&targets, &text, true);
+        assert_eq!(prefill[0].waiting_requests, Some(1));
+        assert_eq!(prefill[1].waiting_requests, None);
+        let program = observations_from_metrics(&targets, &text, false);
+        assert_eq!(program[1].waiting_requests, Some(3));
+    }
+
+    #[test]
+    fn prefill_never_attributes_aggregate_load_to_rank_zero() {
+        let mut targets = [ProgramTarget {
+            id: "worker@0".into(),
+            base_url: "http://worker".into(),
+            dp_rank: Some(0),
+        }];
+        let aggregate = "vllm:num_requests_waiting 10";
+        assert!(observations_from_metrics(&targets, aggregate, true).is_empty());
+        let invalid = "vllm:num_requests_running{engine=\"0\"} NaN";
+        assert_eq!(
+            observations_from_metrics(&targets, invalid, true)[0].running_requests,
+            None
+        );
+        targets[0].dp_rank = None;
+        assert!(observations_from_metrics(&targets, METRICS, true).is_empty());
     }
 
     #[test]
@@ -339,7 +413,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
             base_url: "http://worker".into(),
             dp_rank: Some(2),
         }];
-        assert!(observations_from_metrics(&targets, METRICS).is_empty());
+        assert!(observations_from_metrics(&targets, METRICS, false).is_empty());
     }
 
     #[test]

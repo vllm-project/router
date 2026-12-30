@@ -2068,12 +2068,6 @@ impl VllmPDRouter {
             .with_sse_stall_timeout(sse_forward_stall_timeout);
 
             // Create underlying PD router with provided worker lists
-            let grpc_workers: Vec<String> = prefill_urls
-                .iter()
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .filter(|url| crate::backend::is_grpc_url(url))
-                .collect();
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
             let grpc_frontend = grpc_frontend.with_worker_auth(pd_router.worker_auth.clone());
 
@@ -2137,15 +2131,6 @@ impl VllmPDRouter {
                     }
                 }
                 info!("Mooncake bootstrap query complete for all prefill nodes");
-            }
-
-            // Program registration already requires a compatible engine version.
-            if program_runtime.is_none() && !grpc_workers.is_empty() {
-                crate::backend::control::warn_old_grpc_pd_workers_with_auth(
-                    grpc_workers.iter().map(String::as_str),
-                    &pd_router.worker_auth,
-                )
-                .await;
             }
 
             Ok(Self {
