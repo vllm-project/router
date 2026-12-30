@@ -231,15 +231,15 @@ impl PdKvState {
                 let mut interval = tokio::time::interval(REFRESH_TICK);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
-                    interval.tick().await;
+                    let tick = interval.tick().await.into_std();
                     let Some(state) = weak.upgrade() else { break };
-                    state.observe_prefill().await;
+                    state.observe_prefill(tick).await;
                 }
             });
         });
     }
 
-    async fn observe_prefill(&self) {
+    async fn observe_prefill(&self, tick: Instant) {
         use crate::program_scheduling::{
             BackendObservationProvider, ProgramTarget, VllmMetricsObservationProvider,
         };
@@ -294,7 +294,7 @@ impl PdKvState {
                 sample.running_requests,
                 sample.waiting_requests,
             ) {
-                load.observe_prefill(start, REFRESH_TICK, running, waiting);
+                load.observe_prefill(tick, start, REFRESH_TICK, running, waiting);
             }
         }
     }
@@ -1479,7 +1479,7 @@ mod kv_input_tests {
         let mut state = PdKvState::new(Client::new());
         state.registry = Some(registry);
         state.prefill_policy = Some(Arc::new(KvAwarePolicy::default()));
-        state.observe_prefill().await;
+        state.observe_prefill(Instant::now()).await;
         assert_eq!(
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

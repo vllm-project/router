@@ -549,6 +549,7 @@ pub struct WorkerLoad {
 
 #[derive(Clone, Copy)]
 struct PrefillQueue {
+    tick: std::time::Instant,
     until: std::time::Instant,
     waiting: bool,
     idle: bool,
@@ -565,18 +566,24 @@ pub(crate) enum PrefillActivity {
 impl WorkerLoad {
     pub(crate) fn observe_prefill(
         &self,
+        tick: std::time::Instant,
         start: std::time::Instant,
         interval: std::time::Duration,
         running: usize,
         waiting: usize,
     ) {
         let mut previous = self.prefill_queue.lock();
-        // Two distinct refreshes within half a tick of the expected cadence.
+        // Scheduled ticks detect missing samples even when wake-up jitter
+        // brings two nonconsecutive scrape starts close together.
         let persistent = waiting > 0
             && previous.is_some_and(|q| {
-                q.waiting && start + interval / 2 >= q.until && start < q.until + interval / 2
+                q.waiting
+                    && tick == q.tick + interval
+                    && start + interval / 2 >= q.until
+                    && start < q.until + interval / 2
             });
         *previous = Some(PrefillQueue {
+            tick,
             until: start + interval,
             waiting: waiting > 0,
             idle: running == 0 && waiting == 0,
@@ -1449,18 +1456,32 @@ mod tests {
         let now = std::time::Instant::now();
         let tick = Duration::from_secs(1);
         assert_eq!(load.prefill_activity(0, now), Other);
-        load.observe_prefill(now, tick, 4, 2);
+        load.observe_prefill(now, now, tick, 4, 2);
         assert_eq!(load.prefill_activity(4, now), Other);
-        load.observe_prefill(now + tick / 4, tick, 4, 2);
+        load.observe_prefill(now, now + tick / 4, tick, 4, 2);
         assert_eq!(load.prefill_activity(4, now + tick / 4), Other);
-        load.observe_prefill(now + tick, tick, 4, 3);
+        load.observe_prefill(now + tick, now + tick, tick, 4, 3);
         assert_eq!(load.prefill_activity(4, now + tick), Hot);
         assert_eq!(load.prefill_activity(4, now + tick * 2), Other);
-        load.observe_prefill(now + tick * 3, tick, 4, 1);
+        load.observe_prefill(now + tick * 3, now + tick * 3, tick, 4, 1);
         assert_eq!(load.prefill_activity(4, now + tick * 3), Other);
-        load.observe_prefill(now + tick * 4, tick, 0, 0);
+        load.observe_prefill(now + tick * 4, now + tick * 4, tick, 0, 0);
         assert_eq!(load.prefill_activity(0, now + tick * 4), Available);
         assert_eq!(load.prefill_activity(1, now + tick * 4), Other);
+    }
+
+    #[test]
+    fn missed_prefill_scrape_breaks_the_wait_streak_despite_jitter() {
+        use PrefillActivity::*;
+        let load = WorkerLoad::default();
+        let now = std::time::Instant::now();
+        let tick = Duration::from_secs(1);
+        // Tick 0 starts late, tick 1 fails. The next start is only 1.4 s later.
+        load.observe_prefill(now, now + Duration::from_millis(600), tick, 4, 1);
+        load.observe_prefill(now + tick * 2, now + tick * 2, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 2), Other);
+        load.observe_prefill(now + tick * 3, now + tick * 3, tick, 4, 1);
+        assert_eq!(load.prefill_activity(4, now + tick * 3), Hot);
     }
 
     struct BlockingGauge {

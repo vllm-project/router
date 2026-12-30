@@ -149,6 +149,27 @@ struct PdWorkerMetadata {
     running: Option<usize>,
 }
 
+fn grpc_prefill_rank_known(
+    url: &str,
+    dp_size: usize,
+    dp: &crate::backend::pb::ParallelismInfo,
+) -> bool {
+    let first = dp.data_parallel_rank;
+    let local = dp
+        .data_parallel_size_local
+        .max(u32::from(dp.data_parallel_size == 1));
+    if local == 0 || local > dp.data_parallel_size.saturating_sub(first) {
+        return false;
+    }
+    // gRPC routes global engine IDs. Router expands an unpinned URL from
+    // zero, which need not be the first engine served by this frontend.
+    match crate::backend::parse_dp_rank(url) {
+        Some(rank) => rank == first || (first == 0 && rank < local),
+        None if dp_size > 1 => first == 0 && dp_size <= local as usize,
+        None => local == 1,
+    }
+}
+
 async fn probe_pd_worker(
     url: &str,
     api_key: Option<&str>,
@@ -170,13 +191,10 @@ async fn probe_pd_worker(
         };
         (HashMap::new(), server)
     };
-    // An unpinned frontend may serve just one local engine in a larger DP group.
-    let per_rank = dp_size > 1
-        || crate::backend::parse_dp_rank(url).is_some()
-        || server.parallelism.is_some_and(|p| {
-            p.data_parallel_size_local == 1
-                || (p.data_parallel_size_local == 0 && p.data_parallel_size == 1)
-        });
+    let per_rank = server
+        .parallelism
+        .as_ref()
+        .is_some_and(|dp| grpc_prefill_rank_known(url, dp_size, dp));
     let running = usize::try_from(server.max_running_requests)
         .ok()
         .filter(|&n| n > 0 && per_rank && matches!(role, WorkerType::Prefill { .. }));
@@ -4068,6 +4086,27 @@ mod admission_tests {
         let selection = select_pair(&loads, &p, &d, &policy, &policy, &context, true).unwrap();
         assert_eq!(selection.prefill.worker_index, 0); // Token backlog outweighs warm residency.
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn grpc_prefill_diversion_requires_served_ranks() {
+        let mut dp = crate::backend::pb::ParallelismInfo {
+            data_parallel_size: 3,
+            data_parallel_rank: 1,
+            data_parallel_size_local: 2,
+            ..Default::default()
+        };
+        // Engines 1 and 2 cannot serve the @0 peer of a hot @1.
+        assert!(!grpc_prefill_rank_known("grpc://p", 2, &dp));
+        assert!(!grpc_prefill_rank_known("grpc://p@0", 2, &dp));
+        assert!(grpc_prefill_rank_known("grpc://p@1", 2, &dp));
+        dp.data_parallel_size_local = 1;
+        assert!(grpc_prefill_rank_known("grpc://p", 1, &dp));
+        dp.data_parallel_rank = 0;
+        assert!(!grpc_prefill_rank_known("grpc://p", 2, &dp));
+        dp.data_parallel_size_local = 2;
+        assert!(grpc_prefill_rank_known("grpc://p", 2, &dp));
     }
 
     #[cfg(all(feature = "cpu", feature = "ready"))]
