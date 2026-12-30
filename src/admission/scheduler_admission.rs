@@ -647,13 +647,13 @@ impl Admission {
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
             state.dequeue_bound(program);
-            if after.in_flight_requests == 0 {
-                if let Some(decision) = state.decisions.get_mut(program) {
-                    decision.per_turn_id_budget = false;
-                    if decision.completed_requests == 0 {
-                        self.release_program(&mut state, program, Instant::now());
-                    }
-                }
+            if after.in_flight_requests == 0
+                && state
+                    .decisions
+                    .get(program)
+                    .is_some_and(|d| d.completed_requests == 0)
+            {
+                self.release_program(&mut state, program, Instant::now());
             }
         } else if self.capacity_first() && was_front && after.placement.is_none() {
             self.queue_head(&mut state, program, Instant::now());

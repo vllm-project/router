@@ -1063,18 +1063,19 @@ mod tests {
             let pending = queued_during_id_turn.then(register_text);
             scheduler.complete(&first, true, false, Some(10_000), None);
             let ledger = scheduler.test_ledger();
+            assert_eq!(
+                ledger.state.lock().runtime.placement(peer.program()),
+                Some("rank-0")
+            );
+            let pending = pending.unwrap_or_else(register_text);
             {
                 let state = ledger.state.lock();
-                assert_eq!(state.runtime.placement(peer.program()), Some("rank-0"));
                 assert_eq!(
                     state.decisions[first.program()].per_turn_id_budget,
                     queued_during_id_turn
                 );
             }
-            let next = scheduler
-                .wait_dispatch(pending.unwrap_or_else(register_text), None)
-                .await
-                .unwrap();
+            let next = scheduler.wait_dispatch(pending, None).await.unwrap();
             {
                 let state = ledger.state.lock();
                 assert_eq!(state.runtime.placement(peer.program()), None);
