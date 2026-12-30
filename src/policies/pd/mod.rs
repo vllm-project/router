@@ -136,6 +136,13 @@ pub(crate) fn select_pair(
         prefill_policy,
         context,
     )?;
+    // P's pick may have recorded this body on its session pin. A pair that
+    // fails from here is never admitted, so the pin gets its previous body back.
+    let unpick = || {
+        if let Some(recorded) = &prefill_prompt {
+            recorded.withdraw();
+        }
+    };
     // Prefill scoring runs after the pair filter and can race a Decode
     // breaker opening. Keep the same pool order, including for provisional D.
     decode_indices.retain(|&index| decode_workers[index].is_available());
@@ -144,10 +151,11 @@ pub(crate) fn select_pair(
             .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
     }
     if decode_indices.is_empty() {
+        unpick();
         return None;
     }
     let (decode, decode_receipt) = if bind_decode {
-        select_stage(
+        let Some(decision) = select_stage(
             loads,
             Stage::Decode,
             decode_workers,
@@ -155,16 +163,21 @@ pub(crate) fn select_pair(
             &decode_indices,
             decode_policy,
             context,
-        )?
+        ) else {
+            unpick();
+            return None;
+        };
+        decision
     } else {
         // The deferred pickup is provisional: it only seeds the request identity
         // and the Prefill KV parameters. Scoring it through the policy would
         // consume the decode tie cursor, so the commitment - which advances the
         // cursor itself - would start one tick late and break the tie rotation.
-        (
-            provisional_decode(loads, &decode_endpoints, &decode_indices)?,
-            None,
-        )
+        let Some(decode) = provisional_decode(loads, &decode_endpoints, &decode_indices) else {
+            unpick();
+            return None;
+        };
+        (decode, None)
     };
 
     Some(ObservedPdSelection {

@@ -123,7 +123,10 @@ impl PdRuntime {
         profiling: &mut RequestProfiling,
     ) -> Result<Response, PdDispatchError> {
         debug!("ENTERED process_vllm_two_stage_request method");
+        // Each return before the Prefill request withdraws the prompt that
+        // admission recorded on the session pin: P never computed it.
         if crate::backend::is_grpc_url(prefill_worker.url()) {
+            attempt.withdraw_prompt();
             return Ok((
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -133,6 +136,7 @@ impl PdRuntime {
                 .into_response());
         }
         if !original_request.is_object() {
+            attempt.withdraw_prompt();
             return Ok((
                 StatusCode::BAD_REQUEST,
                 "Request body must be a JSON object",
@@ -185,8 +189,14 @@ impl PdRuntime {
                 );
                 match prepare_before_dispatch(deadline, preparing).await {
                     Ok(Ok(prepared)) => prepared,
-                    Ok(Err(error)) => return Ok(error.into_response()),
-                    Err(error) => return Err(error.into()),
+                    Ok(Err(error)) => {
+                        attempt.withdraw_prompt();
+                        return Ok(error.into_response());
+                    }
+                    Err(error) => {
+                        attempt.withdraw_prompt();
+                        return Err(error.into());
+                    }
                 }
             } else {
                 (original_request, None)
@@ -265,6 +275,7 @@ impl PdRuntime {
                 decode_worker.dp_rank(),
             )
             .map_err(|_| {
+                attempt.withdraw_prompt();
                 PdRequestError::Internal(InternalErrorReason::MoriIoTransferModeMissing)
             })?;
 
@@ -333,6 +344,7 @@ impl PdRuntime {
             Err(error) => {
                 self.profiler
                     .stop_detached(&prefill_base_url, profiling.prefill.take());
+                attempt.withdraw_prompt();
                 return Err(error.into());
             }
         };
