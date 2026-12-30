@@ -109,6 +109,8 @@ pub struct MockVllmRs {
     pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
+    /// Restrict the gate to a prompt so later requests can still complete.
+    pub hold_prompt_token: Option<u32>,
     /// Credential gate applied to Health, Inference and Control RPCs.
     /// Default accepts everything.
     pub authorization: AuthorizationCheck,
@@ -193,6 +195,7 @@ impl Default for MockVllmRs {
             progress: Vec::new(),
             progress_gate: None,
             hold: None,
+            hold_prompt_token: None,
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
             server_info: pb::ServerInfo {
@@ -469,7 +472,10 @@ impl Inference for MockVllmRs {
         if let Some(reply) = reply {
             return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
         }
-        if let Some(hold) = &self.hold {
+        if let Some(hold) = self.hold.as_ref().filter(|_| {
+            self.hold_prompt_token
+                .is_none_or(|id| token_ids.first() == Some(&id))
+        }) {
             hold.wait().await;
         }
 
