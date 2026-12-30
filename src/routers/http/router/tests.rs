@@ -1,5 +1,6 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod recovery;
 mod replacement;
 
 use super::runtime::hold_request_load_with_output_frame;
@@ -497,6 +498,12 @@ impl NativePublisher {
     }
 
     async fn replay_request(&self, start: u64) -> Vec<Vec<u8>> {
+        let (cursor, request) = self.recv_replay_request().await;
+        assert_eq!(cursor, start);
+        request
+    }
+
+    async fn recv_replay_request(&self) -> (u64, Vec<Vec<u8>>) {
         let request = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match self.replay.recv_multipart(zmq::DONTWAIT) {
@@ -510,8 +517,10 @@ impl NativePublisher {
         })
         .await
         .unwrap();
-        assert_eq!(request.last().unwrap(), &start.to_be_bytes());
-        request
+        assert_eq!(request.len(), 3);
+        assert!(request[1].is_empty());
+        let cursor = u64::from_be_bytes(request[2].as_slice().try_into().unwrap());
+        (cursor, request)
     }
 
     fn reply(&self, request: &[Vec<u8>], topic: &str, frames: &[(i64, &[u8])]) {
@@ -531,17 +540,23 @@ impl NativePublisher {
         }
     }
 
-    async fn bootstrap(&self, topic: &str) {
-        let mut subscription = None;
-        wait_for_kv(|| {
-            subscription = self.live.recv_bytes(zmq::DONTWAIT).ok();
-            subscription.is_some()
+    async fn subscribed(&self, topic: &str) {
+        let expected = [b"\x01".as_slice(), topic.as_bytes()].concat();
+        wait_for_kv(|| match self.live.recv_bytes(zmq::DONTWAIT) {
+            // Replacing a SUB can emit an unsubscribe before its successor.
+            Ok(frame) if frame.first() == Some(&0) => false,
+            Ok(frame) => {
+                assert_eq!(frame, expected);
+                true
+            }
+            Err(zmq::Error::EAGAIN) => false,
+            Err(error) => panic!("KV subscription: {error}"),
         })
         .await;
-        assert_eq!(
-            subscription.unwrap(),
-            [b"\x01".as_slice(), topic.as_bytes()].concat()
-        );
+    }
+
+    async fn bootstrap(&self, topic: &str) {
+        self.subscribed(topic).await;
         let request = self.replay_request(0).await;
         self.reply(&request, topic, &[]);
     }
