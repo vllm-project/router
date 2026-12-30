@@ -334,9 +334,12 @@ mod tests {
         for w in &workers {
             pick(std::slice::from_ref(w), &[]);
         }
+        // Without retry exclusion, both picks must prefer the less loaded worker.
+        workers[1].increment_load();
         let first = pick(&workers, &[]);
+        assert_eq!(first.url(), workers[0].url());
         let second = pick(&workers, &[first.url().to_owned()]);
-        assert_ne!(first.url(), second.url());
+        assert_eq!(second.url(), workers[1].url());
         let all = [first.url().to_owned(), second.url().to_owned()];
         let retried = pick(&workers, &all);
         assert!(all.iter().any(|url| url == retried.url()));
