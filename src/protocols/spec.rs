@@ -3066,12 +3066,12 @@ pub(crate) mod cache_routing {
         match message {
             ChatMessage::System { content, name, .. } => {
                 key.push(0);
-                push_option(key, name.as_ref(), |key, value| push_json(key, value))?;
+                push_option(key, name.as_ref(), push_json)?;
                 encode_message_content(key, content)
             }
             ChatMessage::User { content, name, .. } => {
                 key.push(1);
-                push_option(key, name.as_ref(), |key, value| push_json(key, value))?;
+                push_option(key, name.as_ref(), push_json)?;
                 encode_message_content(key, content)
             }
             ChatMessage::Assistant {
@@ -3086,14 +3086,12 @@ pub(crate) mod cache_routing {
                     return None;
                 }
                 key.push(2);
-                push_option(key, name.as_ref(), |key, value| push_json(key, value))?;
+                push_option(key, name.as_ref(), push_json)?;
                 push_option(key, tool_calls.as_ref(), |key, value| {
                     encode_tool_calls(key, value)
                 })?;
-                push_option(key, reasoning.as_ref(), |key, value| push_json(key, value))?;
-                push_option(key, content.as_ref(), |key, value| {
-                    encode_message_content(key, value)
-                })
+                push_option(key, reasoning.as_ref(), push_json)?;
+                push_option(key, content.as_ref(), encode_message_content)
             }
             ChatMessage::Tool {
                 content,
