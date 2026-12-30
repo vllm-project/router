@@ -607,6 +607,7 @@ impl Admission {
             }
         };
         decision.per_turn_id_budget = per_turn_id_budget;
+        decision.id_budget_charged &= has_prior_turn;
         decision.task_id = identity.task_id().map(str::to_string);
         decision.session_id = identity.session_id().map(str::to_string);
         decision.agent_id = identity.agent_id().map(str::to_string);

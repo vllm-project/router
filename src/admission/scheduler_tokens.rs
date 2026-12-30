@@ -1028,6 +1028,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_program_admission_cancel_unpaid_ids_restores_text_accounting() {
+        for first_used_ids in [false, true] {
+            for revoke in [false, true] {
+                let mut cfg = config(TokenCountMode::Exact, 100_000);
+                cfg.progress_ttl.decode_buffer_tokens = 10_000;
+                let scheduler = ProgramScheduler::new(cfg);
+                let targets = [target()];
+                let fingerprint = TokenizerFingerprint::from_parts(&["cancel-unpaid-ids"]);
+                let ids = scheduler.resolve_arrival_tokens(
+                    "model",
+                    ArrivalTokenFacts::new(
+                        4,
+                        Some(TokenFacts::client_token_ids(40_000, fingerprint)),
+                    ),
+                );
+                let text = ContextTokens::estimated(40_000);
+                let first = scheduler
+                    .acquire(
+                        identity("mixed"),
+                        if first_used_ids { ids } else { text },
+                        &targets,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let head = scheduler
+                    .register(identity("mixed"), ids, None, None)
+                    .unwrap();
+                let tail = scheduler
+                    .register(identity("mixed"), ids, None, None)
+                    .unwrap();
+                let ledger = scheduler.test_ledger();
+                let usage = || ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now());
+                assert_eq!(usage(), 50_000.0);
+
+                if revoke {
+                    ledger.reconcile_observed_prompt_tokens(
+                        &mut ledger.state.lock(),
+                        "model",
+                        TokenFactSource::ClientTokenIds,
+                        Some(fingerprint),
+                        Some(40_000),
+                        Some(39_999),
+                    );
+                }
+                drop(tail);
+                assert!(ledger.state.lock().decisions[first.program()].per_turn_id_budget);
+                drop(head);
+                assert_eq!(usage(), 50_000.0);
+
+                let next = scheduler
+                    .acquire(with_output("mixed", 1), text, &targets, None)
+                    .await
+                    .unwrap();
+                assert_eq!(next.placement_epoch(), first.placement_epoch());
+                assert_eq!(
+                    usage(),
+                    if first_used_ids { 50_000.0 } else { 40_001.0 },
+                    "the overlap preserves a charged ID budget and otherwise uses ordinary text accounting"
+                );
+                scheduler.complete(&first, true, false, Some(40_000), None);
+                scheduler.complete(&next, true, true, Some(40_000), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_program_admission_cancel_unpaid_ids_charges_queued_text_growth() {
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.progress_ttl.decode_buffer_tokens = 10_000;
+        let scheduler = ProgramScheduler::new(cfg);
+        let first = scheduler
+            .acquire(identity("mixed"), 10_000, &[target()], None)
+            .await
+            .unwrap();
+        let fingerprint = TokenizerFingerprint::from_parts(&["cancel-before-text"]);
+        let ids = scheduler.resolve_arrival_tokens(
+            "model",
+            ArrivalTokenFacts::new(4, Some(TokenFacts::client_token_ids(42_000, fingerprint))),
+        );
+        let cancelled = scheduler
+            .register(identity("mixed"), ids, None, None)
+            .unwrap();
+        let text = scheduler
+            .register(
+                identity("mixed"),
+                ContextTokens::estimated(30_000),
+                None,
+                None,
+            )
+            .unwrap();
+        let ledger = scheduler.test_ledger();
+        let charge = || ledger.state.lock().observations["rank-0"].active_program_token_delta;
+        assert_eq!(charge(), 20_000.0);
+        drop(cancelled);
+
+        let next = scheduler.wait_dispatch(text, None).await.unwrap();
+        assert_eq!(next.placement_epoch(), first.placement_epoch());
+        assert_eq!(charge(), 40_000.0, "charge the queued text growth once");
+        assert!(!ledger.state.lock().decisions[first.program()].per_turn_id_budget);
+        scheduler.complete(&first, true, false, Some(10_000), None);
+        scheduler.complete(&next, true, true, Some(30_000), None);
+        assert_eq!(charge(), 0.0);
+    }
+
+    #[tokio::test]
     async fn cold_program_admission_review_repairs_capacity_before_later_text_dispatch() {
         let retained = |name| {
             super::super::ProgramIdentity::from_request(

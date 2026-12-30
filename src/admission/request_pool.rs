@@ -35,6 +35,8 @@ pub(crate) struct PendingProgramRequest {
     pub(crate) id: u64,
     pub(crate) arrived_at: Instant,
     pub(crate) context: ContextTokens,
+    /// Original ID accounting, even if verification replaces the context.
+    pub(crate) provisional_id_budget: bool,
     pub(crate) routing_text: Option<String>,
     pub(crate) hints: ProgramRequestHints,
     notifier: Arc<Notify>,
@@ -68,6 +70,7 @@ impl RequestPool {
                 id: request_id,
                 arrived_at,
                 context,
+                provisional_id_budget: context.is_provisional_id_count(),
                 routing_text: routing_text.map(str::to_string),
                 hints,
                 notifier: Arc::clone(&notifier),
@@ -146,6 +149,13 @@ impl RequestPool {
     /// Number of retained requests for an exact Program generation.
     pub(crate) fn program_len(&self, program: &ProgramRef) -> usize {
         self.requests.get(program).map_or(0, VecDeque::len)
+    }
+
+    pub(super) fn front_uses_id_budget(&self, program: &ProgramRef) -> bool {
+        self.requests
+            .get(program)
+            .and_then(VecDeque::front)
+            .is_some_and(|request| request.provisional_id_budget)
     }
 
     pub(crate) fn front_arrived_at(&self, program: &ProgramRef) -> Option<Instant> {

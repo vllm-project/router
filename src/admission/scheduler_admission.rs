@@ -559,10 +559,15 @@ impl Admission {
         let Some(after) = state.runtime.view(program) else {
             return;
         };
-        let per_turn_id_budget = state
-            .decisions
-            .get(program)
-            .is_some_and(|d| d.per_turn_id_budget);
+        let legacy_colocated = !self.capacity_first() && !self.config.pd_mode;
+        let decision = state.decisions.get(program);
+        let per_turn_id_budget = decision.is_some_and(|d| d.per_turn_id_budget);
+        // Already queued turns may still need their deferred growth charged
+        // at dispatch. A paused Program reprices stale demand on its next arrival.
+        let clear_unpaid_id_budget = legacy_colocated
+            && decision.is_some_and(|d| d.per_turn_id_budget && !d.id_budget_charged)
+            && after.state == ProgramState::Active
+            && after.waiting_requests == 0;
         if was_front && (!self.config.pd_mode || after.in_flight_requests == 0) {
             state.runtime.notify_front(program);
         }
@@ -577,7 +582,7 @@ impl Admission {
                 self.adopt_front_context(&mut state, program);
             }
         }
-        if was_front && !self.capacity_first() && !self.config.pd_mode && per_turn_id_budget {
+        if was_front && legacy_colocated && per_turn_id_budget {
             // Recheck the replacement's prompt and output together. It may
             // require more than the seat reserved for the cancelled turn.
             if let Some((context, output)) = state.runtime.refresh_unclaimed_budget(program) {
@@ -598,10 +603,15 @@ impl Admission {
                         ProgramPauseReason::RequestCancelled,
                         now,
                     );
+                let charged_successor = after.placement.is_some()
+                    && after.placement_start_request_pending
+                    && !paused
+                    && state.runtime.front_uses_id_budget(program);
                 let decision = state.decisions.get_mut(program).unwrap();
                 decision.context = context;
                 decision.context_shrink_observations = 0;
                 decision.output_token_reservation = output;
+                decision.id_budget_charged |= charged_successor;
                 if paused {
                     if let Some((target, _)) = before.as_ref() {
                         self.protect_successor(&mut state, target);
@@ -648,6 +658,9 @@ impl Admission {
                 }
             }
             Self::adjust_usage(&mut state, &target, remaining - tokens);
+        }
+        if clear_unpaid_id_budget {
+            state.decisions.get_mut(program).unwrap().per_turn_id_budget = false;
         }
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
@@ -1194,8 +1207,12 @@ impl Admission {
         }
         self.adopt_front_context(state, program);
         let decision = state.decisions.get_mut(program).unwrap();
-        let charge_head =
-            self.capacity_first() || (!self.config.pd_mode && decision.per_turn_id_budget);
+        let legacy_id_budget =
+            !self.capacity_first() && !self.config.pd_mode && decision.per_turn_id_budget;
+        let charge_head = self.capacity_first() || legacy_id_budget;
+        if legacy_id_budget {
+            decision.id_budget_charged |= state.runtime.front_uses_id_budget(program);
+        }
         if charge_head {
             if let Some(context) = state.runtime.front_context(program) {
                 decision.context = context;
@@ -1480,6 +1497,7 @@ impl AdmissionTransaction<'_> {
                 .front_request_hints(program)?
                 .expected_output_tokens;
             let decision = state.decisions.get_mut(program)?;
+            decision.id_budget_charged |= state.runtime.front_uses_id_budget(program);
             let buffer = ledger.decode_buffer_tokens();
             let before = decision.private_tokens(buffer);
             if context.tokens() > decision.context.tokens() {
@@ -1516,6 +1534,14 @@ impl AdmissionTransaction<'_> {
         // now the Program's active turn, and later admission must account for
         // its real prompt rather than the previous front's smaller one.
         if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
+            // Finish charging the deferred queue before restoring the
+            // ordinary path for new arrivals to an uncharged ID group.
+            if legacy_id_budget
+                && !decision.id_budget_charged
+                && state.runtime.front_context(program).is_none()
+            {
+                decision.per_turn_id_budget = false;
+            }
             if config.pd_mode {
                 decision.dispatch_source = state
                     .observations

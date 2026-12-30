@@ -438,6 +438,10 @@ impl ProgramRuntime {
         self.request_pool.front_context(program)
     }
 
+    pub(super) fn front_uses_id_budget(&self, program: &ProgramRef) -> bool {
+        self.request_pool.front_uses_id_budget(program)
+    }
+
     /// Refresh only queued or unclaimed work. An active turn still owns
     /// its reservation even if the retained queue changes underneath it.
     pub(super) fn refresh_unclaimed_budget(
