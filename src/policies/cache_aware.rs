@@ -76,8 +76,8 @@ use dashmap::DashMap;
 use lru::LruCache;
 use parking_lot::Mutex;
 use rand::Rng;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::thread;
@@ -116,13 +116,100 @@ struct RecentMove {
     until: Instant,
 }
 
-type RecentMoves = Mutex<LruCache<u64, RecentMove>>;
+// Shard by the model-scoped fingerprint. A single busy model can still
+// use the full budget, and unrelated lookups no longer share one lock.
+const MOVE_SHARDS: usize = 16;
+
+#[derive(Debug)]
+struct RecentMoves {
+    shards: [Mutex<LruCache<u64, RecentMove>>; MOVE_SHARDS],
+}
+
+impl RecentMoves {
+    fn new() -> Self {
+        let capacity = NonZeroUsize::new(MOVE_CAPACITY / MOVE_SHARDS).unwrap();
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(LruCache::sparse(capacity))),
+        }
+    }
+
+    fn shard(&self, key: u64) -> &Mutex<LruCache<u64, RecentMove>> {
+        &self.shards[key as usize % MOVE_SHARDS]
+    }
+
+    fn get(&self, key: u64) -> Option<RecentMove> {
+        self.shard(key).lock().get(&key).cloned()
+    }
+
+    fn put(&self, key: u64, record: RecentMove) {
+        self.shard(key).lock().put(key, record);
+    }
+}
 
 struct RebalanceKeys {
     home: u64,
     matched: u64,
     prompt: u64,
     shared_opening: std::ops::RangeInclusive<f64>,
+}
+
+// Stable across Rust versions and host byte orders. The first eight
+// SHA-256 bytes are interpreted as a little-endian routing key.
+fn digest64(hash: Sha256) -> u64 {
+    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
+}
+
+fn worker_score(prefix: u64, url: &str) -> u64 {
+    digest64(
+        Sha256::new()
+            .chain_update(prefix.to_le_bytes())
+            .chain_update(url),
+    )
+}
+
+impl RebalanceKeys {
+    fn new(model: &str, scope: &str, ids: &[u32], longest: usize) -> Self {
+        // Stream the tokens once. Snapshot at whole chunks for election,
+        // but keep exact match and prompt boundaries for move detection.
+        fn extend(hash: &mut Sha256, tokens: &[u32]) {
+            let (blocks, tail) = tokens.as_chunks::<64>();
+            for block in blocks {
+                hash.update(block.map(u32::to_le_bytes).as_flattened());
+            }
+            for token in tail {
+                hash.update(token.to_le_bytes());
+            }
+        }
+
+        let end = longest - longest % MIN_REBALANCE_TOKENS;
+        let mut hash = Sha256::new();
+        hash.update((scope.len() as u64).to_le_bytes());
+        hash.update(scope);
+        extend(&mut hash, &ids[..end]);
+        let home = digest64(hash.clone());
+        extend(&mut hash, &ids[end..longest]);
+        // Only movement evidence is model-specific. Frame the variable
+        // length model at the end so it cannot alias a prompt suffix.
+        let fingerprint = |mut h: Sha256| {
+            h.update(model);
+            h.update((model.len() as u64).to_le_bytes());
+            digest64(h)
+        };
+        let matched = fingerprint(hash.clone());
+        let prompt = if longest == ids.len() {
+            matched
+        } else {
+            extend(&mut hash, &ids[longest..]);
+            fingerprint(hash)
+        };
+        Self {
+            home,
+            matched,
+            prompt,
+            shared_opening: (MIN_REBALANCE_TOKENS as f64 / ids.len() as f64)
+                ..=((longest - MIN_REBALANCE_TOKENS) as f64 / ids.len() as f64),
+        }
+    }
 }
 
 /// Prefix matching prepared before PD admission; selection samples fresh load.
@@ -149,15 +236,9 @@ impl PreparedCacheSelection {
         }
         let url = |i: usize| workers[healthy[i]].url();
         let (prompts, rate) = self.candidates.get(url(holder))?;
-        let winner = |prefix: u64| {
-            (0..healthy.len()).max_by_key(|&i| {
-                let mut score = DefaultHasher::new();
-                (prefix, url(i)).hash(&mut score);
-                score.finish()
-            })
-        };
+        let winner = |prefix| (0..healthy.len()).max_by_key(|&i| worker_score(prefix, url(i)));
         let now = Instant::now();
-        let recent = recent_moves.lock().get(&keys.matched).cloned();
+        let recent = recent_moves.get(keys.matched);
         if let Some(record) = recent.filter(|record| record.until > now) {
             // Re-elect the original prefix against today's pool. Keep its
             // placement only if the same worker still wins and matches best.
@@ -167,7 +248,7 @@ impl PreparedCacheSelection {
                     return None;
                 }
                 if keys.prompt != keys.matched {
-                    recent_moves.lock().put(keys.prompt, record);
+                    recent_moves.put(keys.prompt, record);
                 }
                 return Some(i);
             }
@@ -206,10 +287,9 @@ impl PreparedCacheSelection {
             prefix: keys.home,
             until: now + MOVE_TTL,
         };
-        let mut moves = recent_moves.lock();
-        moves.put(keys.matched, hint.clone());
+        recent_moves.put(keys.matched, hint.clone());
         if keys.prompt != keys.matched {
-            moves.put(keys.prompt, hint);
+            recent_moves.put(keys.prompt, hint);
         }
         Some(home)
     }
@@ -274,7 +354,7 @@ impl CacheAwarePolicy {
         Self {
             config,
             trees,
-            recent_moves: Mutex::new(LruCache::sparse(NonZeroUsize::new(MOVE_CAPACITY).unwrap())),
+            recent_moves: RecentMoves::new(),
             eviction_handle,
         }
     }
@@ -448,7 +528,6 @@ impl CacheAwarePolicy {
         // Keep cache identities in the keys so all scopes share the model's
         // per-worker eviction budget instead of allocating a tree per salt.
         let scope_prefix = if lora_name.is_some() || cache_salt.is_some() {
-            use sha2::{Digest, Sha256};
             let identity = serde_json::to_vec(&(lora_name, cache_salt)).ok()?;
             format!("\0ca:s:{:x}:", Sha256::digest(identity))
         } else {
@@ -505,39 +584,14 @@ impl CacheAwarePolicy {
             };
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        // Keep enough of the match to distinguish prompts that share a
-        // system message. Hash only complete chunks, outside the pool lock.
+        // Compute the keys outside the pool lock.
         let rebalance_keys = if longest_match >= MIN_REBALANCE_TOKENS
             && candidates.len() > 1
             && encoded.len() == 1
             && candidates.values().all(|(keys, _)| keys.len() == 1)
         {
             let ids = *encoded.keys().next()?;
-            let end = longest_match - longest_match % MIN_REBALANCE_TOKENS;
-            let mut hasher = DefaultHasher::new();
-            scope_prefix.hash(&mut hasher);
-            ids.get(..end)?.hash(&mut hasher);
-            // Keep the rendezvous input unchanged. Movement evidence needs
-            // the exact token boundary and model, including LoRA and salt.
-            let fingerprint = |tokens: &[u32]| {
-                let mut h = DefaultHasher::new();
-                (model, &scope_prefix, tokens).hash(&mut h);
-                h.finish()
-            };
-            let matched = fingerprint(ids.get(..longest_match)?);
-            Some(RebalanceKeys {
-                home: hasher.finish(),
-                // Require both a substantial common opening and a substantial
-                // continuation, using the same denominator as candidate rates.
-                shared_opening: (MIN_REBALANCE_TOKENS as f64 / ids.len() as f64)
-                    ..=((longest_match - MIN_REBALANCE_TOKENS) as f64 / ids.len() as f64),
-                matched,
-                prompt: if longest_match == ids.len() {
-                    matched
-                } else {
-                    fingerprint(ids)
-                },
-            })
+            Some(RebalanceKeys::new(model, &scope_prefix, ids, longest_match))
         } else {
             None
         };
@@ -608,7 +662,9 @@ impl CacheAwarePolicy {
                 stage,
                 if imbalanced {
                     "load_imbalance"
-                } else if matches[position].1 > self.config.cache_threshold as f64 {
+                } else if use_prefix && matches[position].1 < best_rate {
+                    "prefix_rebalanced"
+                } else if use_prefix {
                     "prefix_hit"
                 } else {
                     "prefix_miss"
@@ -2112,6 +2168,61 @@ mod tests {
     }
 
     #[test]
+    fn stable_rebalance_keys_preserve_exact_boundaries() {
+        let mut ids = vec![0x0102_0304; 1024];
+        ids.extend([7, 8]);
+        let keys = RebalanceKeys::new("model", "scope", &ids, 1025);
+        assert_eq!(keys.home, 0xba6b83c475f9cfc2);
+        assert_eq!(keys.matched, 0xadcbb3619f760116);
+        assert_eq!(keys.prompt, 0xf8cd7c09e0d5c82f);
+        assert_eq!(
+            worker_score(keys.home, "http://w0:8000"),
+            0x8e1a298fce91c3df
+        );
+        let full = RebalanceKeys::new("model", "scope", &ids, ids.len());
+        assert_eq!(keys.home, full.home);
+        assert_eq!(keys.prompt, full.matched);
+        let other = RebalanceKeys::new("other", "scope", &ids, 1025);
+        assert_ne!(keys.matched, other.matched);
+        let salted = RebalanceKeys::new("model", "other", &ids, 1025);
+        assert_ne!(keys.home, salted.home);
+        assert_ne!(keys.prompt, salted.prompt);
+    }
+
+    #[test]
+    fn one_repeated_prompt_stays_until_history_exceeds_its_size() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        let ids = [1; 1024];
+        let home = RebalanceKeys::new("model", "", &ids, ids.len()).home;
+        assert!(worker_score(home, workers[1].url()) > worker_score(home, workers[0].url()));
+        select_tokens(&policy, &workers[..1], &ids);
+        for _ in 0..3 {
+            assert_eq!(select_tokens(&policy, &workers, &ids), 0);
+        }
+
+        // One extra token of history makes the same cold move eligible.
+        let mut longer = ids.to_vec();
+        longer.push(99);
+        select_tokens(&policy, &workers[..1], &longer);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(select_tokens(&policy, &workers, &ids), 1);
+            assert_eq!(select_tokens(&policy, &workers, &ids), 1);
+        });
+        let scrape = recorder.handle().render();
+        let outcomes: Vec<_> = scrape
+            .lines()
+            .filter(|line| line.starts_with("vllm_router_prefix_routing_decisions_total{"))
+            .collect();
+        assert_eq!(outcomes.len(), 2, "{scrape}");
+        for outcome in ["prefix_rebalanced", "prefix_hit"] {
+            assert!(outcomes.iter().any(|line| {
+                line.contains(&format!("outcome=\"{outcome}\"")) && line.ends_with(" 1")
+            }));
+        }
+    }
+
+    #[test]
     fn first_move_with_similar_histories() {
         let (policy, mut workers) = cache_fixture(2, CacheAwareConfig::default());
         let openings = [[6; 1024], [2; 1024]];
@@ -2242,17 +2353,17 @@ mod tests {
         let t = (0..32)
             .find(|&t| select_tokens(&policy, &workers, &[t; 1024]) == 1)
             .expect("expected a cold reassignment");
-        let deadline = policy.recent_moves.lock().peek_lru().unwrap().1.until;
+        let key = |ids: &[u32]| RebalanceKeys::new("model", "", ids, ids.len()).matched;
+        let original = key(&[t; 1024]);
+        let deadline = policy.recent_moves.get(original).unwrap().until;
         workers[1].increment_load();
         assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 1);
         let mut longer = vec![t; 1024];
         longer.extend([99; 512]);
         assert_eq!(select_tokens(&policy, &workers, &longer), 1);
-        {
-            let moves = policy.recent_moves.lock();
-            assert_eq!(moves.len(), 2);
-            assert!(moves.iter().all(|(_, record)| record.until == deadline));
-        }
+        let moves = &policy.recent_moves;
+        assert_eq!(moves.get(original).unwrap().until, deadline);
+        assert_eq!(moves.get(key(&longer)).unwrap().until, deadline);
         {
             let _at_limit: Vec<_> = (1..MAX_MOVE_LOAD_GAP)
                 .map(|_| WorkerLoadGuard::new(workers[1].as_ref()))
@@ -2261,9 +2372,9 @@ mod tests {
             let _extra = WorkerLoadGuard::new(workers[1].as_ref());
             assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 0);
         }
-        for (_, record) in policy.recent_moves.lock().iter_mut() {
-            record.until = Instant::now();
-        }
+        let mut expired = moves.get(original).unwrap();
+        expired.until = Instant::now();
+        moves.put(original, expired);
         assert_eq!(select_tokens(&policy, &workers, &[t; 1024]), 0);
     }
 }

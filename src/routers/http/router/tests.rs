@@ -4148,6 +4148,51 @@ async fn failed_or_slow_render_keeps_other_workers_placement() {
 }
 
 #[tokio::test]
+async fn cache_aware_http_retry_skips_worker_after_429() {
+    let mut busy = completion_response_fixture().await;
+    let other = completion_response_fixture().await;
+    let router = Arc::get_mut(&mut busy.router).unwrap();
+    router.policy_registry = Arc::new(PolicyRegistry::new(
+        crate::config::PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 0,
+            max_tree_size: 1 << 20,
+        },
+    ));
+    router.retry_config = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        jitter_factor: 0.0,
+        ..Default::default()
+    };
+    router.worker_registry.register(other.worker.clone());
+    // Make the first pick deterministic. Without the HTTP exclusion, the
+    // recorded prefix would send the retry back to the same worker.
+    other.worker.increment_load();
+    for _ in 0..2 {
+        busy.responses
+            .send(StatusCode::TOO_MANY_REQUESTS.into_response())
+            .unwrap();
+    }
+    other
+        .responses
+        .send(Json(serde_json::json!({"choices": []})).into_response())
+        .unwrap();
+
+    let request: CompletionRequest =
+        serde_json::from_value(serde_json::json!({"prompt": [1, 2, 3]})).unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/completions", None)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(busy.requests.len(), 1);
+    assert_eq!(other.requests.len(), 1);
+}
+
+#[tokio::test]
 async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
     use axum::{extract::OriginalUri, routing::post};
     let mut router = create_test_regular_router();

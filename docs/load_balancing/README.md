@@ -261,15 +261,11 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
    - Route to worker with lowest load (shortest queue)
    - Still updates the tree to maintain cache state
 
-For regular requests, a worker with little routing history can take over a long prefix. This helps new workers receive traffic and also applies to uneven history in a fixed pool. The tree records past placements and cannot tell whether a worker has evicted a prefix.
+After scale-out, regular requests with long shared prefixes may move to newer workers. The first request there may need a cold prefill. Repeating a single identical prompt alone does not trigger a move. Load imbalance still takes precedence. Other ties at the lowest load are broken at random.
 
-This rule requires one identical token sequence across candidates and at least 1,024 matched tokens. Rendezvous hashing selects a candidate using the matched prefix in whole 1,024-token chunks and each worker's URL. The candidate can take over if it is no busier than the best match and the gap in recorded history exceeds the size of the prompt key. If the candidate already matches at least 1,024 tokens but trails the best match by another 1,024 tokens or more, its history must also be below the pool average to take over that continuation. The first placement can cost a cold prefill. If a candidate leaves between preparation and selection, the router skips redistribution for that request. Equally good matches favor the least loaded worker. The hash can break a load tie.
+Regular HTTP retries skip workers that returned a retryable error until all healthy workers have been tried.
 
-After a cold reassignment, the router remembers the original prefix and destination for up to two minutes. It checks the original prefix against the current workers, so expansion can change the winner. If the destination still wins and has a best match, it can keep the prefix with up to eight more outstanding requests than the least loaded best match. The imbalance check still takes precedence. A growing conversation inherits the original expiration time. The policy keeps at most 4,096 fingerprints across models, scoped by model, adapter and cache salt. These records describe routing decisions and do not confirm successful prefill.
-
-For regular HTTP requests, a retry skips workers that already returned a retryable error for that request until every healthy worker has been tried.
-
-For other ties at the lowest load, the policy picks a candidate uniformly at random.
+The `vllm_router_prefix_routing_decisions_total` counter reports `outcome="prefix_rebalanced"` when the router chooses a weaker prefix match to redistribute work. This counts routing decisions, not confirmed cache misses.
 
 With `--session-affinity hard`, a returning session stays on the worker that first served it, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
