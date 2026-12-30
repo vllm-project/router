@@ -50,12 +50,12 @@ vllm-router \
 
 The enable flag selects `ProgramSchedulingConfig` with every field defaulted; omitting the flag disables Program scheduling. The JSON option is configuration only: pass it together with the enable flag for overrides, and the Router reports a configuration error if JSON is supplied without explicit enablement. The defaults use the Program-count guard because token capacity is unset and emit a calibration warning because the built-in performance coefficients are reference values. For a production deployment, save the calibrated configuration above as `program-scheduling.json`, compact it into one CLI argument, and start the Router with the backend API endpoints. One Worker URL may expose multiple internal DP Ranks; `--intra-node-data-parallel-size` is the number of internal Ranks behind each Worker URL.
 
-Input-token counting defaults to `exact`: available prepared
-counts are verified against Engine usage before use, with estimation as the
-fallback. No token-count override is required. HTTP chat tokenization remains
-a separate opt-in. Use `"token_count_mode": "estimated"` for the supported
-compatibility mode. See [Input-token facts](#input-token-facts) for the HTTP
-override and advanced diagnostics.
+Input-token counting defaults to `exact`. With `capacity_first_binding`,
+eligible client token-ID prompts use the number of IDs after truncation
+during Engine usage verification.
+HTTP chat tokenization remains a separate opt-in. The supported compatibility
+mode is `"token_count_mode": "estimated"`. See [Input-token facts](#input-token-facts)
+for fallback behavior and diagnostics.
 
 ```bash
 export PROGRAM_CONFIG_JSON="$(python -c \
@@ -127,9 +127,9 @@ All fields below belong to `program_scheduling`. Values omitted from the JSON ob
 | `binding_strategy` | `consistent_hash` | Selects the initial home Rank for each new Program generation. Supported values are `consistent_hash`, `program_round_robin`, `least_program_count`, `reasoning_token_balance`, `cache_aware`, and `kv_aware`. The last option requires `capacity_first_binding` and prepared KV inputs for KV scoring. |
 | `hash_virtual_nodes` | `160` | Sets the number of virtual nodes used by `consistent_hash` initial binding. It has no effect on the other binding strategies. |
 | `token_capacity_per_dp_rank` | `null` | Supplies the logical KV-token capacity of each concrete DP Rank. A value enables token-based admission, growth reserve, capacity repair, and cross-Rank headroom checks; `null` falls back to the Program-count guard. `reasoning_token_balance` requires this value. The deprecated input alias `token_capacity_per_target` is accepted but is never emitted when the configuration is serialized. |
-| `token_count_mode` | `exact` | Apply available prepared counts after matching Engine settlements, otherwise estimate. `estimated` is a supported compatibility override, not deprecated. `shadow` is an advanced diagnostic that keeps estimated decisions and records prepared counterfactuals even after verification. See [Input-token facts](#input-token-facts). |
+| `token_count_mode` | `exact` | During verification, capacity-first admission estimates eligible client ID prompts from the ID count after truncation. Other requests use the byte estimator. Apply prepared counts after matching Engine settlements. `estimated` is a supported compatibility override, not deprecated. `shadow` is an advanced diagnostic that keeps estimated decisions and records prepared counterfactuals even after verification. See [Input-token facts](#input-token-facts). |
 | `token_count_model_pools` | `[]` | Model pools allowed to apply prepared exact counts. Empty allows every pool; entries may be plain model names (`model-a`) or internal pool keys (`program:model:model-a`, `program:all`, `program:fallback:unlabeled`). Unknown-looking entries are not validated against live pools, so check `vllm_router_agent_aware_context_token_fallbacks_total{reason="pool_not_allowed"}` after enabling. |
-| `token_count_verification_settlements` | `1` | Matching Engine settlements a fingerprint needs before `exact` applies it (probation). The first settlement of a new class uses the estimate and only counts as verification; a mismatch revokes the class until Router restart. After correcting the mismatch, restart to begin fresh probation. `0` restores legacy trust-on-first-use. |
+| `token_count_verification_settlements` | `1` | Matching Engine settlements a fingerprint needs before `exact` applies it (probation). Before verification, capacity-first admission estimates eligible client ID prompts from the truncated ID count. A mismatch revokes the class until Router restart. After correcting the mismatch, restart to begin fresh probation. `0` restores legacy trust-on-first-use. |
 | `metrics_base_urls` | `{}` | Maps a Program target base URL to the HTTP `/metrics` endpoint of the same Engine/DP rank. Required for `grpc://` targets: without a mapping the target keeps reporting a missing observation, and a stale sample is never promoted to live capacity. Keys are matched literally against the configured target base URL, including any trailing slash; values must be `http(s)://` URLs (config validation rejects anything else). |
 | `exact_text_endpoints` | `[]` | Text endpoints allowed to use a Router-tokenized exact count (for example `["/v1/chat/completions"]`). Only consulted when `token_count_mode` is not `estimated`; configuration validation rejects routes that are not `/v1/chat/completions` or `/v1/completions`, so a typo fails at startup instead of silently never matching. Enable it only after the Router renderer and tokenizer are verified equal to the Engine's; set `VLLM_ROUTER_TOKENIZER` to the deployed model directory, and watch `vllm_router_agent_aware_context_token_observation_delta_ratio` plus revocations for drift. |
 | `max_active_programs_per_target` | `64` | Limits active Programs on one Rank as a coarse concurrency guard. It is the primary capacity guard when token capacity is absent and remains a count guard when token capacity is configured. Forced resume can bypass growth reserves, but must respect the active Program cap and immediate KV capacity in capacity-first and P/D scheduling. Legacy colocated scheduling can override the cap. |
@@ -216,8 +216,9 @@ name; update dashboards that selected the old mode label. Verification and
 estimation fallback are unchanged by the rename.
 
 This changes the previous `estimated` default for enabled Program deployments:
-eligible token-ID and gRPC requests may make different admission decisions after
-verification. The compatibility override below preserves estimated decisions.
+eligible token-ID prompts can change capacity-first admission from the first
+request. Other prepared inputs can change admission after verification. The compatibility
+override below preserves byte-estimated decisions.
 
 To preserve byte-estimated admission decisions, use this compatibility override
 with the Program scheduling enable flag (or merge it into the deployment JSON):
@@ -238,13 +239,18 @@ the deployment configuration described above.
 
 `context_token_source` reports `estimated`, `client_token_ids`, or
 `prepared_token_ids`; the `fingerprint_unverified` fallback marks probation.
+During probation, capacity-first admission in exact mode sizes eligible
+client token-ID prompts using the number of IDs after truncation. The source
+stays `estimated` until Engine verification succeeds. The short routing label
+is excluded from byte-estimator training while admission uses this provisional
+count. Revocation restores the byte estimate for pending requests.
 
 ### Available facts and optional HTTP chat tokenization
 
 A prepared count exists for three request shapes:
 
 - **Token-ID prompts** (`/v1/completions` with one integer `prompt` array) when the request sets `add_special_tokens: false`. The array *is* the Engine input, so its length is exact and no tokenizer runs. This applies on both the typed and the transparent HTTP path. When the request also sets `truncate_prompt_tokens: N`, the Engine keeps only the last N tokens, so the exact count is `min(len, N)`; an invalid limit falls back to the estimator.
-- **gRPC chat/completions** where `EngineFrontend::prepare` already rendered and encoded the request. The same IDs are sent to the Engine, so admission reuses `tokenized.token_ids.len()` and no attempt re-encodes.
+- **gRPC chat/completions** where `EngineFrontend::prepare` already rendered and encoded the request. The same IDs are sent to the Engine, so admission reuses `tokenized.token_ids.len()` and no attempt re-encodes. For a gRPC completion with client IDs, capacity-first admission uses those truncated IDs during probation even if `add_special_tokens` is omitted.
 - **HTTP chat** when the deployment lists the endpoint in `exact_text_endpoints` and `token_count_mode` is not `estimated`. The Router runs the same render + encode once per request before admission and includes the result as a prepared fact. This is a second tokenization that the Engine repeats, so it costs Router CPU (`vllm_router_agent_aware_token_prepare_seconds`, with `vllm_router_agent_aware_token_prepare_failures_total` for the fallback path) and it is only safe after the renderer/tokenizer equivalence below is verified. The count mirrors the Engine's left truncation, so `truncate_prompt_tokens` does not inflate it. Preparation is skipped for model pools excluded by `token_count_model_pools` and for requests without Program identity, so identity-free traffic never pays the second tokenization. Because the HTTP pool passes the Engine response through, a request with active tool calling (or `reasoning_effort`) can still be counted exactly: only the rendered prompt is needed here, while gRPC dispatch keeps its response-adapter checks.
 
 Before enabling `exact_text_endpoints`, verify that the Router's rendering and tokenization equal the Engine's for the deployed model, template and chat options. `examples/render_count.rs` performs that check on CPU against a fixture of conversations with Engine-side counts (no GPU required); a mismatch is also visible at runtime as a non-zero `vllm_router_agent_aware_context_token_observation_delta_ratio` and as fingerprint revocations (`vllm_router_agent_aware_context_token_revocations_total`).
@@ -285,7 +291,7 @@ maps gRPC targets to their Engine HTTP metrics endpoints for capacity accounting
 
 Every prepared count carries a fingerprint of the token-equivalence inputs (request model, Router frontend asset overrides, template options, encode backend). Per-request identity, sampling knobs and credentials are excluded. At completion the Router compares the prepared count with Engine `prompt_tokens`:
 
-- equal counts advance that fingerprint's probation; once `token_count_verification_settlements` matches have accumulated, exact mode applies its count to later requests;
+- equal counts advance that fingerprint's probation. Once `token_count_verification_settlements` matches have accumulated, exact mode uses the verified source for later requests. With capacity-first admission, eligible client IDs already use their count during probation with the `estimated` source.
 - any difference records `vllm_router_agent_aware_context_token_observation_delta_ratio`, revokes that fingerprint once, and returns its later requests to estimation **until the Router restarts**. There is no automatic cooldown or re-verification of revoked fingerprints in this implementation; later matching settlements do not restore trust or reinsert the fingerprint into the verified cache. After correcting the tokenizer/template mismatch, restart the Router to begin fresh probation. The revoked set is bounded; when it fills, that model pool falls back to estimation until restart while other pools keep their exact facts;
 - an Engine-observed count may replace a trusted prepared context immediately when the Program has no other in-flight or retained attempt; estimated inputs and overlapping attempts keep the two-observation shrink confirmation.
 

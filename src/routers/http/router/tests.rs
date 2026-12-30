@@ -8441,6 +8441,102 @@ async fn usage_filter_preserves_stream_framing_across_token_modes() {
 }
 
 #[tokio::test]
+async fn cold_program_admission_counts_http_token_ids_without_training_on_the_label() {
+    use crate::program_core::{TokenFactFallback, TokenFactSource};
+
+    let mut router = router_pointing_at("127.0.0.1:15002".parse().unwrap());
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        token_count_verification_settlements: 1,
+        ..Default::default()
+    }));
+    router.program_scheduler = Some(scheduler.clone());
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "prompt": vec![1; 48_640],
+        "add_special_tokens": false,
+        "truncate_prompt_tokens": 42_000,
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    }))
+    .unwrap();
+    let endpoint = "/v1/completions";
+    let pool = router.resolved_program_model_pool(None);
+    let prepared = router.prepared_token_facts(
+        request.exact_input_token_count(),
+        None,
+        None,
+        &pool.scheduler_key,
+        endpoint,
+    );
+    let arrival = ProgramArrival {
+        model_pool: &pool,
+        grpc_tokens: None,
+        identity: ProgramIdentityLookup::ResolveOnAdmission,
+        tokens: ProgramTokenEvidence {
+            prepared,
+            observable: true,
+        },
+    };
+    let completion = router
+        .acquire_program_completion(None, &request, None, endpoint, &arrival)
+        .await
+        .unwrap()
+        .unwrap();
+    let context = completion.dispatch().context_facts();
+    assert_eq!(context.tokens(), 42_000);
+    assert_eq!(context.source(), TokenFactSource::Estimated);
+    assert_eq!(context.shadow_tokens(), Some(42_000));
+    assert_eq!(
+        context.fallback(),
+        Some(TokenFactFallback::FingerprintUnverified)
+    );
+    assert_eq!(scheduler.diagnostics().verified_token_fingerprints, 0);
+    completion.observe_json(br#"{"usage":{"prompt_tokens":42000,"completion_tokens":1}}"#);
+    completion.finish(true);
+    assert_eq!(scheduler.diagnostics().verified_token_fingerprints, 1);
+    assert!(router.program_token_estimator.diagnostics().is_empty());
+}
+
+#[tokio::test]
+async fn cold_program_admission_counts_grpc_token_ids_after_truncation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut router = create_test_grpc_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.worker_registry.register(Arc::new(BasicWorker::new(
+        format!("grpc://{}", listener.local_addr().unwrap()),
+        WorkerType::Regular,
+    )));
+    router.pin_test_token_ids(vec![9]);
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        ..Default::default()
+    }));
+    router.program_scheduler = Some(scheduler.clone());
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "qwen3",
+        "prompt": vec![1; 48_640],
+        "truncate_prompt_tokens": 42_000,
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    }))
+    .unwrap();
+    // Hold the Engine response so we inspect the first admission before usage.
+    let dispatch = router.route_typed_request(None, &request, "/v1/completions", None);
+    tokio::pin!(dispatch);
+    let _connection = tokio::select! {
+        result = listener.accept() => result.unwrap(),
+        response = &mut dispatch => {
+            panic!("unexpected response before dispatch: {:?}", response.status())
+        }
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("dispatch timed out"),
+    };
+    let diagnostic = scheduler.diagnostics();
+    assert_eq!(diagnostic.verified_token_fingerprints, 0);
+    let program = &diagnostic.ranks[0].programs[0];
+    assert_eq!(program.context_tokens, 42_000);
+    assert_eq!(program.context_token_source, "estimated");
+    assert_eq!(program.shadow_context_tokens, Some(42_000));
+}
+
+#[tokio::test]
 async fn grpc_token_verification_uses_only_engine_prompt_info() {
     use crate::program_core::{
         ArrivalTokenFacts, TokenCountMode, TokenFacts, TokenizerFingerprint,
