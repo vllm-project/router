@@ -26,9 +26,10 @@
     Process:
     a. For each request, find the worker with the highest prefix match
     b. If match rate > cache_threshold:
-    Route to the worker with the most matching full KV blocks (likely has
-    relevant data cached). Among equals, prefer the longest served prompt
-    that this request continues, then the least loaded worker
+    Token keys: route to the worker with the most matching full KV blocks
+    (likely has relevant data cached). Among equals, prefer the most tokens
+    of served prompts that this request continues, then the lowest load.
+    Text keys: route to the worker with the highest match
     c. If match rate ≤ cache_threshold:
     Route to the worker with the lowest load
     d. Background maintenance:
@@ -103,8 +104,8 @@ struct CandidateMatch {
     keys: Vec<Arc<str>>,
     rate: f64,
     full_blocks: usize,
-    /// Matched tokens of prompts that continue one this worker served, such
-    /// as the next turn of a chat. The worker can also hold KV blocks of the
+    /// Tokens of the served prompts that these prompts continue, such as the
+    /// previous turn of a chat. The worker can also hold KV blocks of the
     /// response, which the tree does not record.
     continued_tokens: usize,
 }
@@ -446,19 +447,20 @@ impl CacheAwarePolicy {
             let mut continued_tokens = 0usize;
             let mut input = 0usize;
             for key in &keys {
-                let (hit, continues) = tree.prefix_match_tenant_continuation(key, worker.url());
+                let (hit, continued) = tree.prefix_match_tenant_continuation(key, worker.url());
                 // The ASCII identity prefix isolates caches but earns no
                 // token credit, including partial matches between digests.
-                let (hit_tokens, input_tokens) = cache_routing::token_prefix_counts(
-                    &key[scope_prefix.len()..],
-                    hit.saturating_sub(scope_prefix.len()),
-                );
+                let count = |chars: usize| {
+                    cache_routing::token_prefix_counts(
+                        &key[scope_prefix.len()..],
+                        chars.saturating_sub(scope_prefix.len()),
+                    )
+                };
+                let (hit_tokens, input_tokens) = count(hit);
                 matched += hit_tokens;
                 // The engine always computes the last prompt token.
                 full_blocks += hit_tokens.min(input_tokens - 1) / KV_BLOCK_TOKENS;
-                if continues {
-                    continued_tokens += hit_tokens;
-                }
+                continued_tokens += count(continued).0;
                 input += input_tokens;
             }
             let rate = if input == 0 {

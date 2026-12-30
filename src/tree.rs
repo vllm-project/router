@@ -672,38 +672,51 @@ impl Tree {
         self.prefix_match_tenant_state(text, tenant).0
     }
 
-    /// Like `prefix_match_tenant_char_count`, and whether `text` continues
-    /// past the end of an entry of this tenant instead of leaving it midway.
-    /// An entry that already has a longer one for this tenant does not count.
+    /// Like `prefix_match_tenant_char_count`, and the length of the longest
+    /// entry of this tenant that `text` continues. It is 0 if there is none,
+    /// or if the tenant already has a longer entry below that one.
     pub(crate) fn prefix_match_tenant_continuation(
         &self,
         text: &str,
         tenant: &str,
-    ) -> (usize, bool) {
-        let (matched_chars, node, tenant_id, past_node) =
+    ) -> (usize, usize) {
+        let (matched_chars, _, tenant_id, last_entry) =
             self.prefix_match_tenant_state(text, tenant);
-        let continues = past_node
-            && matched_chars > 0
-            && node.entry_ends.read().contains(&tenant_id)
-            && !node.children.iter().any(|child| {
-                child
-                    .tenant_last_access_time
-                    .contains_key(tenant_id.as_ref())
-            });
-        (matched_chars, continues)
+        let continued_chars = last_entry
+            .filter(|(node, _)| !Self::has_longer_entry(node, &tenant_id))
+            .map_or(0, |(_, chars)| chars);
+        (matched_chars, continued_chars)
     }
 
-    /// The last element is whether `text` goes on past the end of the
-    /// returned node.
+    /// Whether an entry of `tenant` ends below `node`. Without eviction every
+    /// path of a tenant leads to one, so this stops after a few nodes.
+    fn has_longer_entry(node: &NodeRef, tenant: &TenantId) -> bool {
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            for child in node.children.iter() {
+                if child.entry_ends.read().contains(tenant) {
+                    return true;
+                }
+                if child.tenant_last_access_time.contains_key(tenant.as_ref()) {
+                    stack.push(Arc::clone(child.value()));
+                }
+            }
+        }
+        false
+    }
+
+    /// The last element is the deepest node on the path where an entry of
+    /// `tenant` ends before `text` does, with the characters up to there.
     fn prefix_match_tenant_state(
         &self,
         text: &str,
         tenant: &str,
-    ) -> (usize, NodeRef, TenantId, bool) {
+    ) -> (usize, NodeRef, TenantId, Option<(NodeRef, usize)>) {
         let tenant_id = intern_tenant(tenant);
         let mut remaining = text;
         let mut matched_chars = 0;
         let mut previous = Arc::clone(&self.root);
+        let mut last_entry = None;
         while !remaining.is_empty() {
             let first_char = remaining.chars().next().unwrap();
             let Some(matched_node) = previous
@@ -726,11 +739,14 @@ impl Tree {
             matched_chars += shared_chars;
             previous = matched_node;
             if shared_chars != node_chars {
-                return (matched_chars, previous, tenant_id, false);
+                break;
             }
             remaining = advance_by_chars(remaining, shared_chars);
+            if !remaining.is_empty() && previous.entry_ends.read().contains(&tenant_id) {
+                last_entry = Some((Arc::clone(&previous), matched_chars));
+            }
         }
-        (matched_chars, previous, tenant_id, !remaining.is_empty())
+        (matched_chars, previous, tenant_id, last_entry)
     }
 
     /// Return the list of tenants for which this node is a leaf.
@@ -1146,29 +1162,33 @@ mod tests {
         // Another tenant's longer entry must not hide the end of a's entry.
         tree.insert("chat turn1 turn2", "b");
         let check = |text| tree.prefix_match_tenant_continuation(text, "a");
-        assert_eq!(check("chat turn1 next"), (10, true));
-        assert_eq!(check("chat turn1"), (10, false));
+        assert_eq!(check("chat turn1 next"), (10, 10));
+        assert_eq!(check("chat turn1"), (10, 0));
         // Leaves an entry midway, inside a node and at a split.
-        assert_eq!(check("chat turX"), (8, false));
-        assert_eq!(check("chat new"), (5, false));
+        assert_eq!(check("chat turX"), (8, 0));
+        assert_eq!(check("chat new"), (5, 0));
 
         tree.insert("chat turn1 turn2", "a");
-        assert_eq!(check("chat turn1 next"), (11, false));
+        assert_eq!(check("chat turn1 next"), (11, 0));
     }
 
     #[test]
-    fn eviction_does_not_turn_a_shared_prefix_into_the_end_of_an_entry() {
+    fn eviction_leftovers_neither_create_nor_hide_the_end_of_an_entry() {
         let tree = Tree::new();
         tree.insert("shared one", "a");
         tree.insert("shared two", "a");
-        // The first entry of b ends where the longer one goes on.
         tree.insert("chat", "b");
-        tree.insert("chat longer", "b");
-        // Leaves only "shared " for a and "chat" for b.
-        tree.evict_tenant_by_size(7);
+        tree.insert("chat longer one", "b");
+        tree.insert("chat longer two", "b");
         let check = |text, tenant| tree.prefix_match_tenant_continuation(text, tenant);
-        assert_eq!(check("shared next", "a"), (7, false));
-        assert_eq!(check("chat next", "b"), (4, true));
+        assert_eq!(check("chat next", "b"), (5, 0));
+        // Leaves "chat" and " longer " for b. No longer entry remains.
+        tree.evict_tenant_by_size(12);
+        assert_eq!(check("chat next", "b"), (5, 4));
+        assert_eq!(check("chat, next", "b"), (4, 4));
+        // Leaves only "shared " for a, which is not an entry.
+        tree.evict_tenant_by_size(7);
+        assert_eq!(check("shared next", "a"), (7, 0));
 
         // The evicted end of b must not come back when b passes this node
         // again. The entry of a keeps the node alive.
@@ -1182,7 +1202,7 @@ mod tests {
         tree.evict_tenant_by_size(4);
         assert_eq!(
             tree.prefix_match_tenant_continuation("chat next", "b"),
-            (4, false)
+            (4, 0)
         );
     }
 
