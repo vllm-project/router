@@ -23,7 +23,7 @@ use crate::routers::http::{
 use axum::{
     body::Body,
     http::{
-        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
         HeaderMap, HeaderValue, Method, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -639,42 +639,23 @@ impl Router {
             }
         };
 
-        // Add X-data-parallel-rank header for DP-aware routing
-        request_builder = dp_utils::add_dp_rank_header(request_builder, worker.dp_rank());
-
-        // Add JSON body if not null/empty
-        if !body.is_null() {
+        let observe_usage = program_completion.is_some() || kv_attempt.is_some();
+        let body_reencoded = !body.is_null();
+        if body_reencoded {
             request_builder = request_builder.json(&body);
         }
 
-        let observe_usage = program_completion.is_some() || kv_attempt.is_some();
-        if let Some(headers) = headers {
-            let sanitized = header_utils::sanitize_request_headers(headers);
-            for (name, value) in &sanitized {
-                // Re-encoding JSON can invalidate digests of the original body.
-                if name == CONTENT_LENGTH
-                    || name == CONTENT_TYPE
-                    || matches!(
-                        name.as_str(),
-                        "content-digest" | "repr-digest" | "digest" | "content-md5"
-                    )
-                    || (self.api_key.is_some() && name == http::header::AUTHORIZATION)
-                    || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
-                    || (observe_usage && name == http::header::ACCEPT_ENCODING)
-                    || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
-                {
-                    continue;
-                }
-                request_builder = request_builder.header(name, value);
-            }
-        }
-        if observe_usage {
-            // Program and KV observers read JSON or SSE bytes without decompression.
-            request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
-        }
-        if let Some(ref key) = self.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
-        }
+        request_builder = header_utils::apply_forwarded_request_headers(
+            request_builder,
+            headers,
+            header_utils::ForwardedRequestHeaders {
+                api_key: self.api_key.as_deref(),
+                dp_rank: worker.dp_rank(),
+                identity_encoding: observe_usage,
+                body_reencoded,
+                router_owned: &[],
+            },
+        );
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
@@ -702,12 +683,34 @@ impl Router {
                         .as_ref()
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
+                if status.is_success()
+                    && observe_usage
+                    && response
+                        .headers()
+                        .get_all(CONTENT_ENCODING)
+                        .iter()
+                        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+                {
+                    if let Some(attempt) = &kv_attempt {
+                        observe_unavailable(attempt, status, UnavailableReason::ResponseError);
+                    }
+                    if let Some(completion) = &program_completion {
+                        completion.finish(false);
+                    }
+                    outcome.record(false);
+                    RouterMetrics::record_request_error(path, "backend_error");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Backend ignored Accept-Encoding: identity for an observed response",
+                    )
+                        .into_response();
+                }
                 // OutcomeStream settles 2xx when the body ends. Conditional
                 // requests can return 304 without a worker failure.
                 let outcome = if status.is_success() {
                     Some(outcome)
                 } else {
-                    outcome.record(!status.is_server_error());
+                    outcome.record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
                     None
                 };
                 if status.is_success() {

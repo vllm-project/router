@@ -2769,6 +2769,7 @@ async fn test_route_transparent_forwards_client_headers_in_all_modes() {
     for name in digests {
         headers.insert(name, HeaderValue::from_static("original-body-digest"));
     }
+    headers.insert("content-encoding", HeaderValue::from_static("gzip"));
     headers.insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
     for epd in [false, true] {
         let (router, server) = header_echo_router(None, epd, None).await;
@@ -2783,6 +2784,10 @@ async fn test_route_transparent_forwards_client_headers_in_all_modes() {
             for name in digests {
                 assert!(!echoed.contains_key(name), "{name} forwarded; {context}");
             }
+            assert!(
+                !echoed.contains_key("content-encoding"),
+                "stale content-encoding forwarded; {context}"
+            );
             assert_eq!(
                 header_values(&echoed, "want-content-digest"),
                 ["sha-256=1"],
@@ -2983,6 +2988,101 @@ async fn test_route_transparent_not_modified_keeps_worker_available() {
     assert!(exported.contains("vllm_router_requests_total{route=\"unmatched\"} 10"));
     assert!(!exported.contains("error_type=\"backend_error\""));
     assert!(!exported.contains("vllm_router_generate_duration_seconds_count"));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_unfollowed_3xx_counts_as_worker_failure() {
+    let app = axum::Router::new().fallback(|| async { StatusCode::MULTIPLE_CHOICES });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    router.worker_registry.register(worker.clone());
+
+    let mut saw_worker_response = false;
+    for _ in 0..10 {
+        let response = router
+            .route_transparent(
+                None,
+                "/static/app.js",
+                &Method::GET,
+                serde_json::Value::Null,
+            )
+            .await;
+        if response.status() == StatusCode::MULTIPLE_CHOICES {
+            saw_worker_response = true;
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    assert!(saw_worker_response);
+    assert!(!worker.is_available());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_rejects_compressed_observed_response() {
+    let received_encodings = Arc::new(Mutex::new(Vec::new()));
+    let encodings = received_encodings.clone();
+    let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+        let encodings = encodings.clone();
+        async move {
+            let received = headers
+                .get_all(http::header::ACCEPT_ENCODING)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(",");
+            encodings.lock().push(received);
+            Response::builder()
+                .header(http::header::CONTENT_ENCODING, "gzip")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00]))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for stream in [false, true] {
+        let mut router = router_pointing_at(address);
+        let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+        router.program_scheduler = Some(scheduler);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+        let body = serde_json::json!({
+            "model": "m",
+            "input": "hello",
+            "stream": stream,
+            "vllm_xargs": {
+                "agentic_context": {"program_id": "p", "expected_resume": true}
+            }
+        });
+        let response = router
+            .route_transparent(Some(&headers), "/v1/responses", &Method::POST, body)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "stream={stream}"
+        );
+    }
+    {
+        let received = received_encodings.lock();
+        assert_eq!(
+            received.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["identity", "identity"]
+        );
+    }
     server.abort();
     let _ = server.await;
 }
