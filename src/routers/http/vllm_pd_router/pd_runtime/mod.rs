@@ -19,8 +19,10 @@ pub(super) struct AuthorizedTurn<'a> {
 }
 
 /// Cold HTTP prep shares the Program queue deadline until Prefill can start.
+/// Decode-only completion batches skip the Prefill semaphore, so `permit` is
+/// absent then; the deadline still covers Decode preparation.
 pub(super) struct ProgramPrefill {
-    permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     deadline: tokio::time::Instant,
 }
 
@@ -34,6 +36,19 @@ pub(super) enum PdStart<'a> {
 }
 
 impl PdRuntime {
+    /// Worker credential used by P/D HTTP dispatch. A router-level key wins;
+    /// otherwise keep the existing OPENAI_API_KEY deployment mechanism.
+    pub(super) fn worker_api_key(&self) -> Option<String> {
+        self.pd_router
+            .worker_api_key()
+            .map(str::to_owned)
+            .or_else(|| {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .filter(|key| !key.is_empty())
+            })
+    }
+
     pub(super) async fn execute(
         &self,
         request: Value,

@@ -104,6 +104,7 @@ pub struct ServiceRegistry {
     prefill_instances: Arc<Instances>,
     decode_instances: Arc<Instances>,
     shutdown_tx: Option<broadcast::Sender<()>>,
+    pub(super) bound_endpoint: Option<String>,
     /// Set on first MoRI-IO registration; subsequent mismatches are rejected.
     pub moriio_transfer_mode: Arc<OnceLock<MoriIOTransferMode>>,
     next_generation: Arc<AtomicU64>,
@@ -181,6 +182,7 @@ impl ServiceRegistry {
             prefill_instances: Arc::new(Mutex::new(HashMap::new())),
             decode_instances: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx: None,
+            bound_endpoint: None,
             moriio_transfer_mode: Arc::new(OnceLock::new()),
             next_generation: Arc::new(AtomicU64::new(1)),
         }
@@ -238,35 +240,34 @@ impl ServiceRegistry {
         bind_address: &str,
         kv_connector: KvConnector,
     ) -> Result<(), String> {
-        info!(
-            "Starting vLLM service discovery listener on {}",
-            bind_address
-        );
+        // The caller must know if the address is unavailable before it starts
+        // waiting for registrations. Only the receive loop runs in the background.
+        if bind_address.contains('\0') {
+            return Err("ZMQ bind address contains a null byte".into());
+        }
+        let router_socket = zmq::Context::new()
+            .socket(zmq::ROUTER)
+            .map_err(|e| format!("Failed to create ZMQ discovery socket: {e}"))?;
+        router_socket
+            .bind(&format!("tcp://{bind_address}"))
+            .map_err(|e| format!("Failed to bind ZMQ socket to {bind_address}: {e}"))?;
+        let endpoint = router_socket
+            .get_last_endpoint()
+            .map_err(|e| format!("Failed to read ZMQ endpoint for {bind_address}: {e}"))?
+            .map_err(|_| "ZMQ discovery endpoint is not UTF-8")?;
+        info!("ZMQ service discovery bound to {endpoint}");
 
+        self.shutdown();
         let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
         self.shutdown_tx = Some(shutdown_tx);
+        self.bound_endpoint = Some(endpoint);
 
         let prefill_instances = Arc::clone(&self.prefill_instances);
         let decode_instances = Arc::clone(&self.decode_instances);
         let moriio_transfer_mode = Arc::clone(&self.moriio_transfer_mode);
         let next_generation = Arc::clone(&self.next_generation);
-        let bind_addr = bind_address.to_string();
 
         tokio::spawn(async move {
-            // Initialize ZMQ context and socket
-            let context = zmq::Context::new();
-            let router_socket = context.socket(zmq::ROUTER).unwrap();
-
-            if let Err(e) = router_socket.bind(&format!("tcp://{}", bind_addr)) {
-                warn!("Failed to bind ZMQ socket to {}: {}", bind_addr, e);
-                return;
-            }
-
-            info!("ZMQ service discovery bound to tcp://{}", bind_addr);
-
-            // Set non-blocking mode for graceful shutdown
-            router_socket.set_rcvtimeo(1000).unwrap(); // 1 second timeout
-
             loop {
                 // Check for shutdown signal
                 if shutdown_rx.try_recv().is_ok() {
@@ -705,6 +706,34 @@ impl Drop for ServiceRegistry {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wildcard_discovery_listener_owns_its_port_on_return() {
+        let mut registry = ServiceRegistry::new();
+        registry
+            .start_listener("127.0.0.1:*", KvConnector::Nixl)
+            .await
+            .unwrap();
+        let address = registry
+            .bound_endpoint
+            .as_deref()
+            .unwrap()
+            .strip_prefix("tcp://")
+            .unwrap();
+        let error = std::net::TcpListener::bind(address).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_a_null_byte_before_binding() {
+        let mut registry = ServiceRegistry::new();
+        let error = registry
+            .start_listener("127.0.0.1:\0", KvConnector::Nixl)
+            .await
+            .unwrap_err();
+        assert!(error.contains("null byte"), "{error}");
+        assert!(registry.bound_endpoint.is_none());
+    }
 
     fn make_moriio_msgpack(service_type: &str, transfer_mode: &str) -> Vec<u8> {
         // rmp_serde::to_vec_named produces msgpack — suitable for our deserializer.

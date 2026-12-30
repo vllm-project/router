@@ -1,11 +1,11 @@
-use super::types::{
-    ObservedStageDecision, PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision,
-};
+use super::types::{PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision};
 use super::worker::with_sampled_load;
+use crate::core::worker::PrefillActivity;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
 use crate::session_affinity::{PinRequest, RouteResult};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -67,6 +67,7 @@ fn stage_pick_excluding(
     allowed.get(chosen).copied()
 }
 
+/// The optional index identifies the preferred Prefill before hotspot diversion.
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
     stage: Stage,
@@ -75,7 +76,7 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<ObservedStageDecision> {
+) -> Option<(StageDecision, Option<KvDecisionReceipt>, Option<usize>)> {
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
@@ -133,17 +134,70 @@ pub(super) fn select_stage(
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
-            // P follows actual token work across the full eligible pool;
-            // decode session affinity must never filter or pin prefill.
-            if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
-                let (input, tokens, _) = &inputs[picked];
+            if let Some(mut picked) = kv.pick_prefill(&costs, &occupancy) {
+                let preferred = picked;
+                let credit = |i: usize| {
+                    inputs[i]
+                        .1
+                        .iter()
+                        .map(|ids| ids.len() as u64)
+                        .sum::<u64>()
+                        .saturating_sub(work[i].new_prefill_tokens)
+                };
+                // Only reconsider a busy prefix winner. Equal-width ranks can
+                // also share backlog once all execution slots are in use.
+                if !context.probe
+                    && indices.len() > 1
+                    && work[picked].has_prefix
+                    && credit(picked) > 0
+                {
+                    use PrefillActivity::{Available, Hot};
+
+                    let now = std::time::Instant::now();
+                    let activity = |i: usize| {
+                        workers[indices[i]]
+                            .load_state()
+                            .map(|load| load.prefill_activity(occupancy[i], now))
+                    };
+                    if activity(picked) == Some(Hot) {
+                        let mut peers: SmallVec<[_; 8]> = (0..indices.len())
+                            .filter(|&i| i != picked && activity(i) == Some(Available))
+                            .collect();
+                        if peers.is_empty() {
+                            let width = |i: usize| {
+                                workers[indices[i]]
+                                    .load_state()?
+                                    .prefill_window
+                                    .get()
+                                    .copied()
+                            };
+                            let limit = width(picked);
+                            let least = occupancy.iter().copied().min().unwrap_or_default();
+                            if least < occupancy[picked]
+                                && limit.is_some()
+                                && (0..indices.len()).all(|i| width(i) == limit)
+                            {
+                                peers.extend((0..indices.len()).filter(|&i| occupancy[i] == least));
+                            }
+                        }
+                        picked = match peers.as_slice() {
+                            [] => picked,
+                            [only] => *only,
+                            _ => {
+                                let scores: SmallVec<[_; 8]> =
+                                    peers.iter().map(|&i| costs[i]).collect();
+                                let requests: SmallVec<[_; 8]> =
+                                    peers.iter().map(|&i| occupancy[i]).collect();
+                                kv.pick_prefill(&scores, &requests)
+                                    .map_or(picked, |i| peers[i])
+                            }
+                        };
+                    }
+                }
+                let (input, _, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
-                let credited_tokens = tokens
-                    .iter()
-                    .map(|ids| ids.len() as u64)
-                    .sum::<u64>()
-                    .saturating_sub(new_tokens);
+                let credited_tokens = credit(picked);
                 let outcome = if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
@@ -186,6 +240,7 @@ pub(super) fn select_stage(
                             started,
                         )
                     }),
+                    (picked != preferred).then(|| indices[preferred]),
                 ));
             }
             // pick_prefill refused the candidates (non-finite or misaligned
@@ -412,5 +467,6 @@ pub(super) fn select_stage(
                 started,
             )
         }),
+        None,
     ))
 }

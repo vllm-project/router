@@ -739,8 +739,9 @@ fn source_state_waits_for_root_proof_after_live_and_replay_recovery() {
 #[test]
 fn source_state_forgets_hash_rejection_after_successful_replay() {
     use crate::kv_index::source::test_support::event_batch;
-    let index = full_binding(target("declared"), BLOCK_SIZE);
-    let stream = EventStream::new(Arc::new(index));
+    use crate::policies::TieredMatchProvider;
+    let index = Arc::new(full_binding(target("declared"), BLOCK_SIZE));
+    let stream = EventStream::new(index.clone());
     let lease = stream.begin_replay().unwrap();
     let mut bad = store_prompt();
     bad.block_hashes[0] = crate::kv_index::wire::ExternalBlockHash::Int(42);
@@ -756,10 +757,31 @@ fn source_state_forgets_hash_rejection_after_successful_replay() {
         .restart_replay(lease, false, Reason::ValidationFailed)
         .unwrap();
     assert_eq!(stream.metric_state(lease), Some("fallback"));
+    assert!(index.hash_contract_failed(0));
+    assert!(!index.hash_contract_failed(1));
+    // An empty replay may restore visibility, but proves nothing about hashes.
+    stream.finish_replay(lease, 0).unwrap();
+    stream
+        .suspend_for_replay(lease, Reason::SequenceGap)
+        .unwrap();
+    assert_eq!(stream.metric_state(lease), Some("degraded"));
+    assert!(index.hash_contract_failed(0));
+
+    let lease = stream.begin_replay().unwrap();
+    assert!(index.hash_contract_failed(0));
+    let mut unrelated = store_prompt();
+    unrelated.group_idx = Some(42);
+    let invalid = event_batch(vec![KVEvent::BlockStored(unrelated)]);
+    assert!(stream.apply_next_batch(lease, 0, Some(&invalid)).is_err());
+    assert!(index.hash_contract_failed(0));
+    stream
+        .restart_replay(lease, false, Reason::ValidationFailed)
+        .unwrap();
     let store = event_batch(vec![KVEvent::BlockStored(store_prompt())]);
     stream.apply_next_batch(lease, 0, Some(&store)).unwrap();
     stream.finish_replay(lease, 1).unwrap();
     assert_eq!(stream.metric_state(lease), Some("exact"));
+    assert!(!index.hash_contract_failed(0));
     stream
         .suspend_for_replay(lease, Reason::SequenceGap)
         .unwrap();

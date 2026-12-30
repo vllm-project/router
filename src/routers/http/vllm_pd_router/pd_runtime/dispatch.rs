@@ -3,13 +3,13 @@ use super::*;
 use std::future::Future;
 
 async fn prepare_before_dispatch<T>(
-    program: Option<&ProgramPrefill>,
+    deadline: Option<tokio::time::Instant>,
     prepare: impl Future<Output = T>,
 ) -> Result<T, PdRequestError> {
-    let Some(program) = program else {
+    let Some(deadline) = deadline else {
         return Ok(prepare.await);
     };
-    pd_program_adapter::within_queue_deadline(program.deadline, prepare)
+    pd_program_adapter::within_queue_deadline(deadline, prepare)
         .await
         .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
@@ -139,6 +139,27 @@ impl PdRuntime {
             )
                 .into_response());
         }
+        let deadline = program_prefill.as_ref().map(|program| program.deadline);
+        // One kv_transfer_params describes one engine request's KV; vLLM answers
+        // with the first prompt's and applies it to every prompt in Decode.
+        if self.skip_copied_completion_prefill(path, &original_request, prefill_worker.as_ref()) {
+            // Prefill never runs: drop any Program Prefill permit and keep the
+            // queue deadline.
+            drop(program_prefill);
+            return self
+                .dispatch_decode_only(
+                    original_request,
+                    decode_worker,
+                    path,
+                    headers,
+                    &attempt,
+                    commit,
+                    deadline,
+                    request_metrics,
+                    profiling,
+                )
+                .await;
+        }
 
         // The encoder rewrites the body before dispatch, but a deferred
         // commitment scores the request the client sent: `prepare_decode_inputs`
@@ -154,7 +175,7 @@ impl PdRuntime {
         // published embeddings break encoder-disaggregated workers.
         let (original_request, mut ec_transfers) = if path == "/v1/chat/completions" {
             if let Some(epd) = &self.epd {
-                let api_key = std::env::var("OPENAI_API_KEY").ok();
+                let api_key = self.worker_api_key();
                 let preparing = epd.prepare(
                     &self.http_client,
                     original_request,
@@ -162,7 +183,7 @@ impl PdRuntime {
                     headers,
                     api_key.as_deref(),
                 );
-                match prepare_before_dispatch(program_prefill.as_ref(), preparing).await {
+                match prepare_before_dispatch(deadline, preparing).await {
                     Ok(Ok(prepared)) => prepared,
                     Ok(Err(error)) => return Ok(error.into_response()),
                     Err(error) => return Err(error.into()),
@@ -276,25 +297,30 @@ impl PdRuntime {
         );
 
         let dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
-        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+        let prepared = prepare_before_dispatch(deadline, async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
+            let worker_api_key = self.worker_api_key();
             let builder = self
                 .pd_router
                 .client
                 .post(&prefill_url)
                 .header("Content-Type", "application/json")
-                .header(
-                    "Authorization",
-                    format!(
-                        "Bearer {}",
-                        std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                    ),
-                )
-                .header("X-Request-Id", &request_id);
-            let builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+                .header("X-Request-Id", &request_id)
+                .json(&prefill_request);
+            let builder = header_utils::apply_forwarded_request_headers(
+                builder,
+                headers,
+                header_utils::ForwardedRequestHeaders {
+                    api_key: worker_api_key.as_deref(),
+                    dp_rank: prefill_dp_rank,
+                    identity_encoding: true,
+                    body_reencoded: true,
+                    router_owned: &["x-request-id"],
+                },
+            );
             dispatch.in_scope(|| {
                 otel_http::prepare_client_request(
-                    builder.json(&prefill_request),
+                    builder,
                     headers,
                     ClientRequestOptions {
                         method: "POST",
@@ -321,7 +347,7 @@ impl PdRuntime {
                 &prefill_base_url,
                 &attempt,
                 &mut profiling.prefill,
-                program_prefill.map(|program| program.permit),
+                program_prefill.and_then(|program| program.permit),
             )
             .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
@@ -460,6 +486,125 @@ impl PdRuntime {
         .await
     }
 
+    /// Decode copies the Prefill response's kv_transfer_params, which vLLM fills
+    /// from the first prompt. NIXL push pairs each prompt by transfer_id from a
+    /// cached identity. Mooncake and MoRI-IO WRITE do that pairing on vLLM 0.36.0
+    /// and later (`_set_prompt_transfer_id`); older engines share the router's
+    /// one transfer_id, so those batches stay Decode-only until a version check.
+    pub(in crate::routers::http::vllm_pd_router) fn decode_copies_prefill_handoff(
+        &self,
+        prefill_worker: &dyn Worker,
+    ) -> bool {
+        match self.kv_connector {
+            KvConnector::Nixl => self
+                .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
+                .is_none(),
+            KvConnector::MoriIO | KvConnector::MooncakeV2 | KvConnector::Mooncake => true,
+        }
+    }
+
+    /// Completions with more than one engine request skip Prefill when Decode
+    /// would copy one handoff. Program uses this before `reserve_prefill`.
+    pub(super) fn skip_copied_completion_prefill(
+        &self,
+        path: &str,
+        request: &Value,
+        prefill_worker: &dyn Worker,
+    ) -> bool {
+        path == "/v1/completions"
+            && pd_program_adapter::completion_prompt_count(request) > 1
+            && self.decode_copies_prefill_handoff(prefill_worker)
+    }
+
+    /// Release P and send the request to Decode without a KV handoff, as the
+    /// prefill bypass does. Decode computed every prompt, so its usage stands.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_decode_only(
+        &self,
+        mut request: Value,
+        mut decode_worker: Arc<dyn Worker>,
+        path: &str,
+        headers: Option<&HeaderMap>,
+        attempt: &PdAttempt,
+        commit: Option<&DecodeCommitInput>,
+        deadline: Option<tokio::time::Instant>,
+        request_metrics: &mut RequestMetrics<'_>,
+        profiling: &mut RequestProfiling,
+    ) -> Result<Response, PdDispatchError> {
+        debug!("vLLM P/D: several completion prompts cannot share one KV handoff; Decode only");
+        attempt.finish_prefill();
+        if let Some(observation) = attempt.kv_observation() {
+            observation.record_once(Err(UnavailableReason::PdUsageNotComparable));
+        }
+        if let Some(object) = request.as_object_mut() {
+            object.remove("kv_transfer_params");
+        }
+        // Decode is this request's first dispatch, so the Program queue
+        // deadline covers its preparation as it covers Prefill's on P/D.
+        let prepared = prepare_before_dispatch(deadline, async {
+            if let Some(commit) = commit {
+                decode_worker = self
+                    .select_and_commit_decode(attempt, commit, &request, headers, false)
+                    .await?;
+            }
+            profiling.decode = self.profiler.start(decode_worker.base_url()).await;
+            Ok::<_, (StatusCode, String)>(())
+        })
+        .await;
+        match prepared {
+            Ok(Ok(())) => {}
+            Ok(Err((status, message))) => {
+                RouterMetrics::record_pd_error("server_selection");
+                request_metrics.record();
+                return Ok((status, message).into_response());
+            }
+            Err(error) => {
+                self.profiler
+                    .stop_detached(decode_worker.base_url(), profiling.decode.take());
+                return Err(error.into());
+            }
+        }
+        let base = decode_worker.base_url().to_owned();
+        let url = decode_worker.endpoint_url(path);
+        attempt.begin_decode();
+        let id = Uuid::new_v4().to_string();
+        let target = (url.as_str(), decode_worker.dp_rank());
+        let response = self
+            .send_http_decode(target, &id, (&request, path, headers))
+            .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
+            .await
+            .map_err(|error| {
+                attempt.finish_decode();
+                PdRequestError::from_reqwest(PdPhase::Decode, error)
+            })?;
+        request_metrics.record();
+        RouterMetrics::record_pd_decode_request(&base);
+        let status = response.status();
+        if !status.is_success() {
+            RouterMetrics::record_pd_decode_error(&base);
+            attempt.finish_decode();
+            return Err(PdDispatchError::http(PdPhase::Decode, response));
+        }
+        self.profiler.stop_detached(&base, profiling.decode.take());
+        let mut response_headers = header_utils::preserve_response_headers(response.headers());
+        response_headers.remove(http::header::CONTENT_LENGTH);
+        let body = if request["stream"] == true {
+            Body::from_stream(decode_stream(response.bytes_stream()))
+        } else {
+            match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
+                .await
+                .map_err(|error| PdRequestError::from_reqwest(PdPhase::Decode, error))?
+            {
+                ResponseBody::Buffered(bytes) => {
+                    attempt.finish_decode();
+                    Body::from(bytes)
+                }
+                ResponseBody::Passthrough(body) => body,
+            }
+        };
+        response_with_body(status, &response_headers, body).map_err(Into::into)
+    }
+
     /// Static Mooncake can fail either leg first. Transfer the unfinished
     /// leg and its profile to the drain so the error path releases only its own load.
     async fn overlap_mooncake<F>(
@@ -558,25 +703,31 @@ impl PdRuntime {
         let decode_dp_rank = decode_worker.dp_rank();
         let prefill_url = prefill_worker.endpoint_url(path);
         let decode_url = decode_worker.endpoint_url(path);
-        let auth = format!(
-            "Bearer {}",
-            std::env::var("OPENAI_API_KEY").unwrap_or_default()
-        );
+        let worker_api_key = self.worker_api_key();
         let prepare_stage =
             |stage: KvDecisionStage, url: &str, rank: Option<usize>, request: &Value| {
-                let builder = dp_utils::add_dp_rank_header(
-                    self.pd_router
-                        .client
-                        .post(url)
-                        .header("Content-Type", "application/json")
-                        .header("Authorization", auth.as_str())
-                        .header("X-Request-Id", request_id.as_str()),
-                    rank,
+                let builder = self
+                    .pd_router
+                    .client
+                    .post(url)
+                    .header("Content-Type", "application/json")
+                    .header("X-Request-Id", request_id.as_str())
+                    .json(request);
+                let builder = header_utils::apply_forwarded_request_headers(
+                    builder,
+                    headers,
+                    header_utils::ForwardedRequestHeaders {
+                        api_key: worker_api_key.as_deref(),
+                        dp_rank: rank,
+                        identity_encoding: true,
+                        body_reencoded: true,
+                        router_owned: &["x-request-id"],
+                    },
                 );
                 let dispatch = attempt.dispatch_span(stage);
                 let prepared = dispatch.in_scope(|| {
                     otel_http::prepare_client_request(
-                        builder.json(request),
+                        builder,
                         headers,
                         ClientRequestOptions {
                             method: "POST",
@@ -590,7 +741,8 @@ impl PdRuntime {
                 prepared.send().instrument(dispatch)
             };
 
-        let prepared = prepare_before_dispatch(program_prefill.as_ref(), async {
+        let deadline = program_prefill.as_ref().map(|program| program.deadline);
+        let prepared = prepare_before_dispatch(deadline, async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
             profiling.decode = self.profiler.start(&decode_base_url).await;
             let prefill = prepare_stage(
@@ -619,7 +771,7 @@ impl PdRuntime {
             }
         };
         attempt.begin_decode();
-        let prefill_permit = program_prefill.map(|program| program.permit);
+        let prefill_permit = program_prefill.and_then(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),
@@ -694,5 +846,28 @@ impl PdRuntime {
             request_metrics,
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[test]
+fn completion_prompt_count_follows_the_vllm_renderer() {
+    for (request, count) in [
+        (json!({"prompt": "a"}), 1),
+        (json!({"prompt": ["a"]}), 1),
+        (json!({"prompt": [1, 2]}), 1),
+        (json!({"prompt": [[1, 2]]}), 1),
+        (json!({"prompt": ["a", "b"]}), 2),
+        (json!({"prompt": [[1], [2], [3]]}), 3),
+        (json!({"prompt": "a", "prompt_embeds": null}), 1),
+        (json!({"prompt": "a", "prompt_embeds": "AAAA"}), 2),
+        (json!({"prompt": "a", "prompt_embeds": ["AAAA", "BBBB"]}), 3),
+    ] {
+        assert_eq!(
+            pd_program_adapter::completion_prompt_count(&request),
+            count,
+            "{request}"
+        );
     }
 }

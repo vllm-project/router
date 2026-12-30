@@ -176,6 +176,7 @@ pub(crate) type ObservedStageDecision = (StageDecision, Option<KvDecisionReceipt
 #[derive(Debug, Clone)]
 pub(crate) struct ObservedPdSelection {
     pub prefill: StageDecision,
+    pub diverted_from: Option<std::sync::Weak<dyn Worker>>,
     pub decode: StageDecision,
     pub prefill_trace: Option<KvDecisionTrace>,
     pub decode_trace: Option<KvDecisionTrace>,
