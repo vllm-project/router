@@ -164,7 +164,7 @@ fn grpc_prefill_rank_known(
     // gRPC routes global engine IDs. Router expands an unpinned URL from
     // zero, which need not be the first engine served by this frontend.
     match crate::backend::parse_dp_rank(url) {
-        Some(rank) => rank == first || (first == 0 && rank < local),
+        Some(rank) => rank >= first && rank - first < local,
         None if dp_size > 1 => first == 0 && dp_size <= local as usize,
         None => local == 1,
     }
@@ -4101,7 +4101,9 @@ mod admission_tests {
         assert!(!grpc_prefill_rank_known("grpc://p", 2, &dp));
         assert!(!grpc_prefill_rank_known("grpc://p@0", 2, &dp));
         assert!(grpc_prefill_rank_known("grpc://p@1", 2, &dp));
+        assert!(grpc_prefill_rank_known("grpc://p@2", 3, &dp));
         dp.data_parallel_size_local = 1;
+        assert!(!grpc_prefill_rank_known("grpc://p@2", 3, &dp));
         assert!(grpc_prefill_rank_known("grpc://p", 1, &dp));
         dp.data_parallel_rank = 0;
         assert!(!grpc_prefill_rank_known("grpc://p", 2, &dp));
