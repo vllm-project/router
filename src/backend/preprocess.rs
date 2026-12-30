@@ -1275,11 +1275,11 @@ impl FrontendHandle {
     pub fn media_marker(&self, modality: MediaModality) -> Option<Vec<u32>> {
         match &self.frontend {
             Frontend::Vllm(frontend) => frontend.media_marker(modality),
-            // Pinned test prompts use 1 for an image pad and 2 for a video pad.
+            // Synthetic marker IDs for pinned integration-test prompts.
             Frontend::TestIds(_) => match modality {
                 MediaModality::Image => Some(vec![1]),
                 MediaModality::Video => Some(vec![2]),
-                MediaModality::Audio => None,
+                MediaModality::Audio => Some(vec![3]),
             },
         }
     }

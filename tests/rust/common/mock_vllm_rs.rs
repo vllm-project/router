@@ -82,6 +82,7 @@ impl AuthorizationCheck {
 }
 
 type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
+type ReplyFor = fn(&GenerateRequest) -> Result<GenerateResponse, tonic::Code>;
 
 #[derive(Clone)]
 pub struct MockVllmRs {
@@ -125,6 +126,8 @@ pub struct MockVllmRs {
     pub served_model_aliases: Vec<String>,
     pub supports_token_ids_input: bool,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Build a response from this call's payload, independent of arrival order.
+    pub reply_for: Option<ReplyFor>,
     /// Keep answering with `next_generate` instead of using it once.
     pub repeat_generate: bool,
     /// Remaining prefill tokens to stream before the output frames.
@@ -210,6 +213,7 @@ impl Default for MockVllmRs {
             served_model_aliases: Vec::new(),
             supports_token_ids_input: true,
             next_generate: Default::default(),
+            reply_for: None,
             repeat_generate: false,
         }
     }
@@ -430,6 +434,7 @@ impl Inference for MockVllmRs {
             .map(str::to_string);
         self.authorization.verify(&request)?;
         let req = request.into_inner();
+        let custom = self.reply_for.map(|reply| reply(&req));
         let request = req.clone();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
@@ -487,6 +492,10 @@ impl Inference for MockVllmRs {
         }
         if let Some(hold) = &self.hold {
             hold.wait().await;
+        }
+        if let Some(result) = custom {
+            let frame = result.map_err(|code| Status::new(code, "mock worker rejection"))?;
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(frame)]))));
         }
 
         let (tx, rx) = mpsc::channel(4);
