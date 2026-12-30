@@ -842,6 +842,44 @@ fn shorter_return_preserves_the_new_budget_across_a_partial_prefill_sample() {
 }
 
 #[test]
+fn partial_prefill_yields_when_no_other_rank_has_room() {
+    for (prefill_tokens, yields) in [(8_000, true), (6_000, false)] {
+        let mut ledger = ledger();
+        ledger.config.global_queue = true;
+        ledger.config.max_active_programs_per_target = 2;
+        ledger.config.progress_ttl.max_segment_rounds = 1;
+        add_second_rank(&ledger);
+        let owner = run_owner(&ledger, 8_000);
+        let prefilling = dispatch_new(
+            &ledger,
+            enqueue(&ledger, named_identity("prefilling", None), prefill_tokens),
+            "rank-1",
+        );
+        let mut sample = observation(0.2, 1);
+        sample.target_id = "rank-1".into();
+        sample.dp_rank = Some(1);
+        ledger.apply_observations(ledger.begin_observation(&[target(1)]), [sample]);
+
+        let next = enqueue(&ledger, identity(None), 3_000);
+        assert_eq!(next.binding_task().unwrap().is_none(), yields);
+        ledger.complete(&owner, true, false, Some(8_000), None);
+        assert_eq!(
+            ledger.state.lock().decisions[owner.program()].last_pause_reason,
+            yields
+                .then_some(crate::admission::scheduler_state::ProgramPauseReason::MaxSegmentYield)
+        );
+
+        let rank = if yields { "rank-0" } else { "rank-1" };
+        let task = next.binding_task().unwrap().unwrap();
+        assert_eq!(task.candidates().len(), 1);
+        assert_eq!(task.candidates()[0].target_id, rank);
+        let admitted = dispatch_new(&ledger, next, rank);
+        ledger.complete(&admitted, true, true, None, None);
+        ledger.complete(&prefilling, true, true, None, None);
+    }
+}
+
+#[test]
 fn partial_prefill_excludes_a_rank_without_room_for_a_new_program() {
     let mut ledger = ledger();
     ledger.config.max_active_programs_per_target = 2;
