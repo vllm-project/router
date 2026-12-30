@@ -328,6 +328,15 @@ impl PdRuntime {
         if !confirmed {
             return None;
         }
+        // Check only D before repricing and revalidating the registration.
+        // A refused attempt must leave the split retry free to check its own pair.
+        let mut local = prepared.clone();
+        if let Err(response) = self
+            .preflight_grpc(&mut local, None, decode.url(), Some(deadline))
+            .await
+        {
+            return Some(response);
+        }
         let prices = state.reprice_grpc_prefill(Stage::Decode, decode, request, prompts)?;
         let mut worker_limit = 0;
         let attempt = self.pd_router.pd_load.admit_program_if(
@@ -390,7 +399,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_decode_request(decode.base_url());
         let rpc = self.grpc_frontend.dispatch_decode_observed(
             decode.url(),
-            prepared.clone(),
+            local,
             uuid::Uuid::new_v4().to_string(),
             Some(serde_json::json!({
                 "do_remote_prefill": false,
