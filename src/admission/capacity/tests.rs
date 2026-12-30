@@ -880,6 +880,42 @@ fn partial_prefill_yields_when_no_other_rank_has_room() {
 }
 
 #[test]
+fn partial_prefill_releases_yield_protection_when_head_grows() {
+    let mut ledger = ledger();
+    ledger.config.global_queue = true;
+    ledger.config.max_active_programs_per_target = 2;
+    ledger.config.progress_ttl.max_segment_rounds = 1;
+    let first = run_owner(&ledger, 1_000);
+    let prefilling = dispatch_new(
+        &ledger,
+        enqueue(&ledger, named_identity("prefilling", None), 8_000),
+        "rank-0",
+    );
+    let head = enqueue(&ledger, identity(None), 1_000);
+    let larger = enqueue(&ledger, identity(None), 3_000);
+    ledger.complete(&first, true, false, Some(1_000), None);
+    assert_eq!(
+        ledger.state.lock().decisions[first.program()].last_pause_reason,
+        Some(crate::admission::scheduler_state::ProgramPauseReason::MaxSegmentYield)
+    );
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+
+    let returning = enqueue(&ledger, owner(), 1_000);
+    assert!(head.binding_task().unwrap().is_some());
+    assert!(claim(&ledger, &returning).is_none());
+
+    drop(head);
+    assert!(larger.binding_task().unwrap().is_none());
+    let resumed = claim(&ledger, &returning).expect("the larger head cannot use the yielded rank");
+    assert_eq!(resumed.target_id, "rank-0");
+    ledger.complete(&returning.finish(resumed), true, true, None, None);
+    ledger.complete(&prefilling, true, true, None, None);
+}
+
+#[test]
 fn partial_prefill_excludes_a_rank_without_room_for_a_new_program() {
     let mut ledger = ledger();
     ledger.config.max_active_programs_per_target = 2;

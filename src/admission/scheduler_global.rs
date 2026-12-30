@@ -33,7 +33,14 @@ impl Admission {
                                 state.decisions[*head].last_target.is_none()
                                     && self
                                         .rank_admission_plan(state, head, target_id, now)
-                                        .is_some()
+                                        .is_some_and(|head_plan| {
+                                            self.binding_reservation_fits(
+                                                state,
+                                                target_id,
+                                                now,
+                                                head_plan.required_tokens,
+                                            )
+                                        })
                             })
                         {
                             return None;
