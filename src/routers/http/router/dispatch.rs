@@ -3,7 +3,8 @@
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
-        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
+        WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
@@ -27,6 +28,8 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use futures_util::TryStreamExt;
 use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -58,6 +61,7 @@ impl Router {
             history,
             request_body,
             traffic,
+            outcome,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -77,20 +81,48 @@ impl Router {
                 )
                     .into_response();
             };
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
             // Streams change phase at the output frame. Dropping the callback
             // must not release the outer request load guard.
             let slot = load.kv_slot();
             let decode_slot = slot.filter(|_| !is_stream).cloned();
-            let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
-                Box::new(move || {
-                    if let Some(slot) = decode_slot {
-                        slot.begin_decode();
-                    }
-                    if let Some(attempt) = history {
-                        attempt.commit();
-                    }
-                }) as crate::backend::grpc::FirstOutputCallback
-            });
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output =
+                (decode_slot.is_some() || history.is_some() || transfers.is_some()).then(|| {
+                    Box::new(move || {
+                        if let Some(slot) = decode_slot {
+                            slot.begin_decode();
+                        }
+                        if let Some(attempt) = history {
+                            attempt.commit();
+                        }
+                        if let Some(mut transfers) = transfers {
+                            transfers.disarm();
+                        }
+                    }) as crate::backend::grpc::FirstOutputCallback
+                });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
                     as crate::backend::grpc::PrefillProgressCallback
@@ -382,7 +414,12 @@ impl Router {
                 insert_router_stages(&mut response_headers, &header_stages);
             }
 
-            let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
+            let outcome = outcome.take_if(|_| status.is_success());
+            let stream = usage_stream::observe_sse_stream(
+                OutcomeStream::new(res.bytes_stream(), outcome),
+                kv_attempt,
+                status,
+            );
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if tracked_completion.is_some() {
@@ -642,6 +679,7 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let outcome = self.worker_outcome(worker.clone());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -666,8 +704,14 @@ impl Router {
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
                 // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure.
-                self.record_worker_outcome(worker.as_ref(), status);
+                // 4xx counts as success, 5xx as worker failure, and 2xx is
+                // decided by whether the body reaches its end.
+                let outcome = if status.is_success() {
+                    Some(outcome)
+                } else {
+                    outcome.record_status(status);
+                    None
+                };
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -691,7 +735,7 @@ impl Router {
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
                 if program_completion.is_none() {
-                    let stream = response.bytes_stream();
+                    let stream = OutcomeStream::new(response.bytes_stream(), outcome);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -714,8 +758,17 @@ impl Router {
                             .into_response()
                     })
                 } else if !is_stream {
-                    match response.bytes().await {
-                        Ok(bytes) => {
+                    // Read through `OutcomeStream`, which also records an
+                    // outcome if this request is cancelled partway.
+                    let body = OutcomeStream::new(response.bytes_stream(), outcome)
+                        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                            body.extend_from_slice(&chunk);
+                            Ok(body)
+                        })
+                        .await;
+                    match body {
+                        Ok(body) => {
+                            let bytes = body.freeze();
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -757,7 +810,7 @@ impl Router {
                     }
                 } else {
                     let stream = usage_stream::observe_sse_stream(
-                        response.bytes_stream(),
+                        OutcomeStream::new(response.bytes_stream(), outcome),
                         kv_attempt,
                         status,
                     );
@@ -819,7 +872,7 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(worker.as_ref(), StatusCode::BAD_GATEWAY);
+                outcome.record(false);
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),

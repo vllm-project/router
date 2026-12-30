@@ -28,7 +28,6 @@ pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
 pub use factory::PolicyFactory;
-#[cfg(all(test, feature = "cpu", feature = "ready"))]
 pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
 pub use kv_aware::PdWorkPrices;
@@ -158,6 +157,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         None
     }
 
+    /// Count a request that a session pin placed on `worker` without running
+    /// this policy. `prompt` is the prefix selection prepared for that worker;
+    /// a policy that keeps a prefix tree records it there.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        _prompt: Option<&PreparedCacheSelection>,
+        _stage: &'static str,
+    ) {
+        worker.record_processed_policy_decision(self.name());
+    }
+
     /// Update policy state after request completion
     ///
     /// This is called when a request completes (successfully or not) to allow
@@ -232,7 +243,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
-    fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    fn update_loads(&self, loads: &std::collections::HashMap<String, isize>) {
+        self.on_sampled_loads(loads, &std::collections::HashMap::new());
+    }
+
+    /// Same as [`update_loads`], with each worker's local in-flight count at
+    /// sample time. `power_of_two` uses that baseline so `server_load` is not
+    /// added to the same requests a second time.
+    fn on_sampled_loads(
+        &self,
+        _loads: &std::collections::HashMap<String, isize>,
+        _locals: &std::collections::HashMap<String, isize>,
+    ) {
         // Default: no-op for policies that don't use load information
     }
 

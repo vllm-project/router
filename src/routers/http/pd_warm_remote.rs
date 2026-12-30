@@ -547,7 +547,7 @@ async fn read_bounded(
     }
     Ok(bytes)
 }
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 async fn prefill(
     client: &reqwest::Client,
     p: &ProgramTarget,
