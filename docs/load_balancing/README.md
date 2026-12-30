@@ -271,8 +271,11 @@ HTTP workers that have not prepared token IDs within the shared deadline are rou
 For native HTTP `POST /v1/chat/completions` with function tools, `cache_aware` can
 match text-only conversations when no prompt tokens are available and every
 candidate has a confirmed missing `/v1/chat/completions/render` route.
-This applies to the first attempt with session affinity off. If the router
-forwards the client's `Authorization` header, it cannot cache a missing route.
+This applies to placement on the first attempt with session affinity off.
+A successful response records the prefix on the worker that served it, including
+when a retry succeeds. A streaming response requires a complete `[DONE]` event
+and an error-free body. If the router forwards the client's `Authorization`
+header, it cannot cache a missing route.
 A configured worker `--api-key` also disables this fallback because typed chat
 does not install that key on the inference request.
 Timeouts, unknown models and ambiguous 404s do not qualify. Transparent proxy
@@ -281,7 +284,8 @@ modifiers such as `truncate_prompt_tokens` stay on load-based routing when
 tokens are unavailable.
 
 The text match requires the same model, tools, cache salt and first message.
-It uses separate history from token matches and respects the usual load limits.
+Text and token prefixes use distinct keys but share the same per-worker,
+per-model character budget. The usual load limits still apply.
 The `text_prefix_hit` and `text_prefix_miss` outcomes in
 `vllm_router_prefix_routing_decisions_total` describe placement decisions.
 They do not measure KV cache reuse.

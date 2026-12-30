@@ -100,6 +100,17 @@ pub struct PreparedCacheSelection {
     text_fallback: bool,
 }
 
+pub(crate) struct ToolChatPrefix {
+    tree: Arc<Tree>,
+    key: Arc<str>,
+}
+
+impl ToolChatPrefix {
+    pub(crate) fn record(self, worker_url: &str) {
+        self.tree.insert(&self.key, worker_url);
+    }
+}
+
 impl PreparedCacheSelection {
     /// Insert the keys already prepared for one rank. The candidate map is
     /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
@@ -303,15 +314,15 @@ impl CacheAwarePolicy {
         let healthy = get_healthy_worker_indices(workers);
         let first = workers.get(*healthy.first()?)?;
         let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
-        let key: Arc<str> = Arc::from(key);
         let input = key.chars().count();
         let candidates = healthy
             .into_iter()
             .map(|index| {
                 let url = workers[index].url();
-                let hit = tree.prefix_match_tenant_char_count(&key, url);
-                let rate = cache_routing::match_rate(&key, hit, input);
-                (url.to_owned(), (vec![key.clone()], f64::from(rate)))
+                let hit = tree.prefix_match_tenant_char_count(key, url);
+                let rate = cache_routing::match_rate(key, hit, input);
+                // The HTTP outcome records the prefix after a successful response.
+                (url.to_owned(), (Vec::new(), f64::from(rate)))
             })
             .collect();
         let prepared = PreparedCacheSelection {
@@ -320,6 +331,25 @@ impl CacheAwarePolicy {
             text_fallback: true,
         };
         self.select_prepared(workers, Some(&prepared), "regular", false)
+    }
+
+    pub(crate) fn tool_chat_prefix(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        key: Arc<str>,
+        model_id: Option<&str>,
+    ) -> Option<ToolChatPrefix> {
+        let model = match model_id {
+            Some(model) => model,
+            None => workers
+                .iter()
+                .find(|worker| worker.is_available())?
+                .model_id(),
+        };
+        Some(ToolChatPrefix {
+            tree: self.tree_for_model(model),
+            key,
+        })
     }
 
     /// Record a prompt on a worker that was chosen without a cache decision,
