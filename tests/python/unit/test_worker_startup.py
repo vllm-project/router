@@ -188,9 +188,7 @@ def test_launch_worker_disables_transparent_huge_pages_by_default(
         running.stop()
 
 
-def test_launch_worker_inherits_parent_huge_page_override(
-    child_processes, monkeypatch
-):
+def test_launch_worker_inherits_parent_huge_page_override(child_processes, monkeypatch):
     monkeypatch.setenv("MIMALLOC_ALLOW_THP", "1")
     monkeypatch.setattr(process_helpers, "_http_ok", lambda *args, **kwargs: True)
     running = launch_worker([sys.executable, "worker"], ready_url="http://test/health")
