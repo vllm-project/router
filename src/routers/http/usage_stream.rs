@@ -62,7 +62,14 @@ pub(super) fn reconcile_usage(
                     Ok(true)
                 }
             }
-            None => Ok(details.remove("cached_tokens").is_some()),
+            None => {
+                let removed = details.remove("cached_tokens").is_some();
+                if removed && details.is_empty() {
+                    // vLLM omits the object when it has nothing to report.
+                    usage.remove(details_key);
+                }
+                Ok(removed)
+            }
         },
         Some(Value::Null) | None => {
             if let Some(count) = cached {
@@ -757,18 +764,39 @@ mod tests {
     #[test]
     fn multi_prompt_content_frames_keep_decode_counts() {
         let prefill = json!({"usage": {"prompt_tokens": 70}});
-        let usage = json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31,
-                           "prompt_tokens_details": {"cached_tokens": 29}});
-        for (multi_prompt, choices, prompt, total, cached) in [
+        for (multi_prompt, choices, details, expected) in [
             // Decode's cached count is the KV transfer, not a prefix-cache hit.
-            (true, json!([{"index": 0}]), 30, 31, None),
-            (true, json!([]), 70, 71, Some(4)),
-            (false, json!([{"index": 0}]), 70, 71, Some(4)),
+            (
+                true,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31}),
+            ),
+            (
+                true,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29, "audio_tokens": 2}),
+                json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31,
+                       "prompt_tokens_details": {"audio_tokens": 2}}),
+            ),
+            (
+                true,
+                json!([]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 70, "completion_tokens": 1, "total_tokens": 71,
+                       "prompt_tokens_details": {"cached_tokens": 4}}),
+            ),
+            (
+                false,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 70, "completion_tokens": 1, "total_tokens": 71,
+                       "prompt_tokens_details": {"cached_tokens": 4}}),
+            ),
         ] {
-            let frame = format!(
-                "data: {}\n\n",
-                json!({"choices": choices, "usage": usage.clone()})
-            );
+            let usage = json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31,
+                               "prompt_tokens_details": details});
+            let frame = format!("data: {}\n\n", json!({"choices": choices, "usage": usage}));
             let mode = UsageMode::Reconcile {
                 cached: Some(4),
                 prefill: Some(prefill.clone()),
@@ -776,13 +804,7 @@ mod tests {
             };
             let output = rewrite_frame(frame.as_bytes(), &mode, None).unwrap();
             let json: Value = serde_json::from_slice(&output[6..output.len() - 2]).unwrap();
-            let usage = &json["usage"];
-            assert_eq!(usage["prompt_tokens"], prompt);
-            assert_eq!(usage["total_tokens"], total);
-            assert_eq!(
-                usage["prompt_tokens_details"].get("cached_tokens"),
-                cached.map(Value::from).as_ref()
-            );
+            assert_eq!(json["usage"], expected);
         }
     }
 

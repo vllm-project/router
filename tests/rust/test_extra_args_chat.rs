@@ -13,14 +13,24 @@ use vllm_router_rs::{
     routers::{http::router::Router, openai_router::OpenAIRouter, RouterTrait},
 };
 
-/// Starts an HTTP upstream that records every request body it receives.
+/// A stream with `continuous_usage_stats`: every content chunk has a usage.
+const USAGE_STREAM: &str = concat!(
+    r#"data: {"choices":[{"index":0,"delta":{"content":"a"}}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}"#,
+    "\n\n",
+    r#"data: {"choices":[{"index":0,"delta":{"content":"b"}}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#,
+    "\n\n",
+    "data: [DONE]\n\n",
+);
+
+/// Starts an HTTP upstream that records every request body it receives and
+/// answers with `USAGE_STREAM`.
 async fn spawn_recording_upstream() -> (String, mpsc::UnboundedReceiver<Value>) {
     async fn record(
         State(bodies): State<mpsc::UnboundedSender<Value>>,
         Json(body): Json<Value>,
-    ) -> Json<Value> {
+    ) -> ([(&'static str, &'static str); 1], &'static str) {
         bodies.send(body).unwrap();
-        Json(json!({"choices": []}))
+        ([("content-type", "text/event-stream")], USAGE_STREAM)
     }
 
     let (bodies, received) = mpsc::unbounded_channel();
@@ -169,7 +179,7 @@ fn test_stream_options_does_not_gain_fields() {
 }
 
 #[tokio::test]
-async fn test_http_worker_receives_continuous_usage_stats() {
+async fn test_http_worker_streams_continuous_usage_stats() {
     for data_parallel_size in [1, 2] {
         let (url, mut received) = spawn_recording_upstream().await;
         let config = RouterConfig {
@@ -191,6 +201,13 @@ async fn test_http_worker_receives_continuous_usage_stats() {
         assert_eq!(
             received.recv().await.unwrap()["stream_options"],
             json!({"include_usage": true, "continuous_usage_stats": true}),
+            "data_parallel_size={data_parallel_size}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            body, USAGE_STREAM,
             "data_parallel_size={data_parallel_size}"
         );
     }
