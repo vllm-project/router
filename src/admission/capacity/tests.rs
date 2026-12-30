@@ -886,7 +886,7 @@ fn partial_prefill_rejects_a_stale_binding_and_releases_the_floor_on_completion(
 }
 
 #[test]
-fn partial_prefill_charges_the_larger_of_observation_and_reservation_once() {
+fn partial_prefill_checks_reservations_without_changing_placement_usage() {
     for (usage, fits) in [(0.2, true), (0.9, false)] {
         let mut ledger = ledger();
         ledger.config.max_active_programs_per_target = 2;
@@ -898,8 +898,23 @@ fn partial_prefill_charges_the_larger_of_observation_and_reservation_once() {
 
         // 8,010 + 1,990 exactly fits, but a higher native measurement takes precedence.
         let next = enqueue(&ledger, identity(None), 1_980);
-        assert_eq!(next.binding_task().unwrap().is_some(), fits);
-        if fits {
+        let task = next.binding_task().unwrap();
+        assert_eq!(task.is_some(), fits);
+        if let Some(task) = task {
+            assert_eq!(task.candidates()[0].kv_pressure, usage);
+            {
+                let state = ledger.state.lock();
+                let plan = ledger
+                    .capacity_plan(
+                        &state,
+                        next.handle().program(),
+                        "rank-0",
+                        Instant::now(),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(plan.used_tokens, 2_000.0);
+            }
             let second = dispatch_new(&ledger, next, "rank-0");
             ledger.complete(&second, true, true, None, None);
         }

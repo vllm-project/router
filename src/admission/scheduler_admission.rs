@@ -24,7 +24,7 @@ use tracing::{debug, info};
 /// Demand belongs to the FIFO head and is independent of a candidate rank.
 pub(super) struct CapacityDemand {
     context_tokens: usize,
-    required_tokens: f64,
+    pub(super) required_tokens: f64,
     shared_prefix_tokens: usize,
     forced: bool,
 }
@@ -875,6 +875,37 @@ impl Admission {
         self.capacity_plan(state, program, target_id, now, demand)
     }
 
+    /// A partial prefill sample cannot fund another turn. Check the floor
+    /// without changing the measured estimate on a rejected claim.
+    fn reservation_floor(&self, state: &ProgramSchedulerState, target: &str, now: Instant) -> f64 {
+        state
+            .observations
+            .get(target)
+            .filter(|s| !self.config.pd_mode && self.observation_is_fresh(s, now))
+            .map_or(0.0, |s| s.reserved_at_sample + s.active_program_token_delta)
+    }
+
+    /// An unbound Program must also fit against reservations that a partial
+    /// prefill sample does not yet reflect.
+    pub(super) fn binding_reservation_fits(
+        &self,
+        state: &ProgramSchedulerState,
+        target: &str,
+        now: Instant,
+        required_tokens: f64,
+    ) -> bool {
+        !self.capacity_first()
+            || self.config.pd_mode
+            || self
+                .config
+                .progress_ttl
+                .token_capacity
+                .is_none_or(|capacity| {
+                    self.reservation_floor(state, target, now) + required_tokens
+                        <= capacity as f64 * self.config.progress_ttl.low_watermark_ratio
+                })
+    }
+
     /// Read-only gate shared by local and migration decisions. The caller
     /// checks lifecycle/placement eligibility.
     pub(super) fn capacity_plan(
@@ -908,20 +939,15 @@ impl Admission {
                 .map(|d| d.private_tokens(self.config.progress_ttl.decode_buffer_tokens))
                 .sum()
         };
-        let replacing = state.runtime.placement(program) == Some(target_id);
         let mut usage = self
-            .observed_usage_with(
-                state,
-                target_id,
-                now,
-                self.capacity_first() || replacing,
-                logical,
-            )
+            .observed_usage_with(state, target_id, now, logical)
             .unwrap_or_else(logical);
         // Replace the existing seat once, including its share of growth reserve.
-        if replacing {
+        if state.runtime.placement(program) == Some(target_id) {
             active.retain(|p| p.reference != program);
-            usage = (usage - decision.private_tokens(self.decode_buffer_tokens())).max(0.0);
+            usage = (usage.max(self.reservation_floor(state, target_id, now))
+                - decision.private_tokens(self.decode_buffer_tokens()))
+            .max(0.0);
         }
         self.plan_for_rank(state, target_id, &demand, &active, usage)
     }
@@ -1375,7 +1401,8 @@ impl AdmissionTransaction<'_> {
                     && capacity.is_some_and(|tokens| {
                         let used = ledger.target_usage(state, &target, now);
                         // A shorter serial turn releases logical tokens only.
-                        (used + growth).max(native_tokens)
+                        (used.max(ledger.reservation_floor(state, &target, now)) + growth)
+                            .max(native_tokens)
                             > tokens as f64 * config.progress_ttl.low_watermark_ratio
                     })
             };

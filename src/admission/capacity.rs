@@ -140,7 +140,10 @@ impl AdmissionTransaction<'_> {
         };
         if !self
             .ledger
-            .commit_admission(state, program, target, plan, now)
+            .binding_reservation_fits(state, target, now, plan.required_tokens)
+            || !self
+                .ledger
+                .commit_admission(state, program, target, plan, now)
         {
             return false;
         }

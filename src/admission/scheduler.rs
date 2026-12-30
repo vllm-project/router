@@ -492,11 +492,13 @@ impl Admission {
                 }
                 let summary = &summaries[target_id.as_str()];
                 let target_usage = self
-                    .observed_usage_with(state, target_id, now, demand.is_some(), || {
-                        summary.router_usage
-                    })
+                    .observed_usage_with(state, target_id, now, || summary.router_usage)
                     .unwrap_or(summary.router_usage);
                 let immediately_admissible = if let Some(demand) = demand {
+                    if !self.binding_reservation_fits(state, target_id, now, demand.required_tokens)
+                    {
+                        return None;
+                    }
                     self.plan_for_rank(state, target_id, demand, &summary.active, target_usage)?;
                     true
                 } else {
@@ -706,7 +708,7 @@ impl Admission {
         target_id: &str,
         now: Instant,
     ) -> Option<f64> {
-        self.observed_usage_with(state, target_id, now, false, || {
+        self.observed_usage_with(state, target_id, now, || {
             self.logical_target_usage(state, target_id)
         })
     }
@@ -716,14 +718,13 @@ impl Admission {
         state: &ProgramSchedulerState,
         target_id: &str,
         now: Instant,
-        protect_reservations: bool,
         logical: impl FnOnce() -> f64,
     ) -> Option<f64> {
-        let observation = state
-            .observations
-            .get(target_id)
-            .filter(|observation| self.observation_is_fresh(observation, now))?;
         if self.config.pd_mode {
+            let observation = state
+                .observations
+                .get(target_id)
+                .filter(|observation| self.observation_is_fresh(observation, now))?;
             let native = observation
                 .kv_cache_usage
                 .zip(self.config.progress_ttl.token_capacity)
@@ -741,16 +742,15 @@ impl Admission {
                 native + logical
             });
         }
-        let measured = observation.estimated_active_program_tokens?;
-        // A partial prefill sample cannot fund another Program. Apply the
-        // reservation floor only for admission, keeping the measured estimate
-        // intact for diagnostics and repair. Both share the same epoch delta.
-        let usage = if protect_reservations {
-            measured.max(observation.reserved_at_sample)
-        } else {
-            measured
-        };
-        Some((usage + observation.active_program_token_delta).max(0.0))
+        state
+            .observations
+            .get(target_id)
+            .filter(|observation| self.observation_is_fresh(observation, now))
+            .and_then(|observation| {
+                observation
+                    .estimated_active_program_tokens
+                    .map(|tokens| (tokens + observation.active_program_token_delta).max(0.0))
+            })
     }
 
     /// Feed one prefill target's metrics sample (base URL keyed).
