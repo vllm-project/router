@@ -347,11 +347,12 @@ impl PdRuntime {
             .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+        if let Some(connector) = self.handoff_error(&prefill_response_json, transfer_id.as_deref())
+        {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
-            return Ok(PdRequestError::InvalidMooncakeHandoff.into_response());
+            return Ok(PdRequestError::InvalidKvHandoff(connector).into_response());
         }
 
         if self.epd.is_some()
@@ -600,12 +601,13 @@ impl PdRuntime {
         response_with_body(status, &response_headers, body).map_err(Into::into)
     }
 
-    /// Static Mooncake can fail either leg first. Transfer the unfinished
+    /// Static Mooncake and MoRI-IO WRITE can fail either leg first. Transfer the unfinished
     /// leg and its profile to the drain so the error path releases only its own load.
-    async fn overlap_mooncake<F>(
+    async fn overlap_static<F>(
         &self,
         (prefill, prefill_base, prefill_permit): (F, &str, Option<OwnedSemaphorePermit>),
         (decode, decode_base): (F, &str),
+        mut ec_transfers: Option<crate::routers::http::epd::EcTransferGuard>,
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
@@ -616,7 +618,16 @@ impl PdRuntime {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
         let mut p = Box::pin(async move {
-            Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit).await
+            // If Decode fails first, the drain still owns the encoder transfers.
+            let result =
+                Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit)
+                    .await;
+            if result.is_ok() {
+                if let Some(transfers) = ec_transfers.as_mut() {
+                    transfers.disarm();
+                }
+            }
+            result
         });
         let mut d = Box::pin(decode);
         let (prefill_result, early_decode) = tokio::select! {
@@ -639,8 +650,12 @@ impl PdRuntime {
         let validated = prefill_result.and_then(|bytes| {
             self.profiler
                 .stop_detached(prefill_base, profiling.prefill.take());
-            mooncake_prefill_fields(&bytes, merge_logprobs)
-                .map_err(|_| PdRequestError::protocol(PdPhase::Prefill).into())
+            if self.kv_connector == KvConnector::Mooncake {
+                mooncake_prefill_fields(&bytes, merge_logprobs)
+            } else {
+                serde_json::from_slice(&bytes)
+            }
+            .map_err(|_| PdRequestError::protocol(PdPhase::Prefill).into())
         });
         let decode_result = async move {
             match early_decode {
@@ -761,10 +776,11 @@ impl PdRuntime {
         };
         attempt.begin_decode();
         let prefill_permit = program_prefill.and_then(|program| program.permit);
-        let result = if self.kv_connector == KvConnector::Mooncake {
-            self.overlap_mooncake(
+        let result = if !self.use_discovery && self.can_overlap_with_metadata(path) {
+            self.overlap_static(
                 (prefill, &prefill_base_url, prefill_permit),
                 (decode, &decode_base_url),
+                ec_transfers.take(),
                 decode_request.get("stream").and_then(Value::as_bool) != Some(true)
                     && needs_logprobs_merge(&decode_request),
                 &attempt,
@@ -787,7 +803,7 @@ impl PdRuntime {
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };
-        // E/P/D always gates Decode errors on Prefill. Mooncake overlap is static only.
+        // Outside static overlap, Prefill completes before Decode errors surface.
         let decode_failed = matches!(&result, Err(PdDispatchError::Classified(e)) if matches!(e.phase(), Some(PdPhase::Decode)));
         // Disarm only after the join: a client that leaves while Decode has
         // not answered still cancels the EC transfers.

@@ -91,7 +91,7 @@ pub(super) enum PdRequestError {
     UpstreamHttp(Box<UpstreamHttpError>),
     Transport(TransportError),
     Protocol { phase: PdPhase },
-    InvalidMooncakeHandoff,
+    InvalidKvHandoff(&'static str),
     Internal(InternalErrorReason),
 }
 impl PdRequestError {
@@ -114,7 +114,7 @@ impl PdRequestError {
             Self::Transport(e) => Some(e.phase),
             Self::Protocol { phase }
             | Self::Internal(InternalErrorReason::RequestBuilder { phase }) => Some(*phase),
-            Self::InvalidMooncakeHandoff => Some(PdPhase::Prefill),
+            Self::InvalidKvHandoff(_) => Some(PdPhase::Prefill),
             Self::ProgramQueueTimeout | Self::Internal(_) => None,
         }
     }
@@ -126,7 +126,7 @@ impl PdRequestError {
                 kind: TransportErrorKind::Timeout,
                 ..
             }) => StatusCode::GATEWAY_TIMEOUT,
-            Self::Transport(_) | Self::InvalidMooncakeHandoff => StatusCode::BAD_GATEWAY,
+            Self::Transport(_) | Self::InvalidKvHandoff(_) => StatusCode::BAD_GATEWAY,
             Self::Protocol { .. } | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -157,9 +157,9 @@ impl PdRequestError {
                 "upstream_transport_error",
                 format!("Unable to communicate with the upstream {phase} service."),
             ),
-            Self::InvalidMooncakeHandoff => (
+            Self::InvalidKvHandoff(connector) => (
                 "upstream_protocol_error",
-                "Upstream prefill returned no valid Mooncake V2 KV handoff.".into(),
+                format!("Upstream prefill returned no valid {connector} KV handoff."),
             ),
             Self::Protocol { phase } => (
                 "upstream_protocol_error",
@@ -206,7 +206,7 @@ impl IntoResponse for PdRequestError {
             Self::UpstreamHttp(e) => e.phase.to_string(),
             Self::Transport(e) => e.phase.to_string(),
             Self::Protocol { phase } => phase.to_string(),
-            Self::InvalidMooncakeHandoff => PdPhase::Prefill.to_string(),
+            Self::InvalidKvHandoff(_) => PdPhase::Prefill.to_string(),
             Self::ProgramQueueTimeout | Self::Internal(_) => "router".to_owned(),
         };
         metrics::counter!("vllm_router_pd_phase_errors_total", "phase" => phase, "error_type" => kind).increment(1);

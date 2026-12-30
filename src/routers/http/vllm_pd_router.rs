@@ -840,11 +840,7 @@ impl PdRuntime {
                     let remote_tp_size = decode_base
                         .map(|base| {
                             self.service_registry
-                                .get_tp_dp_size(
-                                    base.trim_start_matches("http://")
-                                        .trim_start_matches("https://"),
-                                    ServiceType::Decode,
-                                )
+                                .get_tp_dp_size(self.registry_address(base), ServiceType::Decode)
                                 .0
                         })
                         .unwrap_or(1);
@@ -935,9 +931,7 @@ impl PdRuntime {
                     .max(1);
                 if matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write)) {
                     // WRITE mode: build decode params directly; decode does not need the prefill response.
-                    let prefill_base = prefill_url
-                        .trim_start_matches("http://")
-                        .trim_start_matches("https://");
+                    let prefill_base = self.registry_address(prefill_url);
                     let (tp_size, _) = self
                         .service_registry
                         .get_tp_dp_size(prefill_base, ServiceType::Prefill);
@@ -959,7 +953,22 @@ impl PdRuntime {
                 } else {
                     // READ mode: extract params from prefill response and inject remote_dp_size.
                     let mut params = prefill_response_json?.get("kv_transfer_params")?.clone();
-                    params["remote_dp_size"] = json!(remote_dp_size);
+                    // Some producers omit the echo. D must use the ID sent to P.
+                    if self.static_moriio_read() {
+                        params
+                            .as_object_mut()?
+                            .entry("transfer_id")
+                            .or_insert_with(|| json!(transfer_id));
+                    }
+                    // Discovery owns the topology. A static READ producer may
+                    // advertise its actual width instead of the configured default.
+                    if !self.static_moriio_read()
+                        || params["remote_dp_size"].as_u64().unwrap_or_default() == 0
+                    {
+                        params
+                            .as_object_mut()?
+                            .insert("remote_dp_size".into(), json!(remote_dp_size));
+                    }
                     Some(params)
                 }
             }
@@ -990,11 +999,41 @@ impl PdRuntime {
             && !self.valid_pull_handoff(&prefill_response["kv_transfer_params"])
     }
 
+    fn static_moriio_read(&self) -> bool {
+        self.kv_connector == KvConnector::MoriIO
+            && !self.use_discovery
+            && self.moriio_transfer_mode() == Some(MoriIOTransferMode::Read)
+    }
+
+    fn handoff_error(&self, response: &Value, transfer_id: Option<&str>) -> Option<&'static str> {
+        if self.missing_mooncake_v2_handoff(response) {
+            return Some("Mooncake V2");
+        }
+        if self.static_moriio_read() {
+            let kv = &response["kv_transfer_params"];
+            // Without this flag D skips the READ even when block IDs are present.
+            if kv["do_remote_prefill"] != true
+                || !kv["remote_block_ids"]
+                    .as_array()
+                    .is_some_and(|groups| !groups.is_empty() && Self::valid_block_groups(groups))
+                || kv
+                    .get("transfer_id")
+                    .is_some_and(|id| id.as_str() != transfer_id)
+                || kv["remote_engine_id"]
+                    .as_str()
+                    .is_none_or(|id| id.trim().is_empty())
+            {
+                return Some("MoRI-IO READ");
+            }
+        }
+        None
+    }
+
     fn invalid_grpc_handoff(&self, prefill: &str, path: &str, started: Instant) -> Response {
-        let message = if self.kv_connector == KvConnector::Nixl {
-            "Program Prefill returned no valid NIXL pull handoff"
-        } else {
-            "Prefill returned no valid Mooncake V2 KV handoff"
+        let message = match self.kv_connector {
+            KvConnector::Nixl => "Program Prefill returned no valid NIXL pull handoff",
+            KvConnector::MoriIO => "Prefill returned no valid MoRI-IO READ KV handoff",
+            _ => "Prefill returned no valid Mooncake V2 KV handoff",
         };
         warn!(prefill_url = prefill, path, "{message}");
         RouterMetrics::record_pd_prefill_error(prefill);
@@ -1003,15 +1042,18 @@ impl PdRuntime {
         (StatusCode::BAD_GATEWAY, message).into_response()
     }
 
+    fn valid_block_groups(groups: &[Value]) -> bool {
+        groups.iter().all(|group| {
+            group
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
+        })
+    }
+
     fn valid_pull_handoff(&self, params: &Value) -> bool {
         let Some(groups) = params["remote_block_ids"].as_array() else {
             return false;
         };
-        let valid_groups = groups.iter().all(|group| {
-            group
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().all(Value::is_u64))
-        });
         let present = |field: &str| {
             params[field]
                 .as_str()
@@ -1024,7 +1066,7 @@ impl PdRuntime {
             .iter()
             .any(|group| group.as_array().is_some_and(|ids| !ids.is_empty()));
         params["do_remote_prefill"] == true
-            && valid_groups
+            && Self::valid_block_groups(groups)
             && present("remote_engine_id")
             && present("remote_host")
             && valid_port
@@ -1225,16 +1267,21 @@ impl PdRuntime {
         )
     }
 
+    // Discovery registers host:port. Static peers use the complete base URL
+    // so http://host and https://host can have different TP and ZMQ metadata.
+    fn registry_address<'a>(&self, url: &'a str) -> &'a str {
+        if self.kv_connector == KvConnector::MoriIO && !self.use_discovery {
+            url
+        } else {
+            url.trim_start_matches("http://")
+                .trim_start_matches("https://")
+        }
+    }
+
     /// Preserve rank-pinned registrations, with aggregate-server fallback.
     fn get_zmq_address(&self, worker: &dyn Worker, service_type: ServiceType) -> String {
-        let address = worker
-            .url()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
-        let base = worker
-            .base_url()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://");
+        let address = self.registry_address(worker.url());
+        let base = self.registry_address(worker.base_url());
         self.service_registry
             .get_zmq_address(address, service_type.clone())
             .or_else(|| self.service_registry.get_zmq_address(base, service_type))
@@ -1848,12 +1895,18 @@ impl VllmPDRouter {
 }
 
 impl PdRuntime {
-    // A static V1 bootstrap and the shared transfer ID are sufficient to
-    // start Decode once its placement is final. V2 still needs the P reply.
-    fn mooncake_can_overlap(&self, path: &str) -> bool {
-        !self.use_discovery
-            && self.epd.is_none()
-            && matches!(path, "/v1/chat/completions" | "/v1/completions")
+    // With a final D placement, WRITE already knows its peer addresses
+    // and static Mooncake V1 knows its bootstrap. READ and V2 need P's reply.
+    fn can_overlap_with_metadata(&self, path: &str) -> bool {
+        match self.kv_connector {
+            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
+            KvConnector::Mooncake => {
+                !self.use_discovery
+                    && self.epd.is_none()
+                    && matches!(path, "/v1/chat/completions" | "/v1/completions")
+            }
+            _ => false,
+        }
     }
 
     fn available_grpc_workers(&self) -> Result<GrpcPdWorkers, Box<Response>> {
@@ -1902,11 +1955,7 @@ impl PdRuntime {
             KvConnector::Nixl => self
                 .get_nixl_push_identity(prefill_worker.base_url(), prefill_worker.dp_rank())
                 .is_some(),
-            KvConnector::MoriIO => self.moriio_transfer_mode() == Some(MoriIOTransferMode::Write),
-            // V1 has the transfer ID and bootstrap metadata at admission.
-            // The caller only gets here when Decode is already committed.
-            KvConnector::Mooncake => self.mooncake_can_overlap(path),
-            KvConnector::MooncakeV2 => false,
+            _ => self.can_overlap_with_metadata(path),
         };
         if !concurrent {
             return None;
@@ -2074,11 +2123,32 @@ impl VllmPDRouter {
                 .chain(decode_urls.iter().cloned())
                 .filter(|url| crate::backend::is_grpc_url(url))
                 .collect();
+            let service_registry = Arc::new(ServiceRegistry::new());
+            if kv_connector == KvConnector::MoriIO && !ctx.router_config.moriio_peers.is_empty() {
+                let peers = ctx.router_config.static_moriio_peers()?;
+                for (url, role) in prefill_urls
+                    .iter()
+                    .map(|p| (&p.0, ServiceType::Prefill))
+                    .chain(decode_urls.iter().map(|d| (d, ServiceType::Decode)))
+                {
+                    let url = crate::backend::strip_dp_suffix(url);
+                    let peer = peers
+                        .get(url)
+                        .ok_or_else(|| format!("No MoRI-IO peer for {url}"))?;
+                    service_registry
+                        .moriio_transfer_mode
+                        .get_or_init(|| peer.mode);
+                    service_registry.register_static_instance(
+                        url.to_owned(),
+                        peer.zmq.clone(),
+                        role,
+                        peer.tp,
+                        None,
+                    );
+                }
+            }
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
             let grpc_frontend = grpc_frontend.with_worker_auth(pd_router.worker_auth.clone());
-
-            // No service discovery in direct URL mode
-            let service_registry = Arc::new(ServiceRegistry::new());
             let program_runtime = PdProgramRuntime::new(ctx, service_registry.clone(), false)?;
 
             info!("VllmPDRouter created successfully with direct URLs");
@@ -2179,13 +2249,33 @@ impl VllmPDRouter {
         }
     }
 
+    fn require_static_moriio_peer(
+        &self,
+        url: &str,
+        role: ServiceType,
+    ) -> Result<(), PDRouterError> {
+        if self.runtime.kv_connector == KvConnector::MoriIO
+            && !self.runtime.use_discovery
+            && self
+                .runtime
+                .service_registry
+                .get_zmq_address(crate::backend::strip_dp_suffix(url), role)
+                .is_none()
+        {
+            return Err(PDRouterError::InvalidConfiguration {
+                reason: format!("No static MoRI-IO peer for {url} in this worker pool"),
+            });
+        }
+        Ok(())
+    }
+
     /// Add a prefill server to the router
-    /// Delegates to the underlying PdRouterBase
     pub async fn add_prefill_server(
         &self,
         url: String,
         bootstrap_port: Option<u16>,
     ) -> Result<String, PDRouterError> {
+        self.require_static_moriio_peer(&url, ServiceType::Prefill)?;
         self.runtime.evict_nixl_info(&url);
         self.runtime
             .pd_router
@@ -2196,6 +2286,7 @@ impl VllmPDRouter {
     /// Add a decode server to the router
     /// Delegates to the underlying PdRouterBase
     pub async fn add_decode_server(&self, url: String) -> Result<String, PDRouterError> {
+        self.require_static_moriio_peer(&url, ServiceType::Decode)?;
         self.runtime.pd_router.add_decode_server(url).await
     }
 
@@ -2573,6 +2664,20 @@ impl RouterTrait for VllmPDRouter {
                 .into_response();
         }
 
+        // Responses generates its own request ID. WRITE needs the peer
+        // addresses embedded in the router's X-Request-Id on both legs.
+        if path.contains("/v1/responses")
+            && !self.runtime.use_discovery
+            && self.runtime.kv_connector == KvConnector::MoriIO
+            && self.runtime.moriio_transfer_mode() == Some(MoriIOTransferMode::Write)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Static MoRI-IO WRITE does not support /v1/responses",
+            )
+                .into_response();
+        }
+
         // The gRPC frontend has no Messages RPC. Reject before preparing
         // policy inputs or admitting a P/D pair; gRPC chat uses its typed path.
         if path == "/v1/messages" && !self.runtime.use_discovery && self.uses_grpc_pools() {
@@ -2735,7 +2840,7 @@ mod tests {
         let registry = &runtime.service_registry;
         registry.register_service("p:8000".into(), "p-zmq".into(), ServiceType::Prefill);
         let register = |address: &str, size| {
-            registry.register_test_instance(
+            registry.register_static_instance(
                 address.into(),
                 "d-zmq".into(),
                 ServiceType::Decode,
@@ -2766,7 +2871,7 @@ mod tests {
         router.runtime.use_discovery = true;
         let runtime = &router.runtime;
         let registry = &runtime.service_registry;
-        registry.register_test_instance(
+        registry.register_static_instance(
             "prefill:8000@1".into(),
             "prefill-zmq".into(),
             ServiceType::Prefill,
@@ -5576,7 +5681,7 @@ mod tests {
             d: Arc<Semaphore>,
             entered: mpsc::UnboundedSender<&'static str>,
             discovered: bool,
-            mooncake_overlap: bool,
+            early_failure: bool,
         }
         async fn prefill(
             State(gates): State<Gates>,
@@ -5611,7 +5716,7 @@ mod tests {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let broken = body["prompt"] == "broken-stream";
-            if gates.mooncake_overlap && (body["prompt"] == "prefill-client-error" || broken) {
+            if gates.early_failure && (body["prompt"] == "prefill-client-error" || broken) {
                 // Emit headers and a frame before P fails. Keep the rest open.
                 use futures_util::StreamExt;
                 let first = futures_util::stream::once(async {
@@ -5628,8 +5733,8 @@ mod tests {
                 });
                 return Response::new(Body::from_stream(first.chain(last)));
             }
-            // Only Mooncake returns a failed leg while its peer is blocked.
-            if streaming || gates.mooncake_overlap {
+            // Static Mooncake and MoRI-IO WRITE return a failed leg while its peer is blocked.
+            if streaming || gates.early_failure {
                 gates.entered.send("D").unwrap();
                 gates.d.acquire().await.unwrap().forget();
             }
@@ -5653,6 +5758,7 @@ mod tests {
         for (discovered, concurrent, connector) in [
             (false, false, KvConnector::Mooncake),
             (false, true, KvConnector::Mooncake),
+            (false, true, KvConnector::MoriIO),
             (false, false, KvConnector::Nixl),
             (false, true, KvConnector::Nixl),
             (true, false, KvConnector::Nixl),
@@ -5661,13 +5767,15 @@ mod tests {
             (true, true, KvConnector::MoriIO),
         ] {
             let (entered, mut events) = mpsc::unbounded_channel();
-            let mooncake_overlap = concurrent && connector == KvConnector::Mooncake;
+            let early_failure = !discovered
+                && concurrent
+                && matches!(connector, KvConnector::Mooncake | KvConnector::MoriIO);
             let gates = Gates {
                 p: Arc::new(Semaphore::new(0)),
                 d: Arc::new(Semaphore::new(0)),
                 entered,
                 discovered,
-                mooncake_overlap,
+                early_failure,
             };
             let app = Router::new()
                 .route(
@@ -5699,6 +5807,14 @@ mod tests {
             let bootstrap = (connector == KvConnector::Mooncake).then_some(listener_port);
             let config = RouterConfig {
                 kv_connector: connector,
+                moriio_peers: if !discovered && connector == KvConnector::MoriIO {
+                    vec![
+                        format!("{p}=WRITE,127.0.0.1,9300,9500,1"),
+                        format!("{d}=WRITE,127.0.0.1,9301,9501,1"),
+                    ]
+                } else {
+                    vec![]
+                },
                 mode: RoutingMode::VllmPrefillDecode {
                     prefill_urls: vec![(p.clone(), bootstrap)],
                     decode_urls: vec![d.clone()],
@@ -5720,7 +5836,7 @@ mod tests {
                 crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
                     .unwrap(),
             );
-            if mooncake_overlap {
+            if early_failure {
                 ctx.policy_registry
                     .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
             }
@@ -5741,7 +5857,7 @@ mod tests {
                     ServiceType::Decode,
                 );
             }
-            if connector == KvConnector::MoriIO {
+            if discovered && connector == KvConnector::MoriIO {
                 router
                     .runtime
                     .service_registry
@@ -5873,7 +5989,7 @@ mod tests {
             drop(response); // Covers the never-polled response-body path.
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
 
-            if mooncake_overlap {
+            if early_failure {
                 // HTTP gates the response on P without buffering the D stream.
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     let request = router.route_transparent(
@@ -5926,10 +6042,10 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                 ),
             ] {
-                if !mooncake_overlap && prompt != "prefill-client-error" {
+                if !early_failure && prompt != "prefill-client-error" {
                     continue;
                 }
-                if mooncake_overlap {
+                if early_failure {
                     // Isolate each case from the previous peer's in-flight stop.
                     Arc::get_mut(&mut router).unwrap().runtime.profiler =
                         PdProfiler::new(true, 60, reqwest::Client::new());
@@ -5946,7 +6062,7 @@ mod tests {
                 };
                 let release_failed = async {
                     let first = events.recv().await.unwrap();
-                    if mooncake_overlap {
+                    if early_failure {
                         assert_ne!(first, events.recv().await.unwrap());
                     } else {
                         assert_eq!(first, "P");
@@ -5961,7 +6077,7 @@ mod tests {
                     .expect("a failed stage must not wait on its peer");
                 assert_eq!(response.status(), status);
                 drop(response);
-                if mooncake_overlap {
+                if early_failure {
                     let snapshot = router.runtime.pd_router.pd_load.snapshot();
                     assert_eq!(snapshot.len(), 1, "{prompt}: {snapshot:?}");
                     assert_eq!(snapshot.keys().next().unwrap().0, remaining);
@@ -7148,6 +7264,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn static_moriio_rejects_new_workers_without_a_matching_peer() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::MoriIO;
+        router.runtime.service_registry.register_static_instance(
+            "http://p".into(),
+            "peer".into(),
+            ServiceType::Prefill,
+            1,
+            None,
+        );
+        router
+            .require_static_moriio_peer("http://p@1", ServiceType::Prefill)
+            .unwrap();
+        for result in [
+            router.add_prefill_server("http://new".into(), None).await,
+            router.add_decode_server("http://p".into()).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(PDRouterError::InvalidConfiguration { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn static_moriio_write_uses_each_scheme_and_shares_peers_across_ranks() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::MoriIO;
+        router
+            .runtime
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Write)
+            .unwrap();
+        for (base, tp) in [("http://host", 2), ("https://host", 4)] {
+            for role in [ServiceType::Prefill, ServiceType::Decode] {
+                router.runtime.service_registry.register_static_instance(
+                    base.into(),
+                    format!("peer-{tp}"),
+                    role,
+                    tp,
+                    None,
+                );
+            }
+        }
+        for (base, tp) in [("http://host", 2), ("https://host", 4)] {
+            for rank in [0, 1] {
+                let worker = DPAwareWorker::new(
+                    base.to_owned(),
+                    rank,
+                    2,
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                );
+                assert_eq!(
+                    router
+                        .runtime
+                        .get_zmq_address(&worker, ServiceType::Prefill),
+                    format!("peer-{tp}")
+                );
+                let p = router
+                    .runtime
+                    .build_prefill_kv_transfer_params(Some("tx"), Some(base), Some(2), Some(rank))
+                    .unwrap();
+                let d = router
+                    .runtime
+                    .build_decode_kv_transfer_params(&worker, None, Some("tx"), None)
+                    .unwrap();
+                for params in [p, d] {
+                    assert_eq!(params["remote_tp_size"], tp);
+                    assert_eq!(params["remote_dp_rank"], rank);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn discovered_zmq_addresses_preserve_pinned_and_expanded_ranks() {
         let config = crate::config::RouterConfig {
             policy: crate::config::PolicyConfig::RoundRobin,
@@ -8153,7 +8347,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_mooncake_v2_handoff_returns_bad_gateway_without_decode() {
+    async fn static_write_rejects_responses_before_worker_selection() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::MoriIO;
+        router
+            .runtime
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Write)
+            .unwrap();
+        for path in ["/v1/responses", "/v1/responses/"] {
+            let response = router
+                .route_transparent(
+                    None,
+                    path,
+                    &Method::POST,
+                    json!({"input":"hi","request_id":"resp_test"}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn moriio_read_uses_positive_static_width_or_registered_width() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::MoriIO;
+        router
+            .runtime
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Read)
+            .unwrap();
+        let worker = nixl_prefill_worker();
+        for discovery in [false, true] {
+            router.runtime.use_discovery = discovery;
+            for echo in [
+                None,
+                Some(Value::Null),
+                Some(json!(0)),
+                Some(json!(-1)),
+                Some(json!(1.5)),
+                Some(json!("2")),
+                Some(json!(2)),
+            ] {
+                let mut kv = json!({});
+                if let Some(value) = echo {
+                    kv["remote_dp_size"] = value;
+                }
+                let expected = if !discovery && kv["remote_dp_size"] == 2 {
+                    2
+                } else {
+                    1
+                };
+                let params = router
+                    .runtime
+                    .build_decode_kv_transfer_params(
+                        worker.as_ref(),
+                        Some(&json!({"kv_transfer_params":kv})),
+                        Some("tx"),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    params["remote_dp_size"], expected,
+                    "discovery={discovery} kv={kv}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn static_read_requires_valid_block_groups_and_consistent_transfer_id() {
+        let mut router = test_vllm_pd_router().await;
+        router.runtime.kv_connector = KvConnector::MoriIO;
+        router
+            .runtime
+            .service_registry
+            .moriio_transfer_mode
+            .set(MoriIOTransferMode::Read)
+            .unwrap();
+        let mut response = json!({"kv_transfer_params":{"do_remote_prefill":true,"remote_engine_id":"P","transfer_id":"tx","remote_block_ids":[[]]}});
+        // A full cache hit retains one empty list per group.
+        assert!(router
+            .runtime
+            .handoff_error(&response, Some("tx"))
+            .is_none());
+        assert!(router
+            .runtime
+            .handoff_error(&response, Some("wrong"))
+            .is_some());
+        for bad in [json!([]), json!([7]), json!([[-1]])] {
+            response["kv_transfer_params"]["remote_block_ids"] = bad;
+            assert!(router
+                .runtime
+                .handoff_error(&response, Some("tx"))
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_serial_handoff_returns_bad_gateway_without_decode() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let prefill_url = spawn_test_server(
@@ -8167,7 +8461,11 @@ mod tests {
                         axum::Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
                     }),
                 )
-                .fallback(|| async { axum::Json(json!({})) }),
+                .fallback(|| async {
+                    axum::Json(json!({"kv_transfer_params": {
+                        "remote_engine_id": "P", "remote_block_ids": [[7]], "do_remote_prefill": false
+                    }}))
+                }),
         )
         .await;
         let decode_calls = Arc::new(AtomicUsize::new(0));
@@ -8188,28 +8486,42 @@ mod tests {
         ));
         let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
         let mut router = test_vllm_pd_router().await;
-        router.runtime.kv_connector = KvConnector::MooncakeV2;
         router.runtime.pd_router.worker_registry.register(prefill);
         router
             .runtime
             .pd_router
             .worker_registry
             .register(decode.clone());
-        for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
-            let response = dispatch_reservation_test_request(&router, path).await;
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{path}");
-            assert_eq!(response.headers()["content-type"], "application/json");
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["error"]["type"], "server_error");
-            assert_eq!(body["error"]["code"], "502");
-            assert!(body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("prefill"));
-            assert_eq!(decode.load(), 0);
+        for connector in [KvConnector::MooncakeV2, KvConnector::MoriIO] {
+            router.runtime.kv_connector = connector;
+            if connector == KvConnector::MoriIO {
+                router
+                    .runtime
+                    .service_registry
+                    .moriio_transfer_mode
+                    .set(MoriIOTransferMode::Read)
+                    .unwrap();
+            }
+            for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses"] {
+                let response = dispatch_reservation_test_request(&router, path).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_GATEWAY,
+                    "{connector:?} {path}"
+                );
+                assert_eq!(response.headers()["content-type"], "application/json");
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["error"]["type"], "server_error");
+                assert_eq!(body["error"]["code"], "502");
+                assert!(body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("prefill"));
+                assert_eq!(decode.load(), 0);
+            }
         }
         assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
     }

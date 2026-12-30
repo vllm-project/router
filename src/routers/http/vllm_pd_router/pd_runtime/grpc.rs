@@ -516,13 +516,12 @@ impl PdRuntime {
                             transfer_id.as_deref().unwrap_or(""),
                         )
                     }),
-                KvConnector::Mooncake if self.mooncake_can_overlap(path) => self
-                    .build_decode_kv_transfer_params(
-                        prefill_worker.as_ref(),
-                        None,
-                        transfer_id.as_deref(),
-                        Some(&request_id),
-                    ),
+                _ if self.can_overlap_with_metadata(path) => self.build_decode_kv_transfer_params(
+                    prefill_worker.as_ref(),
+                    None,
+                    transfer_id.as_deref(),
+                    Some(&request_id),
+                ),
                 _ => None,
             };
             if let Some(decode_params) = concurrent_params {
@@ -617,9 +616,13 @@ impl PdRuntime {
         };
         // Program turns require a pull handoff. Never let Decode silently
         // recompute a rejected local prefill, or seed the native push cache.
-        if (observer.is_some() || self.kv_connector == KvConnector::MooncakeV2)
-            && !self.valid_pull_handoff(&prefill_response_json["kv_transfer_params"])
-        {
+        let invalid_handoff = if observer.is_some() {
+            !self.valid_pull_handoff(&prefill_response_json["kv_transfer_params"])
+        } else {
+            self.handoff_error(&prefill_response_json, transfer_id.as_deref())
+                .is_some()
+        };
+        if invalid_handoff {
             attempt.release();
             return self.invalid_grpc_handoff(&prefill_base_url, path, start_time);
         }
@@ -786,7 +789,8 @@ impl PdRuntime {
         let (decode, decode_done) = crate::backend::grpc::track_leg(decode);
         let mut cleanup = PendingGrpcLegs {
             attempt,
-            pending: (self.kv_connector == KvConnector::Mooncake)
+            pending: self
+                .can_overlap_with_metadata(path)
                 .then_some([prefill_done, decode_done]),
         };
         let fail = |response: Response, prefill_failed: bool| {
