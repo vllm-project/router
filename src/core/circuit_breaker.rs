@@ -389,6 +389,7 @@ impl CircuitBreaker {
 
     /// Test helper: put the breaker in the half-open state directly.
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn force_half_open_for_test(&self) {
         self.transition_to(CircuitState::HalfOpen);
     }
