@@ -1954,12 +1954,16 @@ impl Router {
                     return response;
                 }
                 // A capability mismatch only rules this worker out for the
-                // current request. Keep its existing circuit-breaker state.
+                // current request, and a request the router refused itself never
+                // reached it. Keep its existing circuit-breaker state.
                 if let Some(outcome) = outcome.filter(|_| {
-                    response
-                        .extensions()
+                    let extensions = response.extensions();
+                    extensions
                         .get::<crate::backend::grpc::ChatCapabilityMismatch>()
                         .is_none()
+                        && extensions
+                            .get::<crate::backend::grpc::WorkerNotCalled>()
+                            .is_none()
                 }) {
                     outcome.record_status(status);
                 }

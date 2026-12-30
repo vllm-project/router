@@ -69,11 +69,10 @@ impl Router {
             // endpoints. Treat all other routes as client errors so they do not
             // count against healthy workers in circuit-breaker accounting.
             if !matches!(route, "/v1/chat/completions" | "/v1/completions") {
-                return (
+                return crate::backend::grpc::refuse_before_call(
                     StatusCode::BAD_REQUEST,
                     format!("gRPC backend currently supports /v1/chat/completions and /v1/completions, not {route}"),
-                )
-                    .into_response();
+                );
             }
             let Some(prepared) = prepared else {
                 return (

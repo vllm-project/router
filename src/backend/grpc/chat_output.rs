@@ -691,6 +691,8 @@ mod tests {
             let observer = Arc::new(EngineOutcomeObserver::default());
             let mut reply = test_reply(Some(observer.clone()));
             let mut abort = arm_abort(&mut reply);
+            let last_output = Some(tokio::time::Instant::now());
+            *reply.last_output.lock() = last_output;
             let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
             let stream_task = response.extensions().get::<GrpcStreamTask>();
             let stream_task = stream_task.unwrap().clone();
@@ -723,6 +725,7 @@ mod tests {
             abort.await.expect("unfinished engine must abort");
             assert!(!observer.failed());
             assert!(!stream_task.has_failed() && stream_task.client_ended());
+            assert_eq!(stream_task.last_output(), last_output);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();

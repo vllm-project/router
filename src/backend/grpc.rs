@@ -206,6 +206,15 @@ impl Drop for EngineAbortGuard {
 #[derive(Clone, Copy)]
 pub(crate) struct ChatCapabilityMismatch;
 
+/// The router refused the request itself, so the response says nothing about
+/// the worker it was meant for.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerNotCalled;
+
+pub(crate) fn refuse_before_call(status: StatusCode, reason: impl Into<String>) -> Response {
+    (status, axum::Extension(WorkerNotCalled), reason.into()).into_response()
+}
+
 async fn send_engine_abort(
     channel: &Channel,
     authorization: Option<AsciiMetadataValue>,
@@ -810,17 +819,17 @@ impl GrpcEngineBackend {
                 .unwrap_or_else(|| request_id.clone()),
         ) {
             Ok(proto) => proto,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+            Err(error) => return refuse_before_call(StatusCode::BAD_REQUEST, error),
         };
         proto.engine_reasoning_gate = handle.engine_reasoning_gate.as_deref().cloned();
         if let Some(media) = prepared.media() {
             if let Err(error) = media.apply(&mut proto) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+                return refuse_before_call(StatusCode::INTERNAL_SERVER_ERROR, error);
             }
         }
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+                return refuse_before_call(StatusCode::INTERNAL_SERVER_ERROR, error);
             }
         }
 
@@ -832,11 +841,10 @@ impl GrpcEngineBackend {
         {
             Ok(processor) => processor,
             Err(error) => {
-                return (
+                return refuse_before_call(
                     StatusCode::BAD_REQUEST,
                     format!("chat output parser: {error}"),
                 )
-                    .into_response()
             }
         };
         let t_connect = Instant::now();

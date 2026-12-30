@@ -229,7 +229,8 @@ enum ProbeVerdict {
 }
 
 /// Apply the [`ProbeLimit`] to a poll that did not end the body: a success if
-/// chunks still arrive after it, a failure if none has for that long.
+/// chunks still arrive after it, a failure if none has for that long and the worker
+/// reported no output either.
 fn poll_probe_limit<T>(
     limit: &mut ProbeLimit,
     item: &Poll<T>,

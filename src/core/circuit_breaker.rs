@@ -106,7 +106,8 @@ impl Drop for CircuitAdmission {
 ///
 /// The probe passes on the first chunk that arrives a full limit after the
 /// start, and fails after a full limit with no chunk, so it is decided in under
-/// twice the limit while the stream is read. A client that stops reading hides
+/// twice the limit while the stream is read. Output reported by
+/// [`Self::on_unsent_output`] counts like a chunk. A client that stops reading hides
 /// what the worker does: a chunk read after such a pause decides nothing, and
 /// the breaker takes the slot back after twice the limit.
 #[derive(Debug)]
@@ -155,7 +156,8 @@ impl ProbeLimit {
         at.duration_since(self.started) >= self.limit
     }
 
-    /// Ready once no chunk has arrived for the whole limit, a failed probe.
+    /// Ready once no chunk or reported output has arrived for the whole limit, a
+    /// failed probe.
     pub fn poll_silent(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.silence.as_mut().poll(cx)
     }

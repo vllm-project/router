@@ -980,6 +980,60 @@ async fn capability_mismatch_does_not_trip_the_worker_circuit_breaker() {
     }
 }
 
+/// A request that never reaches the worker frees the half-open probe slot and
+/// leaves the circuit half-open, whether the worker lacks a capability or the
+/// router refuses the request itself.
+#[tokio::test]
+async fn uncalled_half_open_worker_keeps_its_circuit_state() {
+    use vllm_router_rs::config::{ConnectionMode, RouterConfig, RoutingMode};
+    use vllm_router_rs::core::CircuitState;
+    use vllm_router_rs::routers::{http::router::Router, RouterTrait};
+
+    let model = model();
+    let mut gated = request(&model, false);
+    gated.tools = None;
+    gated.tool_choice = None;
+    gated.reasoning_effort = Some(vllm_router_rs::protocols::spec::ReasoningEffort::High);
+    gated.response_format = Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+    let plain = fixture::chat_request(&model, "Hello", false);
+    let mut refused = plain.clone();
+    refused.n = Some(2);
+
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs::with_proto_version("")).await;
+    let urls = vec![worker.grpc_url.clone()];
+    let mut config = RouterConfig {
+        mode: RoutingMode::Regular {
+            worker_urls: urls.clone(),
+        },
+        connection_mode: ConnectionMode::Grpc,
+        disable_retries: true,
+        ..Default::default()
+    };
+    config.circuit_breaker.failure_threshold = 1;
+    config.circuit_breaker.success_threshold = 1;
+    config.circuit_breaker.timeout_duration_secs = 1;
+    let context = common::create_test_context(config);
+    let router = Router::new(urls, &context).await.unwrap();
+    let registered = context.worker_registry.get_all();
+    let circuit = || registered[0].circuit_breaker().state();
+
+    *worker.state.next_generate.lock().unwrap() = Some(Err(tonic::Status::internal("failed")));
+    assert_eq!(router.route_chat(None, &plain, None).await.status(), 502);
+    assert_eq!(circuit(), CircuitState::Open);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    for (request, status) in [(&gated, 502), (&refused, 400)] {
+        assert_eq!(
+            router.route_chat(None, request, None).await.status(),
+            status
+        );
+        assert_eq!(circuit(), CircuitState::HalfOpen, "{status}");
+        assert_eq!(worker.captured().len(), 1, "{status}: not called");
+    }
+    assert_eq!(router.route_chat(None, &plain, None).await.status(), 200);
+    assert_eq!(circuit(), CircuitState::Closed);
+}
+
 #[tokio::test]
 async fn constrained_chat_rejects_unversioned_worker_before_generation() {
     let model = model();
