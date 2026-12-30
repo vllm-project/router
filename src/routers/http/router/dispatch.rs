@@ -357,6 +357,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if let Some(outcome) = outcome.as_mut() {
+                        outcome.observe_tool_chat_json(status, &body);
+                    }
                     if let Some(attempt) = &kv_attempt {
                         observe_json_response(attempt, status, &body);
                     }
@@ -647,43 +650,26 @@ impl Router {
             }
         };
 
-        // Add X-data-parallel-rank header for DP-aware routing
-        request_builder = dp_utils::add_dp_rank_header(request_builder, worker.dp_rank());
-
-        // Add JSON body if not null/empty
-        if !body.is_null() {
+        let observe_usage = program_completion.is_some() || kv_attempt.is_some();
+        let has_body = !body.is_null();
+        if has_body {
             request_builder = request_builder.json(&body);
         }
 
-        // Add authorization if configured
-        if self.epd.is_some() {
-            if let Some(headers) = headers {
-                // The same connection-aware filter the other forwarding paths
-                // use, so a field named by `Connection` or any other hop-by-hop
-                // field cannot reach the worker here either.
-                let sanitized = header_utils::sanitize_request_headers(headers);
-                for (name, value) in &sanitized {
-                    // When a backend api_key is configured it must win:
-                    // RequestBuilder::header appends, and vLLM reads the
-                    // first Authorization value.
-                    if self.api_key.is_some() && name == http::header::AUTHORIZATION {
-                        continue;
-                    }
-                    // reqwest derives these from the body and URL it sends.
-                    if name == http::header::CONTENT_LENGTH
-                        || name == http::header::CONTENT_TYPE
-                        || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
-                        || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
-                    {
-                        continue;
-                    }
-                    request_builder = request_builder.header(name, value);
-                }
-            }
-        }
-        if let Some(ref key) = self.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
-        }
+        // Transparent dispatch never relays the original bytes: a non-null
+        // Value is re-serialized and a null Value is dropped. Body metadata
+        // from the client is stale in both cases.
+        request_builder = header_utils::apply_forwarded_request_headers(
+            request_builder,
+            headers,
+            header_utils::ForwardedRequestHeaders {
+                api_key: self.api_key.as_deref(),
+                dp_rank: worker.dp_rank(),
+                identity_encoding: observe_usage,
+                body_reencoded: true,
+                router_owned: &[],
+            },
+        );
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
@@ -715,14 +701,34 @@ impl Router {
                         .as_ref()
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
-                // Keep the circuit breaker informed, as the typed path does:
-                // 4xx counts as success, 5xx as worker failure, and 2xx is
-                // decided by whether the body reaches its end.
+                if status.is_success()
+                    && observe_usage
+                    && header_utils::has_non_identity_content_encoding(response.headers())
+                {
+                    if let Some(attempt) = &kv_attempt {
+                        observe_unavailable(attempt, status, UnavailableReason::ResponseError);
+                    }
+                    if let Some(completion) = &program_completion {
+                        completion.finish(false);
+                    }
+                    if let Some(outcome) = outcome.take() {
+                        outcome.record(false);
+                    }
+                    RouterMetrics::record_request_error(path, "backend_error");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Backend ignored Accept-Encoding: identity for an observed response",
+                    )
+                        .into_response();
+                }
+                // OutcomeStream settles 2xx when the body ends. Conditional
+                // requests can return 304 without a worker failure.
                 let outcome = if status.is_success() {
                     outcome.take()
                 } else {
                     if let Some(outcome) = outcome.take() {
-                        outcome.record_status(status);
+                        outcome
+                            .record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
                     }
                     None
                 };
@@ -899,6 +905,8 @@ impl Router {
         if response.status().is_success() {
             RouterMetrics::record_request(path);
             RouterMetrics::record_generate_duration(start.elapsed());
+        } else if response.status() == StatusCode::NOT_MODIFIED {
+            RouterMetrics::record_request(path);
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }

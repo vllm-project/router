@@ -17,11 +17,12 @@ pub(crate) struct SelectedWorker {
     pub history: Option<HistoryObservation>,
 }
 
-/// The transparent proxy can defer building the cache key until a plain pick.
+/// Materialize routing text only when the selected placement path uses it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LegacyText {
     Request,
     CacheKey,
+    ToolChatFallback,
 }
 
 pub(crate) struct RegularRequest<'a> {
@@ -143,13 +144,7 @@ impl RegularRequest<'_> {
                 excluded,
             )?
         } else {
-            self.pick(available, || {
-                legacy_input(if self.policy.needs_cache_routing_key() {
-                    LegacyText::CacheKey
-                } else {
-                    LegacyText::Request
-                })
-            })?
+            self.pick(available, legacy_input)?
         };
         Some(SelectedWorker {
             worker: available.get(index)?.clone(),
@@ -161,9 +156,14 @@ impl RegularRequest<'_> {
     fn pick<'a>(
         &self,
         workers: &[Arc<dyn Worker>],
-        legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
+        legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<usize> {
         if let Some(cache) = cache_aware_policy(self.policy) {
+            if matches!(self.tokens, KvRequestTokens::PerWorker(inputs) if inputs.is_empty()) {
+                if let (Some(key), _) = legacy_input(LegacyText::ToolChatFallback) {
+                    return cache.select_worker_with_tool_chat_prefix(workers, &key, self.model_id);
+                }
+            }
             cache.select_worker_with_inputs(
                 workers,
                 self.tokens,
@@ -173,7 +173,11 @@ impl RegularRequest<'_> {
                 "regular",
             )
         } else {
-            let (text, headers) = legacy_input();
+            let (text, headers) = legacy_input(if self.policy.needs_cache_routing_key() {
+                LegacyText::CacheKey
+            } else {
+                LegacyText::Request
+            });
             self.policy
                 .select_worker_with_headers(workers, text.as_deref(), headers.as_ref())
         }
@@ -315,6 +319,7 @@ mod tests {
                     let text = match kind {
                         LegacyText::CacheKey => "cache",
                         LegacyText::Request => "request",
+                        LegacyText::ToolChatFallback => unreachable!(),
                     };
                     (Some(Cow::Borrowed(text)), None)
                 })

@@ -242,13 +242,15 @@ impl Router {
                 pin,
                 session,
                 |text| {
-                    (
-                        legacy_text(text),
-                        Self::apply_session_key(
-                            Self::headers_to_request_headers(headers),
-                            body_session_key,
-                        ),
-                    )
+                    let policy_headers = (text != LegacyText::ToolChatFallback)
+                        .then(|| {
+                            Self::apply_session_key(
+                                Self::headers_to_request_headers(headers),
+                                body_session_key,
+                            )
+                        })
+                        .flatten();
+                    (legacy_text(text), policy_headers)
                 },
             ),
         }

@@ -268,6 +268,13 @@ pub enum UserMessageContent {
 }
 
 impl UserMessageContent {
+    fn is_text_only(&self) -> bool {
+        match self {
+            Self::Text(_) => true,
+            Self::Parts(parts) => text_only_parts(parts),
+        }
+    }
+
     /// Return non-empty textual parts in wire order for prefix-aware routing.
     fn routing_texts(&self) -> Vec<&str> {
         match self {
@@ -281,6 +288,13 @@ impl UserMessageContent {
                 .collect(),
         }
     }
+}
+
+fn text_only_parts(parts: &[Value]) -> bool {
+    parts.iter().all(|part| {
+        part.get("type").and_then(Value::as_str) == Some("text")
+            && part.get("text").is_some_and(Value::is_string)
+    })
 }
 
 // ============= Response Format Types =============
@@ -531,6 +545,76 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
+    /// A text prefix hint for ordinary tool chat on workers without chat render.
+    /// Only model inputs covered by the key are allowed to seed text history.
+    pub(crate) fn tool_chat_fallback_key(&self) -> Option<String> {
+        let tools = self.tools.as_ref().filter(|tools| !tools.is_empty())?;
+        let first = self.messages.first()?;
+        if !tools.iter().all(|tool| tool.tool_type == "function")
+            || self.functions.is_some()
+            || self.function_call.is_some()
+            || self.lora_path.is_some()
+            || self.session_params.is_some()
+            || self.chat_template_kwargs.is_some()
+            || self.continue_final_message
+            || self.reasoning_effort.is_some()
+            || self.response_format.is_some()
+            || self.structured_outputs.is_some()
+            || self.other.iter().any(|(name, value)| {
+                !value.is_null()
+                    && !match name.as_str() {
+                        "cache_salt" => value.is_string(),
+                        "vllm_xargs" => value
+                            .as_object()
+                            .is_some_and(|args| args.keys().all(|key| key == "agentic_context")),
+                        _ => false,
+                    }
+            })
+            || !self.messages.iter().all(|message| match message {
+                ChatMessage::System { content, .. } | ChatMessage::User { content, .. } => {
+                    content.is_text_only()
+                }
+                ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                    function_call,
+                    ..
+                } => {
+                    content
+                        .as_ref()
+                        .is_none_or(UserMessageContent::is_text_only)
+                        && function_call.is_none()
+                        && tool_calls.as_ref().is_none_or(|calls| {
+                            calls.iter().all(|call| call.tool_type == "function")
+                        })
+                }
+                ChatMessage::Tool { content, .. } => {
+                    content.is_string()
+                        || content
+                            .as_array()
+                            .is_some_and(|parts| text_only_parts(parts))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // Require a complete first message so JSON field names alone cannot
+        // make two unrelated short prompts look like a prefix hit.
+        let scope = (
+            &self.model,
+            &self.user,
+            self.other.get("cache_salt").and_then(Value::as_str),
+            tools,
+            &self.tool_choice,
+            self.parallel_tool_calls,
+            self.add_generation_prompt,
+            first,
+        );
+        let tool_chars = serde_json::to_string(tools).ok()?.chars().count();
+        cache_routing::tool_chat_fallback(&scope, tool_chars, &self.messages)
+    }
+
     /// Cache keys lead with the stable schema preamble: appending a turn only
     /// extends the message history, so the shared prefix survives even when
     /// the messages are short and the tool schemas are large.
@@ -1922,6 +2006,10 @@ impl UsageInfo {
 pub struct StreamOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_usage: Option<bool>,
+
+    /// vLLM extension: report usage on every chunk, not only the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuous_usage_stats: Option<bool>,
 }
 
 // ============= Tool Choice Types =============
@@ -2876,8 +2964,8 @@ pub(crate) mod cache_routing {
     //! fixed-width IDs; session affinity requires equality, not a shared prefix.
 
     use super::{
-        ChatCompletionRequest, CompletionRequest, GenerateRequest, GenerationRequest,
-        InferenceGenerateRequest, PromptInput, ResponsesRequest,
+        ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateRequest, GenerationRequest,
+        InferenceGenerateRequest, PromptInput, ResponsesRequest, ToolCall, UserMessageContent,
     };
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -2885,7 +2973,161 @@ pub(crate) mod cache_routing {
     const TEXT: &str = "\0ca:t:";
     const TOKENS: &str = "\0ca:i:";
     const SESSION: &str = "\0ca:s:";
+    const TOOL_CHAT_FALLBACK: &str = "\0ca:h:";
+    // Scope digest, tool-schema character weight, and their separators.
+    const TOOL_CHAT_SCOPE_LEN: usize = TOOL_CHAT_FALLBACK.len() + 64 + 1 + 16 + 1;
     const TOKEN_WIDTH: usize = 8;
+
+    fn push_json<T: serde::Serialize + ?Sized>(key: &mut Vec<u8>, value: &T) -> Option<()> {
+        serde_json::to_writer(&mut *key, value).ok()
+    }
+
+    fn push_option<T: ?Sized>(
+        key: &mut Vec<u8>,
+        value: Option<&T>,
+        encode: impl FnOnce(&mut Vec<u8>, &T) -> Option<()>,
+    ) -> Option<()> {
+        match value {
+            Some(value) => {
+                key.push(1);
+                encode(key, value)
+            }
+            None => {
+                key.push(0);
+                Some(())
+            }
+        }
+    }
+
+    fn encode_text_parts(key: &mut Vec<u8>, parts: &[Value]) -> Option<()> {
+        for part in parts {
+            let fields = part.as_object()?;
+            if fields.get("type").and_then(Value::as_str) != Some("text") {
+                return None;
+            }
+            let text = fields.get("text")?.as_str()?;
+            key.push(1);
+            let mut extras = fields
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "type" | "text"))
+                .collect::<Vec<_>>();
+            extras.sort_by(|left, right| left.0.cmp(right.0));
+            for (name, value) in extras {
+                key.push(1);
+                push_json(key, name)?;
+                push_json(key, value)?;
+            }
+            key.push(0);
+            push_json(key, text)?;
+        }
+        key.push(0);
+        Some(())
+    }
+
+    fn encode_message_content(key: &mut Vec<u8>, content: &UserMessageContent) -> Option<()> {
+        match content {
+            UserMessageContent::Text(text) => {
+                key.push(0);
+                push_json(key, text)
+            }
+            UserMessageContent::Parts(parts) => {
+                key.push(1);
+                encode_text_parts(key, parts)
+            }
+        }
+    }
+
+    fn encode_tool_content(key: &mut Vec<u8>, content: &Value) -> Option<()> {
+        if let Some(text) = content.as_str() {
+            key.push(0);
+            push_json(key, text)
+        } else if let Some(parts) = content.as_array() {
+            key.push(1);
+            encode_text_parts(key, parts)
+        } else {
+            None
+        }
+    }
+
+    fn encode_tool_calls(key: &mut Vec<u8>, calls: &[ToolCall]) -> Option<()> {
+        for call in calls {
+            key.push(1);
+            push_json(key, &call.id)?;
+            push_json(key, &call.tool_type)?;
+            push_json(key, &call.function.name)?;
+            push_option(key, call.function.arguments.as_ref(), |key, value| {
+                push_json(key, value)
+            })?;
+        }
+        key.push(0);
+        Some(())
+    }
+
+    /// Encode message content and metadata without JSON field names. A
+    /// length-free JSON string for each text keeps a shared text prefix, while
+    /// the small markers make every component unambiguous.
+    fn encode_tool_chat_message(key: &mut Vec<u8>, message: &ChatMessage) -> Option<()> {
+        match message {
+            ChatMessage::System { content, name, .. } => {
+                key.push(0);
+                push_option(key, name.as_ref(), push_json)?;
+                encode_message_content(key, content)
+            }
+            ChatMessage::User { content, name, .. } => {
+                key.push(1);
+                push_option(key, name.as_ref(), push_json)?;
+                encode_message_content(key, content)
+            }
+            ChatMessage::Assistant {
+                content,
+                name,
+                tool_calls,
+                function_call,
+                reasoning,
+                ..
+            } => {
+                if function_call.is_some() {
+                    return None;
+                }
+                key.push(2);
+                push_option(key, name.as_ref(), push_json)?;
+                push_option(key, tool_calls.as_ref(), |key, value| {
+                    encode_tool_calls(key, value)
+                })?;
+                push_option(key, reasoning.as_ref(), push_json)?;
+                push_option(key, content.as_ref(), encode_message_content)
+            }
+            ChatMessage::Tool {
+                content,
+                tool_call_id,
+                ..
+            } => {
+                key.push(3);
+                push_json(key, tool_call_id)?;
+                encode_tool_content(key, content)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn tool_chat_fallback(
+        scope: &impl serde::Serialize,
+        tool_chars: usize,
+        messages: &[super::ChatMessage],
+    ) -> Option<String> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, scope).ok()?;
+        let tool_chars = u64::try_from(tool_chars).ok()?;
+        let mut key = format!(
+            "{TOOL_CHAT_FALLBACK}{:x}:{tool_chars:016x}:",
+            digest.finalize()
+        )
+        .into_bytes();
+        for message in messages {
+            encode_tool_chat_message(&mut key, message)?;
+        }
+        String::from_utf8(key).ok()
+    }
 
     pub fn text(value: &str) -> String {
         if value.is_empty() {
@@ -3022,6 +3264,8 @@ pub(crate) mod cache_routing {
             "tokens"
         } else if key.starts_with(TEXT) {
             "text"
+        } else if key.starts_with(TOOL_CHAT_FALLBACK) {
+            "tool_chat"
         } else {
             "legacy_text"
         }
@@ -3032,6 +3276,15 @@ pub(crate) mod cache_routing {
             matched.saturating_sub(TOKENS.len()) / TOKEN_WIDTH,
             key.len().saturating_sub(TOKENS.len()) / TOKEN_WIDTH,
         )
+    }
+
+    fn tool_chat_scope_weight(key: &str) -> Option<usize> {
+        let (digest, rest) = key.strip_prefix(TOOL_CHAT_FALLBACK)?.split_once(':')?;
+        let (weight, _) = rest.split_once(':')?;
+        if digest.len() != 64 || weight.len() != 16 {
+            return None;
+        }
+        usize::try_from(u64::from_str_radix(weight, 16).ok()?).ok()
     }
 
     /// Fraction of the full input prefix: complete tokens or Unicode characters.
@@ -3053,6 +3306,22 @@ pub(crate) mod cache_routing {
                 matched.saturating_sub(TEXT.len()),
                 input.saturating_sub(TEXT.len()),
             ),
+            "tool_chat" => {
+                let Some(tool_chars) = tool_chat_scope_weight(key) else {
+                    return 0.0;
+                };
+                if matched < TOOL_CHAT_SCOPE_LEN || input < TOOL_CHAT_SCOPE_LEN {
+                    return 0.0;
+                }
+                (
+                    matched
+                        .saturating_sub(TOOL_CHAT_SCOPE_LEN)
+                        .saturating_add(tool_chars),
+                    input
+                        .saturating_sub(TOOL_CHAT_SCOPE_LEN)
+                        .saturating_add(tool_chars),
+                )
+            }
             _ => (matched, input),
         };
         if input == 0 {
@@ -3075,6 +3344,147 @@ pub(crate) mod cache_routing {
                 .take_while(|(a, b)| a == b)
                 .count();
             match_rate(right, matched, right.chars().count())
+        }
+
+        #[test]
+        fn tool_chat_fallback_matches_appended_turns_within_the_same_scope() {
+            let mut body = json!({
+                "model": "model-a",
+                "cache_salt": "tenant-a",
+                "messages": [{"role":"user", "content": "review the router code. ".repeat(40)}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}]
+            });
+            let key = |body: &Value| {
+                serde_json::from_value::<ChatCompletionRequest>(body.clone())
+                    .unwrap()
+                    .tool_chat_fallback_key()
+                    .unwrap()
+            };
+            let first = key(&body);
+            // Shared JSON field names alone must not earn prefix credit.
+            let mut other = body.clone();
+            other["messages"][0]["content"] = json!("hello");
+            let short = key(&other);
+            other["messages"][0]["content"] = json!("world");
+            assert_eq!(affinity(&short, &key(&other)), 0.0);
+
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant", "tool_calls":[{
+                    "id":"call_1", "type":"function",
+                    "function":{"name":"read_file", "arguments":"{}"}
+                }]}),
+                json!({"role":"tool", "tool_call_id":"call_1", "content":"file contents"}),
+            ]);
+            let followup = key(&body);
+            assert!(affinity(&first, &followup) > 0.5);
+            assert_eq!(affinity(&tokens(&[1, 2]), &followup), 0.0);
+
+            for (field, value) in [
+                ("cache_salt", json!("tenant-b")),
+                ("model", json!("model-b")),
+                (
+                    "tools",
+                    json!([{"type":"function", "function":{"name":"write_file"}}]),
+                ),
+            ] {
+                let mut changed = body.clone();
+                changed[field] = value;
+                assert_eq!(affinity(&first, &key(&changed)), 0.0, "{field}");
+            }
+        }
+
+        #[test]
+        fn tool_chat_fallback_counts_tool_schema_in_the_prefix_ratio() {
+            let mut body = json!({
+                "messages": [{"role":"user", "content":"hi"}],
+                "tools": [{"type":"function", "function":{
+                    "name":"read_file",
+                    "description":"schema ".repeat(2_000)
+                }}]
+            });
+            let key = |body: &Value| {
+                serde_json::from_value::<ChatCompletionRequest>(body.clone())
+                    .unwrap()
+                    .tool_chat_fallback_key()
+                    .unwrap()
+            };
+            let first = key(&body);
+            body["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"assistant", "content":"x".repeat(500)}));
+            let followup = key(&body);
+            // The tool schema dominates the reusable prompt even though the
+            // appended assistant message is much longer than the first turn.
+            assert!(affinity(&first, &followup) > 0.9);
+        }
+
+        #[test]
+        fn tool_chat_fallback_does_not_credit_json_field_names() {
+            let mut first = json!({
+                "messages": [
+                    {"role":"user", "content":"hi"},
+                    {"role":"assistant", "content":"A".repeat(59)}
+                ],
+                "tools": [{"type":"function", "function":{"name":"f"}}]
+            });
+            let mut second = first.clone();
+            second["messages"][1]["content"] = json!("B".repeat(59));
+            let key = |body: &Value| {
+                serde_json::from_value::<ChatCompletionRequest>(body.clone())
+                    .unwrap()
+                    .tool_chat_fallback_key()
+                    .unwrap()
+            };
+            // The shared text is only "hi" and the identical tool schema. The
+            // assistant serialization shares no prefix beyond its opening
+            // string, so JSON field names must not push this over the default
+            // 0.5 cache threshold.
+            assert!(affinity(&key(&first), &key(&second)) < 0.5);
+
+            first["messages"][1]["content"] = json!("A".repeat(59));
+            second["messages"][1]["content"] = json!("A".repeat(59));
+            assert_eq!(affinity(&key(&first), &key(&second)), 1.0);
+        }
+
+        #[test]
+        fn tool_chat_fallback_rejects_nontext_or_unmodeled_inputs() {
+            let eligible = json!({
+                "messages": [{"role":"user", "content":[{"type":"text", "text":"hello"}]}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}],
+                "vllm_xargs": {"agentic_context":"{}"}
+            });
+            let key = |body| {
+                serde_json::from_value::<ChatCompletionRequest>(body)
+                    .unwrap()
+                    .tool_chat_fallback_key()
+            };
+            assert!(key(eligible.clone()).is_some());
+            for (field, value) in [
+                ("tools", json!([])),
+                ("lora_name", json!("adapter")),
+                ("lora_path", json!("/adapter")),
+                ("suffix", json!("extra")),
+                ("chat_template_kwargs", json!({"enable_thinking":true})),
+                ("truncate_prompt_tokens", json!(128)),
+                ("vllm_xargs", json!({"custom_input":"value"})),
+                (
+                    "messages",
+                    json!([{"role":"user", "content":[{
+                        "type":"image_url", "image_url":{"url":"https://example.com/image"}
+                    }]}]),
+                ),
+                (
+                    "messages",
+                    json!([{"role":"tool", "tool_call_id":"call_1", "content":[{
+                        "type":"input_audio", "input_audio":{"data":"abc", "format":"wav"}
+                    }]}]),
+                ),
+            ] {
+                let mut unsupported = eligible.clone();
+                unsupported[field] = value;
+                assert!(key(unsupported).is_none(), "{field}");
+            }
         }
 
         #[test]

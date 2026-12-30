@@ -10,12 +10,13 @@ use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::metrics::RouterMetrics;
 use crate::policies::{
-    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy,
+    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy, ToolChatPrefix,
 };
+use crate::routers::http::completion_output::{is_failed_completion, OpenAiSseOutcome};
 use crate::routers::http::producer_stream::ProducerStream;
 use crate::routers::http::response_usage::observe_unavailable;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -80,6 +81,7 @@ impl Router {
         WorkerOutcome {
             worker,
             registry: self.worker_registry.clone(),
+            tool_chat_prefix: None,
             admission,
         }
     }
@@ -95,6 +97,7 @@ impl Router {
         let Some(WorkerOutcome {
             worker,
             registry,
+            tool_chat_prefix,
             admission,
         }) = outcome.take()
         else {
@@ -110,6 +113,7 @@ impl Router {
         *outcome = admission.map(|admission| WorkerOutcome {
             worker,
             registry,
+            tool_chat_prefix,
             admission,
         });
         response
@@ -189,19 +193,50 @@ fn record_admitted_outcome(
     }
 }
 
-/// Reports one attempt to the worker's circuit breaker. Consumed on use, so an
-/// attempt is counted once. Dropping it reports nothing and frees the probe slot
-/// it may hold.
+/// Reports one attempt to the worker's circuit breaker and records any tool-chat
+/// prefix from a successful response. Consumed on use, so an attempt is counted
+/// once. Dropping it reports nothing and frees the probe slot it may hold.
 pub(super) struct WorkerOutcome {
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
+    tool_chat_prefix: Option<ToolChatPrefix>,
     admission: CircuitAdmission,
 }
 
 impl WorkerOutcome {
+    pub(super) fn with_tool_chat_prefix(mut self, prefix: Option<ToolChatPrefix>) -> Self {
+        self.tool_chat_prefix = prefix;
+        self
+    }
+
+    pub(super) fn observe_tool_chat_json(&mut self, status: StatusCode, body: &[u8]) {
+        if status.is_success() && self.tool_chat_prefix.is_some() {
+            let succeeded =
+                serde_json::from_slice(body).is_ok_and(|value| !is_failed_completion(&value));
+            if !succeeded {
+                self.tool_chat_prefix = None;
+            }
+        }
+    }
+
     /// A client error leaves a healthy worker available.
     pub(super) fn record_status(self, status: StatusCode) {
-        self.record(status.is_success() || status.is_client_error());
+        if status.is_success() {
+            self.record_successful_response();
+        } else {
+            self.record(status.is_client_error());
+        }
+    }
+
+    fn record_successful_response(mut self) {
+        if let Some(prefix) = self
+            .tool_chat_prefix
+            .take()
+            .filter(|_| self.registry.is_current(&self.worker))
+        {
+            prefix.record(self.worker.url());
+        }
+        self.record(true);
     }
 
     pub(super) fn record(self, success: bool) {
@@ -264,6 +299,7 @@ pub(super) struct OutcomeStream<S> {
     outcome: Option<WorkerOutcome>,
     /// Set for a half-open probe.
     limit: Option<ProbeLimit>,
+    tool_chat_sse: Option<OpenAiSseOutcome>,
     /// The last poll had to wait, so everything the worker sent has been read.
     /// A slow client can't hold up the next poll: readers stop only after a chunk
     /// they can't pass on yet.
@@ -272,20 +308,25 @@ pub(super) struct OutcomeStream<S> {
 
 impl<S> OutcomeStream<S> {
     pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
+        let tool_chat_sse = outcome
+            .as_ref()
+            .filter(|attempt| attempt.tool_chat_prefix.is_some())
+            .map(|_| OpenAiSseOutcome::new());
         Self {
             body,
             limit: outcome.as_ref().and_then(WorkerOutcome::probe_limit),
             outcome,
+            tool_chat_sse,
             waiting_for_worker: false,
         }
     }
 }
 
-impl<S, T> futures_util::Stream for OutcomeStream<S>
+impl<S> futures_util::Stream for OutcomeStream<S>
 where
-    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
-    type Item = reqwest::Result<T>;
+    type Item = reqwest::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = Pin::new(&mut self.body).poll_next(cx);
@@ -293,6 +334,9 @@ where
             std::mem::replace(&mut self.waiting_for_worker, item.is_pending());
         if self.outcome.is_none() {
             return item;
+        }
+        if let (Poll::Ready(Some(Ok(bytes))), Some(observer)) = (&item, &mut self.tool_chat_sse) {
+            observer.observe_chunk(bytes);
         }
         let verdict = match (&item, self.limit.as_mut()) {
             (Poll::Ready(None), _) => ProbeVerdict::Outcome(true),
@@ -310,8 +354,18 @@ where
         match verdict {
             ProbeVerdict::Undecided => {}
             ProbeVerdict::Outcome(success) => {
+                // Only a body that ended says whether the tool chat completed.
+                let completed = matches!(&item, Poll::Ready(None))
+                    && self
+                        .tool_chat_sse
+                        .take()
+                        .is_some_and(OpenAiSseOutcome::finish);
                 if let Some(outcome) = self.outcome.take() {
-                    outcome.record(success);
+                    if completed {
+                        outcome.record_successful_response();
+                    } else {
+                        outcome.record(success);
+                    }
                 }
             }
             ProbeVerdict::Unknown => self.outcome = None,
@@ -634,11 +688,12 @@ mod tests {
     use super::*;
     use crate::core::BasicWorker;
     use crate::policies::{
-        regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
+        regular::RegularRequest, CacheAwareConfig, CacheAwarePolicy, KvAwarePolicy,
+        KvRequestTokens, RoundRobinPolicy,
     };
 
     type TestBody =
-        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<()>>>>;
+        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<Bytes>>>>;
 
     /// A worker whose open circuit becomes half-open at once.
     fn worker_with_breaker(failure_threshold: u32) -> Arc<dyn Worker> {
@@ -657,6 +712,7 @@ mod tests {
         let outcome = WorkerOutcome {
             worker: worker.clone(),
             registry: Arc::new(WorkerRegistry::new()),
+            tool_chat_prefix: None,
             admission: worker.circuit_breaker().try_admit().expect("admitted"),
         };
         let error = || reqwest::Client::new().get("https://").build().unwrap_err();
@@ -666,6 +722,48 @@ mod tests {
 
     async fn finish_body(body: TestBody) {
         futures_util::StreamExt::count(body).await;
+    }
+
+    #[tokio::test]
+    async fn tool_chat_prefix_requires_a_successful_attempt() {
+        let worker = worker_with_breaker(3);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(worker.clone());
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let outcome = |key: &str| WorkerOutcome {
+            admission: worker.circuit_breaker().try_admit().expect("admitted"),
+            worker: worker.clone(),
+            registry: registry.clone(),
+            tool_chat_prefix: policy.tool_chat_prefix(
+                std::slice::from_ref(&worker),
+                Arc::from(key),
+                None,
+            ),
+        };
+        let stream = |key, items: Vec<reqwest::Result<Bytes>>| {
+            OutcomeStream::new(futures_util::stream::iter(items), Some(outcome(key)))
+        };
+        let error = reqwest::Client::new().get("https://").build().unwrap_err();
+
+        outcome("rejected").record_status(StatusCode::TOO_MANY_REQUESTS);
+        drop(stream(
+            "abandoned",
+            vec![Ok(Bytes::from_static(b"data: [DONE]\n\n"))],
+        ));
+        finish_body(stream("broken", vec![Err(error)])).await;
+        finish_body(stream(
+            "completed",
+            vec![Ok(Bytes::from_static(b"data: [DONE]\n\n"))],
+        ))
+        .await;
+
+        for key in ["rejected", "abandoned", "broken"] {
+            assert_eq!(policy.tenant_prefix_credit(key, worker.url()), 0, "{key}");
+        }
+        assert_eq!(policy.tenant_prefix_credit("completed", worker.url()), 9);
     }
 
     /// Streams that started before the circuit opened must not decide whether the

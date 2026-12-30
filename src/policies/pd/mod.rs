@@ -127,7 +127,7 @@ pub(crate) fn select_pair(
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
-    let (prefill, prefill_receipt) = select_stage(
+    let (prefill, prefill_receipt, diverted_from) = select_stage(
         loads,
         Stage::Prefill,
         prefill_workers,
@@ -146,7 +146,7 @@ pub(crate) fn select_pair(
     if decode_indices.is_empty() {
         return None;
     }
-    let (decode, decode_receipt) = if bind_decode {
+    let (decode, decode_receipt, _) = if bind_decode {
         select_stage(
             loads,
             Stage::Decode,
@@ -164,11 +164,13 @@ pub(crate) fn select_pair(
         (
             provisional_decode(loads, &decode_endpoints, &decode_indices)?,
             None,
+            None,
         )
     };
 
     Some(ObservedPdSelection {
         prefill,
+        diverted_from: diverted_from.map(|i| Arc::downgrade(&prefill_workers[i])),
         decode,
         prefill_trace: prefill_receipt.map(KvDecisionTrace::new),
         decode_trace: decode_receipt.map(KvDecisionTrace::new),
@@ -215,7 +217,7 @@ pub(crate) fn select_decode(
     if indices.is_empty() {
         return None;
     }
-    select_stage(
+    let (decision, receipt, _) = select_stage(
         loads,
         Stage::Decode,
         decode_workers,
@@ -223,7 +225,8 @@ pub(crate) fn select_decode(
         &indices,
         decode_policy,
         context,
-    )
+    )?;
+    Some((decision, receipt))
 }
 
 /// Whether a worker can serve this request model: the part of candidate eligibility that

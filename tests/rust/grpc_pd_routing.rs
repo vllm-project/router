@@ -1949,19 +1949,21 @@ fn prefill_source(publisher: &KvPublisher, model: &str) -> PdKvEventSources {
 #[tokio::test]
 async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
     // Run with each prefill warm so a cold tie-break cannot pass the test.
-    for warm_index in [0, 1] {
-        let prefills = [
-            MockVllmRsServer::spawn_with_state(MockVllmRs {
+    for (warm_index, local_size) in [(0, 1), (1, 2)] {
+        let gate = HoldGate::hold_all();
+        let frontend = || {
+            let mut state = MockVllmRs {
+                hold: Some(gate.clone()),
                 finish_kv_transfer_params: Some(prefill_kv()),
                 ..Default::default()
-            })
-            .await,
-            MockVllmRsServer::spawn_with_state(MockVllmRs {
-                finish_kv_transfer_params: Some(prefill_kv()),
-                ..Default::default()
-            })
-            .await,
-        ];
+            };
+            state.server_info.max_running_requests = 1;
+            let dp = state.server_info.parallelism.get_or_insert_default();
+            dp.data_parallel_size = 2;
+            dp.data_parallel_size_local = local_size;
+            MockVllmRsServer::spawn_with_state(state)
+        };
+        let prefills = [frontend().await, frontend().await];
         let publishers = [KvPublisher::bind(), KvPublisher::bind()];
         let decode = MockVllmRsServer::spawn().await;
         let sources = prefills
@@ -1998,6 +2000,20 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
         publishers[1 - warm_index].restore(&[], 16).await;
         let warm = &prefills[warm_index];
         let cold = &prefills[1 - warm_index];
+
+        // With one unsuffixed worker per URL, only a single local engine
+        // makes the reported width usable for diverting a second prefix hit.
+        let mut request = chat(false);
+        request.model = Some("mock-model".into());
+        let mut first = Box::pin(router.route_chat(None, &request, None));
+        expect_held_prefill(warm, &mut first).await;
+        warm.state.captured.lock().unwrap().clear();
+        let mut second = Box::pin(router.route_chat(None, &request, None));
+        let expected = if local_size == 1 { cold } else { warm };
+        expect_held_prefill(expected, &mut second).await;
+        gate.release();
+        drain_success(first.await).await;
+        drain_success(second.await).await;
 
         let (warm_before, cold_before) = (warm.captured().len(), cold.captured().len());
         for _ in 0..8 {
@@ -2052,6 +2068,101 @@ fn bypass_validates_thresholds_before_startup() {
     config.max_tokens = 2;
     config.max_ratio = 0.0;
     assert!(config.prepare(&router).is_err());
+}
+
+#[tokio::test]
+async fn grpc_pd_busy_prefill_bypass_precedes_hot_prefix_diversion() {
+    use vllm_router_rs::{routers::RouterFactory, server as pd};
+
+    metrics();
+    let gate = HoldGate::hold_all();
+    let prefill = |hold| {
+        let mut state = MockVllmRs {
+            served_model_name: "test-model".into(),
+            finish_kv_transfer_params: Some(prefill_kv()),
+            hold,
+            ..Default::default()
+        };
+        state.server_info.max_running_requests = 1;
+        state.server_info.max_batched_tokens = 32;
+        state
+            .server_info
+            .parallelism
+            .get_or_insert_default()
+            .data_parallel_size = 1;
+        MockVllmRsServer::spawn_with_state(state)
+    };
+    let warm = prefill(Some(gate.clone())).await;
+    let peer = prefill(None).await;
+    let (decode, d_events) = guarded_decode("test-model", 1, false).await;
+    let p_events = [KvPublisher::bind(), KvPublisher::bind()];
+    let mut config = bypass_config(&warm.grpc_url, &decode.grpc_url);
+    let RoutingMode::VllmPrefillDecode {
+        prefill_urls,
+        prefill_policy,
+        decode_policy,
+        ..
+    } = &mut config.mode
+    else {
+        unreachable!()
+    };
+    prefill_urls.push((peer.grpc_url.clone(), None));
+    *prefill_policy = decode_policy.clone();
+    for (p, events) in [&warm, &peer].into_iter().zip(&p_events) {
+        config
+            .pd_kv_event_sources
+            .insert(p.grpc_url.clone(), prefill_source(events, "test-model"));
+    }
+    let feature = pd::PdPrefillBypassConfig {
+        policy: Some(pd::PdPrefillBypassPolicy::BusyPrefill),
+        p_busy_token_ratio: Some(0.5),
+        max_tokens: 18,
+        ..Default::default()
+    }
+    .prepare(&config)
+    .unwrap()
+    .unwrap();
+    let router = RouterFactory::create_router(&create_test_context(config))
+        .await
+        .unwrap();
+    feature.install(router.as_ref()).unwrap();
+    let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
+    let prompt: Vec<u32> = (0..50).collect();
+    tokio::join!(
+        p_events[0].restore(&prompt[..32], 16),
+        p_events[1].restore(&[], 16),
+        d_events[0].restore(&prompt[..32], 16)
+    );
+    // Hold 17 of 32 batch tokens on the prefix winner. D is idle.
+    router.pin_test_token_ids(prompt[..49].to_vec());
+    let request = completion(json!(&prompt[..49]), false);
+    let mut held = Box::pin(router.route_completion(None, &request, None));
+    expect_held_prefill(&warm, &mut held).await;
+
+    // A bypass miss must still dispatch the diverted peer (18 is exclusive).
+    router.pin_test_token_ids(prompt.clone());
+    let miss = completion(json!(prompt), false);
+    let response = timeout(
+        Duration::from_secs(3),
+        router.route_completion(None, &miss, None),
+    )
+    .await
+    .expect("bypass miss should use the peer");
+    drain_success(response).await;
+    assert_eq!(peer.captured().len(), 1);
+    // The 17-token suffix qualifies based on the original P's load.
+    router.pin_test_token_ids(prompt[..49].to_vec());
+    let response = timeout(
+        Duration::from_secs(3),
+        router.route_completion(None, &request, None),
+    )
+    .await
+    .expect("bypass should use idle Decode");
+    drain_success(response).await;
+    assert_eq!((warm.captured().len(), peer.captured().len()), (1, 1));
+    assert!(decode.captured()[1].kv_transfer_params.is_none());
+    gate.release();
+    drain_success(held.await).await;
 }
 
 #[tokio::test]
@@ -2170,7 +2281,7 @@ async fn grpc_pd_bypass_sends_ordinary_decode_requests_without_retrying_errors()
     let (router, decode) = bypass_router("test-model", &prefill, &publisher).await;
     assert!(metrics()
         .render()
-        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} 0"#));
+        .contains(r#"vllm_router_pd_prefill_bypass_total{result="accepted"} "#));
     let router = router.as_any().downcast_ref::<VllmPDRouter>().unwrap();
     let prompt: Vec<u32> = (0..33).collect();
     publisher.restore(&prompt[..32], 16).await;
