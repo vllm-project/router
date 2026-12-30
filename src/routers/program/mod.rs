@@ -65,10 +65,13 @@ impl ProgramScheduler {
         snapshots: impl IntoIterator<Item = (String, Arc<[ProgramTarget]>)>,
     ) {
         let mut tx = self.admission.transaction();
+        let mut any_changed = false;
+        let mut requeued_waiting = Vec::new();
         for (pool, targets) in snapshots {
             let Some(change) = tx.update_targets(&pool, targets) else {
                 continue;
             };
+            any_changed = true;
             for target in &change.removed {
                 self.selector.remove_target(&pool, target);
             }
@@ -79,8 +82,16 @@ impl ProgramScheduler {
                 } else {
                     self.select_legacy(&item.identity, &tx.legacy_candidates(&item.identity), None)
                 };
-                tx.requeue(item, replacement);
+                if let Some(program) = tx.requeue(item, replacement) {
+                    requeued_waiting.push(program);
+                }
             }
+        }
+        if !requeued_waiting.is_empty() {
+            tx.refresh_recovery_deadlines(&requeued_waiting);
+        }
+        if any_changed {
+            tx.schedule_waiting();
         }
     }
 

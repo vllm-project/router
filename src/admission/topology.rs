@@ -244,7 +244,11 @@ impl AdmissionTransaction<'_> {
         }
     }
 
-    pub(crate) fn requeue(&mut self, item: Rebinding, replacement: Option<String>) {
+    pub(crate) fn requeue(
+        &mut self,
+        item: Rebinding,
+        replacement: Option<String>,
+    ) -> Option<ProgramRef> {
         let state = &mut *self.state;
         let program = item.program;
         if let Some(target) = replacement.as_deref() {
@@ -259,8 +263,77 @@ impl AdmissionTransaction<'_> {
                 self.ledger.queue_head(state, &program, Instant::now());
             } else {
                 self.ledger.enqueue(state, &program, replacement.as_deref());
+                let promoted_arrived_at = state
+                    .runtime
+                    .front_arrived_at(&program)
+                    .unwrap_or_else(Instant::now);
+                if let Some(decision) = state.decisions.get_mut(&program) {
+                    decision.queued_at.get_or_insert(promoted_arrived_at);
+                }
             }
             state.runtime.notify_front(&program);
+            return Some(program);
+        }
+        None
+    }
+
+    pub(crate) fn refresh_recovery_deadlines(&mut self, programs: &[ProgramRef]) {
+        if self.ledger.capacity_first() {
+            return;
+        }
+        let state = &mut *self.state;
+        let now = Instant::now();
+        let mut ordered = programs.to_vec();
+        ordered.sort_by(|left, right| {
+            let left_at = state
+                .decisions
+                .get(left)
+                .and_then(|decision| decision.queued_at);
+            let right_at = state
+                .decisions
+                .get(right)
+                .and_then(|decision| decision.queued_at);
+            left_at.cmp(&right_at).then_with(|| {
+                (left.model_pool(), left.program_id())
+                    .cmp(&(right.model_pool(), right.program_id()))
+            })
+        });
+        for program in ordered {
+            let target = state
+                .decisions
+                .get(&program)
+                .and_then(|decision| decision.last_target.clone());
+            let Some(target) = target else {
+                continue;
+            };
+            let needs_deadline = state
+                .runtime
+                .view(&program)
+                .is_some_and(|view| view.placement.is_none() && view.waiting_requests > 0)
+                && state
+                    .decisions
+                    .get(&program)
+                    .is_some_and(|decision| decision.force_resume_deadline.is_none());
+            if needs_deadline {
+                let promoted_arrived_at = state.runtime.front_arrived_at(&program).unwrap_or(now);
+                if let Some(decision) = state.decisions.get_mut(&program) {
+                    decision.queued_at.get_or_insert(promoted_arrived_at);
+                }
+                self.ledger.set_force_resume_deadline_at(
+                    state,
+                    &target,
+                    &program,
+                    promoted_arrived_at,
+                    now,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn schedule_waiting(&mut self) {
+        if !self.ledger.config.binding_only {
+            self.ledger
+                .schedule_waiting(&mut self.state, Instant::now());
         }
     }
 }
