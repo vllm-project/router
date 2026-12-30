@@ -1251,6 +1251,9 @@ pub enum PolicyConfig {
         eviction_interval_secs: u64,
         /// Maximum cache tree size per tenant
         max_tree_size: usize,
+        /// Tokens per KV block that the workers reuse
+        #[serde(default = "default_cache_block_size")]
+        cache_block_size: usize,
     },
 
     /// Event-driven, multi-tier KV placement plus live prefill/load scoring.
@@ -1314,6 +1317,11 @@ impl PolicyConfig {
             PolicyConfig::RendezvousHash => "rendezvous_hash",
         }
     }
+}
+
+/// vLLM's default block size.
+pub(crate) fn default_cache_block_size() -> usize {
+    64
 }
 
 fn default_kv_penalty_host() -> f64 {
@@ -2244,6 +2252,7 @@ mod tests {
             balance_rel_threshold: 1.5,
             eviction_interval_secs: 300,
             max_tree_size: 1000,
+            cache_block_size: 64,
         };
         assert_eq!(cache_aware.name(), "cache_aware");
 
@@ -2267,6 +2276,7 @@ mod tests {
             balance_rel_threshold: 1.5,
             eviction_interval_secs: 300,
             max_tree_size: 1000,
+            cache_block_size: 64,
         };
         let json = serde_json::to_string(&cache_aware).unwrap();
         assert!(json.contains("\"type\":\"cache_aware\""));
@@ -2290,6 +2300,7 @@ mod tests {
             balance_rel_threshold: 2.0,
             eviction_interval_secs: 600,
             max_tree_size: 5000,
+            cache_block_size: 16,
         };
 
         match cache_aware {
@@ -2299,15 +2310,28 @@ mod tests {
                 balance_rel_threshold,
                 eviction_interval_secs,
                 max_tree_size,
+                cache_block_size,
             } => {
                 assert!((cache_threshold - 0.75).abs() < 0.0001);
                 assert_eq!(balance_abs_threshold, 20);
                 assert!((balance_rel_threshold - 2.0).abs() < 0.0001);
                 assert_eq!(eviction_interval_secs, 600);
                 assert_eq!(max_tree_size, 5000);
+                assert_eq!(cache_block_size, 16);
             }
             _ => panic!("Expected CacheAware"),
         }
+
+        // Configurations from before the field existed use the default.
+        let mut old = serde_json::to_value(&cache_aware).unwrap();
+        old.as_object_mut().unwrap().remove("cache_block_size");
+        assert!(matches!(
+            serde_json::from_value(old).unwrap(),
+            PolicyConfig::CacheAware {
+                cache_block_size: 64,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2646,6 +2670,7 @@ mod tests {
                 balance_rel_threshold: 1.2,
                 eviction_interval_secs: 600,
                 max_tree_size: 10000,
+                cache_block_size: 64,
             },
             prefill_policy: None,
             decode_policy: None,
@@ -2813,6 +2838,7 @@ mod tests {
                 balance_rel_threshold: 1.1,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
+                cache_block_size: 64,
             }),
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
@@ -2846,6 +2872,7 @@ mod tests {
                 balance_rel_threshold: 1.1,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
+                cache_block_size: 64,
             }),
             decode_policy: None,
             discovery_address: None,
@@ -2911,6 +2938,7 @@ mod tests {
             balance_rel_threshold: 1.5,
             eviction_interval_secs: 300,
             max_tree_size: 2000,
+            cache_block_size: 64,
         };
 
         // Both stages inherit the main policy.

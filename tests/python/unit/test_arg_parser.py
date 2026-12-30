@@ -209,6 +209,13 @@ def test_worker_canary_launcher_args(use_prefix):
     assert native_router.call_args.kwargs["worker_canary_interval_secs"] == 7
 
 
+def test_cache_block_size_reaches_the_native_router():
+    args = parse_router_args(["--policy", "cache_aware", "--cache-block-size", "16"])
+    with patch("vllm_router.router._Router") as native_router:
+        Router.from_args(args)
+    assert native_router.call_args.kwargs["cache_block_size"] == 16
+
+
 @pytest.mark.parametrize("use_prefix", [False, True])
 def test_plaintext_grpc_worker_auth_launcher_args(use_prefix):
     parser = argparse.ArgumentParser()
@@ -390,7 +397,8 @@ class TestSessionAffinityArgs:
         # New options are appended, so existing positional callers keep working.
         assert names.index("listen_backlog") > events_at
         assert (
-            names.index("epd_config")
+            names.index("cache_block_size")
+            > names.index("epd_config")
             > names.index("kv_aware_completion_history")
             > names.index("allow_plaintext_grpc_worker_auth")
             > names.index("worker_metric_label")
@@ -417,6 +425,7 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
+            "cache_block_size",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False

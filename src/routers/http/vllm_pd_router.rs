@@ -6871,6 +6871,7 @@ mod tests {
                 balance_rel_threshold: 1.5,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
+                cache_block_size: 64,
             },
             mode: RoutingMode::VllmPrefillDecode {
                 prefill_urls: vec![(p.clone(), Some(bootstrap_port))],

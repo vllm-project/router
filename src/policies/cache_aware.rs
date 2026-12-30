@@ -58,7 +58,10 @@
     4. eviction_interval_secs: (integer)
     Interval between LRU eviction cycles for the approximate trees.
 
-    5. max_tree_size: (integer)
+    5. cache_block_size: (integer)
+    Tokens per KV block that the workers reuse. vLLM reuses only full blocks.
+
+    6. max_tree_size: (integer)
     Maximum characters per worker in each model tree, shared across LoRA and
     cache-salt identities. When exceeded, LRU
     leaf entries are evicted during the next eviction cycle. This is not
@@ -95,9 +98,6 @@ pub struct CacheAwarePlacement {
     pub target_id: String,
     pub match_rate: f32,
 }
-
-/// vLLM's default KV block size. The engine reuses only full blocks.
-const KV_BLOCK_TOKENS: usize = 64;
 
 /// One worker's recorded match for a request, summed over its prompts.
 struct CandidateMatch {
@@ -459,7 +459,7 @@ impl CacheAwarePolicy {
                 let (hit_tokens, input_tokens) = count(hit);
                 matched += hit_tokens;
                 // The engine always computes the last prompt token.
-                full_blocks += hit_tokens.min(input_tokens - 1) / KV_BLOCK_TOKENS;
+                full_blocks += hit_tokens.min(input_tokens - 1) / self.config.cache_block_size;
                 continued_tokens += count(continued).0;
                 input += input_tokens;
             }
@@ -1468,17 +1468,23 @@ mod tests {
                 .map(|(ids, len)| [&ids[..len], tail].concat())
                 .collect()
         };
-        // Worker 0 is idle and holds two full blocks of each prompt.
-        for (busy_match, tail, expected) in [
-            ([129, 128], &[9; 8][..], 0),
+        // Worker 0 is idle and holds 128 tokens of each prompt.
+        for (block, busy_match, tail, expected) in [
+            (64, [129, 128], &[9; 8][..], 0),
             // 64 more tokens in total, but neither prompt gains a block.
-            ([160, 160], &[9; 8], 0),
-            ([192, 128], &[9; 8], 1),
+            (64, [160, 160], &[9; 8], 0),
+            (64, [192, 128], &[9; 8], 1),
+            (128, [192, 128], &[9; 8], 0),
+            (16, [144, 128], &[9; 8], 1),
             // The query continues these prompts, so worker 1 can also hold
             // blocks of the responses.
-            ([129, 129], &[], 1),
+            (64, [129, 129], &[], 1),
         ] {
-            let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+            let config = CacheAwareConfig {
+                cache_block_size: block,
+                ..Default::default()
+            };
+            let (policy, workers) = cache_fixture(2, config);
             let select = |workers: &[Arc<dyn Worker>], prompts: Arc<[Vec<u32>]>| {
                 let inputs = workers
                     .iter()
@@ -1499,7 +1505,7 @@ mod tests {
             assert_eq!(
                 select(&workers, prompts([200, 200], &[])),
                 Some(expected),
-                "{busy_match:?} {tail:?}"
+                "block {block}, {busy_match:?} {tail:?}"
             );
         }
     }
@@ -1512,6 +1518,7 @@ mod tests {
             balance_rel_threshold: 1.0,
             eviction_interval_secs: 0,
             max_tree_size: 100,
+            cache_block_size: 64,
         });
         let workers: Vec<Arc<dyn Worker>> = (0..3)
             .map(|index| {
@@ -1546,6 +1553,7 @@ mod tests {
             balance_rel_threshold: 1.0,
             eviction_interval_secs: 0,
             max_tree_size: 100,
+            cache_block_size: 64,
         });
         let workers: Vec<Arc<dyn Worker>> = (0..3)
             .map(|index| {
@@ -1805,6 +1813,7 @@ mod tests {
             balance_rel_threshold: 2.0,
             eviction_interval_secs: 0, // Disable eviction thread
             max_tree_size: 10000,
+            cache_block_size: 64,
         });
 
         let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);

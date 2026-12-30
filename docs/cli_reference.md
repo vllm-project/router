@@ -125,6 +125,7 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--eviction-interval` | `u64` | `120` | — | — | Seconds between cache-aware approximation-tree eviction operations (Rust spelling). |
 | `--eviction-interval-secs` | — | — | `integer` | `120` | Seconds between cache-aware approximation-tree eviction operations (Python spelling). |
 | `--max-tree-size` | `usize` | `1 << 25` | `integer` | `33554432` | Per-worker character budget per model, trimmed during cache eviction. |
+| `--cache-block-size` | `usize` | `64` | `integer` | `64` | Tokens per KV block that the vLLM workers reuse, for `cache_aware`. |
 
 Cache-aware tuning applies only to policies using `cache_aware`. Load balancing
 is triggered when both `(max_load - min_load) > balance_abs_threshold` and

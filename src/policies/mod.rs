@@ -291,6 +291,8 @@ pub struct CacheAwareConfig {
     pub eviction_interval_secs: u64,
     /// Per-worker character budget in each model tree, enforced by periodic eviction.
     pub max_tree_size: usize,
+    /// Tokens per KV block that the workers reuse. Must not be 0.
+    pub cache_block_size: usize,
 }
 
 impl Default for CacheAwareConfig {
@@ -301,6 +303,7 @@ impl Default for CacheAwareConfig {
             balance_rel_threshold: 1.1,
             eviction_interval_secs: 30,
             max_tree_size: 1 << 25,
+            cache_block_size: crate::config::types::default_cache_block_size(),
         }
     }
 }

@@ -572,7 +572,7 @@ macro_rules! mode_cases{
                 retry: lifecycle($mode,Event::Retry);
                 random: policy($mode,PolicyConfig::Random);
                 round_robin: policy($mode,PolicyConfig::RoundRobin);
-                cache: policy($mode,PolicyConfig::CacheAware{cache_threshold:0.3,balance_abs_threshold:64,balance_rel_threshold:1.5,eviction_interval_secs:60,max_tree_size:1<<24});
+                cache: policy($mode,PolicyConfig::CacheAware{cache_threshold:0.3,balance_abs_threshold:64,balance_rel_threshold:1.5,eviction_interval_secs:60,max_tree_size:1<<24, cache_block_size: 64,});
                 new_session: concurrent($mode,false,false);
                 warm_session: concurrent($mode,true,false);
             }

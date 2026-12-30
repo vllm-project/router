@@ -978,6 +978,7 @@ fn cache_aware_decode() -> PolicyConfig {
         balance_rel_threshold: 1.1,
         eviction_interval_secs: 3600,
         max_tree_size: 1 << 16,
+        cache_block_size: 64,
     }
 }
 
