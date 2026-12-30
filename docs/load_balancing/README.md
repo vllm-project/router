@@ -267,7 +267,7 @@ If several candidate workers have the same lowest load, the policy picks one of 
 
 This block ranking applies when the router has token IDs for the prompt. Requests that are matched by text, such as the tool-chat fallback below, are still compared by their text match rate, without blocks or continued prompts.
 
-vLLM reuses only full KV blocks. Set `--cache-block-size` to the block size of the workers if it is not 64, the default since vLLM 0.34 (16 before). The router does not read it from the workers, and one value applies to all of them. With a value that is too small, a longer match can win without saving prefill. With one that is too large, reusable tokens are ignored in favor of a less loaded worker. If no worker matches a full block, workers are compared by matching tokens instead.
+vLLM reuses only full KV blocks. Set `--cache-block-size` to the block size of the workers if it is not 64, the default since vLLM 0.34 (16 before). The router does not read it from the workers. One value applies to all of them, including prefill and decode workers. Policies chosen by a worker's `policy` label use the default of every option in this section. With a value that is too small, a longer match can win without saving prefill. With one that is too large, reusable tokens are ignored in favor of a less loaded worker. If no worker matches a full block, workers are compared by matching tokens instead.
 
 With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 

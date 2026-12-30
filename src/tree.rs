@@ -689,7 +689,7 @@ impl Tree {
     }
 
     /// Whether an entry of `tenant` ends below `node`. Without eviction every
-    /// path of a tenant leads to one, so this stops after a few nodes.
+    /// path of a tenant leads to one, so this usually stops early.
     fn has_longer_entry(node: &NodeRef, tenant: &TenantId) -> bool {
         let mut stack = vec![Arc::clone(node)];
         while let Some(node) = stack.pop() {
