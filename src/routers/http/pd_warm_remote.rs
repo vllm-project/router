@@ -436,7 +436,7 @@ fn builder(
     let b = client
         .post(format!("{}{path}", target.base_url))
         .header("X-Request-Id", uuid::Uuid::new_v4().to_string());
-    header_utils::apply_forwarded_request_headers(
+    let b = header_utils::apply_forwarded_request_headers(
         b,
         headers,
         header_utils::ForwardedRequestHeaders {
@@ -446,7 +446,8 @@ fn builder(
             body_reencoded: true,
             router_owned: &["x-request-id"],
         },
-    )
+    );
+    header_utils::propagate_trace_headers(b, headers)
 }
 async fn identify_uncached(
     client: &reqwest::Client,

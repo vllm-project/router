@@ -136,10 +136,12 @@ pub fn apply_forwarded_request_headers(
 /// Usage observers inspect the wire bytes directly, so a compressed success
 /// response cannot be parsed as JSON or SSE.
 pub fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(CONTENT_ENCODING)
-        .iter()
-        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        !value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"identity")
+    })
 }
 
 /// Field names that a `Connection` header points at.
