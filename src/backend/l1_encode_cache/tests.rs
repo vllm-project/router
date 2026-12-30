@@ -552,9 +552,15 @@ fn cut_offsets_fall_back_to_segments_when_boundary_ids_do_not_line_up() {
         calls: AtomicUsize,
     }
     impl Tokenizer for Spurious {
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            added_tokens: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.inner.encode(&text.replace("zz", "<s>"), special)
+            self.inner
+                .encode_with(&text.replace("zz", "<s>"), special, added_tokens)
         }
         fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
             self.inner.encode_ordinary(text)
@@ -1335,7 +1341,7 @@ async fn report_boundary_verdicts() {
             }
         };
         let files = ResolvedModelFiles::new(model, None).await.unwrap();
-        let TokenizerSource::HuggingFace(path) = files.tokenizer else {
+        let Some(TokenizerSource::HuggingFace(path)) = files.tokenizer else {
             unreachable!()
         };
         let tokenizer = HuggingFaceTokenizer::new(&path).unwrap();
@@ -1377,7 +1383,7 @@ async fn randomized_prompts_match_real_tokenizers() {
             }
         };
         let files = ResolvedModelFiles::new(dir, None).await.unwrap();
-        let TokenizerSource::HuggingFace(path) = files.tokenizer else {
+        let Some(TokenizerSource::HuggingFace(path)) = files.tokenizer else {
             unreachable!()
         };
         let tokenizer = HuggingFaceTokenizer::new(&path).unwrap();
@@ -1462,9 +1468,14 @@ fn tail_is_one_encode_unless_short() {
         calls: AtomicUsize,
     }
     impl Tokenizer for Counting {
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            added_tokens: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            self.inner.encode(text, special)
+            self.inner.encode_with(text, special, added_tokens)
         }
         fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
             self.inner.encode_ordinary(text)
@@ -1513,8 +1524,14 @@ fn probe_drops_boundaries_that_change_encoding() {
     struct Merging(HuggingFaceTokenizer);
     impl Tokenizer for Merging {
         // Pretend `<s>` merges with a following "hi".
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
-            self.0.encode(&text.replace("<s>hi", "<s>"), special)
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            added_tokens: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
+            self.0
+                .encode_with(&text.replace("<s>hi", "<s>"), special, added_tokens)
         }
         fn encode_ordinary(&self, text: &str) -> vllm_tokenizer::Result<Vec<u32>> {
             self.0.encode_ordinary(text)
@@ -1543,8 +1560,13 @@ fn probe_drops_boundaries_that_change_encoding() {
 fn verify_mode_disables_l1_on_mismatch() {
     struct Drifting(HuggingFaceTokenizer);
     impl Tokenizer for Drifting {
-        fn encode(&self, text: &str, special: bool) -> vllm_tokenizer::Result<Vec<u32>> {
-            let mut ids = self.0.encode(text, special)?;
+        fn encode_with(
+            &self,
+            text: &str,
+            special: bool,
+            added_tokens: vllm_tokenizer::AddedTokens,
+        ) -> vllm_tokenizer::Result<Vec<u32>> {
+            let mut ids = self.0.encode_with(text, special, added_tokens)?;
             if text.len() > 20 {
                 ids.push(1);
             }

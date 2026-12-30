@@ -7,6 +7,9 @@ use http::HeaderMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::io::{self, Write};
 
+/// Request headers indexed by lowercase name for routing decisions.
+pub type RequestHeaders = std::collections::HashMap<String, String>;
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct IdentityError(pub String);
@@ -18,7 +21,26 @@ pub(crate) const CLAUDE_AGENT_HEADER: &str = "x-claude-code-agent-id";
 pub(crate) const CLAUDE_PARENT_AGENT_HEADER: &str = "x-claude-code-parent-agent-id";
 pub(crate) const CODEX_SESSION_HEADER: &str = "session-id";
 pub(crate) const CODEX_THREAD_HEADER: &str = "thread-id";
+pub(crate) const DSH_SESSION_HEADER: &str = "x-deepseek-harness-session-id";
 pub(crate) const GENERIC_SESSION_HEADER: &str = "x-session-id";
+
+/// Priority and companion headers for each supported framework.
+const FRAMEWORK_HEADERS: [(&str, Option<&str>, Option<&str>); 4] = [
+    (
+        CLAUDE_SESSION_HEADER,
+        Some(CLAUDE_AGENT_HEADER),
+        Some(CLAUDE_PARENT_AGENT_HEADER),
+    ),
+    (CODEX_SESSION_HEADER, Some(CODEX_THREAD_HEADER), None),
+    (DSH_SESSION_HEADER, None, None),
+    (GENERIC_SESSION_HEADER, None, None),
+];
+
+pub(crate) fn has_framework_session_header(headers: &HeaderMap) -> bool {
+    FRAMEWORK_HEADERS
+        .iter()
+        .any(|(name, ..)| headers.contains_key(*name))
+}
 
 /// Provenance of a stable identity. Affinity routing preserves the source
 /// kind so identical identifiers from different contracts never share a
@@ -122,6 +144,7 @@ pub fn resolve_affinity_identity(
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn resolve_stable_identity(
     headers: Option<&HeaderMap>,
     request: Option<&JsonValue>,
@@ -320,15 +343,7 @@ pub(crate) fn framework_identity_headers(
     let Some(headers) = headers else {
         return Ok((None, None, None));
     };
-    for (session_header, agent_header, parent_header) in [
-        (
-            CLAUDE_SESSION_HEADER,
-            Some(CLAUDE_AGENT_HEADER),
-            Some(CLAUDE_PARENT_AGENT_HEADER),
-        ),
-        (CODEX_SESSION_HEADER, Some(CODEX_THREAD_HEADER), None),
-        (GENERIC_SESSION_HEADER, None, None),
-    ] {
+    for (session_header, agent_header, parent_header) in FRAMEWORK_HEADERS {
         let Some(session_id) = read_nonempty_header(headers, session_header)? else {
             continue;
         };
@@ -345,10 +360,17 @@ pub(crate) fn framework_identity_headers(
     Ok((None, None, None))
 }
 
-pub(crate) fn read_nonempty_header(
-    headers: &HeaderMap,
-    name: &str,
-) -> Result<Option<String>, IdentityError> {
+/// Pick the first valid framework session, preserving framework precedence.
+pub(crate) fn framework_session_header(headers: &HeaderMap) -> Option<(&'static str, String)> {
+    for (name, ..) in FRAMEWORK_HEADERS {
+        if let Ok(Some(value)) = read_nonempty_header(headers, name) {
+            return Some((name, value));
+        }
+    }
+    None
+}
+
+fn read_nonempty_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, IdentityError> {
     headers
         .get(name)
         .map(|value| {

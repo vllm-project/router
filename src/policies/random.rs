@@ -2,7 +2,6 @@
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
-use crate::metrics::RouterMetrics;
 use rand::Rng;
 use std::sync::Arc;
 
@@ -33,11 +32,11 @@ impl LoadBalancingPolicy for RandomPolicy {
 
         let mut rng = rand::rng();
         let random_idx = rng.random_range(0..healthy_indices.len());
-        let worker = workers[healthy_indices[random_idx]].url();
+        let index = healthy_indices[random_idx];
+        let worker = &workers[index];
 
-        RouterMetrics::record_processed_request(worker);
-        RouterMetrics::record_policy_decision(self.name(), worker);
-        Some(healthy_indices[random_idx])
+        worker.record_processed_policy_decision(self.name());
+        Some(index)
     }
 
     fn name(&self) -> &'static str {
@@ -50,6 +49,7 @@ impl LoadBalancingPolicy for RandomPolicy {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};

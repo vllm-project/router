@@ -268,6 +268,13 @@ pub enum UserMessageContent {
 }
 
 impl UserMessageContent {
+    fn is_text_only(&self) -> bool {
+        match self {
+            Self::Text(_) => true,
+            Self::Parts(parts) => text_only_parts(parts),
+        }
+    }
+
     /// Return non-empty textual parts in wire order for prefix-aware routing.
     fn routing_texts(&self) -> Vec<&str> {
         match self {
@@ -281,6 +288,13 @@ impl UserMessageContent {
                 .collect(),
         }
     }
+}
+
+fn text_only_parts(parts: &[Value]) -> bool {
+    parts.iter().all(|part| {
+        part.get("type").and_then(Value::as_str) == Some("text")
+            && part.get("text").is_some_and(Value::is_string)
+    })
 }
 
 // ============= Response Format Types =============
@@ -531,6 +545,75 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
+    /// A text prefix hint for ordinary tool chat on workers without chat render.
+    /// Only model inputs covered by the key are allowed to seed text history.
+    pub(crate) fn tool_chat_fallback_key(&self) -> Option<String> {
+        let tools = self.tools.as_ref().filter(|tools| !tools.is_empty())?;
+        let first = self.messages.first()?;
+        if !tools.iter().all(|tool| tool.tool_type == "function")
+            || self.functions.is_some()
+            || self.function_call.is_some()
+            || self.lora_path.is_some()
+            || self.session_params.is_some()
+            || self.chat_template_kwargs.is_some()
+            || self.continue_final_message
+            || self.reasoning_effort.is_some()
+            || self.response_format.is_some()
+            || self.structured_outputs.is_some()
+            || self.other.iter().any(|(name, value)| {
+                !value.is_null()
+                    && !match name.as_str() {
+                        "cache_salt" => value.is_string(),
+                        "vllm_xargs" => value
+                            .as_object()
+                            .is_some_and(|args| args.keys().all(|key| key == "agentic_context")),
+                        _ => false,
+                    }
+            })
+            || !self.messages.iter().all(|message| match message {
+                ChatMessage::System { content, .. } | ChatMessage::User { content, .. } => {
+                    content.is_text_only()
+                }
+                ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                    function_call,
+                    ..
+                } => {
+                    content
+                        .as_ref()
+                        .is_none_or(UserMessageContent::is_text_only)
+                        && function_call.is_none()
+                        && tool_calls.as_ref().is_none_or(|calls| {
+                            calls.iter().all(|call| call.tool_type == "function")
+                        })
+                }
+                ChatMessage::Tool { content, .. } => {
+                    content.is_string()
+                        || content
+                            .as_array()
+                            .is_some_and(|parts| text_only_parts(parts))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // Require a complete first message so JSON field names alone cannot
+        // make two unrelated short prompts look like a prefix hit.
+        let scope = (
+            &self.model,
+            &self.user,
+            self.other.get("cache_salt").and_then(Value::as_str),
+            tools,
+            &self.tool_choice,
+            self.parallel_tool_calls,
+            self.add_generation_prompt,
+            first,
+        );
+        cache_routing::tool_chat_fallback(&scope, &self.messages)
+    }
+
     /// Cache keys lead with the stable schema preamble: appending a turn only
     /// extends the message history, so the shared prefix survives even when
     /// the messages are short and the tool schemas are large.
@@ -699,6 +782,15 @@ impl GenerationRequest for ChatCompletionRequest {
 
     fn extract_program_identity_payload(&self) -> Option<serde_json::Value> {
         program_identity_payload(Some(&self.other), self.user.as_deref())
+    }
+
+    fn settlement_reports_usage(&self) -> bool {
+        !self.stream
+            || self
+                .stream_options
+                .as_ref()
+                .and_then(|options| options.include_usage)
+                == Some(true)
     }
 
     fn affinity_identity(&self) -> IdentityFields<'_> {
@@ -942,8 +1034,27 @@ impl GenerationRequest for CompletionRequest {
         Some(GrpcRequestRef::Completion(self))
     }
 
+    fn exact_input_token_count(&self) -> Option<usize> {
+        // A batch has no single Program context length.
+        match &self.prompt {
+            PromptInput::IntArray(ids) if !ids.is_empty() => {
+                exact_token_count(ids.len(), &self.other)
+            }
+            _ => None,
+        }
+    }
+
     fn extract_program_identity_payload(&self) -> Option<serde_json::Value> {
         program_identity_payload(Some(&self.other), self.user.as_deref())
+    }
+
+    fn settlement_reports_usage(&self) -> bool {
+        !self.stream
+            || self
+                .stream_options
+                .as_ref()
+                .and_then(|options| options.include_usage)
+                == Some(true)
     }
 
     fn affinity_identity(&self) -> IdentityFields<'_> {
@@ -977,6 +1088,9 @@ impl CompletionRequest {
 
         match &self.prompt {
             PromptInput::IntArray(_) => String::new(),
+            // A singleton batch is the same single sequence as the flat
+            // form; keep its (empty) routing text identical.
+            PromptInput::IntBatch(batch) if batch.len() == 1 => String::new(),
             prompt => prompt.extract_text_for_routing(),
         }
     }
@@ -1940,7 +2054,12 @@ pub struct Function {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    pub parameters: Value, // JSON Schema
+    /// JSON Schema. Optional per the OpenAI API: a function that takes no
+    /// arguments may omit it entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2594,6 +2713,24 @@ pub trait GenerationRequest: Send + Sync {
         self.extract_text_for_routing()
     }
 
+    /// Exact input-token count when the request itself carries the token IDs
+    /// that will be forwarded to the Engine.
+    ///
+    /// Only request shapes whose prompt *is* the token ID array qualify: the
+    /// count then needs no tokenizer and no estimator, and the Engine observes
+    /// exactly those IDs (plus any explicitly configured special tokens).
+    fn exact_input_token_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether a non-gRPC settlement can observe the Engine's own prompt
+    /// usage. gRPC paths record producer usage independently of the wire, but a
+    /// streaming HTTP client that does not request
+    /// `stream_options.include_usage` never sees a usage count.
+    fn settlement_reports_usage(&self) -> bool {
+        true
+    }
+
     /// Extract only the small body subset used for Program identity parsing.
     fn extract_program_identity_payload(&self) -> Option<serde_json::Value> {
         None
@@ -2617,9 +2754,17 @@ pub trait GenerationRequest: Send + Sync {
     fn cache_identity(&self) -> (Option<&str>, Option<&str>) {
         (None, None)
     }
+
+    /// Body level key for header keyed session affinity policies, used only
+    /// when no session header is present (for example Anthropic
+    /// `metadata.user_id`). KV-aware and Program identity use
+    /// [`Self::affinity_identity`] instead.
+    fn session_affinity_key(&self) -> Option<&str> {
+        None
+    }
 }
 
-fn passthrough_string<'a>(
+pub(crate) fn passthrough_string<'a>(
     other: &'a serde_json::Map<String, serde_json::Value>,
     name: &str,
 ) -> Option<&'a str> {
@@ -2629,7 +2774,7 @@ fn passthrough_string<'a>(
         .filter(|value| !value.is_empty())
 }
 
-fn program_identity_payload(
+pub(crate) fn program_identity_payload(
     other: Option<&serde_json::Map<String, serde_json::Value>>,
     user: Option<&str>,
 ) -> Option<serde_json::Value> {
@@ -2743,9 +2888,15 @@ impl PromptInput {
                 format!("token_ids:{}", ids.len())
             }
             PromptInput::IntBatch(batches) => {
-                // For batches, use total token count
-                let total_tokens: usize = batches.iter().map(|b| b.len()).sum();
-                format!("token_ids_batch:{}:{}", batches.len(), total_tokens)
+                // A singleton batch dispatches the same IDs as the flat form
+                // ([1,2] vs [[1,2]]), so it must route identically.
+                if let [single] = batches.as_slice() {
+                    format!("token_ids:{}", single.len())
+                } else {
+                    // For batches, use total token count
+                    let total_tokens: usize = batches.iter().map(|b| b.len()).sum();
+                    format!("token_ids_batch:{}:{}", batches.len(), total_tokens)
+                }
             }
         }
     }
@@ -2772,6 +2923,27 @@ impl PromptInput {
     }
 }
 
+/// Shared typed/transparent token-ID counting contract. Special-token
+/// rewriting must be disabled; positive truncation keeps the last N tokens.
+/// Invalid limits fall back rather than guessing the Engine's behavior.
+pub(crate) fn exact_token_count(
+    tokens: usize,
+    options: &serde_json::Map<String, Value>,
+) -> Option<usize> {
+    if options.get("add_special_tokens").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let limit = match options.get("truncate_prompt_tokens") {
+        None | Some(Value::Null) => 0,
+        Some(value) => usize::try_from(value.as_u64()?).ok()?,
+    };
+    Some(if limit == 0 {
+        tokens
+    } else {
+        tokens.min(limit)
+    })
+}
+
 /// LoRA adapter path - can be single path or batch of paths (VLLM extension)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
@@ -2796,12 +2968,20 @@ pub(crate) mod cache_routing {
     const TEXT: &str = "\0ca:t:";
     const TOKENS: &str = "\0ca:i:";
     const SESSION: &str = "\0ca:s:";
-    /// Prefix for a request routing key matched in place of worker-prepared
-    /// token IDs. The routing key may itself encode token IDs from the request
-    /// body, which can differ from the IDs a worker prepares (for example
-    /// after truncation), so it must never share a prefix with prepared keys.
-    pub const FALLBACK: &str = "\0ca:f:";
+    const TOOL_CHAT_FALLBACK: &str = "\0ca:h:";
+    const TOOL_CHAT_SCOPE_LEN: usize = TOOL_CHAT_FALLBACK.len() + 64 + 1;
     const TOKEN_WIDTH: usize = 8;
+
+    pub(super) fn tool_chat_fallback(
+        scope: &impl serde::Serialize,
+        messages: &[super::ChatMessage],
+    ) -> Option<String> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, scope).ok()?;
+        let mut key = format!("{TOOL_CHAT_FALLBACK}{:x}:", digest.finalize()).into_bytes();
+        serde_json::to_writer(&mut key, messages).ok()?;
+        String::from_utf8(key).ok()
+    }
 
     pub fn text(value: &str) -> String {
         if value.is_empty() {
@@ -2938,6 +3118,8 @@ pub(crate) mod cache_routing {
             "tokens"
         } else if key.starts_with(TEXT) {
             "text"
+        } else if key.starts_with(TOOL_CHAT_FALLBACK) {
+            "tool_chat"
         } else {
             "legacy_text"
         }
@@ -2969,6 +3151,10 @@ pub(crate) mod cache_routing {
                 matched.saturating_sub(TEXT.len()),
                 input.saturating_sub(TEXT.len()),
             ),
+            "tool_chat" => (
+                matched.saturating_sub(TOOL_CHAT_SCOPE_LEN),
+                input.saturating_sub(TOOL_CHAT_SCOPE_LEN),
+            ),
             _ => (matched, input),
         };
         if input == 0 {
@@ -2979,6 +3165,7 @@ pub(crate) mod cache_routing {
     }
 
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     mod tests {
         use super::*;
         use serde_json::json;
@@ -2990,6 +3177,93 @@ pub(crate) mod cache_routing {
                 .take_while(|(a, b)| a == b)
                 .count();
             match_rate(right, matched, right.chars().count())
+        }
+
+        #[test]
+        fn tool_chat_fallback_matches_appended_turns_within_the_same_scope() {
+            let mut body = json!({
+                "model": "model-a",
+                "cache_salt": "tenant-a",
+                "messages": [{"role":"user", "content": "review the router code. ".repeat(40)}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}]
+            });
+            let key = |body: &Value| {
+                serde_json::from_value::<ChatCompletionRequest>(body.clone())
+                    .unwrap()
+                    .tool_chat_fallback_key()
+                    .unwrap()
+            };
+            let first = key(&body);
+            // Shared JSON field names alone must not earn prefix credit.
+            let mut other = body.clone();
+            other["messages"][0]["content"] = json!("hello");
+            let short = key(&other);
+            other["messages"][0]["content"] = json!("world");
+            assert_eq!(affinity(&short, &key(&other)), 0.0);
+
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant", "tool_calls":[{
+                    "id":"call_1", "type":"function",
+                    "function":{"name":"read_file", "arguments":"{}"}
+                }]}),
+                json!({"role":"tool", "tool_call_id":"call_1", "content":"file contents"}),
+            ]);
+            let followup = key(&body);
+            assert!(affinity(&first, &followup) > 0.5);
+            assert_eq!(affinity(&tokens(&[1, 2]), &followup), 0.0);
+
+            for (field, value) in [
+                ("cache_salt", json!("tenant-b")),
+                ("model", json!("model-b")),
+                (
+                    "tools",
+                    json!([{"type":"function", "function":{"name":"write_file"}}]),
+                ),
+            ] {
+                let mut changed = body.clone();
+                changed[field] = value;
+                assert_eq!(affinity(&first, &key(&changed)), 0.0, "{field}");
+            }
+        }
+
+        #[test]
+        fn tool_chat_fallback_rejects_nontext_or_unmodeled_inputs() {
+            let eligible = json!({
+                "messages": [{"role":"user", "content":[{"type":"text", "text":"hello"}]}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}],
+                "vllm_xargs": {"agentic_context":"{}"}
+            });
+            let key = |body| {
+                serde_json::from_value::<ChatCompletionRequest>(body)
+                    .unwrap()
+                    .tool_chat_fallback_key()
+            };
+            assert!(key(eligible.clone()).is_some());
+            for (field, value) in [
+                ("tools", json!([])),
+                ("lora_name", json!("adapter")),
+                ("lora_path", json!("/adapter")),
+                ("suffix", json!("extra")),
+                ("chat_template_kwargs", json!({"enable_thinking":true})),
+                ("truncate_prompt_tokens", json!(128)),
+                ("vllm_xargs", json!({"custom_input":"value"})),
+                (
+                    "messages",
+                    json!([{"role":"user", "content":[{
+                        "type":"image_url", "image_url":{"url":"https://example.com/image"}
+                    }]}]),
+                ),
+                (
+                    "messages",
+                    json!([{"role":"tool", "tool_call_id":"call_1", "content":[{
+                        "type":"input_audio", "input_audio":{"data":"abc", "format":"wav"}
+                    }]}]),
+                ),
+            ] {
+                let mut unsupported = eligible.clone();
+                unsupported[field] = value;
+                assert!(key(unsupported).is_none(), "{field}");
+            }
         }
 
         #[test]
@@ -3243,8 +3517,239 @@ pub(crate) mod cache_routing {
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_sampling_reserves_one_token_after_applying_both_limits() {
+        let mut request: ResponsesRequest =
+            serde_json::from_value(serde_json::json!({"input": "hello"})).unwrap();
+        for (requested, available, expected) in [
+            (None, 32, 31),
+            (Some(8), 32, 7),
+            (Some(64), 32, 31),
+            (Some(1), 32, 0),
+            (None, 0, 0),
+        ] {
+            request.max_output_tokens = requested;
+            let params = request.to_sampling_params(available, None);
+            assert_eq!(
+                params["max_new_tokens"], expected,
+                "{requested:?}, {available}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_sampling_fills_unset_options_without_overriding_the_request() {
+        use serde_json::json;
+
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hello", "temperature": 0.0, "top_k": 4,
+            "stop": ["END", "STOP"], "max_output_tokens": 16
+        }))
+        .unwrap();
+        let defaults = serde_json::from_value(json!({
+            "temperature": 0.5, "top_p": 0.75, "top_k": 12,
+            "stop": "default", "max_new_tokens": 400, "seed": 42
+        }))
+        .unwrap();
+        let params = request.to_sampling_params(32, Some(defaults));
+        assert_eq!(params["temperature"], 0.0);
+        assert_eq!(params["top_p"], 0.75);
+        assert_eq!(params["top_k"], 4);
+        assert_eq!(params["stop"], json!(["END", "STOP"]));
+        assert_eq!(params["max_new_tokens"], 15);
+        assert_eq!(params["seed"], 42);
+    }
+
+    #[test]
+    fn responses_routing_skips_empty_items_and_preserves_content_order() {
+        let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "input": [
+                {"type":"message", "id":"m1", "role":"user", "content":[
+                    {"type":"output_text", "text":"find", "annotations":[]},
+                    {"type":"output_text", "text":"北京", "annotations":[]}
+                ]},
+                {"type":"reasoning", "id":"r1", "summary":[], "content":[]},
+                {"type":"message", "id":"m2", "role":"assistant", "content":[]},
+                {"type":"reasoning", "id":"r2", "summary":["ignore"], "content":[
+                    {"type":"reasoning_text", "text":"lookup"},
+                    {"type":"reasoning_text", "text":"weather"}
+                ]},
+                {"type":"function_tool_call", "id":"c1", "name":"weather",
+                 "arguments":r#"{"city":"北京"}"#, "output":"sunny"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            request.extract_text_for_routing(),
+            r#"find 北京 lookup weather {"city":"北京"}"#
+        );
+    }
+
+    #[test]
+    fn responses_output_keeps_request_identity_and_tool_policy() {
+        use serde_json::json;
+
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "run", "request_id": "resp_42", "parallel_tool_calls": false,
+            "tool_choice": "required", "tools": [{"type": "code_interpreter"}]
+        }))
+        .unwrap();
+        let mut response = ResponsesResponse::from_request(
+            &request,
+            &HashMap::new(),
+            "model-a".into(),
+            123,
+            vec![],
+            ResponseStatus::Queued,
+            None,
+        );
+        assert!(response.is_queued());
+        assert!(!response
+            .to_response_format()
+            .as_object()
+            .unwrap()
+            .contains_key("usage"));
+
+        response.add_output(ResponseOutputItem::new_function_tool_call(
+            "call_1".into(),
+            "run".into(),
+            "{}".into(),
+            None,
+            "completed".into(),
+        ));
+        response.set_status(ResponseStatus::Completed);
+        response.set_usage(UsageInfo::new_with_cached(12, 5, Some(2), 8));
+        assert_eq!(
+            response.to_response_format(),
+            json!({
+                "id": "resp_42", "object": "response", "created_at": 123,
+                "model": "model-a", "parallel_tool_calls": false, "tool_choice": "required",
+                "tools": [{"type": "code_interpreter"}], "status": "completed",
+                "output": [{"type":"function_tool_call", "id":"call_1", "name":"run",
+                            "arguments":"{}", "status":"completed"}],
+                "usage": {
+                    "input_tokens":12, "output_tokens":5, "total_tokens":17,
+                    "input_tokens_details":{"cached_tokens":8},
+                    "output_tokens_details":{"reasoning_tokens":2}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn responses_serialize_reasoning_before_text_and_omit_unknown_usage_details() {
+        use serde_json::json;
+
+        let mut response = ResponsesResponse::new(
+            "resp_1".into(),
+            "model-a".into(),
+            ResponseStatus::InProgress,
+        );
+        response.add_output(ResponseOutputItem::new_reasoning(
+            "r1".into(),
+            vec![],
+            vec![ResponseReasoningContent::new_reasoning_text("plan".into())],
+            None,
+        ));
+        response.add_output(ResponseOutputItem::new_message(
+            "m1".into(),
+            "assistant".into(),
+            vec![ResponseContentPart::new_text("done".into(), vec![], None)],
+            "completed".into(),
+        ));
+        response.set_usage(UsageInfo::new(8, 4, None));
+        response.set_status(ResponseStatus::Completed);
+        let body = response.to_response_format();
+        assert_eq!(
+            body["output"],
+            json!([
+                {"type":"reasoning", "id":"r1", "content":[{"type":"reasoning_text", "text":"plan"}]},
+                {"type":"message", "id":"m1", "role":"assistant", "status":"completed",
+                 "content":[{"type":"output_text", "text":"done"}]}
+            ])
+        );
+        assert_eq!(
+            body["usage"],
+            json!({"input_tokens":8, "output_tokens":4, "total_tokens":12})
+        );
+    }
+
+    #[test]
+    fn settlement_observes_usage_only_when_the_wire_reports_it() {
+        for (stream, include_usage, expected) in [
+            (false, None, true),
+            (true, None, false),
+            (true, Some(false), false),
+            (true, Some(true), true),
+        ] {
+            let mut body = serde_json::json!({
+                "model": "model-a", "prompt": [1, 2],
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream
+            });
+            if let Some(include_usage) = include_usage {
+                body["stream_options"] = serde_json::json!({"include_usage": include_usage});
+            }
+            let chat: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            let completion: CompletionRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(chat.settlement_reports_usage(), expected);
+            assert_eq!(completion.settlement_reports_usage(), expected);
+        }
+    }
+
+    /// Both request representations must implement the same Engine contract.
+    fn assert_exact_count(body: serde_json::Value, expected: Option<usize>) {
+        let typed: CompletionRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(typed.exact_input_token_count(), expected, "typed: {body}");
+        assert_eq!(
+            crate::backend::token_count::exact_prompt_tokens_from_json(Some(&body)),
+            expected,
+            "transparent: {body}"
+        );
+    }
+
+    #[test]
+    fn token_id_prompt_count_applies_engine_truncation() {
+        for (limit, expected) in [
+            (serde_json::json!(2), Some(2)),
+            (serde_json::json!(8), Some(4)),
+            (serde_json::json!(0), Some(4)),
+            (serde_json::json!(null), Some(4)),
+            (serde_json::json!("2"), None),
+            (serde_json::json!(-1), None),
+        ] {
+            assert_exact_count(
+                serde_json::json!({
+                    "prompt": [1, 2, 3, 4], "add_special_tokens": false,
+                    "truncate_prompt_tokens": limit
+                }),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn token_id_prompt_is_exact_only_when_special_tokens_are_disabled() {
+        let base = serde_json::json!({"model": "model-a", "prompt": [11, 12, 13, 14]});
+        assert_exact_count(base.clone(), None);
+        for (prompt, expected) in [
+            (serde_json::json!([11, 12, 13, 14]), Some(4)),
+            (serde_json::json!("hello"), None),
+            (serde_json::json!([[1, 2], [3, 4, 5]]), None),
+            (serde_json::json!([]), None),
+        ] {
+            let mut body = base.clone();
+            body["prompt"] = prompt;
+            body["add_special_tokens"] = serde_json::json!(true);
+            assert_exact_count(body.clone(), None);
+            body["add_special_tokens"] = serde_json::json!(false);
+            assert_exact_count(body, expected);
+        }
+    }
 
     #[test]
     fn program_identity_payload_excludes_generation_content() {
@@ -4351,7 +4856,8 @@ mod tests {
         let param_keys: Vec<&String> = tool
             .function
             .parameters
-            .as_object()
+            .as_ref()
+            .and_then(|parameters| parameters.as_object())
             .unwrap()
             .keys()
             .collect();
@@ -5203,5 +5709,74 @@ mod tests {
                 _ => panic!("Expected Assistant message"),
             }
         }
+    }
+
+    #[test]
+    fn test_tool_function_without_parameters() {
+        let json = r#"{
+            "type": "function",
+            "function": {
+                "name": "get_current_time",
+                "description": "Returns the current time"
+            }
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        assert_eq!(tool.function.name, "get_current_time");
+        assert!(tool.function.parameters.is_none());
+    }
+
+    #[test]
+    fn test_tool_function_with_parameters() {
+        let json = r#"{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}}
+                }
+            }
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        let expected = serde_json::json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}}
+        });
+        assert_eq!(tool.function.parameters, Some(expected));
+    }
+
+    #[test]
+    fn test_tool_function_absent_parameters_not_reserialized() {
+        let json = r#"{
+            "type": "function",
+            "function": {"name": "ping"}
+        }"#;
+
+        let tool: Tool = serde_json::from_str(json).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&tool).unwrap(),
+            serde_json::json!({"type": "function", "function": {"name": "ping"}})
+        );
+    }
+
+    #[test]
+    fn test_chat_completion_request_with_zero_arg_tool() {
+        let json = r#"{
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "no_args"}}
+            ]
+        }"#;
+
+        let request: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+
+        let tools = request.tools.expect("tools should deserialize");
+        assert_eq!(tools.len(), 1);
+        assert!(tools[0].function.parameters.is_none());
     }
 }
