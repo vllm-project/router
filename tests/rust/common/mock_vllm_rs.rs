@@ -166,6 +166,11 @@ impl HoldGate {
         self.released.send_replace(true);
     }
 
+    /// Start another hold wave after all previously blocked requests have finished.
+    pub fn rearm(&self) {
+        self.released.send_replace(false);
+    }
+
     pub async fn wait(&self) {
         let seen = self.seen.fetch_add(1, Ordering::SeqCst);
         if self.hold_after == 0 || seen < self.hold_after {

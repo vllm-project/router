@@ -24,11 +24,12 @@ def wait_for(predicate):
 
 
 class Pool:
-    def __init__(self, manager, size, release, extra_args=()):
+    def __init__(self, manager, size, release, extra_args=(), token=999):
         self.release = release
+        self.token = token
         args = ["--latency-ms", "0"]
         if release:
-            args += ["--hold-prompt-token", "999", "--release-file", str(release)]
+            args += ["--hold-prompt-token", str(token), "--release-file", str(release)]
         args.extend(extra_args)
         self.procs, self.urls, self.ids = manager.start_workers(size, args)
 
@@ -71,17 +72,29 @@ def turn(
 
 
 @contextmanager
-def held(url, pool, index, session="sticky"):
-    with ThreadPoolExecutor(1) as executor:
-        pending = executor.submit(turn, url, session, token=999)
+def held(url, pool, index, session="sticky", *, balanced=False):
+    # Start on the live pin. With least_load the next unkeyed request goes
+    # to the idle peer. Both must still be blocked when the probe completes.
+    with ThreadPoolExecutor(2) as executor:
+        pending = []
         try:
-            wait_for(lambda: pending.done() or pool.loads()[index] == 1)
-            assert not pending.done(), pending.result()
+            targets = [(index, session)]
+            if balanced:
+                targets.append((1 - index, None))
+            expected = [0] * len(pool.ids)
+            for worker, key in targets:
+                future = executor.submit(turn, url, key, token=pool.token)
+                pending.append(future)
+                expected[worker] += 1
+                wait_for(lambda: future.done() or pool.loads() == expected)
+                assert not future.done(), future.result()
             yield
-            assert not pending.done()
+            assert all(not task.done() for task in pending)
         finally:
             pool.release.touch()
-        pending.result()
+        for task in pending:
+            task.result()
+        pool.release.unlink()
 
 
 @pytest.mark.parametrize("mode", ["hard", "soft"])
@@ -92,6 +105,9 @@ def test_regular(mock_worker_manager, router_manager, tmp_path, mode):
     ).url
     idle = [turn(url) for _ in range(4)]
     assert len(set(idle)) == 1
+    if mode == "soft":
+        with held(url, pool, pool.ids.index(idle[0]), balanced=True):
+            assert turn(url) == idle[0]
     with held(url, pool, pool.ids.index(idle[0])):
         picked = turn(url)
         assert picked in pool.ids
@@ -99,9 +115,11 @@ def test_regular(mock_worker_manager, router_manager, tmp_path, mode):
     assert turn(url) == picked
 
 
-def pd_turn(url, prefill, decode):
+def pd_turn(url, prefill, decode, session="sticky"):
+    # /request_count increments at admission, including in-flight requests.
+    # Sample after any holds have reached their target and before the probe.
     before = prefill.counts()
-    worker = turn(url)
+    worker = turn(url, session)
     delta = [a - b for a, b in zip(prefill.counts(), before, strict=True)]
     assert sum(delta) == 1 and 1 in delta, delta
     return delta.index(1), decode.ids.index(worker)
@@ -127,46 +145,61 @@ def pd_turn(url, prefill, decode):
 def test_pd(
     mock_worker_manager, router_manager, tmp_path, p, d, prefill_count, decode_count
 ):
-    # Each hold wave has a fresh router. A P hold must never block a D probe.
-    stages = [i for i, mode in enumerate((p, d)) if mode != "off"]
-    for stage in stages or [None]:
-        pools = [
-            Pool(
-                mock_worker_manager,
-                n,
-                tmp_path / f"release-{i}" if stage == i else None,
-            )
-            for i, n in enumerate((prefill_count, decode_count))
-        ]
-        prefill, decode = pools
-        extra = {"session_affinity": p if p == d else "off"}
-        if p != d:
-            extra.update(prefill_session_affinity=p, decode_session_affinity=d)
-        url = router_manager.start_router(
-            vllm_pd_disaggregation=True,
-            policy="least_load",
-            prefill_urls=[(u, None) for u in prefill.urls],
-            decode_urls=decode.urls,
-            prefill_policy="round_robin" if p == "off" else None,
-            decode_policy="round_robin" if d == "off" else None,
-            extra=extra,
-        ).url
-        idle = [pd_turn(url, *pools) for _ in range(4)]
-        for i, mode in enumerate((p, d)):
-            assert (len({pair[i] for pair in idle}) == 1) == (mode != "off"), idle
-        if stage is None:
-            return
-        baseline = idle[-1]
-        with held(url, pools[stage], baseline[stage]):
+    url, pools = start_pd(
+        mock_worker_manager,
+        router_manager,
+        tmp_path,
+        (p, d),
+        (prefill_count, decode_count),
+        "least_load",
+    )
+    idle = [pd_turn(url, *pools) for _ in range(4)]
+    for stage, mode in enumerate((p, d)):
+        assert (len({pair[stage] for pair in idle}) == 1) == (mode != "off"), idle
+    for stage, mode in enumerate((p, d)):
+        if mode == "off":
+            continue
+        # A P overlap can change the D pin. Refresh it on the same router.
+        baseline = pd_turn(url, *pools)
+        pool = pools[stage]
+        if mode == "soft" and len(pool.ids) == 2:
+            with held(url, pool, baseline[stage], balanced=True):
+                assert pd_turn(url, *pools)[stage] == baseline[stage]
+        with held(url, pool, baseline[stage]):
             picked = pd_turn(url, *pools)
-            for i, mode in enumerate((p, d)):
-                if mode == "hard":
+            for i, setting in enumerate((p, d)):
+                if setting == "hard":
                     assert picked[i] == baseline[i]
                 elif i == stage:
                     assert picked[i] != baseline[i]
         assert pd_turn(url, *pools)[stage] == picked[stage]
-        router_manager.stop_all()
-        mock_worker_manager.stop_all()
+
+
+def start_pd(workers, routers, tmp_path, modes, sizes, policy):
+    # Distinct tokens ensure a hold reaches only the selected stage.
+    pools = [
+        Pool(
+            workers,
+            n,
+            tmp_path / f"release-{i}" if modes[i] != "off" else None,
+            token=999 + i,
+        )
+        for i, n in enumerate(sizes)
+    ]
+    p, d = modes
+    extra = {"session_affinity": p if p == d else "off"}
+    if p != d:
+        extra.update(prefill_session_affinity=p, decode_session_affinity=d)
+    url = routers.start_router(
+        vllm_pd_disaggregation=True,
+        policy=policy,
+        prefill_urls=[(u, None) for u in pools[0].urls],
+        decode_urls=pools[1].urls,
+        prefill_policy="round_robin" if p == "off" else None,
+        decode_policy="round_robin" if d == "off" else None,
+        extra=extra,
+    ).url
+    return url, pools
 
 
 @pytest.fixture
@@ -261,9 +294,39 @@ def test_lifetime(regular, mode, event):
 def test_fair_share(regular, loads, move):
     # Unkeyed RR requests set the occupancy without modifying the session pin.
     url, pool = regular("soft", size=len(loads))
-    first = turn(url)
-    order = [turn(url, None) for _ in loads]
-    assert order[-1] == first and set(order) == set(pool.ids)
+    check_share(url, pool, lambda key: pool.ids.index(turn(url, key)), loads, move)
+
+
+@pytest.mark.parametrize(
+    "p,d,stage",
+    [("soft", "soft", 0), ("soft", "soft", 1), ("soft", "off", 0), ("off", "soft", 1)],
+)
+def test_pd_fair_share(mock_worker_manager, router_manager, tmp_path, p, d, stage):
+    url, pools = start_pd(
+        mock_worker_manager, router_manager, tmp_path, (p, d), (2, 2), "round_robin"
+    )
+
+    def pick(key):
+        return pd_turn(url, *pools, session=key)[stage]
+
+    for loads, move in [
+        ((1, 1), False),
+        ((2, 1), True),
+        ((3, 0), True),
+        ((1, 2), False),
+    ]:
+        check_share(url, pools[stage], pick, loads, move)
+
+
+def check_share(url, pool, pick, loads, move):
+    first = pick("sticky")
+    # Align the RR cursor with the worker after the current pin, including
+    # after a preceding wave has rebound the session.
+    for _ in loads:
+        if pick(None) == first:
+            break
+    order = [pick(None) for _ in loads]
+    assert order[-1] == first and len(set(order)) == len(loads)
     targets = dict(zip([first, *order[:-1]], loads, strict=True))
     pending = []
     with ThreadPoolExecutor(sum(loads)) as executor:
@@ -271,18 +334,20 @@ def test_fair_share(regular, loads, move):
             for level in range(max(loads)):
                 for worker in order:
                     if targets[worker] <= level:
-                        assert turn(url, None) == worker
+                        assert pick(None) == worker
                         continue
-                    pending.append(executor.submit(turn, url, None, token=999))
-                    wait_for(lambda: pool.loads()[pool.ids.index(worker)] == level + 1)
-            assert pool.loads() == [targets[w] for w in pool.ids]
-            picked = turn(url)
-            assert (picked != first) == move
+                    pending.append(executor.submit(turn, url, None, token=pool.token))
+                    wait_for(lambda: pool.loads()[worker] == level + 1)
+            assert pool.loads() == [targets[i] for i in range(len(loads))]
+            picked = pick("sticky")
+            assert (picked != first) == move, loads
+            assert all(not task.done() for task in pending)
         finally:
             pool.release.touch()
         for future in pending:
             future.result()
-    assert turn(url) == picked
+        pool.release.unlink()
+    assert pick("sticky") == picked
 
 
 @pytest.mark.parametrize("mode", ["hard", "soft"])
@@ -345,8 +410,13 @@ def test_concurrent(regular, scenario):
         results = list(executor.map(lambda k: turn(url, k), keys * 8))
     assert set(results) <= set(pool.ids)
     if scenario == "soft":
-        final = turn(url, "a")
-        assert turn(url, "a") == final
+        # Give the final overlap a known admission order. Completion order
+        # of the burst cannot identify which request last changed the pin.
+        current = turn(url, "a")
+        with held(url, pool, pool.ids.index(current), "a"):
+            rebound = turn(url, "a")
+            assert rebound != current
+        assert turn(url, "a") == rebound
         assert pool.loads() == [0, 0]
     elif scenario == "first":
         assert set(results) == {turn(url, "a")}

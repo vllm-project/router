@@ -1,5 +1,5 @@
 #![cfg(all(feature = "cpu", feature = "ready"))]
-//! Session placement on the native gRPC worker path. Each wave has its own registry.
+//! Session placement on the native gRPC worker path. Each fixture has its own registry.
 
 mod common;
 
@@ -20,7 +20,7 @@ use vllm_router_rs::routers::RouterTrait;
 use vllm_router_rs::server::AppContext;
 use Mode::{Hard, Off, Soft};
 
-async fn pool(n: usize, prefill: bool, gate: Option<&HoldGate>) -> Vec<Server> {
+async fn pool(n: usize, prefill: bool, gate: &HoldGate, token: u32) -> Vec<Server> {
     let mut workers = Vec::new();
     for _ in 0..n {
         let kv = prefill.then(|| {
@@ -35,8 +35,8 @@ async fn pool(n: usize, prefill: bool, gate: Option<&HoldGate>) -> Vec<Server> {
             })
         });
         let mock = MockVllmRs {
-            hold: gate.cloned(),
-            hold_prompt_token: Some(999),
+            hold: Some(gate.clone()),
+            hold_prompt_token: Some(token),
             finish_kv_transfer_params: kv,
             ..Default::default()
         };
@@ -72,7 +72,7 @@ fn urls(pool: &[Server]) -> Vec<String> {
 impl Fixture {
     async fn regular(n: usize, mut cfg: RouterConfig) -> Self {
         let gate = HoldGate::hold_all();
-        let workers = pool(n, false, Some(&gate)).await;
+        let workers = pool(n, false, &gate, 999).await;
         let urls = urls(&workers);
         cfg.mode = RoutingMode::Regular {
             worker_urls: urls.clone(),
@@ -88,20 +88,21 @@ impl Fixture {
         }
     }
 
-    async fn pd(modes: [Mode; 2], sizes: [usize; 2], stage: usize) -> Self {
+    async fn pd(modes: [Mode; 2], sizes: [usize; 2], policy: PolicyConfig) -> Self {
         let gate = HoldGate::hold_all();
-        let p = pool(sizes[0], true, (stage == 0).then_some(&gate)).await;
-        let d = pool(sizes[1], false, (stage == 1).then_some(&gate)).await;
+        // Distinct tokens allow the same session to exercise one stage at a time.
+        let p = pool(sizes[0], true, &gate, 999).await;
+        let d = pool(sizes[1], false, &gate, 1000).await;
         let prefill_urls: Vec<_> = urls(&p).into_iter().map(|url| (url, None)).collect();
         let decode_urls = urls(&d);
         let [pp, dp] = modes.map(|m| {
             if m == Off {
                 PolicyConfig::RoundRobin
             } else {
-                PolicyConfig::LeastLoad
+                policy.clone()
             }
         });
-        let mut cfg = config(modes[0], PolicyConfig::LeastLoad);
+        let mut cfg = config(modes[0], policy);
         if modes[0] != modes[1] {
             cfg.session_affinity = Off;
             cfg.prefill_session_affinity = Some(modes[0]);
@@ -168,7 +169,10 @@ impl Fixture {
     ) -> tokio::task::JoinHandle<()> {
         let router = self.router.clone();
         let before = self.hits()[stage][index];
-        let task = tokio::spawn(async move { send(router.as_ref(), id, id, 999, false).await });
+        let task =
+            tokio::spawn(
+                async move { send(router.as_ref(), id, id, 999 + stage as u32, false).await },
+            );
         timeout(Duration::from_secs(5), async {
             while self.hits()[stage][index] == before {
                 assert!(!task.is_finished(), "hold finished early");
@@ -220,7 +224,7 @@ async fn send(
     .expect("completion timed out");
 }
 
-async fn wave(f: Fixture, modes: &[Mode], stage: usize) {
+async fn wave(f: Fixture, modes: &[Mode], least_load: bool) {
     let first = f.turn("wave").await;
     let mut rotated = vec![false; modes.len()];
     for _ in 1..4 {
@@ -232,35 +236,48 @@ async fn wave(f: Fixture, modes: &[Mode], stage: usize) {
     for (i, mode) in modes.iter().enumerate() {
         assert_eq!(rotated[i], *mode == Off, "stage {i}");
     }
-    if modes[stage] == Off {
-        return;
-    }
-    let task = f.hold(Some("wave"), stage, first[stage]).await;
-    let next = f.turn("wave").await;
-    assert!(!task.is_finished());
-    for (i, mode) in modes.iter().enumerate() {
-        if *mode == Hard {
-            assert_eq!(first[i], next[i]);
+    for (stage, &mode) in modes.iter().enumerate() {
+        if mode == Off {
+            continue;
         }
-        if *mode == Soft && i == stage {
-            assert_ne!(first[i], next[i]);
+        // A previous P overlap can change the live D pin.
+        let baseline = f.turn("wave").await;
+        let index = baseline[stage];
+        if least_load && mode == Soft && f.pools[stage].len() == 2 {
+            let pinned = f.hold(Some("wave"), stage, index).await;
+            let peer = f.hold(None, stage, 1 - index).await;
+            assert_eq!(f.turn("wave").await[stage], index);
+            assert!(!pinned.is_finished() && !peer.is_finished());
+            f.gate.release();
+            pinned.await.unwrap();
+            peer.await.unwrap();
+            f.gate.rearm();
         }
+        let task = f.hold(Some("wave"), stage, index).await;
+        let next = f.turn("wave").await;
+        assert!(!task.is_finished());
+        for (i, setting) in modes.iter().enumerate() {
+            if *setting == Hard {
+                assert_eq!(baseline[i], next[i]);
+            } else if i == stage {
+                assert_ne!(index, next[i]);
+            }
+        }
+        f.gate.release();
+        task.await.unwrap();
+        f.gate.rearm();
+        assert_eq!(f.turn("wave").await[stage], next[stage]);
     }
-    f.gate.release();
-    task.await.unwrap();
-    assert_eq!(f.turn("wave").await[stage], next[stage]);
 }
 
 macro_rules! pd_cases {
-    ($($name:ident: $p:ident,$d:ident,$prefill_count:literal,$decode_count:literal;)*)=>{$(
+    ($($name:ident: $p:ident,$d:ident,$prefill_count:literal,$decode_count:literal;)*) => {$(
         #[tokio::test]
-        async fn $name(){
-            let modes=[$p,$d];
-            for stage in 0..2{
-                if modes[stage]!=Off || (stage==0 && modes==[Off,Off]){
-                    wave(Fixture::pd(modes,[$prefill_count,$decode_count],stage).await,&modes,stage).await;
-                }
-            }
+        async fn $name() {
+            let modes = [$p, $d];
+            let sizes = [$prefill_count, $decode_count];
+            let f = Fixture::pd(modes, sizes, PolicyConfig::LeastLoad).await;
+            wave(f, &modes, true).await;
         }
     )*}
 }
@@ -284,7 +301,7 @@ async fn regular_hard() {
     wave(
         Fixture::regular(2, config(Hard, PolicyConfig::LeastLoad)).await,
         &[Hard],
-        0,
+        true,
     )
     .await;
 }
@@ -293,7 +310,7 @@ async fn regular_soft() {
     wave(
         Fixture::regular(2, config(Soft, PolicyConfig::LeastLoad)).await,
         &[Soft],
-        0,
+        true,
     )
     .await;
 }
@@ -307,10 +324,32 @@ macro_rules! cases {
 
 async fn fair_share(loads: &[usize], move_pin: bool) {
     let f = Fixture::regular(loads.len(), config(Soft, PolicyConfig::RoundRobin)).await;
-    let first = f.turn("fair").await[0];
+    check_share(&f, 0, loads, move_pin).await;
+}
+
+async fn pd_share(modes: [Mode; 2], stage: usize) {
+    let f = Fixture::pd(modes, [2, 2], PolicyConfig::RoundRobin).await;
+    for (loads, moved) in [
+        ([1, 1], false),
+        ([2, 1], true),
+        ([3, 0], true),
+        ([1, 2], false),
+    ] {
+        check_share(&f, stage, &loads, moved).await;
+    }
+}
+
+async fn check_share(f: &Fixture, stage: usize, loads: &[usize], move_pin: bool) {
+    let first = f.turn("fair").await[stage];
+    // Re-align after a previous wave moved the pin.
+    for _ in loads {
+        if f.pick(None, None, false).await[stage] == first {
+            break;
+        }
+    }
     let mut order = Vec::new();
     for _ in loads {
-        order.push(f.pick(None, None, false).await[0]);
+        order.push(f.pick(None, None, false).await[stage]);
     }
     assert_eq!(order.last(), Some(&first));
     // Unkeyed requests advance round robin without touching the pin.
@@ -319,9 +358,9 @@ async fn fair_share(loads: &[usize], move_pin: bool) {
     for level in 0..*loads.iter().max().unwrap() {
         for (i, &worker) in order.iter().enumerate() {
             if loads[(i + 1) % loads.len()] > level {
-                tasks.push(f.hold(None, 0, worker).await);
+                tasks.push(f.hold(None, stage, worker).await);
             } else {
-                assert_eq!(f.pick(None, None, false).await[0], worker);
+                assert_eq!(f.pick(None, None, false).await[stage], worker);
             }
         }
     }
@@ -330,20 +369,26 @@ async fn fair_share(loads: &[usize], move_pin: bool) {
         let worker = f
             .ctx
             .worker_registry
-            .get_by_url(&f.pools[0][index].grpc_url)
+            .get_by_url(&f.pools[stage][index].grpc_url)
             .unwrap();
         assert_eq!(worker.load(), load);
     }
-    let next = f.turn("fair").await[0];
+    let next = f.turn("fair").await[stage];
     assert_eq!(next != first, move_pin);
+    assert!(tasks.iter().all(|task| !task.is_finished()));
     f.gate.release();
     for task in tasks {
         task.await.unwrap();
     }
-    assert_eq!(f.turn("fair").await[0], next);
+    f.gate.rearm();
+    assert_eq!(f.turn("fair").await[stage], next);
 }
 
 cases! {
+    both_prefill_share: pd_share([Soft, Soft], 0);
+    both_decode_share: pd_share([Soft, Soft], 1);
+    prefill_only_share: pd_share([Soft, Off], 0);
+    decode_only_share: pd_share([Off, Soft], 1);
     equal_pair: fair_share(&[1,1],false);
     at_share: fair_share(&[2,1],true);
     above_share: fair_share(&[3,0],true);
@@ -428,6 +473,8 @@ async fn lifecycle(mode: Mode, event: Event) {
                 assert_eq!(*old + 1, *new);
             }
             assert_eq!(worker.load(), 0);
+            // Retry bypasses a failed attempt without rebinding the session.
+            assert_eq!(f.turn("a").await, first);
             return;
         }
     }
@@ -475,11 +522,31 @@ async fn concurrent(mode: Mode, warm: bool, many: bool) {
     for w in f.ctx.worker_registry.get_all() {
         assert_eq!(w.load(), 0);
     }
-    assert_eq!(f.turn("a").await, f.turn("a").await);
+    if mode == Soft {
+        // Read the single live binding before another request can change it.
+        let pin = f.ctx.policy_registry.session_affinity();
+        let bound: Vec<_> = f.pools[0]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, server)| {
+                let worker = f.ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+                (pin.active_sessions(worker.as_ref()) == 1).then_some(i)
+            })
+            .collect();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(f.turn("a").await, bound);
+    } else {
+        assert_eq!(f.turn("a").await, f.turn("a").await);
+    }
 }
 
 async fn policy(mode: Mode, policy: PolicyConfig) {
-    wave(Fixture::regular(2, config(mode, policy)).await, &[mode], 0).await;
+    wave(
+        Fixture::regular(2, config(mode, policy)).await,
+        &[mode],
+        false,
+    )
+    .await;
 }
 
 macro_rules! mode_cases{
@@ -520,7 +587,7 @@ cases! {
 }
 
 async fn pd_failure(mode: Mode, stage: usize) {
-    let f = Fixture::pd([mode; 2], [2, 2], stage).await;
+    let f = Fixture::pd([mode; 2], [2, 2], PolicyConfig::LeastLoad).await;
     let first = f.turn("failover").await;
     let failed = &f.pools[stage][first[stage]];
     let worker = f.ctx.worker_registry.get_by_url(&failed.grpc_url).unwrap();
