@@ -2995,6 +2995,7 @@ impl RouterTrait for Router {
                     crate::protocols::spec::cache_routing::for_route(&body, path),
                 )),
                 LegacyText::Request => request_text.as_deref().map(Cow::Borrowed),
+                LegacyText::ToolChatFallback => None,
             },
         );
         let Some(selection) = selection else {

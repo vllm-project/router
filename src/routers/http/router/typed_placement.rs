@@ -2,14 +2,15 @@
 //! resolves the live policy, target and exclusions after admission.
 use super::{placement::Destination, Router};
 use crate::backend::preprocess::{
-    http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
+    chat_render_endpoints_missing, http_cache_read_fallback, prepare_completion_direct_inputs,
+    prepare_http_kv_inputs,
 };
 use crate::core::Worker;
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::metrics::RouterMetrics;
 use crate::policies::{
     kv_aware_ops,
-    regular::{RegularRequest, SelectedWorker},
+    regular::{LegacyText, RegularRequest, SelectedWorker},
     CompletionHistoryRequest, KvRequestTokens, LoadBalancingPolicy, WorkerTokenInputs,
 };
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
@@ -110,6 +111,24 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             }
             self.request.extract_text_for_routing()
         }))
+    }
+
+    fn tool_chat_fallback_key(&self, workers: &[Arc<dyn Worker>]) -> Option<String> {
+        let Some(GrpcRequestRef::Chat(chat)) = self.request.grpc_request() else {
+            return None;
+        };
+        if self.route != "/v1/chat/completions"
+            || !chat.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+            || !chat_render_endpoints_missing(
+                &self.router.worker_registry,
+                workers,
+                self.headers,
+                self.router.api_key.as_deref(),
+            )
+        {
+            return None;
+        }
+        chat.tool_chat_fallback_key()
     }
 
     async fn http_tokens(
@@ -278,8 +297,12 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             self.request.get_model(),
             self.headers,
             self.request.session_affinity_key(),
-            // Typed requests use the same prepared text on both selection paths.
-            |_| self.legacy_text(policy).map(Cow::Borrowed),
+            |text| match text {
+                LegacyText::ToolChatFallback => {
+                    self.tool_chat_fallback_key(&workers).map(Cow::Owned)
+                }
+                _ => self.legacy_text(policy).map(Cow::Borrowed),
+            },
         )?;
         if let Some((receipt, _, _)) = &selection.kv_receipt {
             let input_tokens = match tokens {

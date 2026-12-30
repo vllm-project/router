@@ -268,6 +268,13 @@ pub enum UserMessageContent {
 }
 
 impl UserMessageContent {
+    fn is_text_only(&self) -> bool {
+        match self {
+            Self::Text(_) => true,
+            Self::Parts(parts) => text_only_parts(parts),
+        }
+    }
+
     /// Return non-empty textual parts in wire order for prefix-aware routing.
     fn routing_texts(&self) -> Vec<&str> {
         match self {
@@ -281,6 +288,13 @@ impl UserMessageContent {
                 .collect(),
         }
     }
+}
+
+fn text_only_parts(parts: &[Value]) -> bool {
+    parts.iter().all(|part| {
+        part.get("type").and_then(Value::as_str) == Some("text")
+            && part.get("text").is_some_and(Value::is_string)
+    })
 }
 
 // ============= Response Format Types =============
@@ -531,6 +545,76 @@ pub struct ChatCompletionRequest {
 }
 
 impl ChatCompletionRequest {
+    /// A text prefix hint for ordinary tool chat on workers without chat render.
+    /// Only model inputs covered by the key are allowed to seed text history.
+    pub(crate) fn tool_chat_fallback_key(&self) -> Option<String> {
+        let tools = self.tools.as_ref().filter(|tools| !tools.is_empty())?;
+        if !tools.iter().all(|tool| tool.tool_type == "function")
+            || self.messages.is_empty()
+            || self.functions.is_some()
+            || self.function_call.is_some()
+            || self.lora_path.is_some()
+            || self.session_params.is_some()
+            || self.chat_template_kwargs.is_some()
+            || self.continue_final_message
+            || self.reasoning_effort.is_some()
+            || self.response_format.is_some()
+            || self.structured_outputs.is_some()
+            || self.other.iter().any(|(name, value)| {
+                !value.is_null()
+                    && !match name.as_str() {
+                        "cache_salt" => value.is_string(),
+                        "vllm_xargs" => value
+                            .as_object()
+                            .is_some_and(|args| args.keys().all(|key| key == "agentic_context")),
+                        _ => false,
+                    }
+            })
+            || !self.messages.iter().all(|message| match message {
+                ChatMessage::System { content, .. } | ChatMessage::User { content, .. } => {
+                    content.is_text_only()
+                }
+                ChatMessage::Assistant {
+                    content,
+                    tool_calls,
+                    function_call,
+                    ..
+                } => {
+                    content
+                        .as_ref()
+                        .is_none_or(UserMessageContent::is_text_only)
+                        && function_call.is_none()
+                        && tool_calls.as_ref().is_none_or(|calls| {
+                            calls.iter().all(|call| call.tool_type == "function")
+                        })
+                }
+                ChatMessage::Tool { content, .. } => {
+                    content.is_string()
+                        || content
+                            .as_array()
+                            .is_some_and(|parts| text_only_parts(parts))
+                }
+                _ => false,
+            })
+        {
+            return None;
+        }
+        // Scope by the actual tool schemas in wire order. Only the conversation,
+        // not a common tool schema or a partially matching scope, earns credit.
+        let scope = serde_json::to_vec(&(
+            &self.model,
+            &self.user,
+            self.other.get("cache_salt").and_then(Value::as_str),
+            tools,
+            &self.tool_choice,
+            self.parallel_tool_calls,
+            self.add_generation_prompt,
+        ))
+        .ok()?;
+        let messages = serde_json::to_string(&self.messages).ok()?;
+        Some(cache_routing::tool_chat_fallback(&scope, &messages))
+    }
+
     /// Cache keys lead with the stable schema preamble: appending a turn only
     /// extends the message history, so the shared prefix survives even when
     /// the messages are short and the tool schemas are large.
@@ -2885,7 +2969,13 @@ pub(crate) mod cache_routing {
     const TEXT: &str = "\0ca:t:";
     const TOKENS: &str = "\0ca:i:";
     const SESSION: &str = "\0ca:s:";
+    const TOOL_CHAT_FALLBACK: &str = "\0ca:h:";
+    const TOOL_CHAT_SCOPE_LEN: usize = TOOL_CHAT_FALLBACK.len() + 64 + 1;
     const TOKEN_WIDTH: usize = 8;
+
+    pub(super) fn tool_chat_fallback(scope: &[u8], messages: &str) -> String {
+        format!("{TOOL_CHAT_FALLBACK}{:x}:{messages}", Sha256::digest(scope))
+    }
 
     pub fn text(value: &str) -> String {
         if value.is_empty() {
@@ -3037,6 +3127,14 @@ pub(crate) mod cache_routing {
     /// Fraction of the full input prefix: complete tokens or Unicode characters.
     /// Text is a routing heuristic, not the engine's tokenized KV hit rate.
     pub fn match_rate(key: &str, matched: usize, input: usize) -> f32 {
+        if key.starts_with(TOOL_CHAT_FALLBACK) {
+            let input = input.saturating_sub(TOOL_CHAT_SCOPE_LEN);
+            return if input > 0 {
+                matched.saturating_sub(TOOL_CHAT_SCOPE_LEN) as f32 / input as f32
+            } else {
+                0.0
+            };
+        }
         let (matched, input) = match kind(key) {
             "session" => {
                 return if matched == input && input > SESSION.len() {
@@ -3075,6 +3173,83 @@ pub(crate) mod cache_routing {
                 .take_while(|(a, b)| a == b)
                 .count();
             match_rate(right, matched, right.chars().count())
+        }
+
+        #[test]
+        fn tool_chat_fallback_matches_appended_turns_within_the_same_scope() {
+            let mut body = json!({
+                "model": "model-a",
+                "cache_salt": "tenant-a",
+                "messages": [{"role":"user", "content": "review the router code. ".repeat(40)}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}]
+            });
+            let key = |body: &Value| {
+                serde_json::from_value::<ChatCompletionRequest>(body.clone())
+                    .unwrap()
+                    .tool_chat_fallback_key()
+                    .unwrap()
+            };
+            let first = key(&body);
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant", "tool_calls":[{
+                    "id":"call_1", "type":"function",
+                    "function":{"name":"read_file", "arguments":"{}"}
+                }]}),
+                json!({"role":"tool", "tool_call_id":"call_1", "content":"file contents"}),
+            ]);
+            let followup = key(&body);
+            assert!(affinity(&first, &followup) > 0.5);
+            assert_eq!(affinity(&tokens(&[1, 2]), &followup), 0.0);
+
+            for (field, value) in [
+                ("cache_salt", json!("tenant-b")),
+                ("model", json!("model-b")),
+                (
+                    "tools",
+                    json!([{"type":"function", "function":{"name":"write_file"}}]),
+                ),
+            ] {
+                let mut changed = body.clone();
+                changed[field] = value;
+                assert_eq!(affinity(&first, &key(&changed)), 0.0, "{field}");
+            }
+        }
+
+        #[test]
+        fn tool_chat_fallback_rejects_nontext_or_unmodeled_inputs() {
+            let eligible = json!({
+                "messages": [{"role":"user", "content":[{"type":"text", "text":"hello"}]}],
+                "tools": [{"type":"function", "function":{"name":"read_file"}}],
+                "vllm_xargs": {"agentic_context":"{}"}
+            });
+            let key = |body| {
+                serde_json::from_value::<ChatCompletionRequest>(body)
+                    .unwrap()
+                    .tool_chat_fallback_key()
+            };
+            assert!(key(eligible.clone()).is_some());
+            for (field, value) in [
+                ("tools", json!([])),
+                ("chat_template_kwargs", json!({"enable_thinking":true})),
+                ("truncate_prompt_tokens", json!(128)),
+                ("vllm_xargs", json!({"custom_input":"value"})),
+                (
+                    "messages",
+                    json!([{"role":"user", "content":[{
+                        "type":"image_url", "image_url":{"url":"https://example.com/image"}
+                    }]}]),
+                ),
+                (
+                    "messages",
+                    json!([{"role":"tool", "tool_call_id":"call_1", "content":[{
+                        "type":"input_audio", "input_audio":{"data":"abc", "format":"wav"}
+                    }]}]),
+                ),
+            ] {
+                let mut unsupported = eligible.clone();
+                unsupported[field] = value;
+                assert!(key(unsupported).is_none(), "{field}");
+            }
         }
 
         #[test]

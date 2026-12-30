@@ -69,6 +69,7 @@ fn token_prompts(value: &serde_json::Value) -> Result<Arc<[Vec<u32>]>, &'static 
 }
 
 pub(crate) const NAMED_LORA_FIELD: &str = "lora_name";
+const CHAT_RENDER_PATH: &str = "/v1/chat/completions/render";
 
 /// Explicit adapters shared by input-credit and session-binding admission.
 /// Each caller decides which identities its own contract can model.
@@ -344,7 +345,7 @@ fn http_kv_input(
             }
             "/v1/completions/render"
         }
-        "/v1/chat/completions" => "/v1/chat/completions/render",
+        "/v1/chat/completions" => CHAT_RENDER_PATH,
         "/v1/responses" => {
             if body
                 .get("previous_response_id")
@@ -488,10 +489,7 @@ pub(crate) async fn prepare_http_token_inputs(
         1
     };
     let tokenize_fallback = std::sync::OnceLock::new();
-    // A forwarded credential can change the response at the same URL.
-    let cache_scope = registry
-        .filter(|_| api_key.is_some() || !headers.is_some_and(|h| h.contains_key("authorization")))
-        .map(|registry| (registry, registry.revision()));
+    let cache_scope = preparation_cache_scope(registry, headers, api_key);
     // Probes run at most eight at a time under one shared deadline; a worker
     // whose probe starts after it, or never starts, is reported as a timeout.
     let mut inputs: std::collections::HashMap<_, _> = urls
@@ -563,6 +561,38 @@ pub(crate) async fn prepare_http_token_inputs(
         inputs.insert(url, result);
     }
     inputs
+}
+
+fn preparation_cache_scope<'a>(
+    registry: Option<&'a WorkerRegistry>,
+    headers: Option<&HeaderMap>,
+    api_key: Option<&str>,
+) -> Option<(&'a WorkerRegistry, u64)> {
+    // A forwarded credential can change the response at the same URL.
+    registry
+        .filter(|_| api_key.is_some() || !headers.is_some_and(|h| h.contains_key("authorization")))
+        .map(|registry| (registry, registry.revision()))
+}
+
+/// All candidates must have a recorded missing chat render route in the
+/// current worker registry revision, including workers that may become healthy.
+pub(crate) fn chat_render_endpoints_missing(
+    registry: &WorkerRegistry,
+    workers: &[Arc<dyn Worker>],
+    headers: Option<&HeaderMap>,
+    api_key: Option<&str>,
+) -> bool {
+    preparation_cache_scope(Some(registry), headers, api_key).is_some_and(|(registry, revision)| {
+        !workers.is_empty()
+            && workers.iter().all(|worker| {
+                let endpoint = format!(
+                    "{}{CHAT_RENDER_PATH}",
+                    worker.base_url().trim_end_matches('/')
+                );
+                registry.preparation_endpoint_missing(&endpoint, revision)
+            })
+            && registry.revision() == revision
+    })
 }
 
 /// Reports a probe that finishes at or after the shared deadline as a timeout.
@@ -2090,6 +2120,51 @@ mod tests {
         probe(&complete, "/v1/completions").await;
         assert_eq!(counters(), [3, 3, 1]);
         server.abort();
+    }
+
+    #[test]
+    fn tool_chat_fallback_requires_every_origin_in_the_current_cache_scope() {
+        use super::{chat_render_endpoints_missing, CHAT_RENDER_PATH};
+        use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+        use axum::http::HeaderMap;
+        use std::sync::Arc;
+
+        let registry = WorkerRegistry::new();
+        let workers: Vec<Arc<dyn Worker>> = ["http://worker-a", "http://worker-b"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorker::new(url.to_owned(), WorkerType::Regular)) as _)
+            .collect();
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
+        let revision = registry.revision();
+        let record_missing = |worker: &dyn Worker| {
+            registry.remember_missing_preparation_endpoint(
+                format!("{}{CHAT_RENDER_PATH}", worker.base_url()),
+                revision,
+            );
+        };
+        record_missing(workers[0].as_ref());
+        assert!(!chat_render_endpoints_missing(
+            &registry, &workers, None, None
+        ));
+        record_missing(workers[1].as_ref());
+        assert!(chat_render_endpoints_missing(
+            &registry, &workers, None, None
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer caller".parse().unwrap());
+        assert!(!chat_render_endpoints_missing(
+            &registry,
+            &workers,
+            Some(&headers),
+            None
+        ));
+        registry.notify_worker_state_change();
+        assert!(!chat_render_endpoints_missing(
+            &registry, &workers, None, None
+        ));
     }
 
     #[tokio::test]
