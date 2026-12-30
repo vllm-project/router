@@ -916,6 +916,41 @@ fn partial_prefill_releases_yield_protection_when_head_grows() {
 }
 
 #[test]
+fn partial_prefill_blocks_a_yielded_return_until_reservation_is_released() {
+    let mut ledger = ledger();
+    ledger.config.global_queue = true;
+    ledger.config.max_active_programs_per_target = 2;
+    ledger.config.progress_ttl.max_segment_rounds = 1;
+    let first = run_owner(&ledger, 1_000);
+    let prefilling = dispatch_new(
+        &ledger,
+        enqueue(&ledger, named_identity("prefilling", None), 8_000),
+        "rank-0",
+    );
+    let head = enqueue(&ledger, identity(None), 1_000);
+    ledger.complete(&first, true, false, Some(1_000), None);
+    assert_eq!(
+        ledger.state.lock().decisions[first.program()].last_pause_reason,
+        Some(crate::admission::scheduler_state::ProgramPauseReason::MaxSegmentYield)
+    );
+    drop(head);
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+
+    // The sample shows 2,000 resident tokens. The return needs 3,010 on top of 8,010 reserved.
+    let returning = enqueue(&ledger, owner(), 3_000);
+    assert!(claim(&ledger, &returning).is_none());
+
+    ledger.complete(&prefilling, true, true, None, None);
+    let resumed =
+        claim(&ledger, &returning).expect("the return fits after the reservation release");
+    assert_eq!(resumed.target_id, first.target_id);
+    ledger.complete(&returning.finish(resumed), true, true, None, None);
+}
+
+#[test]
 fn partial_prefill_excludes_a_rank_without_room_for_a_new_program() {
     let mut ledger = ledger();
     ledger.config.max_active_programs_per_target = 2;

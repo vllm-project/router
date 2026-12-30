@@ -872,7 +872,15 @@ impl Admission {
         }
         let demand = context_override
             .map(|tokens| self.capacity_demand(state, program, decision, Some(tokens), now));
-        self.capacity_plan(state, program, target_id, now, demand)
+        let plan = self.capacity_plan(state, program, target_id, now, demand)?;
+        // Unbound heads are checked by the binding path.
+        if decision.last_target.is_some()
+            && runtime.placement.as_deref() != Some(target_id)
+            && !self.binding_reservation_fits(state, target_id, now, plan.required_tokens)
+        {
+            return None;
+        }
+        Some(plan)
     }
 
     /// A partial prefill sample cannot fund another turn. Check the floor
@@ -885,8 +893,8 @@ impl Admission {
             .map_or(0.0, |s| s.reserved_at_sample + s.active_program_token_delta)
     }
 
-    /// An unbound Program must also fit against reservations that a partial
-    /// prefill sample does not yet reflect.
+    /// A Program taking a seat must also fit alongside reservations that a
+    /// partial prefill sample does not yet reflect.
     pub(super) fn binding_reservation_fits(
         &self,
         state: &ProgramSchedulerState,
