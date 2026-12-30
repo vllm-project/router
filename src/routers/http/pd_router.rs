@@ -4643,7 +4643,7 @@ mod admission_tests {
         let policy = token_least_load();
         let mut loads = Loads::new();
         set_prefill_load(&mut loads, &p[0], 0, 5_000, 0);
-        let select = |loads: &Loads, key: &str, body: &str| {
+        let select_full = |loads: &Loads, key: &str, body: &str| {
             let context = PdRequestContext {
                 legacy_policy_input: Some(body),
                 session: Some(StageSession {
@@ -4653,10 +4653,9 @@ mod admission_tests {
                 }),
                 ..context()
             };
-            select_pair(loads, &p, &d, &policy, &decode, &context, false)
-                .unwrap()
-                .prefill
+            select_pair(loads, &p, &d, &policy, &decode, &context, false).unwrap()
         };
+        let select = |loads: &Loads, key: &str, body: &str| select_full(loads, key, body).prefill;
         let charged = |pick: &crate::policies::pd::StageDecision| {
             (pick.new_prefill_tokens, pick.credited_prefix_tokens)
         };
@@ -4669,7 +4668,11 @@ mod admission_tests {
         // Its worker gets busier; the pin keeps the session there, and the
         // turn is charged only what it added.
         set_prefill_load(&mut loads, &p[1], 0, 50_000, 0);
-        let hit = select(&loads, "s1", &blocks("abc"));
+        let hit = select_full(&loads, "s1", &blocks("abc"));
+        // The pick records the turn on the pin and stays on the busier worker:
+        // only a kv_aware Prefill pick is diverted from a hotspot.
+        assert!(hit.prefill_prompt.is_some() && hit.diverted_from.is_none());
+        let hit = hit.prefill;
         assert_eq!(hit.worker_index, 1);
         assert_eq!(hit.affinity_outcome, Some("sticky_hit"));
         assert_eq!(charged(&hit), (Some(256), Some(512)));
