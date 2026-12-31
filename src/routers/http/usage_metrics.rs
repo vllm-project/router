@@ -194,7 +194,9 @@ impl FinalUsage {
 }
 
 pub(super) fn track(response: Response, path: &str, stream: bool) -> Response {
-    if !response.status().is_success() {
+    if !response.status().is_success()
+        || crate::routers::header_utils::has_non_identity_content_encoding(response.headers())
+    {
         return response;
     }
     let Some(usage) = FinalUsage::new(path, stream) else {

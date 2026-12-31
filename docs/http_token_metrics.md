@@ -8,7 +8,8 @@ sample, including zero. Use the `route` label to select an endpoint.
 For a completion stream the router requires a usage event with empty
 `choices` followed by `[DONE]`. For Responses it accepts a completed
 response or a response that reached `max_output_tokens`. It never sums
-running usage across deltas. Missing counts are skipped.
+running usage across deltas. Missing counts are skipped. Responses that still
+carry a content encoding such as gzip are excluded from observation.
 
 Program scheduling can request usage for accounting. The router observes
 that stream before filtering and records the sample when the downstream
