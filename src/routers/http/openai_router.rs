@@ -1,6 +1,6 @@
 //! OpenAI router implementation (reqwest-based)
 
-use crate::config::CircuitBreakerConfig;
+use crate::config::{CircuitBreakerConfig, DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS};
 use crate::core::{CircuitBreaker, CircuitBreakerConfig as CoreCircuitBreakerConfig};
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::protocols::spec::{
@@ -18,13 +18,17 @@ use futures_util::StreamExt;
 use std::{
     any::Any,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Router for OpenAI backend
 #[derive(Debug)]
 pub struct OpenAIRouter {
     /// HTTP client for upstream OpenAI-compatible API
     client: reqwest::Client,
+    sse_forward_stall_timeout: Duration,
     /// Base URL for identification (no trailing slash)
     base_url: String,
     /// Circuit breaker
@@ -39,8 +43,21 @@ impl OpenAIRouter {
         base_url: String,
         circuit_breaker_config: Option<CircuitBreakerConfig>,
     ) -> Result<Self, String> {
+        Self::with_stall_timeout(
+            base_url,
+            circuit_breaker_config,
+            Duration::from_secs(DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_stall_timeout(
+        base_url: String,
+        circuit_breaker_config: Option<CircuitBreakerConfig>,
+        stall_timeout: Duration,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(300))
+            .timeout(CLIENT_TIMEOUT)
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
@@ -60,6 +77,7 @@ impl OpenAIRouter {
 
         Ok(Self {
             client,
+            sse_forward_stall_timeout: stall_timeout,
             base_url,
             circuit_breaker,
             healthy: AtomicBool::new(true),
@@ -91,13 +109,8 @@ impl super::super::RouterTrait for OpenAIRouter {
     async fn health(&self, _req: Request<Body>) -> Response {
         // Simple upstream probe: GET {base}/v1/models without auth
         let url = format!("{}/v1/models", self.base_url);
-        match self
-            .client
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(2))
-            .send()
-            .await
-        {
+        let request = self.client.get(&url).timeout(Duration::from_secs(2));
+        match otel_http::send_request(request).await {
             Ok(resp) => {
                 let code = resp.status();
                 // Treat success and auth-required as healthy (endpoint reachable)
@@ -266,6 +279,12 @@ impl super::super::RouterTrait for OpenAIRouter {
             ] {
                 obj.remove(key);
             }
+            if let Some(options) = obj
+                .get_mut("stream_options")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                options.remove("continuous_usage_stats");
+            }
         }
 
         let url = format!("{}/v1/chat/completions", self.base_url);
@@ -332,28 +351,33 @@ impl super::super::RouterTrait for OpenAIRouter {
                 }
             }
         } else {
-            // Stream SSE bytes to client
+            // Stream SSE bytes to client, bounded by the same Router-owned queue
+            // the rest of the HTTP path uses: an unbounded hand-off lets this task
+            // pull from the worker faster than the client reads.
             let stream = resp.bytes_stream();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // Bound each wait for downstream capacity, independently of stream age.
+            let (forward, body_stream) = crate::backend::sse::sse_forward_channel(
+                self.sse_forward_stall_timeout,
+                &self.base_url,
+                "/v1/chat/completions",
+            );
             tokio::spawn(async move {
                 let mut s = stream;
                 while let Some(chunk) = s.next().await {
                     match chunk {
                         Ok(bytes) => {
-                            if tx.send(Ok(bytes)).is_err() {
+                            if forward.send(bytes).await != crate::backend::sse::HandOff::Sent {
                                 break;
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(format!("Stream error: {}", e)));
+                            forward.fail(format!("Stream error: {}", e));
                             break;
                         }
                     }
                 }
             });
-            let mut response = Response::new(Body::from_stream(
-                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
-            ));
+            let mut response = Response::new(Body::from_stream(body_stream));
             *response.status_mut() = status;
             response
                 .headers_mut()
@@ -457,5 +481,178 @@ impl super::super::RouterTrait for OpenAIRouter {
             "Rerank endpoint not implemented for OpenAI backend",
         )
             .into_response()
+    }
+}
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::routers::{http::pd_profiling::test_support::spawn_server, RouterTrait};
+    use axum::{
+        body::{to_bytes, Bytes},
+        http::header::{ACCEPT, AUTHORIZATION},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+
+    async fn router_for(app: Router) -> OpenAIRouter {
+        let url = spawn_server(app).await;
+        let mut router = OpenAIRouter::new(format!("{url}/"), None).await.unwrap();
+        router.client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        router
+    }
+
+    fn authorized_request() -> Request<Body> {
+        Request::builder()
+            .header(AUTHORIZATION, "Bearer test")
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn read_body(response: Response) -> Bytes {
+        tokio::time::timeout(Duration::from_secs(5), to_bytes(response.into_body(), 4096))
+            .await
+            .expect("response did not reach EOF")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_omits_credentials_but_models_proxies_the_upstream_error() {
+        const ERROR: &str = r#"{"error":"quota exceeded"}"#;
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                match headers.get(AUTHORIZATION) {
+                    None => StatusCode::FORBIDDEN.into_response(),
+                    Some(auth) if auth == "Bearer test" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(CONTENT_TYPE, "application/problem+json")],
+                        ERROR,
+                    )
+                        .into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }),
+        );
+        let router = router_for(app).await;
+        let health = router.health(authorized_request()).await;
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let models = router.get_models(authorized_request()).await;
+        assert_eq!(models.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(models.headers()[CONTENT_TYPE], "application/problem+json");
+        assert_eq!(read_body(models).await, ERROR);
+    }
+
+    #[tokio::test]
+    async fn health_generate_reports_an_unavailable_upstream() {
+        let app = Router::new().route("/v1/models", get(|| async { StatusCode::BAD_GATEWAY }));
+        let router = router_for(app).await;
+        let response = router.health_generate(Request::new(Body::empty())).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_body(response).await;
+        assert!(std::str::from_utf8(&body).unwrap().contains("502"));
+    }
+
+    #[tokio::test]
+    async fn chat_forwards_auth_and_openai_fields_without_local_options() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, body: Json<Value>| async move {
+                if headers.get(AUTHORIZATION) == Some(&HeaderValue::from_static("Bearer test")) {
+                    body.into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        );
+        let router = router_for(app).await;
+        let input = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_completion_tokens": 32,
+            "top_k": 5,
+            "stop_token_ids": [7],
+            "lora_path": "local-adapter",
+            "session_params": {"id": "local-session"},
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        let request = serde_json::from_value(input.clone()).unwrap();
+        let response = router
+            .route_chat(Some(authorized_request().headers()), &request, None)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let forwarded: Value = serde_json::from_slice(&read_body(response).await).unwrap();
+        for key in ["model", "messages", "max_completion_tokens"] {
+            assert_eq!(forwarded[key], input[key], "{key}");
+        }
+        for key in [
+            "top_k",
+            "stop_token_ids",
+            "lora_path",
+            "session_params",
+            "chat_template_kwargs",
+        ] {
+            assert!(forwarded.get(key).is_none(), "forwarded {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_requests_sse_and_preserves_frame_bytes() {
+        const EVENTS: &str = "data: {\"text\":\"你好\"}\r\n\r\ndata: [DONE]\n\n";
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                if headers.get(ACCEPT) == Some(&HeaderValue::from_static("text/event-stream"))
+                    && body["stream"] == true
+                {
+                    EVENTS.into_response()
+                } else {
+                    StatusCode::NOT_ACCEPTABLE.into_response()
+                }
+            }),
+        );
+        let router = router_for(app).await;
+        let request = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true
+        }))
+        .unwrap();
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        assert_eq!(read_body(response).await, EVENTS);
+    }
+
+    #[tokio::test]
+    async fn failed_chat_requests_open_the_breaker_at_the_configured_threshold() {
+        // Fail request construction deterministically without a DNS or connect attempt.
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        };
+        let router = OpenAIRouter::new("http://[".into(), Some(config))
+            .await
+            .unwrap();
+        let request = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(router.readiness().status(), StatusCode::OK);
+            let response = router.route_chat(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(router.readiness().status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(read_body(response).await, "Circuit breaker open");
     }
 }

@@ -9,7 +9,7 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
-from vllm_router.launch_router import RouterArgs, launch_router
+from vllm_router.launch_router import RouterArgs, launch_router, parse_router_args
 from vllm_router.router import policy_from_str
 from vllm_router_rs import PolicyType
 
@@ -468,20 +468,37 @@ class TestRouterInitialization:
 class TestStartupValidation:
     """Test startup validation logic."""
 
-    def test_pd_mode_validation_during_startup(self):
-        """Test PD mode validation during startup."""
-        # PD mode without URLs should fail
+    @pytest.mark.parametrize(
+        "prefill_urls, missing",
+        [([], "--prefill"), ([("http://prefill:8000", None)], "--decode")],
+    )
+    def test_pd_mode_validation_during_startup(self, prefill_urls, missing):
         args = RouterArgs(
             vllm_pd_disaggregation=True,
-            prefill_urls=[],
-            decode_urls=[],
-            service_discovery=False,
+            prefill_urls=prefill_urls,
         )
 
         with pytest.raises(
-            ValueError, match="PD disaggregation mode requires --prefill"
+            ValueError, match=f"PD disaggregation mode requires {missing}"
         ):
             launch_router(args)
+
+    def test_igw_pd_allows_dynamic_worker_registration(self):
+        args = parse_router_args(
+            [
+                "--enable-igw",
+                "--vllm-pd-disaggregation",
+                "--prefill-policy",
+                "cache_aware",
+                "--decode-policy",
+                "consistent_hash",
+            ]
+        )
+        with patch("vllm_router.launch_router.Router") as router:
+            launch_router(args)
+            router.from_args.assert_called_once_with(args)
+        assert args.prefill_policy == "cache_aware"
+        assert args.decode_policy == "consistent_hash"
 
     def test_pd_mode_with_service_discovery_validation(self):
         """Test PD mode with service discovery validation during startup."""
@@ -526,7 +543,7 @@ class TestStartupValidation:
                 mock_logger.warning.assert_called_once()
                 warning_call = mock_logger.warning.call_args[0][0]
                 assert (
-                    "Both --prefill-policy and --decode-policy are specified"
+                    "--prefill-policy and --decode-policy override --policy"
                     in warning_call
                 )
 

@@ -43,6 +43,52 @@ fn target() -> RoutableTarget {
 }
 
 #[test]
+fn lookup_availability_distinguishes_a_visible_empty_source_from_loss_and_retirement() {
+    use crate::kv_index::source::test_support::full_binding;
+    use crate::kv_index::TieredMatchProvider;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut source = full_binding(target(), 1);
+    let active = Arc::new(AtomicBool::new(true));
+    source.binding = Some(super::SourceLease::new(active.clone()));
+    let tokens = [1, 2, 3];
+    let observe = |source: &SourceBinding| {
+        source.observed_matches_with_cache(
+            &tokens,
+            1,
+            None,
+            0,
+            &mut RequestHashCache::for_single_target(),
+        )
+    };
+    assert!(
+        !observe(&source).available,
+        "an unpublished source is not a zero miss"
+    );
+    source.begin_empty(0);
+    let empty = observe(&source);
+    assert!(empty.available);
+    assert!(empty.matches.hits.is_empty());
+    assert_eq!(
+        source.apply_batch(9, &event_batch(Vec::new())),
+        Err(SourceError::Sequence)
+    );
+    assert!(
+        !observe(&source).available,
+        "a sequence gap revokes the view"
+    );
+    source.begin_empty(0);
+    assert!(observe(&source).available);
+    source.binding.as_ref().unwrap().fence_hash();
+    assert!(!observe(&source).available, "a hash fence revokes the view");
+    source.binding = Some(super::SourceLease::new(active.clone()));
+    active.store(false, Ordering::Release);
+    assert!(
+        !observe(&source).available,
+        "retired leases cannot confirm an empty cache"
+    );
+}
+
+#[test]
 fn inferred_full_waits_for_root_evidence_after_a_replay_restart() {
     use crate::kv_index::source::test_support::{full_binding, full_store};
 
@@ -140,6 +186,8 @@ fn inferred_full_revokes_credit_on_an_incompatible_root_or_event_shape() {
         ("missing cache kind", SourceError::InvalidBatch),
         ("lookahead", SourceError::InvalidBatch),
     ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let index = full_binding(target(), 16).require_root_proof();
         index.begin_empty(0);
         index
@@ -168,6 +216,36 @@ fn inferred_full_revokes_credit_on_an_incompatible_root_or_event_shape() {
             "{case}"
         );
         assert_eq!(index.reusable_tokens(&tokens, usize::MAX), 0, "{case}");
+        let scrape = recorder.handle().render();
+        let mismatch =
+            r#"vllm_router_kv_events_total{event_type="stored",status="root_hash_mismatch"} 1"#;
+        assert_eq!(
+            scrape.lines().any(|line| line == mismatch),
+            case == "root",
+            "{case}: {scrape}"
+        );
+        assert_eq!(
+            scrape
+                .lines()
+                .any(|line| line == r#"vllm_router_kv_index_errors_total{kind="hash_contract"} 1"#),
+            case == "root",
+            "{case}: {scrape}"
+        );
+        if case == "root" {
+            use crate::policies::TieredMatchProvider;
+            assert!(!scrape.contains(r#"status="invalid_block""#), "{scrape}");
+            index.begin_replay(0);
+            let mut suffix = first.clone();
+            suffix.parent_block_hash = Some(ExternalBlockHash::Bytes(vec![7; 32]));
+            index
+                .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(suffix)]))
+                .unwrap();
+            assert!(index.hash_contract_failed(0));
+            index
+                .apply_batch(1, &event_batch(vec![KVEvent::BlockStored(first.clone())]))
+                .unwrap();
+            assert!(!index.hash_contract_failed(0));
+        }
     }
 }
 
@@ -1676,6 +1754,28 @@ fn checkpoint_event_may_cover_the_whole_cached_chunk() {
     assert_eq!(empty_checkpoints.reusable_tokens(&tokens, usize::MAX), 0);
     assert_eq!(empty_checkpoints.apply_batch(1, &batch(6, 1)), Ok(()));
     assert_eq!(empty_checkpoints.reusable_tokens(&tokens, usize::MAX), 1920);
+}
+
+#[test]
+fn empty_checkpoint_cannot_clear_a_hash_rejection() {
+    use crate::policies::TieredMatchProvider;
+
+    let index = fresh_index(16);
+    let tokens = prompt();
+    let empty = gpu_store(0, "mamba", 528, &tokens[..528], &[]);
+    let mut bad = empty.clone();
+    bad.extra_keys = None;
+    bad.block_hashes.push(ExternalBlockHash::Int(7));
+    let batch = |store| event_batch(vec![KVEvent::BlockStored(store)]);
+    assert_eq!(
+        index.apply_batch(0, &batch(bad)),
+        Err(SourceError::IntBlockHashes)
+    );
+    index.begin_empty(0);
+    index.apply_batch(0, &batch(empty)).unwrap();
+    assert!(index.hash_contract_failed(0));
+    index.apply_batch(1, &qwen_batch()).unwrap();
+    assert!(!index.hash_contract_failed(0));
 }
 
 #[test]

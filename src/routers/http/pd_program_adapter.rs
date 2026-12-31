@@ -1,15 +1,20 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
 use super::dp_utils;
+use super::pd_request_gate::{gate_key, Cost, Permit, RequestGates};
+use super::pd_types::ProgramWork;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
-use super::program_adapter::ProgramCompletion;
+use super::program_adapter::{ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
-use crate::program_scheduling::{
-    max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramIdentity,
-    ProgramScheduler, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
+use crate::program_core::binding::ProgramTargetEligibility;
+use crate::program_core::{
+    max_prometheus_gauge, sum_prometheus_gauge, BackendObservationProvider, ProgramDispatch,
+    ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
     VllmMetricsObservationProvider,
 };
+use crate::routers::header_utils;
+use crate::routers::program::ProgramScheduler;
 use crate::server::AppContext;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
 use axum::{
@@ -35,16 +40,65 @@ use tracing::warn;
 #[derive(Debug)]
 pub(super) struct PdProgramRuntime {
     pub scheduler: Arc<ProgramScheduler>,
-    pub warm_remote: Option<Arc<PdWarmRemoteRuntime>>,
-    pub worker_registry: Arc<WorkerRegistry>,
-    pub discovery: bool,
+    pub execution: PdProgramExecution,
     estimator: Arc<MomentumTokenEstimator>,
-    prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
-    prefill_limit: usize,
-    queue_timeout: Duration,
     observer: tokio::task::AbortHandle,
     kv_observer: Option<tokio::task::AbortHandle>,
     prefill_observer: Option<tokio::task::AbortHandle>,
+}
+
+/// Capabilities carried across the dispatch boundary. A transport can check
+/// an attempt and wait for a worker, but cannot enqueue or complete a turn.
+#[derive(Debug)]
+pub(super) struct PdProgramExecution {
+    pub observations: PdObservations,
+    pub warm_remote: Option<Arc<PdWarmRemoteRuntime>>,
+    pub worker_registry: Arc<WorkerRegistry>,
+    pub discovery: bool,
+    prefill_gates: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    prefill_limit: usize,
+    decode_gates: RequestGates,
+    decode_priority_chunk_tokens: u32,
+    pub worker_check_interval: Duration,
+    pub reserve_prefill_work: bool,
+    pub prefill_recompute_weight: u32,
+    pub guarded_local_prefill: bool,
+    queue_timeout: Duration,
+}
+
+/// Response bodies outlive the request handler and need fresh measurements
+/// and attempt checks without access to the scheduling write API.
+#[derive(Debug, Clone)]
+pub(super) struct PdObservations(Arc<ProgramScheduler>);
+
+impl PdObservations {
+    pub fn dispatch_is_current(&self, dispatch: &ProgramDispatch) -> bool {
+        self.0.dispatch_is_current(dispatch)
+    }
+
+    pub fn pd_rank_load(&self, target: &str) -> Option<usize> {
+        self.0.pd_rank_load(target)
+    }
+
+    pub fn pd_prefill_load(&self, target: &str) -> Option<usize> {
+        self.0.pd_prefill_load(target)
+    }
+
+    pub fn pd_prefill_kv_usage(&self, target: &str) -> Option<f64> {
+        self.0.pd_prefill_kv_usage(target)
+    }
+
+    pub fn pd_ttl_factors(&self, target: &str) -> (Vec<f64>, usize, f64) {
+        self.0.pd_ttl_factors(target)
+    }
+
+    pub fn pd_fitted_ttl(&self, target: &str, tokens: usize) -> Option<Duration> {
+        self.0.pd_fitted_ttl(target, tokens)
+    }
+
+    pub fn pd_explicit_ttl_enabled(&self) -> bool {
+        self.0.pd_explicit_ttl_enabled()
+    }
 }
 
 impl PdProgramRuntime {
@@ -56,10 +110,12 @@ impl PdProgramRuntime {
         let Some(config) = ctx.router_config.program_scheduling.as_ref() else {
             return Ok(None);
         };
-        let warm_remote = config
-            .pd
-            .warm_remote_enabled()
-            .then(|| Arc::new(PdWarmRemoteRuntime::new(config.pd.clone())));
+        let warm_remote = config.pd.warm_remote_enabled().then(|| {
+            Arc::new(
+                PdWarmRemoteRuntime::new(config.pd.clone())
+                    .with_worker_api_key(ctx.router_config.api_key.clone()),
+            )
+        });
         if let Some(warm_remote) = &warm_remote {
             warm_remote.set_event_tracking(config.pd.kv_events);
         }
@@ -70,10 +126,21 @@ impl PdProgramRuntime {
         let observation_scheduler = scheduler.clone();
         let workers = ctx.worker_registry.clone();
         let dp_size = ctx.router_config.intra_node_data_parallel_size;
+        let grpc = !discovery
+            && workers
+                .get_decode_workers()
+                .iter()
+                .any(|w| crate::backend::is_grpc_url(w.url()));
+        let pressure_urls = if grpc {
+            scheduler.metrics_base_urls()
+        } else {
+            Default::default()
+        };
         let provider = VllmMetricsObservationProvider::new(
             ctx.client.clone(),
             ctx.router_config.api_key.clone(),
-        );
+        )
+        .with_metrics_base_urls(pressure_urls.clone());
         let mut default_headers = HeaderMap::new();
         if let Some(key) = &ctx.router_config.api_key {
             if let Ok(value) = format!("Bearer {key}").parse() {
@@ -156,7 +223,8 @@ impl PdProgramRuntime {
                         for url in
                             prefill_base_urls(&pressure_workers, &pressure_services, discovery)
                         {
-                            let endpoint = format!("{}/metrics", url.trim_end_matches('/'));
+                            let metrics_url = pressure_urls.get(&url).unwrap_or(&url);
+                            let endpoint = format!("{}/metrics", metrics_url.trim_end_matches('/'));
                             let text = match pressure_client
                                 .get(endpoint)
                                 .timeout(Duration::from_secs(2))
@@ -206,7 +274,14 @@ impl PdProgramRuntime {
                 for pool in observation_scheduler.model_pools() {
                     observation_scheduler.sync_targets(&pool, &targets);
                 }
-                let epoch = observation_scheduler.begin_observation(&targets);
+                let mut epoch = observation_scheduler.begin_observation(&targets);
+                if grpc {
+                    super::program_adapter::guard_registered_samples(
+                        &mut epoch,
+                        &workers,
+                        WorkerType::Decode,
+                    );
+                }
                 let (observations, failures) = provider.observe(&targets).await;
                 for failure in failures {
                     warn!(error = %failure.error, "PD metrics scrape failed");
@@ -217,13 +292,13 @@ impl PdProgramRuntime {
                     services
                         .get_prefill_instances()
                         .iter()
-                        .map(|(url, _)| discovered_target(url).id)
+                        .map(|(url, _)| gate_key(&discovered_target(url).id))
                         .collect()
                 } else {
                     workers
                         .get_prefill_workers()
                         .iter()
-                        .map(|w| w.url().to_string())
+                        .map(|w| gate_key(w.url()))
                         .collect()
                 };
                 observer_gates.lock().retain(|id, gate| {
@@ -235,14 +310,26 @@ impl PdProgramRuntime {
         })
         .abort_handle();
         Ok(Some(Self {
+            execution: PdProgramExecution {
+                observations: PdObservations(scheduler.clone()),
+                warm_remote,
+                worker_registry: ctx.worker_registry.clone(),
+                discovery,
+                prefill_gates,
+                prefill_limit: config.pd.max_prefill_requests_per_target,
+                decode_gates: RequestGates::new(
+                    config.pd.max_decode_requests_per_target,
+                    config.pd.decode_priority_max_wait_seconds,
+                ),
+                decode_priority_chunk_tokens: config.pd.decode_priority_chunk_tokens,
+                guarded_local_prefill: config.pd.guarded_local_prefill,
+                worker_check_interval: scheduler.metrics_interval().min(Duration::from_millis(100)),
+                reserve_prefill_work: config.pd.reserve_prefill_work,
+                prefill_recompute_weight: config.pd.prefill_recompute_weight,
+                queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
+            },
             scheduler,
-            warm_remote,
-            worker_registry: ctx.worker_registry.clone(),
-            discovery,
             estimator: Arc::new(MomentumTokenEstimator::default()),
-            prefill_gates,
-            prefill_limit: config.pd.max_prefill_requests_per_target,
-            queue_timeout: Duration::from_secs_f64(config.queue_timeout_seconds),
             observer,
             kv_observer,
             prefill_observer,
@@ -254,9 +341,11 @@ impl PdProgramRuntime {
         headers: Option<&HeaderMap>,
         request: &Value,
         path: &str,
-        targets: &[ProgramTarget],
+        (targets, eligibility): (&[ProgramTarget], Option<Arc<dyn ProgramTargetEligibility>>),
+        prepared_prompts: Option<&[Vec<u32>]>,
+        scorer: Option<&dyn crate::program_scheduling::SessionRankScorer>,
     ) -> Result<Option<ProgramCompletion>, ScheduleError> {
-        let pool = model_pool(headers, request);
+        let pool = model_pool(headers, request, eligibility.is_some());
         let Some(mut identity) = ProgramIdentity::from_request_with_enable_key(
             headers,
             Some(request),
@@ -266,11 +355,20 @@ impl PdProgramRuntime {
         else {
             return Ok(None);
         };
+        if eligibility
+            .as_ref()
+            .is_some_and(|eligibility| !targets.iter().any(|target| eligibility.allows(&target.id)))
+        {
+            return Err(ScheduleError::NoTargets);
+        }
         // The whole request includes templates, tools and multimodal envelopes.
         // HTTP token estimation is advisory; engine physical limits remain authoritative.
-        let (tokens, calibration) = if let Some(tokens) = explicit_completion_tokens(request, path)
+        let prepared_tokens = prepared_prompts.map(|batch| batch.iter().map(Vec::len).sum());
+        let (tokens, calibration) = if let Some(tokens) =
+            prepared_tokens.or_else(|| explicit_completion_tokens(request, path))
         {
-            // A flat token-ID prompt is already tokenized. Counting its JSON
+            // gRPC has already truncated the prompt to the dispatched IDs.
+            // A flat HTTP token-ID prompt is also tokenized. Counting its JSON
             // digits over-reserves admission and can strand first-turn waiters.
             // Empty calibration input keeps this exact count from changing the
             // byte estimator used for text/chat requests in the same pool.
@@ -283,15 +381,25 @@ impl PdProgramRuntime {
             self.estimator
                 .estimate(TokenEstimateScope::new(&pool, path), &input)
         };
-        let default_output = self.scheduler.config.progress_ttl.decode_buffer_tokens;
-        reserve_output_budget(&mut identity, request, path, default_output);
+        let default_output = self.scheduler.decode_buffer_tokens();
+        reserve_output_budget(
+            &mut identity,
+            request,
+            path,
+            default_output,
+            prepared_tokens.is_some(),
+        );
+        self.scheduler.sync_targets(identity.model_pool(), targets);
         let dispatch = self
             .scheduler
-            .acquire(
+            .acquire_with_scorer(
                 identity,
-                crate::program_scheduling::ContextTokens::estimated(tokens),
+                crate::program_core::ContextTokens::estimated(tokens),
                 targets,
+                // Keep legacy Decode binding independent of the request prefix.
                 None,
+                scorer,
+                eligibility,
             )
             .await?;
         Ok(Some(ProgramCompletion::new(
@@ -301,22 +409,85 @@ impl PdProgramRuntime {
             calibration,
         )))
     }
+}
+
+impl PdProgramExecution {
+    /// Admission and P consume the same budget, including a pre-output retry.
+    pub fn queue_deadline(&self, dispatch: &ProgramDispatch) -> tokio::time::Instant {
+        let arrival = dispatch.request_arrived_at();
+        arrival
+            .checked_add(self.queue_timeout)
+            .unwrap_or(arrival)
+            .into()
+    }
+
+    /// Some paths reuse a permit or run only D. Check the same deadline
+    /// after asynchronous preparation, before starting work or a fresh attempt.
+    pub fn check_queue_budget(&self, dispatch: &ProgramDispatch) -> Result<(), ScheduleError> {
+        check_queue_deadline(self.queue_deadline(dispatch))
+    }
+
+    pub async fn reserve_decode(
+        &self,
+        dispatch: &ProgramDispatch,
+        work: ProgramWork,
+    ) -> Result<Option<Arc<Permit>>, ScheduleError> {
+        if !self.decode_gates.enabled() {
+            return Ok(None);
+        }
+        let remaining = self
+            .queue_deadline(dispatch)
+            .saturating_duration_since(tokio::time::Instant::now());
+        let context = work.context_tokens;
+        let cost = Cost::new(
+            work.missing_tokens.or(context),
+            context,
+            self.decode_priority_chunk_tokens,
+        );
+        self.decode_gates
+            .acquire(&dispatch.target_id, cost, remaining)
+            .await
+            .map(|permit| Some(Arc::new(permit)))
+    }
 
     pub async fn reserve_prefill(
         &self,
         worker_id: &str,
+        dispatch: &ProgramDispatch,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
+        self.check_queue_budget(dispatch)?;
+        let deadline = self.queue_deadline(dispatch);
+        let key = gate_key(worker_id);
         let gate = self
             .prefill_gates
             .lock()
-            .entry(worker_id.to_string())
+            .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        tokio::time::timeout(self.queue_timeout, gate.acquire_owned())
-            .await
-            .map_err(|_| ScheduleError::QueueTimeout)?
+        within_queue_deadline(deadline, gate.acquire_owned())
+            .await?
             .map_err(|_| ScheduleError::NoTargets)
     }
+}
+
+pub(super) async fn within_queue_deadline<T>(
+    deadline: tokio::time::Instant,
+    prepare: impl std::future::Future<Output = T>,
+) -> Result<T, ScheduleError> {
+    check_queue_deadline(deadline)?;
+    let prepared = tokio::time::timeout_at(deadline, prepare)
+        .await
+        .map_err(|_| ScheduleError::QueueTimeout)?;
+    // A future can be ready on the same poll as the deadline.
+    check_queue_deadline(deadline)?;
+    Ok(prepared)
+}
+
+pub(super) fn check_queue_deadline(deadline: tokio::time::Instant) -> Result<(), ScheduleError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ScheduleError::QueueTimeout);
+    }
+    Ok(())
 }
 
 async fn refresh_kv_workers(
@@ -344,7 +515,7 @@ async fn refresh_kv_workers(
     *previous = urls;
 }
 
-fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
+pub(super) fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
     if path != "/v1/completions" {
         return None;
     }
@@ -367,28 +538,34 @@ fn explicit_completion_tokens(request: &Value, path: &str) -> Option<usize> {
     Some(total)
 }
 
-fn completion_prompt_count(request: &Value, path: &str) -> usize {
-    if path != "/v1/completions" {
-        return 1;
-    }
-    match request.get("prompt").and_then(Value::as_array) {
-        Some(prompts)
-            if prompts
-                .first()
-                .is_some_and(|prompt| prompt.is_string() || prompt.is_array()) =>
-        {
-            prompts.len()
-        }
+/// vLLM runs each `prompt_embeds` entry and each prompt of a completions body
+/// as its own engine request; a string or a flat token-id list is one prompt.
+/// Program admission and P/D dispatch both use this count. A body with only
+/// `prompt_embeds` never reaches this helper: HTTP `CompletionRequest.prompt`
+/// is required.
+pub(super) fn completion_prompt_count(request: &Value) -> usize {
+    let count = |prompts: &Value| match prompts {
+        Value::Null => 0,
+        Value::Array(items) if !items.first().is_some_and(Value::is_number) => items.len(),
         _ => 1,
-    }
+    };
+    count(&request["prompt_embeds"]) + count(&request["prompt"])
 }
 
-fn requested_output_budget(request: &Value, path: &str, default_output: usize) -> Option<usize> {
+fn reserve_output_budget(
+    identity: &mut ProgramIdentity,
+    request: &Value,
+    path: &str,
+    default_output: usize,
+    grpc: bool,
+) {
     let wire_limit = request
         .get("max_completion_tokens")
         .or_else(|| request.get("max_tokens"))
         .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok());
+        .and_then(|n| usize::try_from(n).ok())
+        // GenerateStream encodes both omission and zero as max_new_tokens = 0.
+        .filter(|&n| !grpc || n != 0);
     let choices = request.get("n").and_then(Value::as_u64).unwrap_or(1).max(1);
     let best_of = if path == "/v1/completions" {
         request
@@ -405,26 +582,21 @@ fn requested_output_budget(request: &Value, path: &str, default_output: usize) -
     // Saturate instead of wrapping: an impossible budget must fail closed at
     // admission, not under-reserve.
     let choices = usize::try_from(choices.max(best_of)).unwrap_or(usize::MAX);
-    let prompt_count = completion_prompt_count(request, path);
-    let per_choice = wire_limit.unwrap_or(default_output);
-    if wire_limit.is_none() && choices == 1 && prompt_count == 1 {
-        return None;
-    }
-    Some(
-        per_choice
-            .saturating_mul(choices)
-            .saturating_mul(prompt_count),
-    )
-}
-
-fn reserve_output_budget(
-    identity: &mut ProgramIdentity,
-    request: &Value,
-    path: &str,
-    default_output: usize,
-) {
-    if let Some(limit) = requested_output_budget(request, path, default_output) {
-        identity.reserve_pd_output(limit);
+    // Decode runs one engine request per prompt and per `prompt_embeds`
+    // entry, on the P/D and Decode-only paths alike, so reserve an output
+    // budget for each.
+    let prompt_count = if path == "/v1/completions" {
+        completion_prompt_count(request).max(1)
+    } else {
+        1
+    };
+    if wire_limit.is_some() || choices > 1 || prompt_count > 1 {
+        identity.reserve_pd_output(
+            wire_limit
+                .unwrap_or(default_output)
+                .saturating_mul(choices)
+                .saturating_mul(prompt_count),
+        );
     }
 }
 
@@ -440,21 +612,28 @@ impl Drop for PdProgramRuntime {
     }
 }
 
-pub(super) fn model_pool(headers: Option<&HeaderMap>, request: &Value) -> String {
+fn model_pool(
+    headers: Option<&HeaderMap>,
+    request: &Value,
+    distinguish_missing_model: bool,
+) -> String {
     // Isolate credentials without retaining or logging them. With gateway auth,
     // deploy one authoritative Router shard per authenticated tenant/pool.
     let principal = headers
         .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
         .map(|v| v.as_bytes())
         .unwrap_or_default();
-    let model = request
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
+    let model = request.get("model").and_then(Value::as_str);
     let mut digest = Sha256::new();
     digest.update((principal.len() as u64).to_le_bytes());
     digest.update(principal);
-    digest.update(model.as_bytes());
+    // Model-aware admission can use any worker when no model is named. Its
+    // eligibility differs from an explicit model named "default".
+    digest.update(match model {
+        Some(model) => model.as_bytes(),
+        None if distinguish_missing_model => &[0xff],
+        None => b"default",
+    });
     format!("pd:{:x}", digest.finalize())
 }
 
@@ -486,35 +665,10 @@ pub(super) fn discovered_decode_instances(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String)> {
-    services
-        .get_decode_instances()
-        .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone()))
-                    .collect()
-            }
-        })
-        .collect()
-}
-
-pub(super) fn discovered_decode_instance_by_id(
-    services: &ServiceRegistry,
-    configured_dp: usize,
-    target_id: &str,
-) -> Option<(String, String)> {
     decode_instance_entries(services, configured_dp)
         .into_iter()
-        .find(|(url, _, _)| discovered_target(url).id == target_id)
-        .map(|(url, zmq, _)| (url, zmq))
+        .map(|(address, zmq, _)| (address, zmq))
+        .collect()
 }
 
 /// Build the decode worker bound by the scheduler, using the same rank
@@ -536,8 +690,14 @@ pub(super) fn discovered_decode_worker(
     Some(match rank {
         // DPAwareWorker strips the `@rank` suffix from dispatched URLs, so the
         // bound rank survives endpoint construction.
-        Some(rank) => Arc::new(DPAwareWorker::new(url, rank, size, WorkerType::Decode)),
-        None => Arc::new(BasicWorker::new(url, WorkerType::Decode).with_dp_size(size)),
+        Some(rank) => Arc::new(
+            DPAwareWorker::new(url, rank, size, WorkerType::Decode).with_discovery_metrics(),
+        ),
+        None => Arc::new(
+            BasicWorker::new(url, WorkerType::Decode)
+                .with_dp_size(size)
+                .with_discovery_metrics(),
+        ),
     })
 }
 
@@ -547,24 +707,29 @@ fn decode_instance_entries(
     services: &ServiceRegistry,
     configured_dp: usize,
 ) -> Vec<(String, String, usize)> {
-    services
-        .get_decode_instances()
-        .into_iter()
-        .flat_map(|(address, zmq)| {
-            let (_, rank) = dp_utils::parse_worker_url(&address);
-            let size = decode_instance_size(
-                services.get_reported_dp_size(&address, ServiceType::Decode),
-                configured_dp,
-            );
-            if rank.is_some() || size == 1 {
-                vec![(address, zmq, size)]
-            } else {
-                (0..size)
-                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size))
-                    .collect()
+    let mut entries = Vec::new();
+    for (address, zmq, reported_dp) in services.get_instance_snapshots(ServiceType::Decode) {
+        let size = decode_instance_size(reported_dp, configured_dp);
+        let ranks = match dp_utils::expand_dp_ranks(&address, size) {
+            Ok(ranks) => ranks,
+            Err(error) => {
+                warn!(%error, "Ignoring Decode registration with an invalid DP rank");
+                continue;
             }
-        })
-        .collect()
+        };
+        // A pinned registration and an unranked single engine keep their original IDs.
+        if ranks.len() == 1 {
+            entries.push((address, zmq, size));
+        } else {
+            entries.extend(
+                ranks
+                    .into_iter()
+                    .flatten()
+                    .map(|rank| (format!("{address}@{rank}"), zmq.clone(), size)),
+            );
+        }
+    }
+    entries
 }
 
 fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usize {
@@ -574,7 +739,7 @@ fn decode_instance_size(reported_dp: Option<usize>, configured_dp: usize) -> usi
     reported_dp.unwrap_or(configured_dp).max(1)
 }
 
-fn decode_targets(
+pub(super) fn decode_targets(
     workers: &WorkerRegistry,
     services: &ServiceRegistry,
     discovery: bool,
@@ -650,39 +815,42 @@ pub(super) fn error_response(error: ScheduleError) -> Response {
 
 /// Transparently pass every byte; completion follows the entire D body, not P
 /// completion, headers, or the first output. Dropping it settles failure once.
+/// `route` picks the stream's terminal event: `[DONE]`, or `message_stop` for
+/// `/v1/messages`.
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn track_response(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
+    route: &str,
 ) -> Response {
-    track_response_inner(response, completion, streaming, None)
+    track_response_inner(response, completion, streaming, route, None)
 }
 
-pub(super) fn track_warm_remote_response(
+pub(super) fn track_response_inner(
     response: Response,
     completion: ProgramCompletion,
     streaming: bool,
-    warm_remote: PdResponseContext,
+    route: &str,
+    warm_remote: Option<Box<PdResponseContext>>,
 ) -> Response {
-    track_response_inner(response, completion, streaming, Some(warm_remote))
-}
-
-/// Forward an upstream error response untouched. The Program turn is still
-/// settled as failed when the body completes; no candidate is published.
-pub(super) fn track_forwarded_response(
-    response: Response,
-    completion: ProgramCompletion,
-    streaming: bool,
-) -> Response {
-    track_response_inner(response, completion, streaming, None)
-}
-
-fn track_response_inner(
-    response: Response,
-    completion: ProgramCompletion,
-    streaming: bool,
-    warm_remote: Option<PdResponseContext>,
-) -> Response {
+    if response.status().is_success()
+        && header_utils::has_non_identity_content_encoding(response.headers())
+    {
+        completion.finish(false);
+        crate::metrics::RouterMetrics::record_request_error(route, "backend_error");
+        return (
+            StatusCode::BAD_GATEWAY,
+            "Backend ignored Accept-Encoding: identity for an observed response",
+        )
+            .into_response();
+    }
+    let stream_end = if streaming {
+        StreamEnd::for_http_route(route)
+    } else {
+        StreamEnd::Eof
+    };
     let success_status = response.status().is_success();
     let buffer_limit = warm_remote
         .as_ref()
@@ -697,6 +865,7 @@ fn track_response_inner(
             warm_remote,
             completion,
             streaming,
+            stream_end,
             success_status,
             terminal: false,
             failed: false,
@@ -709,10 +878,13 @@ fn track_response_inner(
 }
 
 struct PdTrackedBody {
-    warm_remote: Option<PdResponseContext>,
+    warm_remote: Option<Box<PdResponseContext>>,
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, axum::Error>> + Send>>,
     completion: ProgramCompletion,
     streaming: bool,
+    /// Terminal event the completion requires: `message_stop` for an
+    /// Anthropic stream, `[DONE]` for OpenAI routes.
+    stream_end: StreamEnd,
     success_status: bool,
     terminal: bool,
     failed: bool,
@@ -819,13 +991,20 @@ impl Stream for PdTrackedBody {
                         }
                     }
                 }
-                let success =
-                    self.success_status && !self.failed && (!self.streaming || self.terminal);
+                // An Anthropic stream has no `[DONE]`. Its `message_stop` is
+                // checked by the completion's SSE observer below, which frames
+                // events as a client does (blank line, CR/LF/CRLF endings).
+                let terminal =
+                    self.terminal || matches!(self.stream_end, StreamEnd::AnthropicMessageStop);
+                let success = self.success_status && !self.failed && (!self.streaming || terminal);
                 let completion = self.completion.clone();
                 if let Some(mut warm_remote) = self.warm_remote.take() {
                     warm_remote.finish(success, &completion);
                 }
-                self.completion.finish(success);
+                // The completion's own SSE observer checks the terminal event
+                // with full SSE framing (a `message_stop` needs its blank line).
+                let stream_end = self.stream_end;
+                self.completion.finish_http_stream(success, stream_end);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -837,7 +1016,7 @@ impl Stream for PdTrackedBody {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::program_scheduling::ProgramSchedulerConfig;
+    use crate::program_core::ProgramSchedulerConfig;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -863,10 +1042,16 @@ mod tests {
         assert!(!before_admission
             .iter()
             .any(|(url, _)| discovered_target(url).id == selected_id));
-        assert_eq!(
-            discovered_decode_instance_by_id(&services, 1, &selected_id),
-            Some(("new-d:8000".into(), "new-zmq".into()))
-        );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let worker = discovered_decode_worker(&services, 1, &selected_id).unwrap();
+        assert_eq!(worker.url(), selected_id);
+        worker.increment_load();
+        assert!(handle
+            .render()
+            .lines()
+            .any(|line| line == r#"vllm_router_worker_load{worker="http://new-d:8000"} 1"#));
     }
 
     #[tokio::test]
@@ -939,101 +1124,78 @@ mod tests {
         );
     }
 
+    fn output_budget(body: &Value, path: &str, grpc: bool) -> Option<usize> {
+        let mut identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{"program_id":"budget","expected_resume":true}}})),
+            Some("model"),
+        ).unwrap().unwrap();
+        reserve_output_budget(&mut identity, body, path, 100, grpc);
+        identity.request_hints().expected_output_tokens
+    }
+
+    #[test]
+    fn grpc_default_wire_limit_has_one_reservation() {
+        use crate::backend::convert::{chat_to_generate_request, prepare_grpc_completion};
+        for limit in [None, Some(0), Some(12)] {
+            let body = json!({"prompt":[1,2], "max_tokens":limit});
+            let prepared =
+                prepare_grpc_completion(&serde_json::from_value(body.clone()).unwrap()).unwrap();
+            let wire = chat_to_generate_request(&prepared.chat, prepared.token_ids, "id".into())
+                .unwrap()
+                .stopping
+                .unwrap()
+                .max_new_tokens;
+            let budget = output_budget(&body, "/v1/completions", true);
+            assert_eq!(budget, (wire > 0).then_some(wire as usize));
+            assert_eq!(output_budget(&body, "/v1/completions", false), limit);
+        }
+    }
+
     #[test]
     fn generated_choices_are_included_in_pd_output_reservation() {
-        const DEFAULT_OUTPUT: usize = 100;
-        let identity = || {
-            ProgramIdentity::from_request(
-                None,
-                Some(&json!({"vllm_xargs":{"agentic_context":{
-                    "program_id":"budget","expected_resume":true
-                }}})),
-                Some("model"),
-            )
-            .unwrap()
-            .unwrap()
-        };
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_completion_tokens":128,"n":2}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(1024));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(192));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"prompt":["first","second","third"]}),
-            "/v1/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(300));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":2,"best_of":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(512));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":4}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(400));
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"n":1}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, None);
-
-        let mut request = identity();
-        reserve_output_budget(
-            &mut request,
-            &json!({"max_tokens":256,"n":0}),
-            "/v1/chat/completions",
-            DEFAULT_OUTPUT,
-        );
-        assert_eq!(request.request_hints().expected_output_tokens, Some(256));
+        let chat = "/v1/chat/completions";
+        let completions = "/v1/completions";
+        for (path, body, expected) in [
+            (chat, json!({"max_tokens":256,"n":4}), Some(1024)),
+            (chat, json!({"max_completion_tokens":128,"n":2}), Some(256)),
+            (
+                completions,
+                json!({"max_tokens":256,"n":2,"best_of":4}),
+                Some(1024),
+            ),
+            (
+                completions,
+                json!({"prompt":[[1,2],[3,4,5]],"max_tokens":32,"n":2,"best_of":3}),
+                Some(192),
+            ),
+            (
+                completions,
+                json!({"prompt":["first","second","third"]}),
+                Some(300),
+            ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":"AAAA","max_tokens":32}),
+                Some(64),
+            ),
+            (
+                completions,
+                json!({"prompt":"a","prompt_embeds":["AAAA","BBBB"]}),
+                Some(300),
+            ),
+            (
+                completions,
+                json!({"prompt":[1,2],"max_tokens":32}),
+                Some(32),
+            ),
+            (chat, json!({"max_tokens":256,"n":2,"best_of":4}), Some(512)),
+            (chat, json!({"n":4}), Some(400)),
+            (chat, json!({"n":1}), None),
+            (chat, json!({"max_tokens":256,"n":0}), Some(256)),
+        ] {
+            assert_eq!(output_budget(&body, path, false), expected, "{path} {body}");
+        }
     }
 
     #[test]
@@ -1042,6 +1204,55 @@ mod tests {
         assert_eq!(decode_instance_size(Some(1), 4), 1);
         assert_eq!(decode_instance_size(None, 4), 4);
         assert_eq!(decode_instance_size(None, 0), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prefill_inherits_time_spent_waiting_for_decode_and_rejects_a_late_permit() {
+        let (scheduler, turn) = completion().await;
+        let gate = Arc::new(Semaphore::new(1));
+        let runtime = PdProgramExecution {
+            observations: PdObservations(scheduler),
+            warm_remote: None,
+            worker_registry: Arc::new(WorkerRegistry::new()),
+            discovery: false,
+            prefill_gates: Arc::new(Mutex::new(HashMap::from([("P".into(), gate.clone())]))),
+            guarded_local_prefill: false,
+            worker_check_interval: Duration::from_millis(10),
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
+            decode_gates: RequestGates::new(1, 1),
+            decode_priority_chunk_tokens: 0,
+            prefill_limit: 1,
+            queue_timeout: Duration::from_secs(100),
+        };
+        let work = ProgramWork {
+            missing_tokens: Some(5),
+            context_tokens: Some(10),
+        };
+        let acquire_decode = || runtime.reserve_decode(turn.dispatch(), work);
+        let first_decode = acquire_decode().await.unwrap().unwrap();
+        let held_prefill = gate.clone().acquire_owned().await.unwrap();
+        let mut waiting_decode = Box::pin(acquire_decode());
+        assert!(futures::poll!(&mut waiting_decode).is_pending());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        drop(first_decode);
+        let waiting_decode = waiting_decode.await.unwrap().unwrap();
+
+        let mut pending = Box::pin(runtime.reserve_prefill("P", turn.dispatch()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        // Prefill has 40 seconds left from the original arrival, including
+        // the wait before Decode granted its permit.
+        tokio::time::advance(Duration::from_secs(41)).await;
+        drop(held_prefill);
+        assert!(matches!(pending.await, Err(ScheduleError::QueueTimeout)));
+        // A retry with the original registration gets no new time, even at an idle P.
+        assert!(matches!(
+            runtime.reserve_prefill("P", turn.dispatch()).await,
+            Err(ScheduleError::QueueTimeout)
+        ));
+        assert_eq!(gate.available_permits(), 1);
+        drop(waiting_decode);
+        turn.finish(false);
     }
 
     async fn completion() -> (Arc<ProgramScheduler>, ProgramCompletion) {
@@ -1075,14 +1286,18 @@ mod tests {
         let mut b = HeaderMap::new();
         b.insert("authorization", "Bearer tenant-b".parse().unwrap());
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&b), &json!({"model":"m"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&b), &json!({"model":"m"}), false)
         );
         assert_ne!(
-            model_pool(Some(&a), &json!({"model":"m"})),
-            model_pool(Some(&a), &json!({"model":"m2"}))
+            model_pool(Some(&a), &json!({"model":"m"}), false),
+            model_pool(Some(&a), &json!({"model":"m2"}), false)
         );
-        assert!(!model_pool(Some(&a), &json!({"model":"m"})).contains("tenant-a"));
+        assert!(!model_pool(Some(&a), &json!({"model":"m"}), false).contains("tenant-a"));
+        assert_ne!(
+            model_pool(None, &json!({}), true),
+            model_pool(None, &json!({"model":"default"}), true)
+        );
     }
 
     #[tokio::test]
@@ -1102,7 +1317,7 @@ mod tests {
                     .map(|s| Ok::<_, std::io::Error>(Bytes::from(s))),
             )))
             .unwrap();
-        let response = track_response(response, completion, true);
+        let response = track_response(response, completion, true, "/v1/chat/completions");
         assert_eq!(
             scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
             1
@@ -1116,6 +1331,29 @@ mod tests {
         assert_eq!(program.in_flight_requests, 0);
         assert_eq!(program.context_tokens, 120);
         assert_eq!(program.state, "active");
+    }
+
+    #[tokio::test]
+    async fn compressed_success_is_rejected_before_program_tracking() {
+        for streaming in [false, true] {
+            let (scheduler, completion) = completion().await;
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-encoding", "gzip")
+                .header("content-type", "application/json")
+                .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00]))
+                .unwrap();
+            let response = track_response(response, completion, streaming, "/v1/completions");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+            assert_eq!(
+                scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
+                0
+            );
+        }
     }
 
     #[tokio::test]
@@ -1146,6 +1384,7 @@ mod tests {
                 ))),
                 completion,
                 true,
+                "/v1/chat/completions",
             );
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
@@ -1161,13 +1400,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_stream_settles_on_message_stop() {
+        let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n";
+        let stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        for (body, route, expected_state) in [
+            // `/v1/messages` never sends `[DONE]`: `message_stop` ends it.
+            (format!("{start}{stop}"), "/v1/messages", "active"),
+            // A bare CR is a line ending too.
+            (
+                format!("{start}{stop}").replace('\n', "\r"),
+                "/v1/messages",
+                "active",
+            ),
+            // Truncated before `message_stop`.
+            (start.to_string(), "/v1/messages", "paused"),
+            // `[DONE]` is not Anthropic's terminal event.
+            (format!("{start}data: [DONE]\n\n"), "/v1/messages", "paused"),
+            // Other routes still need `[DONE]`.
+            (format!("{start}{stop}"), "/v1/chat/completions", "paused"),
+        ] {
+            let (scheduler, completion) = completion().await;
+            let response = track_response(Response::new(Body::from(body)), completion, true, route);
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let program = &scheduler.diagnostics().ranks[0].programs[0];
+            assert_eq!(program.state, expected_state, "{route}");
+            assert_eq!(program.in_flight_requests, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn partial_sse_eof_and_error_events_are_failures() {
         for data in [
             "data: {\"choices\":[]}\n\n",
             "data: {\"error\":\"backend failed\"}\n\ndata: [DONE]\n\n",
         ] {
             let (scheduler, completion) = completion().await;
-            let response = track_response(Response::new(Body::from(data)), completion, true);
+            let response = track_response(
+                Response::new(Body::from(data)),
+                completion,
+                true,
+                "/v1/chat/completions",
+            );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -1187,6 +1462,7 @@ mod tests {
             Response::new(Body::from("data: [DONE]\n\n")),
             completion,
             true,
+            "/v1/chat/completions",
         );
         drop(response);
         // The final completion owner is a clone held here: release it to trigger Drop.
@@ -1212,6 +1488,7 @@ mod tests {
                     .unwrap(),
                 completion,
                 false,
+                "/v1/chat/completions",
             );
             axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await

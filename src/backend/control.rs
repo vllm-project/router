@@ -3,9 +3,13 @@
 //! vLLM Rust exposes model/server discovery through the Control service, while
 //! OpenAI-compatible HTTP routes still need their own response shapes.
 
+use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{json, Value};
+use tonic::service::{interceptor::InterceptedService, Interceptor};
 use tonic::transport::Channel;
 
 pub use crate::kv_index::discovery::{
@@ -13,27 +17,49 @@ pub use crate::kv_index::discovery::{
 };
 
 use super::detect::grpc_connect_uri;
+use super::grpc::ChannelTaskExecutor;
 use super::pb::{
     control_client::ControlClient, GetModelInfoRequest, GetServerInfoRequest, ModelInfo, ServerInfo,
 };
+use super::set_bearer_auth;
 
-pub(crate) async fn control_channel(
+/// A Control-reported identity used by static P/D Program placement.
+pub(crate) const PD_PROGRAM_MODEL_LABEL: &str = "pd_program_model_id";
+
+pub(crate) async fn control_channel<'a>(
     worker_url: &str,
+    api_key: Option<&'a str>,
     timeout: Duration,
-) -> Result<Channel, String> {
+) -> Result<InterceptedService<Channel, impl Interceptor + 'a>, String> {
     let uri = grpc_connect_uri(worker_url)?;
-    Channel::from_shared(uri.clone())
+    let channel = Channel::from_shared(uri.clone())
         .map_err(|e| format!("invalid grpc uri {uri}: {e}"))?
         .connect_timeout(timeout)
         .timeout(timeout)
+        .executor(ChannelTaskExecutor::default())
         .connect()
         .await
-        .map_err(|e| format!("grpc control connect {uri}: {e}"))
+        .map_err(|e| format!("grpc control connect {uri}: {e}"))?;
+    Ok(InterceptedService::new(
+        channel,
+        move |mut request: tonic::Request<()>| {
+            set_bearer_auth(&mut request, api_key).map_err(tonic::Status::invalid_argument)?;
+            Ok(request)
+        },
+    ))
 }
 
 pub async fn get_grpc_model_info(worker_url: &str, timeout: Duration) -> Result<ModelInfo, String> {
+    get_grpc_model_info_with_auth(worker_url, None, timeout).await
+}
+
+pub(crate) async fn get_grpc_model_info_with_auth(
+    worker_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<ModelInfo, String> {
     let uri = grpc_connect_uri(worker_url)?;
-    let mut client = ControlClient::new(control_channel(worker_url, timeout).await?);
+    let mut client = ControlClient::new(control_channel(worker_url, api_key, timeout).await?);
     tokio::time::timeout(timeout, client.get_model_info(GetModelInfoRequest {}))
         .await
         .map_err(|_| format!("grpc GetModelInfo timeout {uri}"))?
@@ -45,8 +71,16 @@ pub async fn get_grpc_server_info(
     worker_url: &str,
     timeout: Duration,
 ) -> Result<ServerInfo, String> {
+    get_grpc_server_info_with_auth(worker_url, None, timeout).await
+}
+
+pub(crate) async fn get_grpc_server_info_with_auth(
+    worker_url: &str,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> Result<ServerInfo, String> {
     let uri = grpc_connect_uri(worker_url)?;
-    let mut client = ControlClient::new(control_channel(worker_url, timeout).await?);
+    let mut client = ControlClient::new(control_channel(worker_url, api_key, timeout).await?);
     tokio::time::timeout(timeout, client.get_server_info(GetServerInfoRequest {}))
         .await
         .map_err(|_| format!("grpc GetServerInfo timeout {uri}"))?
@@ -68,48 +102,174 @@ pub fn model_info_json(info: &ModelInfo) -> Value {
     })
 }
 
-/// True when `version` is a dotted release older than 0.30.0.
-/// Values that are not a release, such as the test mock's `"mock"`, are false.
-pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
+/// Dotted `major.minor.patch` from a vLLM engine version string.
+/// Values that are not a release, such as the test mock's `"mock"`, are `None`.
+fn grpc_engine_release(version: &str) -> Option<(u64, u64, u64)> {
     let raw = version.trim().trim_start_matches(['v', 'V']);
     if !raw.starts_with(|c: char| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let mut numbers = raw
         .split(|c: char| !c.is_ascii_digit())
         .filter(|part| !part.is_empty())
         .map(|part| part.parse::<u64>().unwrap_or(0));
-    let major = numbers.next().unwrap_or(0);
-    let minor = numbers.next().unwrap_or(0);
-    let patch = numbers.next().unwrap_or(0);
-    (major, minor, patch) < (0, 30, 0)
+    Some((
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+        numbers.next().unwrap_or(0),
+    ))
 }
 
-/// Log when a gRPC P/D worker will abort every decode. Health checks pass on
-/// vLLM 0.29.x; the float-port failure only shows up on the first request.
+// Keep unrecognized builds distinct from known old releases. Native P/D
+// only warns about old releases, but Program P/D and gRPC EPD require a
+// verified floor. A prerelease of the floor (`0.36.0.dev1`) is not enough.
+fn grpc_release_at_least(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
+    static RELEASE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^v?(\d+)\.(\d+)\.(\d+)((?:a|b|rc|\.dev)\d+)?(?:\.post\d+(?:\.dev\d+)?)?(?:\+[a-z0-9._-]+)?$").unwrap()
+    });
+    let parts = RELEASE.captures(version.trim())?;
+    let number = |i: usize| parts[i].parse::<u64>().ok();
+    let release = (number(1)?, number(2)?, number(3)?);
+    Some(release > floor || (release == floor && parts.get(4).is_none()))
+}
+
+fn supports_grpc_kv_transfer(version: &str) -> Option<bool> {
+    grpc_release_at_least(version, (0, 30, 0))
+}
+
+fn supports_grpc_prompt_media(version: &str) -> Option<bool> {
+    grpc_release_at_least(version, (0, 36, 0))
+}
+
+/// True when `version` is a dotted release older than 0.30.0.
+/// Values that are not a release, such as the test mock's `"mock"`, are false.
+pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
+    grpc_engine_release(version).is_some_and(|release| release < (0, 30, 0))
+}
+
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
+    for url in urls {
+        if crate::backend::is_grpc_url(url) {
+            grpc_pd_worker_info(url, None).await;
+        }
+    }
+}
+
+/// A healthy gRPC endpoint can still reject prepared token IDs or corrupt
+/// connector metadata. Reuse this probe for both model labels and the
+/// per-rank running window.
+pub(crate) async fn validate_grpc_program_worker(
+    url: &str,
+    api_key: Option<&str>,
+    dp_size: usize,
+) -> Result<(HashMap<String, String>, ServerInfo), String> {
+    let timeout = Duration::from_secs(2);
+    let (model, server) = tokio::try_join!(
+        get_grpc_model_info_with_auth(url, api_key, timeout),
+        get_grpc_server_info_with_auth(url, api_key, timeout),
+    )
+    .map_err(|error| format!("cannot validate gRPC Program worker {url}: {error}"))?;
+    if let Some(dp) = &server.parallelism {
+        let size = dp.data_parallel_size as usize;
+        let pinned = super::parse_dp_rank(url);
+        // Without a rank the engine can balance onto a different rank than
+        // the one whose metrics and capacity the Router accounts for.
+        if size > 1 && dp_size == 1 && pinned.is_none() {
+            return Err(format!(
+                "Worker {url} is unpinned with DP size {size}. Specify @rank or configure DP expansion"
+            ));
+        }
+        let rank = pinned.map_or(dp_size.saturating_sub(1), |r| r as usize);
+        if size > 0 && rank >= size {
+            return Err(format!(
+                "Worker {url} has rank {rank} outside DP size {size}"
+            ));
+        }
+    }
+    if !model.supports_token_ids_input {
+        return Err(format!(
+            "gRPC Program worker {url} does not support token IDs"
+        ));
+    }
+    if supports_grpc_kv_transfer(&server.engine_version) != Some(true) {
+        return Err(format!(
+            "gRPC Program worker {url} requires vLLM 0.30.0 or newer for KV transfer"
+        ));
+    }
+    let primary = served_model_name(&model).to_owned();
+    let aliases = model.served_model_aliases;
+    if primary.trim().is_empty() || primary == crate::core::worker::UNLABELED_WORKER_MODEL_ID {
+        return Err(format!(
+            "gRPC Program worker {url} has no usable model name"
+        ));
+    }
+    let mut labels = HashMap::from([(PD_PROGRAM_MODEL_LABEL.to_owned(), primary)]);
+    if !aliases.is_empty() {
+        // The shared worker label stores aliases as a comma-separated list.
+        // Never turn a single reported name into two eligible models.
+        if aliases.iter().any(|name| name.contains(',')) {
+            return Err(format!(
+                "gRPC Program worker {url} has a comma in a model alias"
+            ));
+        }
+        labels.insert("served_model_aliases".to_string(), aliases.join(","));
+    }
+    Ok((labels, server))
+}
+
+/// Reuse the startup compatibility probe for the scheduler window. A missing
+/// Control RPC must not prevent routing to an otherwise healthy engine.
+pub(crate) async fn grpc_pd_worker_info(url: &str, api_key: Option<&str>) -> Option<ServerInfo> {
+    let info = get_grpc_server_info_with_auth(url, api_key, Duration::from_secs(2))
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(worker = %url, %error, "could not read the gRPC P/D worker engine version or running window");
+        })
+        .ok()?;
+    if grpc_engine_version_older_than_0_30(&info.engine_version) {
+        tracing::warn!(
+            worker = %url,
+            engine_version = %info.engine_version,
+            "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
+        );
+    }
+    Some(info)
+}
+
+/// Refuse `--epd-config` when a gRPC encoder or consumer cannot speak the
+/// `PromptInfo.media` handoff. An older encoder returns no media features, so
+/// every request would be encoded and then sent raw anyway, and an older
+/// consumer cannot take the features. Text-only serving does not use this path.
+pub(crate) async fn refuse_grpc_epd_without_prompt_media<'a>(
+    urls: impl IntoIterator<Item = &'a str>,
+    auth: &super::WorkerAuth,
+) -> Result<(), String> {
     for url in urls {
         if !crate::backend::is_grpc_url(url) {
             continue;
         }
-        match get_grpc_server_info(url, Duration::from_secs(2)).await {
-            Ok(info) if grpc_engine_version_older_than_0_30(&info.engine_version) => {
-                tracing::warn!(
-                    worker = %url,
-                    engine_version = %info.engine_version,
-                    "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
-                );
+        match get_grpc_server_info_with_auth(
+            url,
+            auth.key_for(url).as_deref(),
+            Duration::from_secs(2),
+        )
+        .await
+        {
+            Ok(info) if supports_grpc_prompt_media(&info.engine_version) == Some(true) => {}
+            Ok(info) => {
+                return Err(format!(
+                    "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later so the encoder can return PromptInfo.media and the consumer can accept ResponseOptions.prompt_media. {url} reports engine version {}. Start without --epd-config for text-only serving, or upgrade the worker.",
+                    info.engine_version
+                ));
             }
-            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(
-                    worker = %url,
-                    %error,
-                    "could not read the gRPC P/D worker engine version"
-                );
+                return Err(format!(
+                    "Rust gRPC EPD with Prompt.Media could not read the engine version of {url}: {error}"
+                ));
             }
         }
     }
+    Ok(())
 }
 
 pub fn server_info_json(info: &ServerInfo) -> Value {
@@ -141,14 +301,17 @@ pub fn server_info_json(info: &ServerInfo) -> Value {
     })
 }
 
-pub fn openai_models_json(info: &ModelInfo) -> Value {
-    let primary = if info.served_model_name.is_empty() {
+fn served_model_name(info: &ModelInfo) -> &str {
+    if info.served_model_name.is_empty() {
         &info.model_id
     } else {
         &info.served_model_name
-    };
-    let ids = std::iter::once(primary)
-        .chain(info.served_model_aliases.iter())
+    }
+}
+
+pub fn openai_models_json(info: &ModelInfo) -> Value {
+    let ids = std::iter::once(served_model_name(info))
+        .chain(info.served_model_aliases.iter().map(String::as_str))
         .filter(|id| !id.is_empty());
     let data: Vec<_> = ids
         .map(|id| {
@@ -246,6 +409,21 @@ mod tests {
         assert!(grpc_engine_version_older_than_0_30("0.29.0"));
         assert!(grpc_engine_version_older_than_0_30("v0.29.1"));
         assert!(grpc_engine_version_older_than_0_30("0.29.0+cu129"));
+        assert_eq!(supports_grpc_kv_transfer("0.30.0rc1"), Some(false));
+        assert_eq!(supports_grpc_kv_transfer("0.30.0.dev1"), Some(false));
+        assert_eq!(supports_grpc_kv_transfer("v0.30.0+cu129"), Some(true));
+        assert_eq!(
+            supports_grpc_kv_transfer("0.30.0.post1.dev2+gabc"),
+            Some(true)
+        );
+        assert_eq!(supports_grpc_kv_transfer("vllm-0.29.0"), None);
+        assert_eq!(supports_grpc_prompt_media("0.36.0"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("v0.36.0+cu129"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("0.36.0.dev1"), Some(false));
+        assert_eq!(supports_grpc_prompt_media("0.36.0rc1"), Some(false));
+        assert_eq!(supports_grpc_prompt_media("0.37.0.dev1"), Some(true));
+        assert_eq!(supports_grpc_prompt_media("2026-nightly"), None);
+        assert_eq!(supports_grpc_prompt_media("mock"), None);
         assert!(!grpc_engine_version_older_than_0_30("0.30.0"));
         assert!(!grpc_engine_version_older_than_0_30("0.32.0"));
         assert!(!grpc_engine_version_older_than_0_30("mock"));

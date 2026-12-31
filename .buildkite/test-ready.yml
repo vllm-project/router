@@ -3,8 +3,8 @@
 # CPU tests have no extra if. The NVIDIA smoke skips
 # when ROCM_ONLY=1, because a skipped image-build is treated as satisfied.
 # Full GSM8K is test-nightly.yml.
-# General CPU tests exclude e2e. The same Python job then runs every
-# mock KV reliability acceptance case, including GDB timing.
+# General CPU tests exclude e2e. The same Python job then runs the mock KV
+# reliability and observability suites, including GDB timing.
 # GPU kv_aware runs on the H100 step below. regular-router, embeddings, and test_pd_router.py
 # are not wired to a GPU lane in this split.
 
@@ -65,7 +65,7 @@ steps:
           queue: "medium_cpu_queue_premerge"
 
       - label: ":python: Python Tests"
-        timeout_in_minutes: 25
+        timeout_in_minutes: 30
         env:
           KV_RELIABILITY_ARTIFACTS: "1"
         plugins:
@@ -89,38 +89,65 @@ steps:
                   source .buildkite/scripts/install_packages.sh python
                   pytest tests/python/ -v --ignore=tests/python/e2e -m "ready and cpu"
                   prepare_kv_reliability
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v -n 4 \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v -n 4 \
                     -m "not requires_gdb and not timing_sensitive" --basetemp=/tmp/kv-reliability/release \
                     --junitxml=/tmp/kv-reliability/release/junit.xml
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
                     -m "timing_sensitive and not requires_gdb" --basetemp=/tmp/kv-reliability/timing \
                     --junitxml=/tmp/kv-reliability/timing/junit.xml
                   prepare_kv_reliability_debug
-                  pytest --confcutdir=tests/python/e2e/acc tests/python/e2e/acc -v \
+                  pytest --confcutdir=tests/python/e2e \
+                    tests/python/e2e/reliability tests/python/e2e/function/observability -v \
                     -m requires_gdb --basetemp=/tmp/kv-reliability/gdb \
                     --junitxml=/tmp/kv-reliability/gdb/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v -n 4 \
+                    -m "ready and cpu" -k "not test_last_worker_detach_retains_only_within_idle_ttl" \
+                    --basetemp=/tmp/kv-reliability/mooncake \
+                    --junitxml=/tmp/kv-reliability/mooncake/junit.xml
+                  pytest --confcutdir=tests/python/e2e/function/mooncake_store \
+                    tests/python/e2e/function/mooncake_store/test_mooncake_store.py -v \
+                    -m "ready and cpu" -k "test_last_worker_detach_retains_only_within_idle_ttl" \
+                    --basetemp=/tmp/kv-reliability/mooncake-timing \
+                    --junitxml=/tmp/kv-reliability/mooncake-timing/junit.xml
         artifact_paths:
           - "/tmp/kv-reliability-$BUILDKITE_BUILD_ID/**/*"
         agents:
           queue: "medium_cpu_queue_premerge"
 
   # ============================================================================
-  # L1 P/D smoke — one /v1/completions on EKS l4-k8s (4x L4).
+  # L1 P/D smoke — one /v1/completions on EKS l4-k8s (2x L4, DP1 per role).
   # /health and /v1/models run inside test_pd_accuracy.py.
   # Full GSM8K is test-nightly.yml.
   # ============================================================================
-  - label: ":satellite: P/D Disaggregation Smoke (4 GPUs)"
+  - label: ":satellite: P/D Disaggregation Smoke (2 GPUs)"
     key: "pd-disagg-smoke"
     # image-build is skipped when ROCM_ONLY=1. A skipped dependency is treated
     # as satisfied, so this smoke must use the same condition or it will pull
     # an image that was never pushed.
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    mirror_hardwares: l4_4
+    source_file_dependencies:
+      - src/
+      - wit/
+      - docker/Dockerfile.ci
+      - .buildkite/ci_apt_packages.conf
+      - .buildkite/scripts/install_packages.sh
+      - tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
+      - tests/python/helpers/router_manager.py
+      - tests/python/helpers/process.py
+      - tests/python/e2e/pd_disagg_vllm/test_pd_accuracy.py
+    mirror_hardwares: l4_2
     # vLLM, NIXL, lm-eval, and vllm-router are on PATH in the CI image.
-    # L1 smoke: /health, /v1/models, and one completion. Not full GSM8K.
+    # Reuse these workers for cold and warm bypass probes after the sanity request.
     env:
+      INTRA_NODE_DP_SIZE: "1"
       SKIP_LM_EVAL: "true"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
       NUM_SANITY_REQUESTS: "1"
     command: cd tests/python/e2e/pd_disagg_vllm && bash ./run_accuracy_test.sh
     depends_on:
@@ -161,7 +188,7 @@ steps:
     command: |
       bash <<'BASH'
       set -euo pipefail
-      python -c 'from importlib.metadata import version; assert version("vllm") == "0.30.0", version("vllm")'
+      python -c 'from importlib.metadata import version; assert version("vllm") == "0.36.0", version("vllm")'
       mkdir -p /tmp/kv-aware-hybrid
       python -m pytest -q -s -p no:cacheprovider \
         --confcutdir=tests/python/e2e/function/kv_aware \
@@ -179,19 +206,80 @@ steps:
       - "/tmp/kv-aware-hybrid/results.xml"
       - "/tmp/kv-aware-hybrid/**/cache_layout.json"
 
-  # L1 Rust gRPC P/D smoke returns 400 for /v1/completions; use chat.
-  - label: ":satellite: gRPC P/D Disaggregation Smoke (4 GPUs)"
+  - label: ":satellite: Mooncake Store smoke (2 L4 GPUs)"
+    key: "mooncake-store-smoke"
+    if: build.env("ROCM_ONLY") != "1"
+    timeout_in_minutes: 45
+    source_file_dependencies:
+      - .buildkite/test-ready.yml
+      - .buildkite/ci_mirror_hardwares.yml
+      - .buildkite/scripts/upload_pipeline.py
+      - src/
+      - wit/
+      - Cargo.toml
+      - Cargo.lock
+      - py_src/
+      - docker/Dockerfile.ci
+      - .buildkite/ci_apt_packages.conf
+      - .buildkite/scripts/install_packages.sh
+      - tests/python/e2e/function/mooncake_store/
+      - tests/python/e2e/function/helpers/
+      - tests/python/e2e/helpers/
+      - tests/python/helpers/
+      - pytest.ini
+      - pyproject.toml
+      - setup.py
+    mirror_hardwares: l4_2
+    command: |
+      bash <<'BASH'
+      set -euo pipefail
+      VLLM_ROUTER_BUILD_NO_RUST=1 python -m pip install --force-reinstall --no-deps --no-build-isolation .
+      export ROUTER_BIN=/usr/local/bin/vllm-router
+      mkdir -p /tmp/mooncake-store
+      python -m pytest -q -s -p no:cacheprovider \
+        --confcutdir=tests/python/e2e/function/mooncake_store \
+        -m 'ready and L4 and cuda and cards_2' \
+        --basetemp=/tmp/mooncake-store/pytest \
+        --junitxml=/tmp/mooncake-store/results.xml --durations=10 \
+        tests/python/e2e/function/mooncake_store/test_mooncake_store_real.py
+      BASH
+    depends_on:
+      - "upload-ready-pipeline"
+      - "image-build"
+    artifact_paths:
+      - "/tmp/mooncake-store/**/*.log"
+      - "/tmp/mooncake-store/**/*.json"
+      - "/tmp/mooncake-store/results.xml"
+
+  # Probe both completion endpoints after the standard gRPC chat smoke.
+  - label: ":satellite: gRPC P/D Disaggregation Smoke (2 GPUs)"
     key: "grpc-pd-disagg-smoke"
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 60
-    mirror_hardwares: l4_4
-    # vLLM 0.30.0, NIXL, lm-eval, and vllm-router are in the CI image.
+    source_file_dependencies:
+      - src/
+      - wit/
+      - Cargo.toml
+      - Cargo.lock
+      - docker/Dockerfile.ci
+      - .buildkite/ci_apt_packages.conf
+      - .buildkite/scripts/install_packages.sh
+      - pytest.ini
+      - conftest.py
+      - tests/python/conftest.py
+      - tests/python/helpers/
+      - tests/python/integration/conftest.py
+      - tests/python/integration/test_grpc_pd_disagg.py
+      - tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.sh
+      - tests/python/e2e/pd_disagg_vllm/prefill_bypass.py
+      - tests/python/e2e/pd_disagg_vllm/test_grpc_pd_chat.py
+    mirror_hardwares: l4_2
+    # vLLM 0.36.0, NIXL, lm-eval, and vllm-router are in the CI image.
     env:
-      RUN_LM_EVAL: "0"
-      NUM_REQUESTS: "4"
-      NUM_STREAMING_REQUESTS: "1"
       LOG_DIR: "/tmp/vllm-router-grpc-pd"
-    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_4"
+      RUN_PREFILL_BYPASS_SMOKE: "1"
+    command: pytest tests/python/integration/test_grpc_pd_disagg.py -v -m "ready and L4 and cards_2"
     depends_on:
       - "upload-ready-pipeline"
       - "image-build"
