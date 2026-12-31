@@ -1239,6 +1239,7 @@ impl PdRuntime {
 
     /// Borrow metadata from the selected worker's bootstrap server.
     #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn get_mooncake_info(
         &self,
         prefill_url: &str,
@@ -4639,11 +4640,17 @@ mod tests {
         };
         let a = add(worker_url.clone());
         let b = add(worker_url.clone());
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(router
-            .runtime
-            .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
-            .is_some());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while router
+                .runtime
+                .get_mooncake_info(&worker_url, Some(bootstrap_port), Some(0))
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the unparked add should publish before the gate opens");
 
         // Releasing the parked add must not replace the published worker:
         // it fails the duplicate recheck under the guard.
