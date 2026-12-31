@@ -211,7 +211,6 @@ steps:
     if: build.env("ROCM_ONLY") != "1"
     timeout_in_minutes: 45
     source_file_dependencies:
-      - .buildkite/test-ready.yml
       - .buildkite/ci_mirror_hardwares.yml
       - src/
       - wit/

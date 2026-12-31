@@ -557,7 +557,14 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
         (["tests/python/e2e/helpers/kv_runtime.py"], True),
         (["docker/Dockerfile.ci"], True),
         ([".buildkite/ci_apt_packages.conf"], True),
-        ([".buildkite/test-ready.yml"], True),
+        ([".buildkite/test-ready.yml"], False),
+        (
+            [
+                ".buildkite/test-ready.yml",
+                "tests/python/e2e/function/mooncake_store/real_worker.py",
+            ],
+            True,
+        ),
         ([".buildkite/ci_mirror_hardwares.yml"], True),
         ([".buildkite/scripts/upload_pipeline.py"], False),
         (["tests/python/e2e/perf/baseline.py"], False),

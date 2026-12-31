@@ -63,6 +63,10 @@ include `docker/Dockerfile.ci`, `.buildkite/ci_apt_packages.conf`, and
 `Cargo.toml` and `Cargo.lock` to cover protocol dependency changes. Other
 Buildkite files and `.cargo/` do not trigger these L4 ready jobs on their own.
 
+A change to `.buildkite/test-ready.yml` alone keeps the CPU tests and selects
+no Ready GPU jobs. In a mixed PR, other changed files select Ready GPU jobs
+through their declared inputs. Ready has no pipeline YAML fallback.
+
 Changes limited to `.buildkite/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`,
 `pytest.ini`, standalone Rust integration tests, or Python unit tests skip the
 H100 smoke. Scheduled builds, `NIGHTLY=1` builds, and builds with an empty or
