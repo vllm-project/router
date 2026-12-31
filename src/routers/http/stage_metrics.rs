@@ -1,5 +1,5 @@
 //! Time HTTP processing after admission, with separate timers for parallel P/D legs.
-use crate::{config::types::RoutingMode, server::AppContext};
+use crate::{config::types::RoutingMode, core::ConnectionMode, server::AppContext};
 use axum::{
     extract::{Request, State},
     middleware::Next,
@@ -41,15 +41,10 @@ impl Stage {
     }
 }
 
-enum TimerState {
-    Running(Instant),
-    Paused,
-}
-
 pub(super) struct StageTimer {
     stage: Stage,
     gauge: Gauge,
-    state: TimerState,
+    started: Option<Instant>,
     elapsed: Duration,
     discarded: bool,
 }
@@ -61,24 +56,23 @@ impl StageTimer {
         Self {
             stage,
             gauge,
-            state: TimerState::Running(Instant::now()),
+            started: Some(Instant::now()),
             elapsed: Duration::ZERO,
             discarded: false,
         }
     }
 
     fn pause(&mut self) {
-        if let TimerState::Running(started) = std::mem::replace(&mut self.state, TimerState::Paused)
-        {
+        if let Some(started) = self.started.take() {
             self.elapsed += started.elapsed();
             self.gauge.decrement(1);
         }
     }
 
     fn resume(&mut self) {
-        if matches!(self.state, TimerState::Paused) {
+        if self.started.is_none() {
             self.gauge.increment(1);
-            self.state = TimerState::Running(Instant::now());
+            self.started = Some(Instant::now());
         }
     }
 
@@ -146,9 +140,12 @@ pub(crate) async fn admitted(
         return next.run(request).await;
     }
 
+    let registry = &context.worker_registry;
+    let http = registry.any_worker(|w| w.connection_mode() == ConnectionMode::Http)
+        || !registry.any_worker(|_| true);
     let state = RequestState {
         enabled: true,
-        preprocess: Some(StageTimer::new(Stage::Preprocess)),
+        preprocess: http.then(|| StageTimer::new(Stage::Preprocess)),
     };
     REQUEST.scope(RefCell::new(state), next.run(request)).await
 }

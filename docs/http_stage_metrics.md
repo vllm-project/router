@@ -20,7 +20,8 @@ for a prefill permit is excluded.
 | `decode_dispatch` | Decode dispatch through receipt of response headers |
 
 The router tracks Chat Completions, Completions, Messages (`/v1/messages`),
-Responses and generation requests over HTTP.
+Responses and generation requests over HTTP. A gRPC-only pool starts no
+HTTP preprocessing timer, including for requests rejected before dispatch.
 A split request may run both dispatch stages at once. A request
 that bypasses prefill only runs decode dispatch. A long response stream can
 continue after both gauges reach zero. Use worker metrics for GPU execution
