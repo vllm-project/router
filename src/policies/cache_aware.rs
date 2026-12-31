@@ -649,12 +649,12 @@ impl CacheAwarePolicy {
             index: candidates[position],
             worker: workers[candidates[position]].as_ref(),
         });
-        decision.outcome = Some(if imbalanced {
-            "load_imbalance"
-        } else if use_prefix {
-            "prefix_hit"
-        } else {
-            "prefix_miss"
+        decision.outcome = Some(match (imbalanced, use_prefix, prepared.text_fallback) {
+            (true, _, _) => "load_imbalance",
+            (false, true, true) => "text_prefix_hit",
+            (false, false, true) => "text_prefix_miss",
+            (false, true, false) => "prefix_hit",
+            (false, false, false) => "prefix_miss",
         });
         decision.cache_update = Some(PreparedCacheUpdate {
             tree: prepared.tree.as_ref(),
@@ -687,13 +687,10 @@ impl CacheAwarePolicy {
         if let Some(update) = decision.cache_update {
             debug!(
                 stage,
-                match (imbalanced, use_prefix, prepared.text_fallback) {
-                    (true, _, _) => "load_imbalance",
-                    (false, true, true) => "text_prefix_hit",
-                    (false, false, true) => "text_prefix_miss",
-                    (false, true, false) => "prefix_hit",
-                    (false, false, false) => "prefix_miss",
-                },
+                selected = target.worker.url(),
+                match_rate = update.match_rate,
+                batch_prompts = update.keys.len(),
+                "Cache prefix decision"
             );
         }
         Self::record_worker_selection(target.worker);
