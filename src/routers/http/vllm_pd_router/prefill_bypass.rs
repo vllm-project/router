@@ -572,7 +572,7 @@ impl PdRuntime {
         if let Some(obs) = attempt.kv_observation() {
             obs.record_once(Err(UnavailableReason::PdUsageNotComparable));
         }
-        attempt.finish_prefill();
+        attempt.skip_prefill();
         attempt.begin_decode();
         let id = uuid::Uuid::new_v4().to_string();
         let mut grpc_outcome = None;

@@ -4480,6 +4480,333 @@ mod admission_tests {
         }
     }
 
+    fn token_least_load() -> crate::policies::LeastLoadPolicy {
+        crate::policies::LeastLoadPolicy::with_prefill_signal(
+            crate::config::LeastLoadSignal::Tokens,
+        )
+    }
+
+    fn set_prefill_load(
+        loads: &mut Loads,
+        worker: &Arc<dyn Worker>,
+        requests: usize,
+        tokens: u64,
+        unknown: usize,
+    ) {
+        let sample = loads
+            .entry((Stage::Prefill, PdEndpoint::for_worker(worker.as_ref())))
+            .or_default();
+        sample.prefill_requests = requests;
+        sample.active_prefill_tokens = tokens;
+        sample.unknown_prefill_requests = unknown;
+    }
+
+    /// `n` 1 KiB blocks of one character: `n * 256` estimated tokens.
+    fn blocks(chars: &str) -> String {
+        chars.chars().map(|c| c.to_string().repeat(1024)).collect()
+    }
+
+    #[test]
+    fn token_prefill_ranks_by_inflight_prompt_tokens() {
+        let p = pool("tp", 3);
+        let d = pool("td", 1);
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 1, 10_000, 0);
+        set_prefill_load(&mut loads, &p[1], 3, 100, 0);
+        set_prefill_load(&mut loads, &p[2], 2, 9_000, 0);
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let body = "x".repeat(400);
+        let request = PdRequestContext {
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        // 10000 + 512, 100 + 3 * 512, 9000 + 2 * 512 prompt tokens.
+        let picked = select_pair(
+            &loads,
+            &p,
+            &d,
+            &token_least_load(),
+            &decode,
+            &request,
+            false,
+        )
+        .unwrap()
+        .prefill;
+        assert_eq!(picked.worker_index, 1);
+        assert_eq!(picked.new_prefill_tokens, Some(100));
+        assert_eq!(picked.credited_prefix_tokens, Some(0));
+        // A health probe ranks the same way.
+        let probe = PdRequestContext {
+            probe: true,
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        let probed = select_pair(&loads, &p, &d, &token_least_load(), &decode, &probe, false);
+        assert_eq!(probed.unwrap().prefill.worker_index, 1);
+
+        // The request signal keeps ranking by requests and sizes nothing.
+        let picked = select_pair(&loads, &p, &d, &decode, &decode, &request, false)
+            .unwrap()
+            .prefill;
+        assert_eq!(picked.worker_index, 0);
+        assert_eq!(picked.new_prefill_tokens, None);
+    }
+
+    #[test]
+    fn token_prefill_compares_request_counts_while_a_size_is_unknown() {
+        let p = pool("tu", 2);
+        let d = pool("tud", 1);
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 1, 10_000, 0);
+        set_prefill_load(&mut loads, &p[1], 3, 100, 1);
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let body = "x".repeat(400);
+        let request = PdRequestContext {
+            legacy_policy_input: Some(&body),
+            ..context()
+        };
+        let picked = select_pair(
+            &loads,
+            &p,
+            &d,
+            &token_least_load(),
+            &decode,
+            &request,
+            false,
+        )
+        .unwrap()
+        .prefill;
+        // One request against three, and the pick is still sized.
+        assert_eq!(picked.worker_index, 0);
+        assert_eq!(picked.new_prefill_tokens, Some(100));
+    }
+
+    #[test]
+    fn token_prefill_soft_pin_holds_under_the_token_fair_share() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let p = pool("tsoft", 2);
+        let d = pool("tsoftd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::soft(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 0, 5_000, 0);
+        let select = |loads: &Loads, body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key: "s1",
+                    pins: &pins,
+                    hold: None,
+                }),
+                ..context()
+            };
+            select_pair(loads, &p, &d, &policy, &decode, &context, false)
+                .unwrap()
+                .prefill
+        };
+        let charged = |pick: &crate::policies::pd::StageDecision| {
+            (pick.new_prefill_tokens, pick.credited_prefix_tokens)
+        };
+        assert_eq!(select(&loads, &blocks("ab")).worker_index, 1);
+
+        // Below the fair share of the token loads, the pin holds and the turn
+        // is charged its growth.
+        set_prefill_load(&mut loads, &p[1], 0, 2_000, 0);
+        let hit = select(&loads, &blocks("abc"));
+        assert_eq!(hit.worker_index, 1);
+        assert_eq!(hit.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(charged(&hit), (Some(256), Some(512)));
+
+        // At or above it, the policy places again by tokens and the session
+        // moves, charged its whole prompt.
+        set_prefill_load(&mut loads, &p[1], 0, 50_000, 0);
+        let moved = select(&loads, &blocks("abcd"));
+        assert_eq!(moved.worker_index, 0);
+        assert_eq!(moved.affinity_outcome, None);
+        assert_eq!(charged(&moved), (Some(1024), Some(0)));
+    }
+
+    #[test]
+    fn token_prefill_pins_sessions_and_charges_a_sticky_hit_its_growth() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let p = pool("ts", 2);
+        let d = pool("tsd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let mut loads = Loads::new();
+        set_prefill_load(&mut loads, &p[0], 0, 5_000, 0);
+        let select_full = |loads: &Loads, key: &str, body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key,
+                    pins: &pins,
+                    hold: None,
+                }),
+                ..context()
+            };
+            select_pair(loads, &p, &d, &policy, &decode, &context, false).unwrap()
+        };
+        let select = |loads: &Loads, key: &str, body: &str| select_full(loads, key, body).prefill;
+        let charged = |pick: &crate::policies::pd::StageDecision| {
+            (pick.new_prefill_tokens, pick.credited_prefix_tokens)
+        };
+
+        // A new session goes to the fewest prompt tokens, charged whole.
+        let first = select(&loads, "s1", &blocks("ab"));
+        assert_eq!(first.worker_index, 1);
+        assert_eq!(charged(&first), (Some(512), Some(0)));
+
+        // Its worker gets busier; the pin keeps the session there, and the
+        // turn is charged only what it added.
+        set_prefill_load(&mut loads, &p[1], 0, 50_000, 0);
+        let hit = select_full(&loads, "s1", &blocks("abc"));
+        // The pick records the turn on the pin and stays on the busier worker:
+        // only a kv_aware Prefill pick is diverted from a hotspot.
+        assert!(hit.prefill_prompt.is_some() && hit.diverted_from.is_none());
+        let hit = hit.prefill;
+        assert_eq!(hit.worker_index, 1);
+        assert_eq!(hit.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(charged(&hit), (Some(256), Some(512)));
+
+        // A rewritten history is credited only up to the change.
+        let rewritten = select(&loads, "s1", &blocks("axcd"));
+        assert_eq!(charged(&rewritten), (Some(768), Some(256)));
+
+        // A new session is placed by tokens, not by session counts: the
+        // busier worker holds a session but the other one has more tokens.
+        set_prefill_load(&mut loads, &p[0], 0, 90_000, 0);
+        let second = select(&loads, "s2", &blocks("z"));
+        assert_eq!(second.worker_index, 1);
+        assert_eq!(charged(&second), (Some(256), Some(0)));
+
+        // A turn that skips the prefix cache is charged its whole prompt.
+        let skip = format!(
+            r#"{{"skip_reading_prefix_cache":true,"prompt":"{}"}}"#,
+            blocks("abcd")
+        );
+        let skipped = select(&loads, "s1", &skip);
+        assert_eq!(skipped.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(skipped.credited_prefix_tokens, Some(0));
+        assert_eq!(
+            skipped.new_prefill_tokens,
+            Some((skip.len() as u64).div_ceil(4))
+        );
+    }
+
+    /// A request that goes to Decode without prefill, as a prefill bypass
+    /// sends it (or a Decode-only completion with several prompts), releases
+    /// P with `skip_prefill`. The session pin keeps the body P last computed,
+    /// so the next sticky hit is credited only what it shares with that one.
+    #[test]
+    fn token_prefill_skipped_prefill_keeps_the_session_prompt() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("tk", 1);
+        let d = pool("tkd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+        let policy = token_least_load();
+        let admit = |body: &str| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key: "s1",
+                    pins: &pins,
+                    hold: None,
+                }),
+                ..context()
+            };
+            manager
+                .admit(|loads| select_pair(loads, &p, &d, &policy, &decode, &context, true))
+                .unwrap()
+        };
+
+        // P computes "ab".
+        drop(admit(&blocks("ab")));
+        // "abcd" goes to Decode alone, in the order the bypass releases P.
+        let (_, skipped) = admit(&blocks("abcd"));
+        skipped.skip_prefill();
+        skipped.begin_decode();
+        drop(skipped);
+        // The next turn is credited only "ab", not "abcd".
+        let (next, _) = admit(&blocks("abcde"));
+        assert_eq!(next.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(next.prefill.credited_prefix_tokens, Some(512));
+        // P ran "abcde", so the turn after it is credited all of it.
+        let (after, _) = admit(&blocks("abcdef"));
+        assert_eq!(after.prefill.credited_prefix_tokens, Some(1280));
+    }
+
+    /// P's pick records the body on the session pin before Decode is chosen.
+    /// A pair that then finds no Decode is never admitted, so the pin gets
+    /// its previous body back.
+    #[test]
+    fn token_prefill_a_pair_without_decode_keeps_the_session_prompt() {
+        use crate::session_affinity::{SessionAffinity, StagePins, StageSession};
+
+        #[derive(Debug)]
+        struct NoDecode;
+        impl crate::policies::LoadBalancingPolicy for NoDecode {
+            fn select_worker_with_headers(
+                &self,
+                _workers: &[Arc<dyn Worker>],
+                _request_text: Option<&str>,
+                _headers: Option<&RequestHeaders>,
+            ) -> Option<usize> {
+                None
+            }
+            fn name(&self) -> &'static str {
+                "no_decode"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let manager = Arc::new(PdLoadManager::default());
+        let p = pool("tk", 1);
+        let d = pool("tkd", 1);
+        let pins = StagePins {
+            prefill: Arc::new(SessionAffinity::hard(7200)),
+            decode: Arc::new(SessionAffinity::off()),
+        };
+        let policy = token_least_load();
+        let admit = |body: &str, decode: &dyn crate::policies::LoadBalancingPolicy| {
+            let context = PdRequestContext {
+                legacy_policy_input: Some(body),
+                session: Some(StageSession {
+                    key: "s1",
+                    pins: &pins,
+                    hold: None,
+                }),
+                ..context()
+            };
+            manager.admit(|loads| select_pair(loads, &p, &d, &policy, decode, &context, true))
+        };
+        let decode = crate::policies::LeastLoadPolicy::new();
+
+        // P computes "ab".
+        drop(admit(&blocks("ab"), &decode).unwrap());
+        // "abcd" picks P (a sticky hit) but no Decode.
+        assert!(admit(&blocks("abcd"), &NoDecode).is_none());
+        // The next turn is credited only "ab", not "abcd".
+        let (next, _) = admit(&blocks("abcde"), &decode).unwrap();
+        assert_eq!(next.prefill.affinity_outcome, Some("sticky_hit"));
+        assert_eq!(next.prefill.credited_prefix_tokens, Some(512));
+    }
+
     #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn health_probes_skip_kv_decision_spans() {

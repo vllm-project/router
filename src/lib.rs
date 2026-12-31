@@ -79,6 +79,7 @@ struct Router {
     decode_session_affinity: Option<config::SessionAffinityMode>,
     prefill_session_affinity_ttl_secs: Option<u64>,
     decode_session_affinity_ttl_secs: Option<u64>,
+    least_load_signal: config::LeastLoadSignal,
     prefix_preparation_timeout_ms: u64,
     pd_prefill_bypass: PdPrefillBypassConfig,
     pd_kv_events: Vec<String>,
@@ -335,6 +336,7 @@ impl Router {
             decode_session_affinity: self.decode_session_affinity,
             prefill_session_affinity_ttl_secs: self.prefill_session_affinity_ttl_secs,
             decode_session_affinity_ttl_secs: self.decode_session_affinity_ttl_secs,
+            least_load_signal: self.least_load_signal,
             prefix_preparation_timeout_ms: self.prefix_preparation_timeout_ms,
             health_check: config::HealthCheckConfig {
                 failure_threshold: self.health_failure_threshold,
@@ -482,7 +484,8 @@ impl Router {
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
-        epd_config = None
+        epd_config = None,
+        least_load_signal = String::from("requests")
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -583,6 +586,7 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
+        least_load_signal: String,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -602,6 +606,9 @@ impl Router {
         let decode_session_affinity = decode_session_affinity
             .map(|value| parse_session_affinity("decode_session_affinity", &value))
             .transpose()?;
+        let least_load_signal = least_load_signal
+            .parse::<config::LeastLoadSignal>()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         if wasm_middleware_sha256
             .as_deref()
             .map(str::trim)
@@ -634,6 +641,7 @@ impl Router {
             decode_session_affinity,
             prefill_session_affinity_ttl_secs,
             decode_session_affinity_ttl_secs,
+            least_load_signal,
             prefix_preparation_timeout_ms,
             pd_prefill_bypass: PdPrefillBypassConfig {
                 max_tokens: pd_bypass_d_max_tokens

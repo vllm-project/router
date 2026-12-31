@@ -105,6 +105,9 @@ class Router:
             (1-31536000). None inherits session_affinity_ttl_secs. Default: None
         decode_session_affinity_ttl_secs: Idle seconds for the P/D decode pin
             (1-31536000). None inherits session_affinity_ttl_secs. Default: None
+        least_load_signal: What least_load ranks P/D prefill candidates by,
+            'requests' or 'tokens'. 'tokens' needs --vllm-pd-disaggregation with
+            a least_load prefill policy. Default: 'requests'
         prefix_preparation_timeout_ms: Milliseconds to wait for HTTP workers to
             prepare token IDs for cache_aware and kv_aware (1-60000). Default: 1000
         pd_kv_events: Static prefill KV sources as URL=ENDPOINT[,ENDPOINT...],
