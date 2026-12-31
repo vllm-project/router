@@ -733,14 +733,16 @@ impl WorkerRegistry {
                     .map(|entry| entry.value().clone())
                     .collect();
 
-                // Perform health checks
-                for worker in &workers {
+                // Check all workers at the same time, so that one that does not
+                // answer cannot delay the checks of the others.
+                let checks = workers.iter().map(|worker| async {
                     let was_available = worker.is_available();
-                    let _ = worker.check_health_async().await; // Use async version directly
+                    let _ = worker.check_health_async().await;
                     if was_available != worker.is_available() {
                         revision.fetch_add(1, Ordering::AcqRel);
                     }
-                }
+                });
+                futures_util::future::join_all(checks).await;
             }
         });
 
@@ -772,7 +774,8 @@ mod tests {
     use super::*;
     use crate::core::worker::WorkerMetadata;
     use crate::core::{
-        BasicWorker, CircuitBreaker, CircuitBreakerConfig, WorkerFactory, WorkerResult,
+        BasicWorker, CircuitBreaker, CircuitBreakerConfig, HealthConfig, WorkerFactory,
+        WorkerResult,
     };
     use std::collections::HashMap;
 
@@ -1579,5 +1582,53 @@ mod tests {
         let llama_workers_after = registry.get_by_model_fast("llama-3");
         assert_eq!(llama_workers_after.len(), 1);
         assert_eq!(llama_workers_after[0].url(), "http://worker2:8080");
+    }
+
+    /// Each worker answers only after every worker got its health check. Checks
+    /// that wait for each other never get there.
+    #[tokio::test]
+    async fn health_checks_do_not_wait_for_other_workers() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        const WORKERS: usize = 3;
+        let everybody = Arc::new(tokio::sync::Barrier::new(WORKERS));
+        let registry = WorkerRegistry::new();
+        let mut servers = Vec::new();
+        for _ in 0..WORKERS {
+            let everybody = everybody.clone();
+            let app = Router::new().route(
+                "/health",
+                get(|| async move {
+                    everybody.wait().await;
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            servers.push(tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap()
+            }));
+            registry.register(Arc::new(
+                BasicWorker::new(url, WorkerType::Regular).with_health_config(HealthConfig {
+                    timeout_secs: 60,
+                    failure_threshold: 1,
+                    ..Default::default()
+                }),
+            ));
+        }
+        let revision = registry.revision();
+
+        let _checker = registry.start_health_checker(60);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while registry.revision() < revision + WORKERS as u64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all workers should be checked at the same time");
+        assert!(registry.get_all().iter().all(|w| !w.is_healthy()));
+        for server in servers {
+            server.abort();
+        }
     }
 }
