@@ -741,8 +741,8 @@ impl WorkerRegistry {
     }
 }
 
-/// Checks sent at once in one round. Each one can need its own connection, so a
-/// large pool must not use up the open files of the router.
+/// Checks sent at once in one round. Each one can need its own connection, so
+/// this bounds the open files that a round adds in a large pool.
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 128;
 
 /// Check the workers side by side, at most `limit` at once, so that one that does
@@ -1649,7 +1649,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_checks_stay_below_the_limit() {
+    async fn health_checks_stay_within_the_limit() {
         use axum::{http::StatusCode, routing::get, Router};
         use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -1699,7 +1699,7 @@ mod tests {
                 })
                 .await
                 .expect("the next check should start");
-                // Time for a check above the limit to arrive.
+                // Time for a check over the limit to arrive.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 assert_eq!(arrived.load(Ordering::Acquire), count);
             }
@@ -1718,6 +1718,59 @@ mod tests {
         assert_eq!(arrived.load(Ordering::Acquire), WORKERS);
         assert_eq!(revision.load(Ordering::Acquire), WORKERS as u64);
         assert!(workers.iter().all(|w| !w.is_healthy()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn health_checks_keep_one_idle_connection_per_server() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const RANKS: usize = 4;
+        let open = Arc::new(AtomicUsize::new(0));
+        let everybody = Arc::new(tokio::sync::Barrier::new(RANKS));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let open = open.clone();
+            async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (open, everybody) = (open.clone(), everybody.clone());
+                    open.fetch_add(1, Ordering::AcqRel);
+                    tokio::spawn(async move {
+                        let mut request = [0; 4096];
+                        while matches!(stream.read(&mut request).await, Ok(n) if n > 0) {
+                            // Every rank needs its own connection here.
+                            everybody.wait().await;
+                            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                            if stream.write_all(answer).await.is_err() {
+                                break;
+                            }
+                        }
+                        open.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+            }
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..RANKS)
+            .map(|rank| {
+                Arc::new(BasicWorker::new(
+                    format!("http://{address}/{rank}"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        check_workers(workers.clone(), &AtomicU64::new(0), RANKS).await;
+        assert!(workers.iter().all(|w| w.is_healthy()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while open.load(Ordering::Acquire) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("connections of the other ranks should be closed");
         server.abort();
     }
 }

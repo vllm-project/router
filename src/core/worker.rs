@@ -13,6 +13,9 @@ use std::sync::{Arc, LazyLock};
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30)) // Default timeout, overridden per request
+        // Ranks of one server are checked side by side. Without this, each of
+        // their connections would stay open between the rounds.
+        .pool_max_idle_per_host(1)
         .build()
         .expect("Failed to create worker HTTP client")
 });
