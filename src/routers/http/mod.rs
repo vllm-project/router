@@ -1,5 +1,6 @@
 //! HTTP router implementations
 
+pub(crate) mod cancellation;
 mod completion_output;
 pub(super) mod completion_route;
 mod discovered_workers;

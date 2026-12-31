@@ -449,6 +449,7 @@ impl PdRuntime {
                 router_owned: &["x-request-id"],
             },
         );
+        super::super::cancellation::phase(super::super::cancellation::Phase::Decode);
         otel_http::prepare_client_request(
             builder,
             headers,
@@ -597,6 +598,9 @@ impl PdRuntime {
             let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
             let success = matches!(&response, Ok(r) if r.status().is_success());
+            if !success {
+                super::super::cancellation::complete();
+            }
             let local = local_http_response(response, request["stream"] == true, attempt, base);
             let result = if success {
                 self.profiler.stop_detached(base, profiling);

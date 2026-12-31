@@ -302,6 +302,7 @@ impl super::super::RouterTrait for OpenAIRouter {
             req = req.header("Accept", "text/event-stream");
         }
 
+        super::cancellation::phase(super::cancellation::Phase::Decode);
         let resp = match otel_http::send_client_request(
             req,
             headers,
@@ -325,6 +326,9 @@ impl super::super::RouterTrait for OpenAIRouter {
             }
         };
 
+        if !resp.status().is_success() {
+            super::cancellation::complete();
+        }
         let status = StatusCode::from_u16(resp.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
@@ -360,6 +364,7 @@ impl super::super::RouterTrait for OpenAIRouter {
                 self.sse_forward_stall_timeout,
                 &self.base_url,
                 "/v1/chat/completions",
+                super::cancellation::producer_error(),
             );
             tokio::spawn(async move {
                 let mut s = stream;

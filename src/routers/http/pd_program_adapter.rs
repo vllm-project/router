@@ -390,18 +390,16 @@ impl PdProgramRuntime {
             prepared_tokens.is_some(),
         );
         self.scheduler.sync_targets(identity.model_pool(), targets);
-        let dispatch = self
-            .scheduler
-            .acquire_with_scorer(
-                identity,
-                crate::program_core::ContextTokens::estimated(tokens),
-                targets,
-                // Keep legacy Decode binding independent of the request prefix.
-                None,
-                scorer,
-                eligibility,
-            )
-            .await?;
+        let admission = self.scheduler.acquire_with_scorer(
+            identity,
+            crate::program_core::ContextTokens::estimated(tokens),
+            targets,
+            // Keep legacy Decode binding independent of the request prefix.
+            None,
+            scorer,
+            eligibility,
+        );
+        let dispatch = super::cancellation::queue(admission).await?;
         Ok(Some(ProgramCompletion::new(
             self.scheduler.clone(),
             dispatch,
@@ -464,7 +462,7 @@ impl PdProgramExecution {
             .entry(key)
             .or_insert_with(|| Arc::new(Semaphore::new(self.prefill_limit)))
             .clone();
-        within_queue_deadline(deadline, gate.acquire_owned())
+        super::cancellation::queue(within_queue_deadline(deadline, gate.acquire_owned()))
             .await?
             .map_err(|_| ScheduleError::NoTargets)
     }

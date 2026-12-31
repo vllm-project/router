@@ -5,6 +5,7 @@ mod program_placement;
 mod runtime;
 mod typed_placement;
 
+use super::cancellation;
 use super::completion_route::{prepare_completion_route, reject_full_report, CompletionRoute};
 use super::kv_aware_history::HistoryAttempt;
 use super::program_adapter::{prepare_stream_usage_body, ProgramCompletion};
@@ -1161,22 +1162,21 @@ impl Router {
             .uses_cache_aware_binding()
             .then(|| input_text.to_string());
         scheduler.sync_target_snapshot(identity.model_pool(), targets.clone());
-        let dispatch = scheduler
-            .acquire_with_scorer(
-                identity,
-                context,
-                &targets,
-                routing_text,
-                scorer.map(|s| s as &dyn crate::program_scheduling::SessionRankScorer),
-                scheduler.capacity_first().then(|| {
-                    Arc::new(placement::RegularEligibility {
-                        registry: self.worker_registry.clone(),
-                        model: model_pool.registry_model().map(str::to_owned),
-                    })
-                        as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
-                }),
-            )
-            .await?;
+        let admission = scheduler.acquire_with_scorer(
+            identity,
+            context,
+            &targets,
+            routing_text,
+            scorer.map(|s| s as &dyn crate::program_scheduling::SessionRankScorer),
+            scheduler.capacity_first().then(|| {
+                Arc::new(placement::RegularEligibility {
+                    registry: self.worker_registry.clone(),
+                    model: model_pool.registry_model().map(str::to_owned),
+                })
+                    as Arc<dyn crate::program_core::binding::ProgramTargetEligibility>
+            }),
+        );
+        let dispatch = cancellation::queue(admission).await?;
         Ok(Some(ProgramCompletion::new(
             scheduler.clone(),
             dispatch,
@@ -1982,6 +1982,9 @@ impl Router {
             },
             // on_backoff hook
             |delay, attempt| {
+                if is_http {
+                    cancellation::retrying();
+                }
                 RouterMetrics::record_retry(route);
                 RouterMetrics::record_retry_backoff_duration(delay, attempt);
             },

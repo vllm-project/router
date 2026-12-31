@@ -79,6 +79,7 @@ pub(crate) struct SseForward {
     stall_timeout: Duration,
     worker: String,
     bytes_enqueued: AtomicU64,
+    upstream_error: Option<Arc<AtomicBool>>,
 }
 
 impl SseForward {
@@ -138,6 +139,9 @@ impl SseForward {
     /// Records the error without waiting for capacity. The caller must then
     /// return and drop this forwarder so the body wakes to read the error.
     pub(crate) fn fail(&self, message: String) {
+        if let Some(failed) = &self.upstream_error {
+            failed.store(true, Ordering::Release);
+        }
         self.state.set_error(message);
     }
 
@@ -196,6 +200,7 @@ pub(crate) fn sse_forward_channel(
     stall_timeout: Duration,
     worker: &str,
     route: &str,
+    upstream_error: Option<Arc<AtomicBool>>,
 ) -> (SseForward, SseForwardBody) {
     let (tx, rx) = tokio::sync::mpsc::channel(SSE_FORWARD_QUEUE_CHUNKS);
     let state = Arc::new(SseForwardState {
@@ -210,6 +215,7 @@ pub(crate) fn sse_forward_channel(
             stall_timeout,
             worker: worker.to_owned(),
             bytes_enqueued: AtomicU64::new(0),
+            upstream_error,
         },
         SseForwardBody {
             rx: ReceiverStream::new(rx),
@@ -232,7 +238,7 @@ mod tests {
     #[tokio::test]
     async fn sse_forward_slow_reader_outlives_the_stall_budget() {
         let budget = Duration::from_millis(500);
-        let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
+        let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow", None);
         let start = tokio::time::Instant::now();
         tokio::time::sleep(budget + Duration::from_millis(100)).await;
         for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
@@ -270,7 +276,8 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _metrics = metrics::set_default_local_recorder(&recorder);
-        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
+        let (forward, body) =
+            sse_forward_channel(Duration::from_millis(50), "worker", "/stall", None);
         for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
             assert_eq!(
                 forward.send(bytes::Bytes::from_static(b"a")).await,
@@ -292,7 +299,7 @@ mod tests {
             .unwrap_err()
             .contains("hand-off timeout"));
 
-        let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
+        let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone", None);
         drop(body);
         assert_eq!(
             forward.send(bytes::Bytes::from_static(b"a")).await,
@@ -313,7 +320,8 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _metrics = metrics::set_default_local_recorder(&recorder);
-        let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
+        let (forward, body) =
+            sse_forward_channel(Duration::from_millis(50), "worker", "/output", None);
         for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
             assert_eq!(
                 forward.send(bytes::Bytes::from_static(b"metadata")).await,

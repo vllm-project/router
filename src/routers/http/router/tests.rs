@@ -6312,8 +6312,12 @@ async fn http_completion_output_frame_marker_prevents_first_byte_decode() {
     };
     let load = admitted_kv_load(worker.clone(), manager.clone(), target.clone());
     let (mut producer, consumer) = crate::backend::stream_output::output_frame_tracking();
-    let (forward, body_stream) =
-        sse_forward_channel(Duration::from_secs(5), worker.url(), "/v1/completions");
+    let (forward, body_stream) = sse_forward_channel(
+        Duration::from_secs(5),
+        worker.url(),
+        "/v1/completions",
+        None,
+    );
     assert_eq!(
         emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
         HandOff::Sent
@@ -10401,4 +10405,167 @@ async fn circuit_breaker_counts_a_cancelled_buffered_read() {
         (breaker.total_successes(), breaker.total_failures()),
         (1, 0)
     );
+}
+
+async fn held_generation_worker() -> (
+    String,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    let seen = Arc::new(tokio::sync::Notify::new());
+    let worker = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .fallback({
+            let seen = seen.clone();
+            move |method: http::Method| {
+                let seen = seen.clone();
+                async move {
+                    if method == http::Method::POST {
+                        seen.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    "ok"
+                }
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, worker).await.unwrap() });
+    (url, seen, server)
+}
+
+#[tokio::test]
+async fn disconnect_after_grpc_to_http_replacement_counts_only_http() {
+    use crate::{
+        middleware::{QueueProcessor, TokenBucket},
+        server::{build_app, AppState},
+    };
+    use tower::ServiceExt;
+
+    let (url, seen, server) = held_generation_worker().await;
+    let (router, mut context) = start_router(Default::default(), vec![url.clone()]).await;
+    Arc::make_mut(&mut context).rate_limiter = Arc::new(TokenBucket::new(0, 1));
+    let registry = context.worker_registry.clone();
+    let http = registry.remove_by_url(&url).unwrap();
+    let grpc = registry.register(Arc::new(BasicWorker::new(
+        "grpc://worker:50051".into(),
+        WorkerType::Regular,
+    )));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let app = build_app(
+        Arc::new(AppState {
+            router: Arc::new(router),
+            context,
+            concurrency_queue_tx: Some(tx),
+            router_manager: None,
+        }),
+        1024,
+        vec![],
+        vec![],
+        true,
+    );
+    let submit = || {
+        app.clone().oneshot(
+            http::Request::post("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"m","prompt":"hi"}"#))
+                .unwrap(),
+        )
+    };
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut cancelled = Box::pin(submit());
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(cancelled);
+    assert!(!recorder
+        .handle()
+        .render()
+        .contains("vllm_router_requests_cancelled_total"));
+
+    let mut request = Box::pin(submit());
+    assert!(futures_util::poll!(&mut request).is_pending());
+    assert_eq!(rx.len(), 2);
+    registry.remove(&grpc);
+    registry.register(http);
+    rx.close();
+    QueueProcessor::new(Arc::new(TokenBucket::new(1, 1)), rx, Duration::from_secs(5))
+        .run()
+        .await;
+    tokio::select! {
+        _ = seen.notified() => {}
+        result = request => panic!("unexpected response: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("request did not reach HTTP worker"),
+    }
+    server.abort();
+    let scrape = recorder.handle().render();
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == r#"vllm_router_requests_cancelled_total{stage="decode"} 1"#),
+        "{scrape}"
+    );
+}
+
+#[tokio::test]
+async fn epd_disconnect_counts_held_generation_requests() {
+    use crate::{
+        config::{EpdConfig, RouterConfig},
+        server::{build_app, AppState},
+    };
+    use tower::ServiceExt;
+
+    let (url, seen, server) = held_generation_worker().await;
+    let config = RouterConfig {
+        epd: Some(EpdConfig {
+            encoder_urls: vec![url.clone()],
+            consumer_zmq_addrs: Default::default(),
+        }),
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    };
+    let (router, context) = start_router(config, vec![url]).await;
+    let app = build_app(
+        Arc::new(AppState {
+            router: Arc::new(router),
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        }),
+        1024,
+        vec![],
+        vec![],
+        true,
+    );
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    for (path, body, count) in [
+        ("/v1/completions", r#"{"model":"m","prompt":"hi"}"#, 1),
+        (
+            "/v1/chat/completions",
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+            2,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            3,
+        ),
+    ] {
+        let req = http::Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        tokio::select! {
+            _ = seen.notified() => {}
+            result = app.clone().oneshot(req) => panic!("unexpected response on {path}: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("{path} did not reach worker"),
+        }
+        let expected = format!(r#"vllm_router_requests_cancelled_total{{stage="decode"}} {count}"#);
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape.lines().any(|line| line == expected),
+            "{path}: {scrape}"
+        );
+    }
+    server.abort();
 }

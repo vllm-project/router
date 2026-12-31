@@ -1,5 +1,6 @@
 //! Finish P on body consumption and hand D occupancy to the outgoing body.
 use super::*;
+use crate::routers::http::cancellation::{self, Phase};
 
 impl PdRuntime {
     /// Leave HTTP errors unread so the caller can record the failure at headers
@@ -68,6 +69,7 @@ impl PdRuntime {
             *prefill = Some(attempt.hold_prefill_body(permit));
         } else {
             attempt.finish_prefill();
+            cancellation::phase(Phase::Decode);
         }
         result
     }
