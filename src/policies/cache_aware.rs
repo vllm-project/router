@@ -122,6 +122,20 @@ impl PreparedCacheSelection {
             }
         }
     }
+
+    // Preparation interns equal token arrays, so pointer identity also checks
+    // that all candidates saw the same backend-effective tokens.
+    fn common_key(&self) -> Option<&str> {
+        let key = self.candidates.values().next()?.0.first()?;
+        self.candidates
+            .values()
+            .all(|(keys, _)| keys.len() == 1 && Arc::ptr_eq(key, &keys[0]))
+            .then_some(key)
+    }
+
+    fn has_match(&self, threshold: f64) -> bool {
+        self.candidates.values().any(|(_, rate)| *rate > threshold)
+    }
 }
 
 /// Cache-aware routing policy
@@ -132,6 +146,9 @@ impl PreparedCacheSelection {
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
+    // HTTP omits unhealthy workers from selection. Keep only a weak reference
+    // to distinguish an outage from a retry or a deliberately restricted pool.
+    registered: DashMap<String, std::sync::Weak<dyn Worker>>,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
@@ -170,6 +187,7 @@ impl CacheAwarePolicy {
 
         Self {
             config,
+            registered: DashMap::new(),
             trees,
             eviction_handle,
         }
@@ -247,6 +265,7 @@ impl CacheAwarePolicy {
 
     /// Remove a worker from the tree
     pub fn remove_worker(&self, worker: &dyn Worker) {
+        self.registered.remove(worker.url());
         let tree_key = normalize_model_key(worker.model_id());
         if let Some(tree) = self.trees.get(tree_key) {
             tree.remove_tenant(worker.url());
@@ -255,6 +274,7 @@ impl CacheAwarePolicy {
 
     /// Remove a worker by URL (removes from all model trees for backward compatibility)
     pub fn remove_worker_by_url(&self, url: &str) {
+        self.registered.remove(url);
         // Remove from all trees since we don't know which model it belongs to
         for tree_ref in self.trees.iter() {
             tree_ref.value().remove_tenant(url);
@@ -301,8 +321,48 @@ impl CacheAwarePolicy {
         cache_salt: Option<&str>,
         stage: &'static str,
     ) -> Option<usize> {
-        let prepared = self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt);
+        let scope = Self::cache_scope(lora_name, cache_salt)?;
+        let mut prepared = self.prepare_scoped(workers, tokens, model_id, &scope);
+        let threshold = self.config.cache_threshold as f64;
+        if let Some(rate) = prepared
+            .as_ref()
+            .filter(|p| stage == "regular" && !p.has_match(threshold))
+            .and_then(|p| self.unavailable_match(p, scope.len()))
+        {
+            // Keep temporary placements in the same eviction budget. Once
+            // the original owner returns, its ordinary match takes precedence
+            // even if a standby finishes recording an in-flight request later.
+            let standby = format!("\0ca:f:{scope}");
+            let temporary = self.prepare_scoped(workers, tokens, model_id, &standby);
+            // A growing prompt can outgrow the original match while its
+            // longer standby prefix still qualifies. A weak shared opening
+            // alone must not send new prompts into standby history.
+            if rate > threshold || temporary.as_ref().is_some_and(|p| p.has_match(threshold)) {
+                prepared = temporary;
+            }
+        }
         self.select_prepared(workers, prepared.as_ref(), stage, false)
+    }
+
+    /// Only borrow a worker when no eligible match clears the threshold and
+    /// the same prompt has a registered, unavailable holder. Never compare
+    /// token counts across different tokenizers or aggregate batch prompts.
+    fn unavailable_match(
+        &self,
+        prepared: &PreparedCacheSelection,
+        scope_len: usize,
+    ) -> Option<f64> {
+        let key = prepared.common_key()?;
+        let hit = prepared.tree.peek_prefix(key);
+        let (matched, total) = cache_routing::token_prefix_counts(
+            &key[scope_len..],
+            hit.matched_char_count.saturating_sub(scope_len),
+        );
+        if matched == 0 || total == 0 || prepared.candidates.contains_key(hit.tenant.as_ref()) {
+            return None;
+        }
+        let worker = self.registered.get(hit.tenant.as_ref())?.upgrade()?;
+        (!worker.is_available()).then_some(matched as f64 / total as f64)
     }
 
     pub(crate) fn select_worker_with_tool_chat_prefix(
@@ -383,20 +443,34 @@ impl CacheAwarePolicy {
         lora_name: Option<&str>,
         cache_salt: Option<&str>,
     ) -> Option<PreparedCacheSelection> {
+        let scope = Self::cache_scope(lora_name, cache_salt)?;
+        self.prepare_scoped(workers, tokens, model_id, &scope)
+    }
+
+    fn cache_scope(lora_name: Option<&str>, cache_salt: Option<&str>) -> Option<String> {
+        // Keep cache identities in the keys so all scopes share the model's
+        // per-worker eviction budget instead of allocating a tree per salt.
+        if lora_name.is_some() || cache_salt.is_some() {
+            use sha2::{Digest, Sha256};
+            let identity = serde_json::to_vec(&(lora_name, cache_salt)).ok()?;
+            Some(format!("\0ca:s:{:x}:", Sha256::digest(identity)))
+        } else {
+            Some(String::new())
+        }
+    }
+
+    fn prepare_scoped(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        scope_prefix: &str,
+    ) -> Option<PreparedCacheSelection> {
         let healthy = get_healthy_worker_indices(workers);
         let first = workers.get(*healthy.first()?)?;
         // PD workers may have no model label. Request model/adapter names must
         // still isolate their cache history even when every label is unknown.
         let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
-        // Keep cache identities in the keys so all scopes share the model's
-        // per-worker eviction budget instead of allocating a tree per salt.
-        let scope_prefix = if lora_name.is_some() || cache_salt.is_some() {
-            use sha2::{Digest, Sha256};
-            let identity = serde_json::to_vec(&(lora_name, cache_salt)).ok()?;
-            format!("\0ca:s:{:x}:", Sha256::digest(identity))
-        } else {
-            String::new()
-        };
         // Token arrays and DP ranks commonly share prompts. Encode each
         // distinct prompt once rather than allocating eight bytes per token
         // for every candidate.
@@ -414,7 +488,7 @@ impl CacheAwarePolicy {
                     encoded
                         .entry(ids)
                         .or_insert_with(|| {
-                            Arc::from(cache_routing::token_ids_with_prefix(ids, &scope_prefix))
+                            Arc::from(cache_routing::token_ids_with_prefix(ids, scope_prefix))
                         })
                         .clone()
                 })
@@ -494,8 +568,19 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
-        for key in &matches[position].0 {
-            prepared.tree.insert(key, workers[index].url());
+        // The holder may have gone down between preparation and this final
+        // eligibility check. Dispatch the request, but let a fresh selection
+        // establish standby history rather than promoting this cold fallback.
+        let lost_match = stage == "regular"
+            && !probe
+            && healthy.len() < prepared.candidates.len()
+            && best_rate <= self.config.cache_threshold as f64
+            && prepared.has_match(self.config.cache_threshold as f64)
+            && prepared.common_key().is_some();
+        if !lost_match {
+            for key in &matches[position].0 {
+                prepared.tree.insert(key, workers[index].url());
+            }
         }
         if !probe {
             RouterMetrics::record_prefix_routing_decision(
@@ -904,6 +989,8 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 .or_insert_with(|| Arc::new(Tree::new()))
                 .clone();
             for worker in model_workers {
+                self.registered
+                    .insert(worker.url().to_owned(), Arc::downgrade(worker));
                 tree.insert("", worker.url());
             }
         }
@@ -1409,6 +1496,139 @@ mod tests {
         }
         let seen = reached(3, |_| select_tokens(&policy, &workers, &ids));
         assert_eq!(seen, [true, true, false]);
+    }
+
+    #[test]
+    fn failover_does_not_give_a_standby_permanent_prefix_credit() {
+        for breaker in [false, true] {
+            let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+            let mut ids = vec![7; 3008];
+            ids.push(1);
+            select_tokens(&policy, &workers[..1], &ids);
+            if breaker {
+                workers[0].circuit_breaker().force_open();
+            } else {
+                workers[0].set_healthy(false);
+            }
+
+            // HTTP filters unavailable workers before the policy sees them.
+            let live = &workers[1..];
+            ids[3008] += 1;
+            let standby = select_tokens(&policy, live, &ids);
+            live[standby].increment_load();
+            ids[3008] += 1;
+            assert_eq!(select_tokens(&policy, live, &ids), standby);
+            live[standby].decrement_load();
+            if breaker {
+                workers[0].circuit_breaker().reset();
+            } else {
+                workers[0].set_healthy(true);
+            }
+
+            // A slight load difference makes a stale tie fail deterministically.
+            workers[0].increment_load();
+            ids[3008] += 1;
+            assert_eq!(select_tokens(&policy, &workers, &ids), 0);
+            let key = cache_routing::token_ids(&ids);
+            assert!(policy.tenant_prefix_credit(&key, live[standby].url()) < key.len() / 2);
+        }
+    }
+
+    #[test]
+    fn a_growing_prompt_can_keep_its_longer_standby_match_during_an_outage() {
+        let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+        select_tokens(&policy, &workers[..1], &[7; 64]);
+        workers[0].set_healthy(false);
+        workers[2].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &[7; 96]), 1);
+        workers[2].decrement_load();
+        workers[1].increment_load();
+        // 64/128 no longer qualifies, but 96/128 on the standby does.
+        assert_eq!(select_tokens(&policy, &workers, &[7; 128]), 1);
+
+        // A short shared opening earns neither match. Record a normal owner.
+        let mut other = [8; 128];
+        other[..16].fill(7);
+        assert_eq!(select_tokens(&policy, &workers, &other), 2);
+        workers[0].set_healthy(true);
+        workers[2].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &other), 2);
+    }
+
+    #[test]
+    fn a_holder_lost_after_preparation_does_not_create_a_second_owner() {
+        let (policy, workers) = cache_fixture(2, CacheAwareConfig::default());
+        let ids = [5; 64];
+        select_tokens(&policy, &workers[..1], &ids);
+        let prepared = policy.prepare_selection(
+            &workers,
+            KvRequestTokens::Shared(Some(&ids)),
+            Some("model"),
+            None,
+            None,
+        );
+        workers[0].set_healthy(false);
+        assert_eq!(
+            policy.select_prepared(&workers, prepared.as_ref(), "regular", false),
+            Some(1)
+        );
+        workers[0].set_healthy(true);
+        workers[0].increment_load();
+        assert_eq!(select_tokens(&policy, &workers, &ids), 0);
+    }
+
+    #[test]
+    fn standby_honors_identity_and_yields_to_load_imbalance() {
+        let (policy, workers) = cache_fixture(
+            3,
+            CacheAwareConfig {
+                balance_abs_threshold: 1,
+                ..Default::default()
+            },
+        );
+        let ids = [42; 64];
+        let pick = |pool: &[Arc<dyn Worker>], salt| {
+            policy
+                .select_worker_with_inputs(
+                    pool,
+                    KvRequestTokens::Shared(Some(&ids)),
+                    Some("model"),
+                    Some("adapter"),
+                    Some(salt),
+                    "regular",
+                )
+                .unwrap()
+        };
+        pick(&workers[..1], "one");
+        workers[0].set_healthy(false);
+        pick(&workers[1..2], "one");
+        workers[1].increment_load();
+        assert_eq!(pick(&workers, "one"), 1);
+        // Neither the primary nor the standby may leak across salts.
+        assert_eq!(pick(&workers, "two"), 2);
+        workers[1].increment_load();
+        assert_eq!(pick(&workers, "one"), 2);
+        workers[1].decrement_load();
+        workers[0].set_healthy(true);
+        assert_eq!(pick(&workers, "one"), 0);
+    }
+
+    #[test]
+    fn a_removed_owner_does_not_keep_a_prefix_in_failover() {
+        let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+        let ids = [9; 64];
+        select_tokens(&policy, &workers[..1], &ids);
+        workers[0].set_healthy(false);
+        select_tokens(&policy, &workers[1..2], &ids);
+        workers[1].increment_load();
+        policy.remove_worker_by_url(workers[0].url());
+        // The old standby has no regular credit. A cold placement can now
+        // establish a new owner even though the retired Arc is still alive.
+        assert_eq!(select_tokens(&policy, &workers[1..], &ids), 1);
+        assert_eq!(
+            policy.tenant_prefix_credit(&cache_routing::token_ids(&ids), workers[2].url()),
+            cache_routing::token_ids(&ids).len()
+        );
     }
 
     #[test]

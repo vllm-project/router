@@ -229,6 +229,16 @@ Requires at least 2 workers. With only 1 worker, behaves like direct routing.
 
 The `cache_aware` policy optimizes for prefix caching by maintaining an approximate radix tree of request prefixes per worker.
 
+During a rolling restart at fixed URLs, the router can keep temporary placements
+separate from a registered worker's usual prefixes. This applies to unpinned
+regular requests with one common token sequence when an unavailable worker has
+a qualifying prefix and no eligible worker does. During the outage, a growing
+prompt can keep using a longer qualifying standby prefix. The usual load checks
+also apply to standby workers.
+Once an eligible worker has a qualifying ordinary match again, the router stops
+consulting standby placements for that prompt. Both histories share the same
+eviction budget. A restarted worker may still need to prefill its prefixes once.
+
 ### Configuration
 
 ```bash
