@@ -31,6 +31,7 @@ exercises the changed path. Select a focused case when diagnosing a failure.
 | `streaming_tests` | HTTP stream framing, error propagation and timeout behavior through mock workers. |
 | `grpc_vs_http_e2e`, `grpc_completion_frontend` | HTTP/gRPC request and response contracts on supported cases, or completion lowering and tokenization with the local frontend fixture. |
 | `test_pd_routing`, `grpc_pd_routing` | HTTP or gRPC P/D dispatch, connector metadata, failure and cancellation with worker fixtures. |
+| `grpc_epd_routing` | gRPC E+PD and E/P/D media handoff, raw fallback, and EC push cancellation with worker fixtures. |
 | `test_epd_failure_timing` | E/P/D behavior on each side of a controlled handoff, including client drop through colocated PD, sequential P/D, and concurrent push paths. |
 
 For a handoff race, test before and after ownership moves. The pre-handoff case

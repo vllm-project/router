@@ -22,6 +22,9 @@ enum UsageMode {
     Reconcile {
         cached: Option<u64>,
         prefill: Option<Value>,
+        // Completions with several prompts: content frames count one prompt,
+        // while Prefill usage and the final frame count all of them.
+        multi_prompt: bool,
     },
 }
 
@@ -59,7 +62,14 @@ pub(super) fn reconcile_usage(
                     Ok(true)
                 }
             }
-            None => Ok(details.remove("cached_tokens").is_some()),
+            None => {
+                let removed = details.remove("cached_tokens").is_some();
+                if removed && details.is_empty() {
+                    // vLLM omits the object when it has nothing to report.
+                    usage.remove(details_key);
+                }
+                Ok(removed)
+            }
         },
         Some(Value::Null) | None => {
             if let Some(count) = cached {
@@ -119,13 +129,26 @@ fn rewrite_frame(
         }
     }
     usage_merge::usage_object(&json)?;
-    let UsageMode::Reconcile { cached, prefill } = mode else {
+    let UsageMode::Reconcile {
+        cached,
+        prefill,
+        multi_prompt,
+    } = mode
+    else {
         return None;
     };
-    let mut changed = prefill
-        .as_ref()
-        .is_some_and(|value| usage_merge::merge_pd_usage(value, &mut json));
-    match reconcile_usage(&mut json, *cached, prefill.as_ref()) {
+    // Prefill has no per-prompt split, so its totals fit only the final frame.
+    let per_prompt = *multi_prompt
+        && json["choices"]
+            .as_array()
+            .is_some_and(|choices| !choices.is_empty());
+    let (cached, prefill) = if per_prompt {
+        (None, None)
+    } else {
+        (*cached, prefill.as_ref())
+    };
+    let mut changed = prefill.is_some_and(|value| usage_merge::merge_pd_usage(value, &mut json));
+    match reconcile_usage(&mut json, cached, prefill) {
         Ok(rewritten) => changed |= rewritten,
         Err(reason) => {
             tracing::warn!("Cannot rewrite PD SSE usage: {}", reason);
@@ -173,13 +196,21 @@ pub(super) fn rewrite_sse_stream<S, E>(
     source: S,
     cached: Option<u64>,
     prefill: Option<Value>,
+    multi_prompt: bool,
     observation: Option<SseUsageObservation>,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::error::Error + Send + Sync + 'static,
 {
-    rewrite_sse_stream_with_limit(source, cached, MAX_USAGE_BYTES, prefill, observation)
+    rewrite_sse_stream_with_limit(
+        source,
+        cached,
+        MAX_USAGE_BYTES,
+        prefill,
+        multi_prompt,
+        observation,
+    )
 }
 
 // An explicit limit lets tests exercise frame boundaries with smaller inputs.
@@ -188,6 +219,7 @@ fn rewrite_sse_stream_with_limit<S, E>(
     cached: Option<u64>,
     max_frame_bytes: usize,
     prefill: Option<Value>,
+    multi_prompt: bool,
     observation: Option<SseUsageObservation>,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send
 where
@@ -196,7 +228,11 @@ where
 {
     sse_stream_with_mode(
         source,
-        UsageMode::Reconcile { cached, prefill },
+        UsageMode::Reconcile {
+            cached,
+            prefill,
+            multi_prompt,
+        },
         max_frame_bytes,
         observation,
     )
@@ -412,6 +448,7 @@ mod tests {
                         None,
                         limit,
                         None,
+                        false,
                         None,
                     )
                     .try_collect::<Vec<_>>()
@@ -427,11 +464,17 @@ mod tests {
         let limit = 128;
         let frame = comment_frame(limit, b"\r\n");
         let input = Bytes::from(frame.repeat(1024));
-        let output =
-            rewrite_sse_stream_with_limit(chunks(&input, input.len()), None, limit, None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+        let output = rewrite_sse_stream_with_limit(
+            chunks(&input, input.len()),
+            None,
+            limit,
+            None,
+            false,
+            None,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         assert_eq!(output.len(), 1024);
         assert_eq!(output.concat(), input);
     }
@@ -448,6 +491,7 @@ mod tests {
                 Some(4),
                 limit,
                 None,
+                false,
                 None,
             )
             .try_collect::<Vec<_>>()
@@ -473,6 +517,7 @@ mod tests {
                     None,
                     limit,
                     None,
+                    false,
                     None,
                 )
                 .try_collect::<Vec<_>>()
@@ -483,11 +528,17 @@ mod tests {
         let incomplete = Bytes::from_static(
             b"data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":99}}}",
         );
-        let output =
-            rewrite_sse_stream_with_limit(chunks(&incomplete, 1), Some(64), limit, None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+        let output = rewrite_sse_stream_with_limit(
+            chunks(&incomplete, 1),
+            Some(64),
+            limit,
+            None,
+            false,
+            None,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         assert_eq!(output.concat(), incomplete);
     }
 
@@ -498,10 +549,11 @@ mod tests {
         let suffix = "data: not-json\n\ndata: [DONE]\r\n\r\n";
         let input = Bytes::from(format!("{prefix}{usage}{suffix}"));
         for chunk_size in [1, 2, 3, 7, input.len()] {
-            let output = rewrite_sse_stream(chunks(&input, chunk_size), Some(64), None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+            let output =
+                rewrite_sse_stream(chunks(&input, chunk_size), Some(64), None, false, None)
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
             let output = output.concat();
             assert!(output.starts_with(prefix.as_bytes()));
             assert!(output.ends_with(suffix.as_bytes()));
@@ -521,7 +573,7 @@ mod tests {
             Ok(Bytes::from_static(b"data: [DONE]\n\ndata: partial")),
             Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
         ]);
-        let output = rewrite_sse_stream(source, None, None, None);
+        let output = rewrite_sse_stream(source, None, None, false, None);
         futures_util::pin_mut!(output);
         assert_eq!(
             output.next().await.unwrap().unwrap(),
@@ -562,7 +614,7 @@ mod tests {
             dropped: dropped.clone(),
         });
         let source = stream::iter([Ok::<_, io::Error>(input)]).chain(stream::pending());
-        let output = rewrite_sse_stream(source, None, None, None);
+        let output = rewrite_sse_stream(source, None, None, false, None);
         futures_util::pin_mut!(output);
         assert_eq!(
             output.next().await.unwrap().unwrap(),
@@ -591,7 +643,7 @@ mod tests {
                 json!({"id":"cmpl-sizing","object":"text_completion","created":0,"model":"sizing","choices":[choice]})
             ));
             assert!(frame.len() > 1024 * 1024);
-            let output = rewrite_sse_stream(chunks(&frame, 8191), Some(64), None, None)
+            let output = rewrite_sse_stream(chunks(&frame, 8191), Some(64), None, false, None)
                 .try_collect::<Vec<_>>()
                 .await;
             assert_eq!(output.unwrap().concat(), frame);
@@ -685,7 +737,7 @@ mod tests {
         let prefill = json!({"usage": {"prompt_tokens": 70, "completion_tokens": 1}});
         let frame = Bytes::from_static(b"data: {\"choices\":[{\"text\":\"A\"}],\"usage\":{\"prompt_tokens\":999,\"completion_tokens\":2,\"total_tokens\":1001,\"prompt_tokens_details\":{\"cached_tokens\":99}}}\n\n");
         let source = stream::iter([Ok::<_, io::Error>(frame)]).chain(stream::pending());
-        let output = rewrite_sse_stream(source, Some(4), Some(prefill), None);
+        let output = rewrite_sse_stream(source, Some(4), Some(prefill), false, None);
         futures_util::pin_mut!(output);
         let output = tokio::time::timeout(std::time::Duration::from_secs(1), output.next())
             .await
@@ -699,12 +751,59 @@ mod tests {
         assert_eq!(json["choices"][0]["text"], "A");
     }
 
+    #[test]
+    fn multi_prompt_content_frames_keep_decode_counts() {
+        let prefill = json!({"usage": {"prompt_tokens": 70}});
+        for (multi_prompt, choices, details, expected) in [
+            // Decode's cached count is the KV transfer, not a prefix-cache hit.
+            (
+                true,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31}),
+            ),
+            (
+                true,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29, "audio_tokens": 2}),
+                json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31,
+                       "prompt_tokens_details": {"audio_tokens": 2}}),
+            ),
+            (
+                true,
+                json!([]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 70, "completion_tokens": 1, "total_tokens": 71,
+                       "prompt_tokens_details": {"cached_tokens": 4}}),
+            ),
+            (
+                false,
+                json!([{"index": 0}]),
+                json!({"cached_tokens": 29}),
+                json!({"prompt_tokens": 70, "completion_tokens": 1, "total_tokens": 71,
+                       "prompt_tokens_details": {"cached_tokens": 4}}),
+            ),
+        ] {
+            let usage = json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31,
+                               "prompt_tokens_details": details});
+            let frame = format!("data: {}\n\n", json!({"choices": choices, "usage": usage}));
+            let mode = UsageMode::Reconcile {
+                cached: Some(4),
+                prefill: Some(prefill.clone()),
+                multi_prompt,
+            };
+            let output = rewrite_frame(frame.as_bytes(), &mode, None).unwrap();
+            let json: Value = serde_json::from_slice(&output[6..output.len() - 2]).unwrap();
+            assert_eq!(json["usage"], expected);
+        }
+    }
+
     #[tokio::test]
     async fn bare_cr_usage_event_is_reconciled_without_waiting_for_more_input() {
         let frame = Bytes::from_static(b"event: message\rdata: {\"choices\":[],\"usage\":{\"prompt_tokens\":999,\"completion_tokens\":2,\"total_tokens\":1001,\"prompt_tokens_details\":{\"cached_tokens\":99}}}\r\r");
         let source = stream::iter([Ok::<_, io::Error>(frame)]).chain(stream::pending());
         let prefill = json!({"usage": {"prompt_tokens": 70}});
-        let output = rewrite_sse_stream(source, Some(4), Some(prefill), None);
+        let output = rewrite_sse_stream(source, Some(4), Some(prefill), false, None);
         futures_util::pin_mut!(output);
         let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), output.next())
             .await
@@ -735,7 +834,7 @@ mod tests {
                 Ok::<_, io::Error>(input.slice(..split)),
                 Ok(input.slice(split..)),
             ]);
-            let output = rewrite_sse_stream(source, Some(16), Some(prefill.clone()), None)
+            let output = rewrite_sse_stream(source, Some(16), Some(prefill.clone()), false, None)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -784,7 +883,7 @@ mod tests {
             ready.await.unwrap();
             Ok(Bytes::from_static(b"\ndata: [DONE]\r\n\r\n"))
         }));
-        let output = rewrite_sse_stream(source, Some(4), None, None);
+        let output = rewrite_sse_stream(source, Some(4), None, false, None);
         futures_util::pin_mut!(output);
         let first = tokio::time::timeout(std::time::Duration::from_secs(1), output.next())
             .await
@@ -818,6 +917,7 @@ mod tests {
                 chunks(&input, chunk_size),
                 Some(16),
                 Some(prefill.clone()),
+                false,
                 None,
             )
             .try_collect::<Vec<_>>()
@@ -937,7 +1037,7 @@ mod tests {
             "data: [DONE]\n\n"
         ).as_bytes());
         for size in [1, 7, input.len()] {
-            let output = rewrite_sse_stream(chunks(&input, size), Some(4), None, None)
+            let output = rewrite_sse_stream(chunks(&input, size), Some(4), None, false, None)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -959,7 +1059,7 @@ mod tests {
                     usage
                 };
                 let input = Bytes::from(format!("data: {payload}\n\n"));
-                let output = rewrite_sse_stream(chunks(&input, 1), None, None, None)
+                let output = rewrite_sse_stream(chunks(&input, 1), None, None, false, None)
                     .try_collect::<Vec<_>>()
                     .await
                     .unwrap()
@@ -979,7 +1079,7 @@ mod tests {
             .chunks(7)
             .map(|part| Ok::<_, io::Error>(Bytes::copy_from_slice(part)))
             .collect::<Vec<_>>();
-        let output = rewrite_sse_stream(stream::iter(chunks), Some(64), None, None)
+        let output = rewrite_sse_stream(stream::iter(chunks), Some(64), None, false, None)
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -996,11 +1096,16 @@ mod tests {
     #[tokio::test]
     async fn missing_prefill_cache_removes_decode_cache_from_usage_frame() {
         let input = Bytes::from_static(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":30,\"audio_tokens\":1}}}\n\n");
-        let output =
-            rewrite_sse_stream(stream::iter([Ok::<_, io::Error>(input)]), None, None, None)
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap();
+        let output = rewrite_sse_stream(
+            stream::iter([Ok::<_, io::Error>(input)]),
+            None,
+            None,
+            false,
+            None,
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
         let output = String::from_utf8(output.concat()).unwrap();
         assert!(!output.contains("cached_tokens"));
         assert!(output.contains("audio_tokens"));
@@ -1018,6 +1123,7 @@ mod tests {
             let mode = UsageMode::Reconcile {
                 cached: Some(16),
                 prefill: None,
+                multi_prompt: false,
             };
             let passthrough = rewrite_frame(frame.as_bytes(), &mode, None);
             let metrics = render(|| {
@@ -1066,6 +1172,7 @@ mod tests {
                     source,
                     Some(32),
                     None,
+                    false,
                     Some(SseUsageObservation::for_prefill(
                         attempt.clone(),
                         StatusCode::OK,
@@ -1131,6 +1238,7 @@ mod tests {
                 UsageMode::Reconcile {
                     cached: Some(32),
                     prefill: None,
+                    multi_prompt: false,
                 },
             ] {
                 let metrics = render(|| {
@@ -1139,9 +1247,14 @@ mod tests {
                         chunks(&input, 5),
                         match &mode {
                             UsageMode::Keep => UsageMode::Keep,
-                            UsageMode::Reconcile { cached, prefill } => UsageMode::Reconcile {
+                            UsageMode::Reconcile {
+                                cached,
+                                prefill,
+                                multi_prompt,
+                            } => UsageMode::Reconcile {
                                 cached: *cached,
                                 prefill: prefill.clone(),
+                                multi_prompt: *multi_prompt,
                             },
                         },
                         MAX_USAGE_BYTES,
@@ -1202,6 +1315,7 @@ mod tests {
                 UsageMode::Reconcile {
                     cached: Some(32),
                     prefill: None,
+                    multi_prompt: false,
                 },
             ] {
                 let metrics = render(|| {
@@ -1245,6 +1359,7 @@ mod tests {
         let mode = UsageMode::Reconcile {
             cached: Some(32),
             prefill: None,
+            multi_prompt: false,
         };
         let expected = rewrite_frame(input, &mode, None).unwrap();
         let metrics = render(|| {

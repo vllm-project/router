@@ -1,12 +1,13 @@
 //! Observe final usage without requesting usage, rewriting frames or delaying delivery.
 use super::{
+    completion_output::is_failed_completion,
     response_usage::is_failed_response,
     sse::{event_fields, FrameScanner},
     usage_merge::{usage_dialect, UsageDialect},
 };
+use crate::metrics::UsageSample;
 use axum::{body::Body, response::Response};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
-use metrics::histogram;
 use serde_json::Value;
 use std::{
     pin::Pin,
@@ -34,15 +35,6 @@ fn counts(value: &Value) -> Counts {
             .and_then(Value::as_u64)
     };
     (count(input, other_input), count(output, other_output))
-}
-
-fn failed_generation(value: &Value) -> bool {
-    is_failed_response(value)
-        || value["choices"].as_array().is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice["finish_reason"] == "error")
-        })
 }
 
 fn successful_response(value: &Value) -> bool {
@@ -150,7 +142,7 @@ impl FinalUsage {
             self.failed = true;
             return;
         };
-        if failed_generation(&value) || self.terminal {
+        if is_failed_completion(&value) || self.terminal {
             self.failed = true;
             return;
         }
@@ -188,7 +180,7 @@ impl FinalUsage {
         let ok = if self.route == "/v1/responses" {
             successful_response(&value)
         } else {
-            !failed_generation(&value)
+            !is_failed_completion(&value)
                 && value["status"] != "incomplete"
                 && value["choices"].as_array().is_some_and(|v| !v.is_empty())
         };
@@ -198,24 +190,6 @@ impl FinalUsage {
     pub(super) fn sample(self) -> Option<UsageSample> {
         let route = self.route;
         self.finish().map(|counts| UsageSample { route, counts })
-    }
-}
-
-pub(super) struct UsageSample {
-    route: &'static str,
-    counts: Counts,
-}
-
-impl UsageSample {
-    pub(super) fn record(self) {
-        let route = self.route;
-        let (input, output) = self.counts;
-        if let Some(n) = input {
-            histogram!("vllm_router_input_tokens","route"=>route).record(n as f64);
-        }
-        if let Some(n) = output {
-            histogram!("vllm_router_output_tokens","route"=>route).record(n as f64);
-        }
     }
 }
 
