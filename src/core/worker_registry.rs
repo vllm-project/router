@@ -733,21 +733,37 @@ impl WorkerRegistry {
                     .map(|entry| entry.value().clone())
                     .collect();
 
-                // Check all workers at the same time, so that one that does not
-                // answer cannot delay the checks of the others.
-                let checks = workers.iter().map(|worker| async {
-                    let was_available = worker.is_available();
-                    let _ = worker.check_health_async().await;
-                    if was_available != worker.is_available() {
-                        revision.fetch_add(1, Ordering::AcqRel);
-                    }
-                });
-                futures_util::future::join_all(checks).await;
+                check_workers(workers, &revision, MAX_CONCURRENT_HEALTH_CHECKS).await;
             }
         });
 
         crate::core::HealthChecker::new(handle, shutdown)
     }
+}
+
+/// Checks sent at once in one round. Each one can need its own connection, so a
+/// large pool must not use up the open files of the router.
+const MAX_CONCURRENT_HEALTH_CHECKS: usize = 128;
+
+/// Check the workers side by side, at most `limit` at once, so that one that does
+/// not answer does not hold up the others.
+async fn check_workers(
+    workers: Vec<Arc<dyn crate::core::Worker>>,
+    revision: &std::sync::atomic::AtomicU64,
+    limit: usize,
+) {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+
+    futures_util::stream::iter(workers)
+        .for_each_concurrent(limit, |worker| async move {
+            let was_available = worker.is_available();
+            let _ = worker.check_health_async().await;
+            if was_available != worker.is_available() {
+                revision.fetch_add(1, Ordering::AcqRel);
+            }
+        })
+        .await;
 }
 
 impl Default for WorkerRegistry {
@@ -1630,5 +1646,78 @@ mod tests {
         for server in servers {
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn health_checks_stay_below_the_limit() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        const WORKERS: usize = 7;
+        const LIMIT: usize = 3;
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let app = {
+            let (arrived, gate) = (arrived.clone(), gate.clone());
+            Router::new().fallback(get(move || {
+                let (arrived, gate) = (arrived.clone(), gate.clone());
+                async move {
+                    arrived.fetch_add(1, Ordering::AcqRel);
+                    gate.acquire().await.unwrap().forget();
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workers: Vec<Arc<dyn Worker>> = (0..WORKERS)
+            .map(|i| {
+                Arc::new(
+                    BasicWorker::new(format!("http://{address}/{i}"), WorkerType::Regular)
+                        .with_health_config(HealthConfig {
+                            timeout_secs: 60,
+                            failure_threshold: 1,
+                            ..Default::default()
+                        }),
+                ) as Arc<dyn Worker>
+            })
+            .collect();
+
+        let revision = Arc::new(AtomicU64::new(0));
+        let round = tokio::spawn({
+            let (workers, revision) = (workers.clone(), revision.clone());
+            async move { check_workers(workers, &revision, LIMIT).await }
+        });
+        let wait_for = |count: usize| {
+            let arrived = arrived.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while arrived.load(Ordering::Acquire) < count {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the next check should start");
+                // Time for a check above the limit to arrive.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(arrived.load(Ordering::Acquire), count);
+            }
+        };
+
+        wait_for(LIMIT).await;
+        // One answer makes room for one more check; the others still wait.
+        gate.add_permits(1);
+        wait_for(LIMIT + 1).await;
+        gate.add_permits(WORKERS);
+        tokio::time::timeout(Duration::from_secs(10), round)
+            .await
+            .expect("the round should end")
+            .unwrap();
+
+        assert_eq!(arrived.load(Ordering::Acquire), WORKERS);
+        assert_eq!(revision.load(Ordering::Acquire), WORKERS as u64);
+        assert!(workers.iter().all(|w| !w.is_healthy()));
+        server.abort();
     }
 }
