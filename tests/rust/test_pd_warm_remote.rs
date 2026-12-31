@@ -967,6 +967,16 @@ async fn fixed_length_turn_finishes_without_an_eof_poll() {
     for (stream, tail, reusable) in [
         (false, "", true),
         (true, DONE, true),
+        (
+            true,
+            "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"abort\"}]}\n\ndata: [DONE]\n\n",
+            false,
+        ),
+        (
+            true,
+            "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n",
+            false,
+        ),
         (true, "", false),
         (
             true,

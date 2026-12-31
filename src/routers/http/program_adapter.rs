@@ -330,7 +330,7 @@ fn sse_event_name(line: &[u8]) -> Option<&[u8]> {
     Some(value.strip_prefix(b" ").unwrap_or(value))
 }
 
-pub(super) fn is_error_frame(value: &Value) -> bool {
+fn is_error_frame(value: &Value) -> bool {
     value.get("error").is_some_and(|error| !error.is_null())
         || value.get("object").and_then(Value::as_str) == Some("error")
 }
@@ -472,7 +472,7 @@ struct ProgramUsageAccumulator {
 impl ProgramUsageAccumulator {
     fn observe_json(&mut self, body: &[u8]) {
         if let Ok(value) = serde_json::from_slice::<Value>(body) {
-            self.wire_error |= is_error_frame(&value);
+            self.wire_error |= super::completion_output::is_failed_completion(&value);
             self.observe_value(&value);
         }
     }
@@ -586,7 +586,7 @@ impl ProgramUsageAccumulator {
         // Ordinary deltas without usage or error metadata need no JSON decode.
         if data
             .windows(7)
-            .any(|window| matches!(window, b"\"error\"" | b"\"usage\""))
+            .any(|window| matches!(window, b"\"error\"" | b"\"usage\"" | b"\"abort\""))
         {
             self.observe_json(data);
         }

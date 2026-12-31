@@ -1,9 +1,10 @@
 //! Opt-in, one-way PD Program scheduling and response-lifetime settlement.
+use super::completion_output::is_failed_completion;
 use super::dp_utils;
 use super::pd_request_gate::{gate_key, Cost, Permit, RequestGates};
 use super::pd_types::ProgramWork;
 use super::pd_warm_remote::{PdResponseContext, PdWarmRemoteRuntime};
-use super::program_adapter::{is_error_frame, sse_data, ProgramCompletion, StreamEnd};
+use super::program_adapter::{sse_data, ProgramCompletion, StreamEnd};
 use super::vllm_service_discovery::{ServiceRegistry, ServiceType};
 use crate::core::{BasicWorker, DPAwareWorker, Worker, WorkerRegistry, WorkerType};
 use crate::kv_index::KvIndexSupervisor;
@@ -939,7 +940,7 @@ impl PdTrackedBody {
         if let (Some(warm_remote), Some(data)) = (&mut self.warm_remote, sse_data(line)) {
             if let Ok(value) = serde_json::from_slice::<Value>(data) {
                 // The P/D response bound can exceed the Program SSE parser's limit.
-                if is_error_frame(&value) {
+                if is_failed_completion(&value) {
                     self.completion.engine_observer().record_error();
                 }
                 warm_remote.observe(&value);
