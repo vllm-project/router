@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 mod cache_aware;
 mod consistent_hash;
+mod decode_fit;
 mod factory;
 mod kv_aware;
 mod least_load;
@@ -27,6 +28,7 @@ pub(crate) use cache_aware::{cache_aware_policy, ToolChatPrefix};
 pub use cache_aware::{CacheAwareCandidate, CacheAwarePlacement, CacheAwarePolicy};
 pub use consistent_hash::ConsistentHashPolicy;
 pub use consistent_hash::VIRTUAL_NODES_PER_WORKER;
+pub use decode_fit::DecodeFit;
 pub use factory::PolicyFactory;
 pub(crate) use kv_aware::kv_aware_policy;
 #[doc(hidden)]
