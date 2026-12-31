@@ -456,7 +456,6 @@ impl PdRuntime {
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
         attempt.begin_decode();
-        request_metrics::worker(decode_worker.as_ref());
         let target = (decode_url.as_str(), decode_dp_rank);
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
         let decode_response = match sent

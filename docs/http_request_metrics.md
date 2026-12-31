@@ -22,7 +22,8 @@ to configure the Prometheus host and port.
 
 - `model` is `unresolved` while counting queued requests. After selection, it uses the worker's model ID
   or `unknown` if unavailable. P/D uses the selected decode worker's model ID
-  even during prefill.
+  even during prefill. If the router changes that selection at dispatch, the
+  gauge moves to the final Decode worker, including for multi-prompt batches.
 
 Count a request once across retries and parallel prefill and decode work.
 Streaming requests stay active until the response ends or the client disconnects.

@@ -172,6 +172,7 @@ impl PdRuntime {
             ));
         };
         attempt.attach_decode_worker(worker.clone());
+        request_metrics::worker(worker.as_ref());
         debug!(
             version = 1,
             decode = %worker.url(),

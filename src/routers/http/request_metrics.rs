@@ -86,8 +86,8 @@ pub(crate) async fn middleware(
     // The pool can change while admission is pending. Keep the request scope
     // for gRPC-only pools, but wait for HTTP selection to start the gauge.
     let registry = &context.worker_registry;
-    let count_on_entry = registry.get_by_connection(&ConnectionMode::Grpc).is_empty()
-        || !registry.get_by_connection(&ConnectionMode::Http).is_empty();
+    let count_on_entry = registry.any_worker(|w| w.connection_mode() == ConnectionMode::Http)
+        || !registry.any_worker(|_| true);
     track_request(request, next, count_on_entry).await
 }
 
