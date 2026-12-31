@@ -595,8 +595,8 @@ impl Router {
             history: _,
         } = attempt;
         if is_stream && worker.connection_mode() == crate::core::ConnectionMode::Http {
-            crate::routers::http::first_output::http_stream(
-                body["echo"].as_bool().unwrap_or(false),
+            crate::routers::http::first_output::set_eligible(
+                !body["echo"].as_bool().unwrap_or(false),
             );
         }
         let url = worker.endpoint_url(path);

@@ -6,7 +6,8 @@ generated output on Chat Completions, Completions or Responses.
 
 The router counts text, reasoning, refusals and tool arguments. A comment,
 a role, a tool name or a usage report cannot start the measurement.
-A stream contributes at most one sample. Requests with `echo=true`,
+A stream contributes at most one sample. A retry that finds an HTTP worker
+after an empty pool includes the time spent waiting for that worker. Requests with `echo=true`,
 errors before output, and streams without a complete output event are
 excluded. An invalid JSON event or an event over the 1 MiB observation
 limit before output stops measurement. The router forwards the bytes unchanged.

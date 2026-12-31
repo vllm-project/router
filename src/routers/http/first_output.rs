@@ -12,9 +12,8 @@ tokio::task_local! {
     static MEASURE: Cell<bool>;
 }
 
-pub(super) fn http_stream(echo: bool) {
-    // A prompt echo can be indistinguishable from generated text.
-    let _ = MEASURE.try_with(|eligible| eligible.set(!echo));
+pub(super) fn set_eligible(eligible: bool) {
+    let _ = MEASURE.try_with(|flag| flag.set(eligible));
 }
 
 pub(crate) async fn observe_response(request: Request, next: Next) -> Response {
@@ -30,11 +29,9 @@ pub(crate) async fn observe_response(request: Request, next: Next) -> Response {
             let response = next.run(request).await;
             if !response.status().is_success()
                 || !MEASURE.with(Cell::get)
-                || response
-                    .headers()
-                    .get_all(http::header::CONTENT_ENCODING)
-                    .iter()
-                    .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+                || crate::routers::header_utils::has_non_identity_content_encoding(
+                    response.headers(),
+                )
             {
                 return response;
             }
@@ -287,7 +284,7 @@ mod tests {
             .route(
                 CHAT,
                 post(move || async move {
-                    http_stream(false);
+                    set_eligible(true);
                     let chunk = Ok::<_, std::io::Error>(bytes::Bytes::from(event));
                     Response::builder()
                         .header(http::header::CONTENT_LENGTH, len)
@@ -326,7 +323,7 @@ mod tests {
                 .route(
                     CHAT,
                     post(move || async move {
-                        http_stream(echo);
+                        set_eligible(!echo);
                         DATA
                     }),
                 )
@@ -366,7 +363,7 @@ mod tests {
                 .route(
                     CHAT,
                     post(move || async move {
-                        http_stream(false);
+                        set_eligible(true);
                         ([(http::header::CONTENT_ENCODING, encoding)], wire)
                     }),
                 )

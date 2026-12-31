@@ -1943,6 +1943,62 @@ async fn check_program_retry(remove_named_worker: bool) {
 }
 
 #[tokio::test]
+async fn retry_after_empty_pool_records_first_http_output() {
+    use crate::server::{build_app, AppState};
+    use tower::ServiceExt;
+
+    let (url, server) = spawn_mock_http_worker(
+        axum::Router::new()
+            .route("/health", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/v1/completions",
+                axum::routing::post(|| async {
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"text\":\"hello\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                }),
+            ),
+    )
+    .await;
+    let (router, context) = start_router(Default::default(), vec![url.clone()]).await;
+    let registry = context.worker_registry.clone();
+    let worker = registry.remove_by_url(&url).unwrap();
+    let app = build_app(
+        Arc::new(AppState {
+            router: Arc::new(router),
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        }),
+        1024,
+        vec![],
+        vec![],
+        false,
+    );
+    let req = http::Request::post("/v1/completions")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"m","prompt":"hi","stream":true}"#))
+        .unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut run = Box::pin(app.oneshot(req));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert!(recorder.handle().render().contains("no_available_workers"));
+    registry.register(worker);
+    let response = run.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(recorder
+        .handle()
+        .render()
+        .contains("vllm_router_ttft_seconds_count"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn completion_retry_reselects_another_worker_and_preserves_active_request() {
     assert_completion_retry_reuses_preparation(false).await;
 }

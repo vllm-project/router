@@ -1561,7 +1561,7 @@ impl VllmPDRouter {
             Err(error) => return Some(pd_program_adapter::error_response(error)),
         };
         if turn.streaming {
-            super::first_output::http_stream(request["echo"].as_bool().unwrap_or(false));
+            super::first_output::set_eligible(!request["echo"].as_bool().unwrap_or(false));
         }
         Some(
             self.runtime
@@ -2567,7 +2567,7 @@ impl RouterTrait for VllmPDRouter {
         }
 
         if body["stream"].as_bool() == Some(true) {
-            super::first_output::http_stream(body["echo"].as_bool().unwrap_or(false));
+            super::first_output::set_eligible(!body["echo"].as_bool().unwrap_or(false));
         }
 
         debug!(

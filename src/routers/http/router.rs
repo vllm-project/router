@@ -1659,14 +1659,6 @@ impl Router {
                 .program_scheduler
                 .as_ref()
                 .is_some_and(|scheduler| scheduler.exact_text_endpoint_enabled(route));
-        if is_http && is_stream {
-            let echo = match typed_req.grpc_request() {
-                Some(GrpcRequestRef::Chat(chat)) => chat.echo.unwrap_or(false),
-                Some(GrpcRequestRef::Completion(req)) => req.echo,
-                None => false,
-            };
-            super::first_output::http_stream(echo);
-        }
         let mut prepared = match (pool, typed_req.grpc_request()) {
             (Some(crate::backend::WorkerPoolKind::Grpc), Some(GrpcRequestRef::Chat(chat)))
                 if route == "/v1/chat/completions" =>
@@ -1918,6 +1910,16 @@ impl Router {
                     pin.as_ref()
                         .is_some_and(|pin| pin.needs_request_load(policy.name())),
                 );
+                if is_stream {
+                    let echo = match typed_req.grpc_request() {
+                        Some(GrpcRequestRef::Chat(chat)) => chat.echo.unwrap_or(false),
+                        Some(GrpcRequestRef::Completion(req)) => req.echo,
+                        None => false,
+                    };
+                    super::first_output::set_eligible(
+                        worker.connection_mode() == crate::core::ConnectionMode::Http && !echo,
+                    );
+                }
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
