@@ -176,7 +176,6 @@ steps:
       - label: ":test_tube: Function · HTTP P/D Disaggregation (4 GPUs) Test"
         key: "pd-disagg-test"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -215,7 +214,6 @@ steps:
       - label: ":test_tube: Function · gRPC P/D Disaggregation (4 GPUs) Test"
         key: "grpc-pd-disagg-test"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -264,7 +262,6 @@ steps:
       - label: ":bar_chart: Perf · gRPC Prefix KV Test"
         key: "grpc-perf-e2e"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -326,7 +323,6 @@ steps:
       - label: ":bar_chart: Perf · PD Merge Router Policy (c8) Test"
         key: "router-policy-perf-e2e"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -374,7 +370,6 @@ steps:
       - label: ":bar_chart: Perf · PD Disaggregated Router Policy (c8) Test"
         key: "router-policy-pd-disagg-perf-e2e"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -438,7 +433,6 @@ steps:
       - label: "ROCm MoRI XGMI (read_mode={{matrix.read_mode}}, 2 GPUs)"
         key: "pd-disagg-moriio-test"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs
@@ -505,7 +499,6 @@ steps:
       - label: ":large_purple_circle: ROCm MoRI RDMA P/D (read_mode={{matrix.read_mode}}, 2 nodes)"
         key: "pd-disagg-moriio-rdma-test"
         source_file_dependencies:
-          - .buildkite/test-nightly.yml
           - src/main.rs
           - src/routers/factory.rs
           - src/policies/registry.rs

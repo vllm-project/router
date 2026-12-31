@@ -221,6 +221,15 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         (None, PERF_JOBS | PD_JOBS),
         (["src/main.rs"], PERF_JOBS | PD_JOBS),
         ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/logging.rs"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/policies/kv_aware.rs"], POLICY_JOBS),
+        (
+            [
+                ".buildkite/test-nightly.yml",
+                "tests/python/e2e/perf/router_policy/cases/pd_merge_new.json",
+            ],
+            {"router-policy-perf-e2e"},
+        ),
         (["tests/python/unit/test_example.py"], set()),
         (["wit/router-middleware.wit"], set()),
         (["src/policies/random.rs"], set()),

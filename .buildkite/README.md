@@ -70,8 +70,12 @@ unresolved PR diff keep all jobs eligible.
 
 Each of the seven GPU jobs on a `nightly-test` PR declares its own inputs.
 All seven jobs use `src/main.rs`, `src/routers/factory.rs`, `src/policies/registry.rs` and
-`src/routers/http/dp_utils.rs`. Changes to the nightly pipeline, the hardware
-preset file or `.buildkite/scripts/install_packages.sh` also select all seven.
+`src/routers/http/dp_utils.rs`. Changes to the hardware preset file or
+`.buildkite/scripts/install_packages.sh` also select all seven.
+When a PR changes `.buildkite/test-nightly.yml`, other changed files select
+the jobs if they match any declared inputs. Otherwise the uploader keeps all
+seven GPU jobs, including when only the YAML changes. Editing a job in the
+YAML does not guarantee it runs if other files select different jobs.
 The five CUDA jobs also match `docker/Dockerfile.ci` and
 `.buildkite/ci_apt_packages.conf`. The lists target the routing paths, test
 harnesses and environments that each job exercises. Changes to indirect

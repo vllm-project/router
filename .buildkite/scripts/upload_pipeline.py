@@ -124,6 +124,38 @@ def _matches_dependency(path: str, dependency: str) -> bool:
     return directory == parent and fnmatchcase(name, pattern)
 
 
+def _matches_step(step: dict[str, Any], changed_files: list[str] | None) -> bool:
+    dependencies = step["source_file_dependencies"]
+    if (
+        not isinstance(dependencies, list)
+        or not dependencies
+        or any(not isinstance(path, str) or not path.strip() for path in dependencies)
+    ):
+        raise SystemExit(
+            f"source_file_dependencies must be a non-empty list of paths "
+            f"in step {_step_label(step)!r}"
+        )
+    return changed_files is None or any(
+        _matches_dependency(path, dependency)
+        for path in changed_files
+        for dependency in dependencies
+    )
+
+
+def _any_dependency_match(steps: list[Any], changed_files: list[str]) -> bool:
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        if "source_file_dependencies" in step:
+            if _matches_step(step, changed_files):
+                return True
+            continue
+        nested = step.get("steps")
+        if isinstance(nested, list) and _any_dependency_match(nested, changed_files):
+            return True
+    return False
+
+
 def expand_steps(
     steps: list[Any],
     presets: dict[str, dict[str, Any]],
@@ -136,21 +168,9 @@ def expand_steps(
             continue
         step = dict(step)
         if "source_file_dependencies" in step:
-            dependencies = step.pop("source_file_dependencies")
-            if (
-                not isinstance(dependencies, list)
-                or not dependencies
-                or any(not isinstance(path, str) or not path.strip() for path in dependencies)
-            ):
-                raise SystemExit(
-                    f"source_file_dependencies must be a non-empty list of paths "
-                    f"in step {_step_label(step)!r}"
-                )
-            if changed_files is not None and not any(
-                _matches_dependency(path, dependency)
-                for path in changed_files
-                for dependency in dependencies
-            ):
+            matches = _matches_step(step, changed_files)
+            del step["source_file_dependencies"]
+            if not matches:
                 print(
                     f"Skipping {_step_label(step)!r}: no matching changes", file=sys.stderr
                 )
@@ -192,6 +212,13 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
+    nightly = ".buildkite/test-nightly.yml"
+    if pipeline_path.name == "test-nightly.yml" and changed_files and nightly in changed_files:
+        # A pipeline edit is a fallback only when no other file selects a gated step.
+        changed_files = [path for path in changed_files if path != nightly]
+        if not _any_dependency_match(doc["steps"], changed_files):
+            print("Nightly YAML changed without matching inputs, keeping all jobs.", file=sys.stderr)
+            changed_files = None
     doc = dict(doc)
     doc["steps"] = expand_steps(doc["steps"], load_presets(), changed_files)
     return yaml.dump(
