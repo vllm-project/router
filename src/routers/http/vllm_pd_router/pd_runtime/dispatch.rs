@@ -255,6 +255,12 @@ impl PdRuntime {
         // Generate a connector-specific transfer_id
         let transfer_id = self.generate_transfer_id();
 
+        // Capture the Mooncake handoff for the selected Prefill worker before
+        // Prefill is dispatched: the Decode leg pairs this request's transfer
+        // id with the engine that served its Prefill, not a replacement
+        // registered at the same address while the request is in flight.
+        let mooncake_handoff = self.capture_mooncake_handoff(prefill_worker.as_ref());
+
         // Add kv_transfer_params for KV connector support at top level
         let decode_base_url = decode_worker.base_url().to_string();
         prefill_request["kv_transfer_params"] = self
@@ -263,6 +269,7 @@ impl PdRuntime {
                 Some(&decode_base_url),
                 decode_worker.dp_size(),
                 decode_worker.dp_rank(),
+                mooncake_handoff.as_ref(),
             )
             .map_err(|_| {
                 PdRequestError::Internal(InternalErrorReason::MoriIoTransferModeMissing)
@@ -276,7 +283,12 @@ impl PdRuntime {
         // Use endpoint_url() to get the base URL without @rank suffix,
         // avoiding IPv6+DP URL corruption (same fix as Router and PdRouterBase)
         let prefill_base_url = prefill_worker.base_url().to_string();
-        let prefill_dp_rank = prefill_worker.dp_rank();
+        // An unpinned worker has no rank of its own to dispatch to; when its
+        // Mooncake binding resolves to a rank, pin the request to that rank so
+        // the outgoing X-data-parallel-rank matches the engine Decode names.
+        let prefill_dp_rank = prefill_worker
+            .dp_rank()
+            .or_else(|| mooncake_handoff.as_ref().map(|handoff| handoff.rank));
         let prefill_url = prefill_worker.endpoint_url(path);
 
         debug!(
@@ -419,6 +431,7 @@ impl PdRuntime {
             Some(&prefill_response_json),
             transfer_id.as_deref(),
             Some(&request_id),
+            mooncake_handoff.as_ref(),
         ) {
             decode_request["kv_transfer_params"] = params;
         } else {
@@ -426,6 +439,11 @@ impl PdRuntime {
                 "No kv_transfer_params for prefill {}, decode will proceed without them",
                 prefill_base_url
             );
+            // Fail open without a handoff: drop any client-supplied params so
+            // Decode recomputes the prompt locally instead of trying to pull.
+            if let Some(object) = decode_request.as_object_mut() {
+                object.remove("kv_transfer_params");
+            }
         }
 
         // Use endpoint_url() to get the base URL without @rank suffix,
@@ -698,7 +716,10 @@ impl PdRuntime {
             request_id,
         } = dispatch;
         let prefill_base_url = prefill_worker.base_url().to_string();
-        let prefill_dp_rank = prefill_worker.dp_rank();
+        let mooncake_handoff = self.capture_mooncake_handoff(prefill_worker.as_ref());
+        let prefill_dp_rank = prefill_worker
+            .dp_rank()
+            .or_else(|| mooncake_handoff.as_ref().map(|handoff| handoff.rank));
         let decode_base_url = decode_worker.base_url().to_string();
         let decode_dp_rank = decode_worker.dp_rank();
         let prefill_url = prefill_worker.endpoint_url(path);

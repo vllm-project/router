@@ -68,6 +68,14 @@ impl PdAdminAuth {
     }
 }
 
+/// A server that passed its fallible add checks but is not yet registered;
+/// publication makes it selectable for routing.
+pub(super) struct PreparedServer {
+    role: String,
+    url: String,
+    workers: Vec<Arc<dyn Worker>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
     pub(super) worker_auth: crate::backend::WorkerAuth,
@@ -627,6 +635,18 @@ impl PdRouterBase {
         url: String,
         worker_type: WorkerType,
     ) -> Result<String, PDRouterError> {
+        let prepared = self.prepare_server(&url, worker_type).await?;
+        self.publish_server(prepared)
+    }
+
+    /// Run a server's fallible add checks — health, worker labels, DP
+    /// discovery, duplicate detection — without registering anything, so
+    /// callers can stage state between the checks and publication.
+    pub(super) async fn prepare_server(
+        &self,
+        url: &str,
+        worker_type: WorkerType,
+    ) -> Result<PreparedServer, PDRouterError> {
         let role = if worker_type == WorkerType::Decode {
             "decode"
         } else {
@@ -635,40 +655,36 @@ impl PdRouterBase {
         if let Some(reason) = self
             .epd
             .as_ref()
-            .and_then(|epd| epd.worker_error(&url, worker_type != WorkerType::Decode, self.dp_size))
+            .and_then(|epd| epd.worker_error(url, worker_type != WorkerType::Decode, self.dp_size))
         {
             return Err(PDRouterError::InvalidConfiguration { reason });
         }
         // Wait for the new server to be healthy
-        let api_key = self.worker_auth.key_for(&url);
-        self.wait_for_server_health(&url, api_key.as_deref())
-            .await?;
+        let api_key = self.worker_auth.key_for(url);
+        self.wait_for_server_health(url, api_key.as_deref()).await?;
         if self
             .epd
             .as_ref()
             .is_some_and(crate::config::EpdConfig::is_grpc)
         {
-            crate::backend::control::refuse_grpc_epd_without_prompt_media(
-                [url.as_str()],
-                &self.worker_auth,
-            )
-            .await
-            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+            crate::backend::control::refuse_grpc_epd_without_prompt_media([url], &self.worker_auth)
+                .await
+                .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         }
 
         let metadata = probe_pd_worker(
-            &url,
-            self.probe_key(&url),
+            url,
+            self.probe_key(url),
             &worker_type,
             self.program_scheduling.as_deref(),
             self.dp_size,
         )
         .await
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
-        let dp_size = dp_utils::discover_dp_size(&self.client, &url, self.dp_size).await;
+        let dp_size = dp_utils::discover_dp_size(&self.client, url, self.dp_size).await;
         let embeds = worker_type != WorkerType::Decode;
         let workers = build_dp_workers(
-            &url,
+            url,
             dp_size,
             worker_type,
             api_key,
@@ -687,29 +703,80 @@ impl PdRouterBase {
             }
         }
 
-        if workers
-            .iter()
-            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
-        {
-            return Err(PDRouterError::WorkerAlreadyExists { url });
+        let prepared = PreparedServer {
+            role: role.to_string(),
+            url: url.to_string(),
+            workers,
+        };
+        if self.already_published(&prepared) {
+            return Err(PDRouterError::WorkerAlreadyExists {
+                url: url.to_string(),
+            });
         }
-        self.worker_registry
-            .register_pd_batch(&workers, self.program_scheduling.is_some())
-            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+        Ok(prepared)
+    }
 
+    /// Register prepared workers and notify policies; the server becomes
+    /// selectable only here.
+    pub(super) fn publish_server(&self, prepared: PreparedServer) -> Result<String, PDRouterError> {
+        self.worker_registry
+            .register_pd_batch(&prepared.workers, self.program_scheduling.is_some())
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         info!(
             "Added {} server {} as {} worker(s)",
-            role,
-            url,
-            workers.len()
+            prepared.role,
+            prepared.url,
+            prepared.workers.len()
         );
-        for worker in workers {
+        for worker in prepared.workers {
             self.notify_registered(worker);
         }
 
-        Ok(format!("Successfully added {} server: {}", role, url))
+        Ok(format!(
+            "Successfully added {} server: {}",
+            prepared.role, prepared.url
+        ))
     }
 
+    /// Whether any of a prepared server's workers is already registered.
+    /// `prepare_server`'s duplicate check races concurrent publications, so
+    /// the authoritative recheck must run under the publication lifecycle
+    /// guard in the caller.
+    pub(super) fn already_published(&self, prepared: &PreparedServer) -> bool {
+        prepared
+            .workers
+            .iter()
+            .any(|worker| self.worker_registry.get_by_url(worker.url()).is_some())
+    }
+
+    /// Distinct (rank-stripped base URL, rank) targets of a prepared
+    /// server's workers.
+    pub(super) fn prepared_worker_targets(
+        prepared: &PreparedServer,
+    ) -> Vec<(String, Option<usize>)> {
+        let mut targets: Vec<(String, Option<usize>)> = prepared
+            .workers
+            .iter()
+            .map(|worker| (worker.base_url().to_string(), worker.dp_rank()))
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
+    /// DP ranks a prepared server's workers will serve: rank-pinned workers
+    /// contribute their own rank, bare workers rank 0.
+    pub(super) fn prepared_dp_ranks(prepared: &PreparedServer) -> Vec<usize> {
+        let mut ranks: Vec<usize> = Self::prepared_worker_targets(prepared)
+            .iter()
+            .map(|(_, rank)| rank.unwrap_or(0))
+            .collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        ranks
+    }
+
+    /// Register a worker and notify the policy registry.
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_and_notify(&self, worker_arc: Arc<dyn Worker>) {

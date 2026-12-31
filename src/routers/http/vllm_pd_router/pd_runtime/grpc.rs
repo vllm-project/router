@@ -489,11 +489,16 @@ impl PdRuntime {
             &self.get_zmq_address(decode_worker.as_ref(), ServiceType::Decode),
         );
         let transfer_id = self.generate_transfer_id();
+        // Capture the Mooncake handoff before Prefill is dispatched so the
+        // Decode leg cannot pair this transfer with a replacement registered
+        // at the same address while the request is in flight.
+        let mooncake_handoff = self.capture_mooncake_handoff(prefill_worker.as_ref());
         let prefill_params = match self.build_prefill_kv_transfer_params(
             transfer_id.as_deref(),
             Some(&decode_base_url),
             decode_worker.dp_size(),
             decode_worker.dp_rank(),
+            mooncake_handoff.as_ref(),
         ) {
             Ok(params) => params,
             Err(reason) => {
@@ -522,6 +527,7 @@ impl PdRuntime {
                         None,
                         transfer_id.as_deref(),
                         Some(&request_id),
+                        mooncake_handoff.as_ref(),
                     ),
                 _ => None,
             };
@@ -657,6 +663,7 @@ impl PdRuntime {
             Some(&prefill_response_json),
             transfer_id.as_deref(),
             Some(&request_id),
+            mooncake_handoff.as_ref(),
         );
         if decode_params.is_none() {
             if prepared.metadata_only_media() {
