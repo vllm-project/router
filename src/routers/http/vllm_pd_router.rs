@@ -1560,6 +1560,9 @@ impl VllmPDRouter {
             Ok(turn) => turn?,
             Err(error) => return Some(pd_program_adapter::error_response(error)),
         };
+        if turn.streaming {
+            super::first_output::set_eligible(!request["echo"].as_bool().unwrap_or(false));
+        }
         Some(
             self.runtime
                 .execute(request, path, headers, PdStart::Program(turn))
@@ -2561,6 +2564,10 @@ impl RouterTrait for VllmPDRouter {
                 "Messages requests are not supported by gRPC P/D workers",
             )
                 .into_response();
+        }
+
+        if body["stream"].as_bool() == Some(true) {
+            super::first_output::set_eligible(!body["echo"].as_bool().unwrap_or(false));
         }
 
         debug!(
