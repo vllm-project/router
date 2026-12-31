@@ -22,7 +22,7 @@ In Rust, `server::startup(config)` keeps canaries disabled. To opt in, call
 | `--health-failure-threshold` | `3` | Consecutive failures to exclude a verified worker. |
 | `--health-success-threshold` | `2` | Consecutive successes to clear a canary block. |
 
-In IGW mode, the Router uses these thresholds for canaries. Dynamic workers keep the default passive health settings. Check `workers[].is_healthy` in `GET /workers` for each worker’s health. IGW `/readiness` reports whether a router is registered.
+In IGW mode, the Router uses these thresholds for canaries. Dynamic workers use the configured passive health settings. Check `workers[].is_healthy` in `GET /workers` for each worker’s health. IGW `/readiness` reports whether a router is registered.
 
 ## When probes run
 

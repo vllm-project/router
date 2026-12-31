@@ -161,13 +161,14 @@ impl EncoderStage {
         !self.config.consumer_zmq_addrs.is_empty()
     }
 
-    /// Wait until each gRPC encoder answers health, then refuse a worker that
-    /// cannot return `PromptInfo.media` or accept `ResponseOptions.prompt_media`.
+    /// Wait for at least one healthy gRPC encoder, then check all encoders
+    /// and consumers for prompt media support.
     pub(super) async fn refuse_without_prompt_media(
         config: &EpdConfig,
         consumer_urls: &[String],
         worker_startup_timeout_secs: u64,
         worker_startup_check_interval_secs: u64,
+        health_endpoint: &str,
         auth: &crate::backend::WorkerAuth,
     ) -> Result<(), String> {
         if !config.is_grpc() {
@@ -178,6 +179,7 @@ impl EncoderStage {
             &config.encoder_urls,
             worker_startup_timeout_secs,
             worker_startup_check_interval_secs,
+            health_endpoint,
             |url| auth.key_for(url),
         )
         .await?;

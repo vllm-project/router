@@ -8,7 +8,7 @@ use super::pd_types::{
 };
 use crate::backend::preprocess::{prepare_http_token_inputs, router_token_inputs, HttpTokenInput};
 use crate::config::ProgramSchedulingConfig;
-use crate::core::worker::{fetch_worker_load, flush_worker_cache};
+use crate::core::worker::{fetch_worker_load, flush_worker_cache, health_worker_label};
 use crate::core::{
     BasicWorker, CircuitBreakerConfig, DPAwareWorker, HealthConfig, Worker, WorkerRegistry,
     WorkerType,
@@ -83,6 +83,7 @@ pub struct PdRouterBase {
     pub load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     pub client: Client,
     api_key: Option<String>,
+    health_config: HealthConfig,
     admin_auth: PdAdminAuth,
     program_scheduling: Option<Arc<ProgramSchedulingConfig>>,
     prefix_preparation_timeout: Duration,
@@ -99,7 +100,7 @@ fn build_dp_workers(
     api_key: Option<Arc<str>>,
     metadata: PdWorkerMetadata,
     circuit_breaker_config: &CircuitBreakerConfig,
-    health_config: Option<&HealthConfig>,
+    health_config: &HealthConfig,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
     let PdWorkerMetadata { labels, running } = metadata;
     let (base_url, _) = dp_utils::parse_worker_url(url);
@@ -110,11 +111,8 @@ fn build_dp_workers(
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
             .with_labels(labels.clone())
             .with_selected_worker_api_key(api_key.clone())
-            .with_circuit_breaker_config(circuit_breaker_config.clone());
-        let worker = match health_config {
-            Some(config) => worker.with_health_config(config.clone()),
-            None => worker,
-        };
+            .with_circuit_breaker_config(circuit_breaker_config.clone())
+            .with_health_config(health_config.clone());
         Arc::new(worker)
     };
 
@@ -127,11 +125,8 @@ fn build_dp_workers(
                     .with_labels(labels.clone())
                     .with_selected_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
-                    .with_circuit_breaker_config(circuit_breaker_config.clone());
-                let worker = match health_config {
-                    Some(config) => worker.with_health_config(config.clone()),
-                    None => worker,
-                };
+                    .with_circuit_breaker_config(circuit_breaker_config.clone())
+                    .with_health_config(health_config.clone());
                 Arc::new(worker) as Arc<dyn Worker>
             }
         })
@@ -459,11 +454,12 @@ impl PdRouterBase {
             &[url.to_string()],
             self.worker_startup_timeout_secs,
             self.worker_startup_check_interval_secs,
+            &self.health_config.endpoint,
             api_key,
         )
         .await
         .map_err(|_| PDRouterError::HealthCheckFailed {
-            url: url.to_string(),
+            url: health_worker_label(url),
         })
     }
 
@@ -674,7 +670,7 @@ impl PdRouterBase {
             api_key,
             metadata,
             &self.circuit_breaker_config,
-            None,
+            &self.health_config,
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         if embeds {
@@ -978,6 +974,7 @@ impl PdRouterBase {
                     urls,
                     ctx.router_config.worker_startup_timeout_secs,
                     ctx.router_config.worker_startup_check_interval_secs,
+                    &ctx.router_config.health_check.endpoint,
                     |url| worker_auth.key_for(url),
                 )
                 .await?;
@@ -985,13 +982,7 @@ impl PdRouterBase {
         }
 
         let fallback_dp_size = ctx.router_config.intra_node_data_parallel_size.max(1);
-        let health_config = HealthConfig {
-            timeout_secs: ctx.router_config.health_check.timeout_secs,
-            check_interval_secs: ctx.router_config.health_check.check_interval_secs,
-            endpoint: ctx.router_config.health_check.endpoint.clone(),
-            failure_threshold: ctx.router_config.health_check.failure_threshold,
-            success_threshold: ctx.router_config.health_check.success_threshold,
-        };
+        let health_config = HealthConfig::from(&ctx.router_config.health_check);
 
         let prefill_workers = prefill_urls.iter().map(|(url, bootstrap_port)| {
             (
@@ -1031,7 +1022,7 @@ impl PdRouterBase {
                 key,
                 metadata,
                 &core_cb_config,
-                Some(&health_config),
+                &health_config,
             )?);
         }
         ctx.worker_registry
@@ -1057,6 +1048,7 @@ impl PdRouterBase {
                 &consumer_urls,
                 ctx.router_config.worker_startup_timeout_secs,
                 ctx.router_config.worker_startup_check_interval_secs,
+                &ctx.router_config.health_check.endpoint,
                 &worker_auth,
             )
             .await?;
@@ -1165,6 +1157,7 @@ impl PdRouterBase {
             load_monitor_handle,
             client: ctx.client.clone(),
             api_key: ctx.router_config.api_key.clone(),
+            health_config,
             admin_auth,
             program_scheduling: program_scheduling.cloned().map(Arc::new),
             prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
@@ -1843,6 +1836,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            health_config: HealthConfig::default(),
             admin_auth: PdAdminAuth::default(),
             program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
@@ -1869,6 +1863,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            health_config: HealthConfig::default(),
             admin_auth: PdAdminAuth::default(),
             program_scheduling: None,
             prefix_preparation_timeout: Duration::from_secs(1),
@@ -4131,7 +4126,7 @@ mod admission_tests {
                 ..Default::default()
             },
             &CircuitBreakerConfig::default(),
-            None,
+            &HealthConfig::default(),
         )
         .unwrap();
         let d = pool("d", 1);
