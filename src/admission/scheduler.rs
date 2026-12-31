@@ -1266,20 +1266,28 @@ mod tests {
             )
             .await
             .unwrap();
-        let queued = scheduler
+        let mut queued = scheduler
             .register(identity, 100.into(), None, None)
             .unwrap();
         scheduler.sync_targets("model", std::slice::from_ref(&new_target));
         queued.wait_for_change().await.unwrap();
-        let state = scheduler.test_ledger().state.lock();
-        assert_eq!(state.runtime.placement(dispatch.program()), Some("rank-1"));
-        assert_eq!(
-            state.runtime.state(dispatch.program()),
-            Some((ProgramState::Active, ProgramStatus::Reasoning))
-        );
-        assert_eq!(
-            state.decisions[dispatch.program()].last_target.as_deref(),
-            Some("rank-1")
-        );
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(state.runtime.placement(dispatch.program()), None);
+            assert_eq!(
+                state.runtime.state(dispatch.program()),
+                Some((ProgramState::Paused, ProgramStatus::Reasoning))
+            );
+            assert_eq!(
+                state.decisions[dispatch.program()].last_target.as_deref(),
+                Some("rank-1")
+            );
+        }
+
+        scheduler.tick();
+        let resumed = scheduler
+            .claim_dispatch(queued.handle())
+            .expect("the next scheduling pass should admit the rebound Program");
+        assert_eq!(queued.finish(resumed).target_id, new_target.id);
     }
 }

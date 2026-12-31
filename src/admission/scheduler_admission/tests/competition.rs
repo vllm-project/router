@@ -15,7 +15,7 @@ async fn serial_successors_sleep_until_the_active_attempt_settles() {
     };
     let first = register();
     let middle = register();
-    let last = register();
+    let mut last = register();
     let active = scheduler.wait_dispatch(first, None).await.unwrap();
     drop(middle);
     let mut wake = Box::pin(last.wait_for_change());
@@ -327,16 +327,20 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
             scheduler.apply_observations(scheduler.begin_observation(&targets), samples);
         };
         observe(initial_waiting);
-        let first = register("first", 3, 220, 100, &target());
+        let mut first = register("first", 3, 220, 100, &target());
+        if initial_waiting == 0 {
+            assert!(first.binding_task().unwrap().is_none());
+        }
         // With no backend queue, Second unlocks a cold scorer without another scrape.
         let mut wake = Box::pin(first.wait_for_change());
         if initial_waiting == 0 {
-            assert!(first.binding_task().unwrap().is_none());
             assert!(futures::poll!(&mut wake).is_pending());
         }
         let second = register("second", 2, 30, 10, home);
         if initial_waiting == 0 {
             wake.now_or_never().expect("skipped head asleep").unwrap();
+        } else {
+            drop(wake);
         }
         let third = register("third", 1, 30, 10, home);
         observe(0);

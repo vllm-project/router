@@ -329,11 +329,4 @@ impl AdmissionTransaction<'_> {
             }
         }
     }
-
-    pub(crate) fn schedule_waiting(&mut self) {
-        if !self.ledger.config.binding_only {
-            self.ledger
-                .schedule_waiting(&mut self.state, Instant::now());
-        }
-    }
 }

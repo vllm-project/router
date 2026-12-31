@@ -44,6 +44,7 @@ pub(crate) struct RankAdmissionPlan {
 pub(crate) struct WaitingTurn<'a> {
     guard: AdmissionGuard<'a>,
     deadline: Instant,
+    checked_pool_revision: Option<u64>,
     expected_resume: bool,
     pending_output_prediction: Option<output_length::PendingOutputPrediction>,
     return_time_keys: Vec<super::prediction_profile::ReturnTimeKey>,
@@ -380,6 +381,11 @@ impl<'a> Arrival<'a> {
             deadline: arrived_at
                 .checked_add(ledger.config.queue_timeout)
                 .unwrap_or(arrived_at),
+            checked_pool_revision: tx
+                .state
+                .target_pool_revisions
+                .get(identity.model_pool())
+                .copied(),
             expected_resume,
             pending_output_prediction,
             return_time_keys,
@@ -412,7 +418,7 @@ impl WaitingTurn<'_> {
         self.guard.disarm();
         dispatch
     }
-    pub(crate) async fn wait_for_change(&self) -> Result<(), ScheduleError> {
+    pub(crate) async fn wait_for_change(&mut self) -> Result<(), ScheduleError> {
         self.check_deadline()?;
         let ledger = self.guard.scheduler;
         let handle = self.handle();
@@ -431,8 +437,16 @@ impl WaitingTurn<'_> {
                     .get(handle.program())
                     .and_then(|decision| decision.force_resume_deadline)
                     .filter(|force| *force > now);
+                // Recheck restored capacity once after a topology change, even
+                // if the rebound head has a later force-resume deadline.
+                let pool_revision = state
+                    .target_pool_revisions
+                    .get(handle.program().model_pool());
+                let needs_topology_retry = pool_revision.copied() != self.checked_pool_revision;
                 match force {
-                    Some(at) if !ledger.config.pd_mode => at.min(self.deadline),
+                    Some(at) if !ledger.config.pd_mode && !needs_topology_retry => {
+                        at.min(self.deadline)
+                    }
                     Some(at) => at.min(refresh),
                     None => refresh,
                 }
@@ -448,6 +462,10 @@ impl WaitingTurn<'_> {
             let mut state = ledger.state.lock();
             if state.runtime.is_front(handle) {
                 ledger.run_request_arrival_decisions(&mut state, Instant::now());
+                self.checked_pool_revision = state
+                    .target_pool_revisions
+                    .get(handle.program().model_pool())
+                    .copied();
             }
         }
         self.check_deadline()
@@ -3801,7 +3819,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_target_snapshots_schedules_once_after_full_batch_on_shared_rank() {
+    async fn sync_target_snapshots_preserves_wait_state_on_removed_shared_rank() {
         use std::sync::Arc;
 
         let config = ProgramSchedulerConfig {
@@ -3879,9 +3897,8 @@ mod tests {
                 Some(ProgramPauseReason::TtlExpired);
         }
 
-        // Remove the shared rank from both pools in one atomic batch. Scheduling must
-        // happen only after both pool snapshots have been applied, so pool-b's waiter
-        // is never prematurely admitted onto the removed rank.
+        // Detaching pool-a frees the shared seat while pool-b's removal is
+        // still pending. The batch must preserve pool-b's wait state.
         scheduler.sync_target_snapshots([
             ("pool-a".to_string(), Arc::from([])),
             ("pool-b".to_string(), Arc::from([])),

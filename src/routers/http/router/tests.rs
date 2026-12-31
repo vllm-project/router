@@ -5207,6 +5207,91 @@ fn observation_refresh_retries_registry_change_across_install_boundary() {
     assert!(scheduler.all_targets().is_empty());
 }
 
+#[tokio::test]
+async fn admission_preserves_fcfs_across_a_stale_worker_snapshot() {
+    use crate::program_core::ProgramResumeOrder;
+
+    let registry = WorkerRegistry::new();
+    let register_worker = |url: &str| {
+        registry.register(Arc::new(BasicWorker::new(
+            url.to_string(),
+            WorkerType::Regular,
+        )));
+    };
+    let original_url = "http://worker-original:8080";
+    let stale_url = "http://worker-stale:8080";
+    let recovered_url = "http://worker-recovered:8080";
+    register_worker(original_url);
+
+    let scheduler = ProgramScheduler::new(ProgramSchedulerConfig {
+        global_queue: false,
+        resume_order: ProgramResumeOrder::Fcfs,
+        max_active_programs_per_target: 1,
+        force_resume_timeout: Duration::from_secs(300),
+        queue_timeout: Duration::from_secs(600),
+        ..Default::default()
+    });
+    let identity = |program_id: &str| {
+        ProgramIdentity::from_request(
+            None,
+            Some(&serde_json::json!({
+                "vllm_xargs": {"agentic_context": {"program_id": program_id}}
+            })),
+            Some(PROGRAM_MODEL_POOL_ALL),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let _blocker = scheduler
+        .acquire(
+            identity("blocker"),
+            100,
+            &Router::program_targets(&registry.get_all()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let started_at = Instant::now() - Duration::from_secs(10);
+    let queue = |program_id, seconds| {
+        scheduler
+            .test_ledger()
+            .arrive_at(
+                identity(program_id),
+                100.into(),
+                None,
+                started_at + Duration::from_secs(seconds),
+            )
+            .register(Some(original_url.to_string()))
+            .unwrap()
+    };
+    let first_head = queue("first", 0);
+    let second = queue("second", 1);
+    let first_successor = queue("first", 2);
+    // The successor inherits the Program's continuous wait, which began before "second".
+    drop(first_head);
+
+    assert!(registry.remove_by_url(original_url).is_some());
+    register_worker(stale_url);
+    Router::sync_program_targets_from_registry_with_hook(&scheduler, &registry, || {
+        if registry.remove_by_url(stale_url).is_some() {
+            register_worker(recovered_url);
+        }
+    });
+
+    scheduler.tick();
+    assert!(
+        scheduler.claim_dispatch(second.handle()).is_none(),
+        "the stale snapshot let the later Program overtake the earlier Program"
+    );
+    let dispatch = scheduler
+        .claim_dispatch(first_successor.handle())
+        .expect("the earlier Program should get the recovered worker");
+    assert_eq!(dispatch.target_id, recovered_url);
+    let dispatch = first_successor.finish(dispatch);
+    scheduler.complete(&dispatch, true, true, Some(100), Some(0.1));
+}
+
 #[test]
 fn test_router_get_worker_urls_regular() {
     let router = create_test_regular_router();
