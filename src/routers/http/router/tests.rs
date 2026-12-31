@@ -4526,12 +4526,8 @@ async fn failed_or_slow_render_keeps_other_workers_placement() {
     }
 }
 
-#[tokio::test]
-async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
-    use axum::{extract::OriginalUri, routing::post};
-    let mut router = create_test_regular_router();
-    router.worker_registry = Arc::new(WorkerRegistry::new());
-    router.policy_registry = Arc::new(PolicyRegistry::new(
+fn test_cache_aware_registry() -> Arc<PolicyRegistry> {
+    Arc::new(PolicyRegistry::new(
         crate::config::PolicyConfig::CacheAware {
             cache_threshold: 0.5,
             balance_abs_threshold: 64,
@@ -4539,7 +4535,327 @@ async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget()
             eviction_interval_secs: 0,
             max_tree_size: 1 << 20,
         },
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_only_learns_generation_on_confirmed_missing_render() {
+    assert_tool_chat_retry_affinity(StatusCode::TOO_MANY_REQUESTS, &[true, false]).await;
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_learns_after_503_opens_the_breaker() {
+    assert_tool_chat_retry_affinity(StatusCode::SERVICE_UNAVAILABLE, &[true]).await;
+}
+
+async fn assert_tool_chat_retry_affinity(retry_status: StatusCode, confirmed_cases: &[bool]) {
+    use axum::routing::post;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    for &confirmed in confirmed_cases {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let mut workers = Vec::new();
+        let mut servers = Vec::new();
+        let reject = Arc::new(AtomicBool::new(false));
+        let render_calls = Arc::new(AtomicUsize::new(0));
+        for index in 0..2 {
+            let reject = reject.clone();
+            let render_calls = render_calls.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/chat/completions/render",
+                    post(move || {
+                        let render_calls = render_calls.clone();
+                        async move {
+                            render_calls.fetch_add(1, Ordering::SeqCst);
+                            if confirmed || index == 0 {
+                                (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"})))
+                                    .into_response()
+                            } else {
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                        }
+                    }),
+                )
+                .fallback(post(move || {
+                    let reject = reject.clone();
+                    async move {
+                        if index == 1 && reject.swap(false, Ordering::SeqCst) {
+                            return retry_status.into_response();
+                        }
+                        Json(json!({"worker":index, "choices":[]})).into_response()
+                    }
+                }));
+            let (url, server) = spawn_mock_http_worker(app).await;
+            servers.push(server);
+            let worker = Arc::new(
+                BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+                    CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                ),
+            );
+            router.worker_registry.register(worker.clone());
+            workers.push(worker);
+        }
+        let mut body = json!({
+            "messages": [{"role":"user","content":"review the router code. ".repeat(20)}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        });
+        // Tokenization on worker 0 must not pin the first generation to it.
+        workers[1].increment_load();
+        let response = router
+            .route_transparent(None, "/tokenize", &Method::POST, body.clone())
+            .await;
+        assert_eq!(selected_http_worker(response).await, 0);
+        workers[1].decrement_load();
+        workers[0].increment_load();
+        let route = async |request: ChatCompletionRequest| {
+            selected_http_worker(
+                router
+                    .route_typed_request(None, &request, "/v1/chat/completions", None)
+                    .await,
+            )
+            .await
+        };
+        assert_eq!(
+            route(serde_json::from_value(body.clone()).unwrap()).await,
+            1
+        );
+
+        workers[0].decrement_load();
+        workers[1].increment_load();
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","tool_calls":[{"type":"function","id":"c","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c","content":"file contents"}),
+        ]);
+        let followup: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(route(followup.clone()).await, usize::from(confirmed));
+        if confirmed {
+            let mut retry_input = followup;
+            let next_message = json!({
+                "role": "user", "content": "Review the next file. ".repeat(8)
+            });
+            retry_input
+                .messages
+                .push(serde_json::from_value(next_message).unwrap());
+            // The warm worker rejects a new turn, and the idle worker serves it.
+            let probes_before_retry = render_calls.load(Ordering::SeqCst);
+            let revision = router.worker_registry.revision();
+            reject.store(true, Ordering::SeqCst);
+            assert_eq!(route(retry_input.clone()).await, 0);
+            assert!(!reject.load(Ordering::SeqCst));
+            assert_eq!(render_calls.load(Ordering::SeqCst), probes_before_retry);
+            let opened = retry_status == StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(workers[1].is_available(), !opened);
+            assert_eq!(router.worker_registry.revision() != revision, opened);
+            let key = retry_input.tool_chat_fallback_key().unwrap();
+            let policy = router.policy_registry.get_default_policy();
+            let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+            assert_eq!(
+                cache.tenant_prefix_credit(&key, workers[0].url()),
+                key.chars().count()
+            );
+            assert!(cache.tenant_prefix_credit(&key, workers[1].url()) < key.chars().count());
+
+            // The worker that served the retry should have the longer prefix,
+            // even when the original worker is now the least loaded.
+            workers[1].decrement_load();
+            workers[0].increment_load();
+            let final_message = json!({
+                "role": "user", "content": "Check the tests too."
+            });
+            retry_input
+                .messages
+                .push(serde_json::from_value(final_message).unwrap());
+            assert_eq!(route(retry_input).await, 0);
+        }
+        for server in servers {
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_buffered_response_rejects_aborted_completion() {
+    use axum::routing::post;
+    use serde_json::json;
+
+    for (finish_reason, learns) in [("abort", false), ("stop", true)] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let body = json!({"choices":[{
+            "message": {"role":"assistant","content":"answer"},
+            "finish_reason": finish_reason
+        }]})
+        .to_string();
+        let expected_body = body.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions/render",
+                post(|| async { (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"}))) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move { ([(CONTENT_TYPE, "application/json")], body) }),
+            );
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role":"user","content":"Review the code."}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        }))
+        .unwrap();
+
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected_body.as_bytes());
+        server.abort();
+
+        let policy = router.policy_registry.get_default_policy();
+        let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+        let key = request.tool_chat_fallback_key().unwrap();
+        assert_eq!(
+            cache.tenant_prefix_credit(&key, worker.url()),
+            if learns { key.chars().count() } else { 0 },
+            "{finish_reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_sse_requires_a_clean_done_event() {
+    use axum::routing::post;
+    use serde_json::json;
+
+    let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\r\n\r\n";
+    for (frames, learns) in [
+        (vec![delta, "data: [DO", "NE]\r\n", "\r", "\n"], true),
+        (vec![delta], false),
+        (vec![delta, "data: [DONE]\n"], false),
+        (
+            vec![
+                delta,
+                "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+            ],
+            false,
+        ),
+        (
+            vec![delta, "event: error\ndata: {}\n\ndata: [DONE]\n\n"],
+            false,
+        ),
+        (
+            vec![
+                delta,
+                "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            false,
+        ),
+        (
+            vec![delta, "data: [DONE]\n\nevent: error\ndata: {}\n\n"],
+            false,
+        ),
+    ] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let expected_body = frames.concat();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions/render",
+                post(|| async { (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"}))) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let frames = frames.clone();
+                    async move {
+                        let chunks = futures_util::stream::iter(frames.into_iter().map(|frame| {
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                                frame.as_bytes(),
+                            ))
+                        }));
+                        (
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(chunks),
+                        )
+                    }
+                }),
+            );
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "stream": true,
+            "messages": [{"role":"user","content":"Review the code."}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        }))
+        .unwrap();
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(without_router_stages(&body), expected_body.as_bytes());
+        server.abort();
+        let policy = router.policy_registry.get_default_policy();
+        let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+        let key = request.tool_chat_fallback_key().unwrap();
+        assert_eq!(
+            cache.tenant_prefix_credit(&key, worker.url()),
+            if learns { key.chars().count() } else { 0 },
+            "{expected_body:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_never_learns_stateful_or_multimodal_responses() {
+    use serde_json::json;
+
+    let image = json!({"input":[{"role":"user","content":[
+        {"type":"input_image","image_url":"data:image/png;base64,abc"}
+    ]}]});
+    for (first, next) in [
+        (image.clone(), image),
+        (
+            json!({"previous_response_id":"a","input":"continue"}),
+            json!({"previous_response_id":"b","input":"continue"}),
+        ),
+    ] {
+        let ids = vec![1; 128];
+        let mut fixture =
+            http_kv_fixture_with_media([vec![ids.clone()], vec![ids]], 0, true, true).await;
+        fixture.router.policy_registry = test_cache_aware_registry();
+        let route = |body| {
+            fixture
+                .router
+                .route_transparent(None, "/v1/responses", &Method::POST, body)
+        };
+        assert_eq!(selected_http_worker(route(first).await).await, 1);
+        fixture.workers[0].decrement_load();
+        fixture.workers[1].increment_load();
+        assert_eq!(selected_http_worker(route(next).await).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
+    use axum::{extract::OriginalUri, routing::post};
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.policy_registry = test_cache_aware_registry();
     // Worker 0 renders slowly, as a busy vLLM server does; worker 1 is fast.
     let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
     let mut servers = Vec::new();

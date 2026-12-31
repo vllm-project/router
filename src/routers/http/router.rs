@@ -1883,7 +1883,7 @@ impl Router {
                         history.map(|capture| &capture.request),
                     )
                     .await;
-                let selection = match selected_worker {
+                let (selection, tool_chat_prefix) = match selected_worker {
                     Some(selection) => selection,
                     None if forced_worker_url.is_some() => {
                         return Self::program_target_unavailable_response(route)
@@ -1918,7 +1918,10 @@ impl Router {
                         worker.url(),
                     )
                 });
-                let mut outcome = Some(self.worker_outcome(worker.clone()));
+                let mut outcome = Some(
+                    self.worker_outcome(worker.clone())
+                        .with_tool_chat_prefix(tool_chat_prefix),
+                );
                 let response = self
                     .send_typed_request(
                         typed_req,
@@ -3018,6 +3021,7 @@ impl RouterTrait for Router {
                     crate::protocols::spec::cache_routing::for_route(&body, path),
                 )),
                 LegacyText::Request => request_text.as_deref().map(Cow::Borrowed),
+                LegacyText::ToolChatFallback => None,
             },
         );
         let Some(selection) = selection else {
